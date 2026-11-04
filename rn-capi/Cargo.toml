@@ -1,0 +1,13 @@
+[package]
+name = "rn_air2spirv"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+description = "C interface of the AIR to SPIR-V translator for the RedNavi Metal plug-in (RedNaviMTL/rn_air.h)"
+
+[lib]
+name = "rn_air2spirv"
+crate-type = ["cdylib"]
+
+[dependencies]
+metal2vulkan = { path = "../translator" }
