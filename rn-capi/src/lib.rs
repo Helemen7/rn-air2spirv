@@ -184,9 +184,6 @@ pub unsafe extern "C" fn rn_air_translate_stage(
         } else {
             out.dispatch_push_bytes = 0;
         }
-        if stage == STAGE_VERTEX && !reflection.vertex_attributes.is_empty() {
-            return Err("a vertex function with [[stage_in]] attributes is not supported yet: read the vertices from buffers with [[vertex_id]]".into());
-        }
         if let Some(vb) = &reflection.vertex_builtins {
             out.uses_vertex_index = u32::from(vb.uses_vertex_index);
             out.uses_instance_index = u32::from(vb.uses_instance_index);
