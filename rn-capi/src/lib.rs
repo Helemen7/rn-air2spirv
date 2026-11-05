@@ -1,7 +1,8 @@
 //! C interface between the RedNavi Metal plug-in and metal2vulkan (the interface is `RedNaviMTL/rn_air.h` in the RedNavi repository).
 //! One function of a metallib goes in as LLVM bitcode, a validated SPIR-V module for a compute pipeline comes out, with the list of its buffer bindings.
-//! Kernels are translated with `KernelDispatch::Workgroups`: Metal's `dispatchThreadgroups:` always covers whole threadgroups, so one pipeline with a fixed local size
-//! (specialization constants 0, 1, 2) is enough and the module has no dispatch-region push constants.
+//! Kernels are translated with `KernelDispatch::ThreadsDynamic { offset: 0 }`: the threadgroup size is the specialization constants 0, 1, 2 and the grid comes in 48 bytes of push
+//! constants, so one module serves any threadgroup size and any grid (the caller splits the grid into regions, as `KernelDispatch::plan` does). The default `Workgroups` mode
+//! bakes a fixed local size into the module, which is wrong for a Metal app that picks its own threadsPerThreadgroup.
 
 use metal2vulkan::passes::{Stage, TransformOptions};
 use metal2vulkan::reflect::{KernelDispatch, ResourceAccess, ResourceKind};
@@ -16,10 +17,20 @@ pub struct RnAirBinding {
     pub metal_index: u32,
     pub binding: u32,
     pub writable: u32,
-    /// 0 buffer, 1 sampled texture, 2 storage image, 3 sampler.
+    /// 0 buffer, 1 sampled texture, 2 storage image, 3 sampler set by the app, 4 sampler written in the shader.
     pub kind: u32,
     /// For textures: 0 = 1D, 1 = 2D, 2 = 3D, 3 = cube, 4 = buffer; arrayed textures add 8. 0 for the rest.
     pub dim: u32,
+    /// For kind 4 (a sampler written in the shader): filters 0 nearest, 1 linear (bicubic is reported as linear); mip filter 0 none, 1 nearest, 2 linear; address modes 0 clamp to zero,
+    /// 1 clamp to edge, 2 repeat, 3 mirrored repeat, 4 clamp to border; pixel_coords 1 when the coordinates are unnormalized; border 0 transparent black, 1 opaque black, 2 opaque white.
+    pub min_filter: u32,
+    pub mag_filter: u32,
+    pub mip_filter: u32,
+    pub address: [u32; 3],
+    pub pixel_coords: u32,
+    pub border: u32,
+    pub lod_min: f32,
+    pub lod_max: f32,
 }
 
 #[repr(C)]
@@ -28,6 +39,8 @@ pub struct RnAirKernelInfo {
     pub bindings: [RnAirBinding; RN_AIR_MAX_BINDINGS],
     pub local_size: [u32; 3],
     pub local_size_spec_ids: [u32; 3],
+    /// Bytes of push constants (at offset 0) every dispatch must write: the thread grid, thread base, threadgroup base and threadgroup grid, 4 x u32[3] (0: none).
+    pub dispatch_push_bytes: u32,
 }
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
@@ -43,12 +56,53 @@ fn put_err(err: *mut c_char, errlen: usize, msg: &str) {
     }
 }
 
+/// The translator infers a storage image's format from the texel type (a float4 write becomes R32f), but the Metal texture it is bound to has the format the app chose. The
+/// shader is relaxed to "unknown format" with StorageImageWriteWithoutFormat, which RADV supports; a module that uses image atomics keeps its formats (they must be R32).
+fn relax_storage_formats(spv: &mut Vec<u8>) {
+    let mut w: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let (mut i, mut atomics, mut changed, mut last_cap) = (5usize, false, false, None);
+    while i < w.len() {
+        let (op, n) = (w[i] & 0xffff, (w[i] >> 16) as usize);
+        if n == 0 || i + n > w.len() {
+            return;
+        }
+        match op {
+            60 => atomics = true,
+            17 => last_cap = Some(i + n),
+            _ => {}
+        }
+        i += n;
+    }
+    if atomics {
+        return;
+    }
+    i = 5;
+    while i < w.len() {
+        let (op, n) = (w[i] & 0xffff, (w[i] >> 16) as usize);
+        if op == 25 && n >= 9 && w[i + 7] == 2 && w[i + 8] != 0 {
+            w[i + 8] = 0;
+            changed = true;
+        }
+        i += n;
+    }
+    if changed {
+        if let Some(at) = last_cap {
+            w.splice(at..at, [(2u32 << 16) | 17, 56]);
+        }
+        *spv = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+    }
+}
+
 fn translate(bitcode: &[u8]) -> Result<(Vec<u8>, metal2vulkan::reflect::ShaderReflection), String> {
     let dir = std::env::temp_dir().join(format!("rn_air2spirv-{}-{}", std::process::id(), SCRATCH.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).map_err(|e| format!("scratch directory: {e}"))?;
+    // The translator's default is one big runtime array of images and a table of indices (the NVK runtime's model); the documented ABI of one descriptor per Metal texture is what
+    // a Vulkan pipeline layout can state, so the default is turned off here (once, before any thread runs a translation).
+    static ABI: std::sync::Once = std::sync::Once::new();
+    ABI.call_once(|| std::env::set_var("NVMTL_NO_BINDLESS_ALL", "1"));
     let path = dir.join("in.air");
     let result = std::fs::write(&path, bitcode).map_err(|e| format!("scratch file: {e}")).and_then(|_| {
-        let options = TransformOptions::default().with_kernel_dispatch(KernelDispatch::Workgroups)?;
+        let options = TransformOptions::default().with_kernel_dispatch(KernelDispatch::ThreadsDynamic { offset: 0 })?;
         metal2vulkan::translate_reflected_with_options(path.to_str().ok_or("scratch path")?, Stage::Kernel, &dir, options)
     });
     let _ = std::fs::remove_dir_all(&dir);
@@ -75,12 +129,13 @@ pub unsafe extern "C" fn rn_air_translate(
             return Err("empty bitcode".into());
         }
         let data = std::slice::from_raw_parts(bitcode as *const u8, bytes);
-        let (spv, reflection) = translate(data)?;
+        let (mut spv, reflection) = translate(data)?;
+        relax_storage_formats(&mut spv);
         if let Some(p) = std::env::var_os("RN_AIR_DEBUG_SPV") { let _ = std::fs::write(p, &spv); }
         if spv.len() % 4 != 0 {
             return Err("SPIR-V of a size that is not a whole number of words".into());
         }
-        let mut out = RnAirKernelInfo { binding_count: 0, bindings: [RnAirBinding::default(); RN_AIR_MAX_BINDINGS], local_size: reflection.local_size.unwrap_or([1, 1, 1]), local_size_spec_ids: metal2vulkan::reflect::KERNEL_LOCAL_SIZE_SPEC_IDS };
+        let mut out = RnAirKernelInfo { binding_count: 0, bindings: [RnAirBinding::default(); RN_AIR_MAX_BINDINGS], local_size: reflection.local_size.unwrap_or([1, 1, 1]), local_size_spec_ids: metal2vulkan::reflect::KERNEL_LOCAL_SIZE_SPEC_IDS, dispatch_push_bytes: metal2vulkan::reflect::KERNEL_DISPATCH_PUSH_CONSTANT_SIZE };
         for b in &reflection.bindings {
             if std::env::var_os("RN_AIR_DEBUG").is_some() { eprintln!("binding {:?} idx {} desc {:?} access {:?} shape {:?}", b.kind, b.metal_index, b.descriptor, b.access, b.texture_shape); }
             match b.kind {
@@ -93,7 +148,7 @@ pub unsafe extern "C" fn rn_air_translate(
                     if i >= RN_AIR_MAX_BINDINGS {
                         return Err("too many buffers".into());
                     }
-                    out.bindings[i] = RnAirBinding { metal_index: b.metal_index, binding: d.binding, writable: u32::from(b.access != Some(ResourceAccess::ReadOnly)), kind: 0, dim: 0 };
+                    out.bindings[i] = RnAirBinding { metal_index: b.metal_index, binding: d.binding, writable: u32::from(b.access != Some(ResourceAccess::ReadOnly)), kind: 0, ..Default::default() };
                     out.binding_count += 1;
                 }
                 ResourceKind::Texture | ResourceKind::StorageImage | ResourceKind::Sampler | ResourceKind::StaticSampler => {
@@ -120,10 +175,24 @@ pub unsafe extern "C" fn rn_air_translate(
                             } + if sh.arrayed { 8 } else { 0 };
                             (if b.kind == ResourceKind::StorageImage { 2 } else { 1 }, dim)
                         }
-                        ResourceKind::StaticSampler => return Err("sampler declared in the shader (constexpr sampler) is not supported yet".into()),
+                        ResourceKind::StaticSampler => (4, 0),
                         _ => (3, 0),
                     };
-                    out.bindings[i] = RnAirBinding { metal_index: b.metal_index, binding: d.binding, writable: u32::from(b.access != Some(ResourceAccess::ReadOnly) && b.access != Some(ResourceAccess::Sampled)), kind, dim };
+                    let mut rb = RnAirBinding { metal_index: b.metal_index, binding: d.binding, writable: u32::from(b.access != Some(ResourceAccess::ReadOnly) && b.access != Some(ResourceAccess::Sampled)), kind, dim, ..Default::default() };
+                    if let (4, Some(st)) = (kind, b.static_sampler) {
+                        use metal2vulkan::reflect::{SamplerAddressMode as A, SamplerBorderColor as B, SamplerCoordinates as C, SamplerFilter as F, SamplerMipFilter as M};
+                        let f = |x: F| u32::from(x != F::Nearest);
+                        let a = |x: A| match x { A::ClampToZero => 0, A::ClampToEdge => 1, A::Repeat => 2, A::MirroredRepeat => 3, A::ClampToBorder => 4 };
+                        rb.min_filter = f(st.min_filter);
+                        rb.mag_filter = f(st.mag_filter);
+                        rb.mip_filter = match st.mip_filter { M::None => 0, M::Nearest => 1, M::Linear => 2 };
+                        rb.address = [a(st.address_mode_s), a(st.address_mode_t), a(st.address_mode_r)];
+                        rb.pixel_coords = u32::from(st.coordinates == C::Pixel);
+                        rb.border = match st.border_color { B::TransparentBlack => 0, B::OpaqueBlack => 1, B::OpaqueWhite => 2 };
+                        rb.lod_min = st.lod_min_clamp;
+                        rb.lod_max = st.lod_max_clamp;
+                    }
+                    out.bindings[i] = rb;
                     out.binding_count += 1;
                 }
                 ResourceKind::KernelStageInput => {}
