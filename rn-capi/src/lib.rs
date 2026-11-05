@@ -41,7 +41,20 @@ pub struct RnAirKernelInfo {
     pub local_size_spec_ids: [u32; 3],
     /// Bytes of push constants (at offset 0) every dispatch must write: the thread grid, thread base, threadgroup base and threadgroup grid, 4 x u32[3] (0: none).
     pub dispatch_push_bytes: u32,
+    /// Vertex and fragment stages: the descriptor set of the module (vertex 0, fragment 1: the two stages of a pipeline share one namespace of binding numbers).
+    pub set: u32,
+    /// Fragment stage: the colour attachments it writes (locations), at most 8.
+    pub render_target_count: u32,
+    pub render_target_locations: [u32; 8],
+    /// Vertex stage: the shader reads the vertex and instance index builtins.
+    pub uses_vertex_index: u32,
+    pub uses_instance_index: u32,
 }
+
+pub const STAGE_KERNEL: u32 = 0;
+pub const STAGE_VERTEX: u32 = 1;
+pub const STAGE_FRAGMENT: u32 = 2;
+pub const FRAGMENT_SET: u32 = 1;
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
 
@@ -93,7 +106,7 @@ fn relax_storage_formats(spv: &mut Vec<u8>) {
     }
 }
 
-fn translate(bitcode: &[u8]) -> Result<(Vec<u8>, metal2vulkan::reflect::ShaderReflection), String> {
+fn translate(bitcode: &[u8], stage: u32) -> Result<(Vec<u8>, metal2vulkan::reflect::ShaderReflection), String> {
     let dir = std::env::temp_dir().join(format!("rn_air2spirv-{}-{}", std::process::id(), SCRATCH.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).map_err(|e| format!("scratch directory: {e}"))?;
     // The translator's default is one big runtime array of images and a table of indices (the NVK runtime's model); the documented ABI of one descriptor per Metal texture is what
@@ -102,8 +115,18 @@ fn translate(bitcode: &[u8]) -> Result<(Vec<u8>, metal2vulkan::reflect::ShaderRe
     ABI.call_once(|| std::env::set_var("NVMTL_NO_BINDLESS_ALL", "1"));
     let path = dir.join("in.air");
     let result = std::fs::write(&path, bitcode).map_err(|e| format!("scratch file: {e}")).and_then(|_| {
-        let options = TransformOptions::default().with_kernel_dispatch(KernelDispatch::ThreadsDynamic { offset: 0 })?;
-        metal2vulkan::translate_reflected_with_options(path.to_str().ok_or("scratch path")?, Stage::Kernel, &dir, options)
+        let options = match stage {
+            STAGE_KERNEL => TransformOptions::default().with_kernel_dispatch(KernelDispatch::ThreadsDynamic { offset: 0 })?,
+            // the vertex and fragment modules of a pipeline are translated apart and both default to set 0: the fragment gets set 1 (sets 2 and 3 are the translator's own)
+            STAGE_FRAGMENT => TransformOptions::default().with_descriptor_layout(metal2vulkan::reflect::DescriptorLayout { set: FRAGMENT_SET, ..metal2vulkan::reflect::DEFAULT_DESCRIPTOR_LAYOUT }).map_err(|e| format!("{e:?}"))?,
+            _ => TransformOptions::default(),
+        };
+        let st = match stage {
+            STAGE_VERTEX => Stage::Vertex,
+            STAGE_FRAGMENT => Stage::Fragment,
+            _ => Stage::Kernel,
+        };
+        metal2vulkan::translate_reflected_with_options(path.to_str().ok_or("scratch path")?, st, &dir, options)
     });
     let _ = std::fs::remove_dir_all(&dir);
     result
@@ -124,24 +147,63 @@ pub unsafe extern "C" fn rn_air_translate(
     err: *mut c_char,
     errlen: usize,
 ) -> i32 {
+    rn_air_translate_stage(STAGE_KERNEL, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen)
+}
+
+/// The same for a stage: 0 kernel, 1 vertex, 2 fragment.
+///
+/// # Safety
+/// The pointers must be valid as described in rn_air.h.
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate_stage(
+    stage: u32,
+    bitcode: *const c_void,
+    bytes: usize,
+    entry: *const c_char,
+    info: *mut RnAirKernelInfo,
+    spirv: *mut *mut u32,
+    spirv_bytes: *mut usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> i32 {
     let outcome = std::panic::catch_unwind(|| -> Result<(Vec<u8>, RnAirKernelInfo), String> {
         if bitcode.is_null() || bytes == 0 {
             return Err("empty bitcode".into());
         }
         let data = std::slice::from_raw_parts(bitcode as *const u8, bytes);
-        let (mut spv, reflection) = translate(data)?;
+        let (mut spv, reflection) = translate(data, stage)?;
         relax_storage_formats(&mut spv);
         if let Some(p) = std::env::var_os("RN_AIR_DEBUG_SPV") { let _ = std::fs::write(p, &spv); }
         if spv.len() % 4 != 0 {
             return Err("SPIR-V of a size that is not a whole number of words".into());
         }
-        let mut out = RnAirKernelInfo { binding_count: 0, bindings: [RnAirBinding::default(); RN_AIR_MAX_BINDINGS], local_size: reflection.local_size.unwrap_or([1, 1, 1]), local_size_spec_ids: metal2vulkan::reflect::KERNEL_LOCAL_SIZE_SPEC_IDS, dispatch_push_bytes: metal2vulkan::reflect::KERNEL_DISPATCH_PUSH_CONSTANT_SIZE };
+        let mut out = RnAirKernelInfo { binding_count: 0, bindings: [RnAirBinding::default(); RN_AIR_MAX_BINDINGS], local_size: reflection.local_size.unwrap_or([1, 1, 1]), local_size_spec_ids: metal2vulkan::reflect::KERNEL_LOCAL_SIZE_SPEC_IDS, dispatch_push_bytes: metal2vulkan::reflect::KERNEL_DISPATCH_PUSH_CONSTANT_SIZE, set: 0, render_target_count: 0, render_target_locations: [0; 8], uses_vertex_index: 0, uses_instance_index: 0 };
+        out.set = if stage == STAGE_FRAGMENT { FRAGMENT_SET } else { 0 };
+        if stage == STAGE_KERNEL {
+            // kept as it was
+        } else {
+            out.dispatch_push_bytes = 0;
+        }
+        if stage == STAGE_VERTEX && !reflection.vertex_attributes.is_empty() {
+            return Err("a vertex function with [[stage_in]] attributes is not supported yet: read the vertices from buffers with [[vertex_id]]".into());
+        }
+        if let Some(vb) = &reflection.vertex_builtins {
+            out.uses_vertex_index = u32::from(vb.uses_vertex_index);
+            out.uses_instance_index = u32::from(vb.uses_instance_index);
+        }
+        for rt in &reflection.render_targets {
+            if out.render_target_count as usize >= 8 {
+                return Err("more than 8 render targets".into());
+            }
+            out.render_target_locations[out.render_target_count as usize] = rt.location;
+            out.render_target_count += 1;
+        }
         for b in &reflection.bindings {
             if std::env::var_os("RN_AIR_DEBUG").is_some() { eprintln!("binding {:?} idx {} desc {:?} access {:?} shape {:?}", b.kind, b.metal_index, b.descriptor, b.access, b.texture_shape); }
             match b.kind {
                 ResourceKind::Buffer => {
                     let d = b.descriptor.ok_or("a buffer without a descriptor")?;
-                    if d.set != 0 || d.count != 1 {
+                    if d.set != out.set || d.count != 1 {
                         return Err(format!("buffer {} is in set {} with count {}: not supported", b.metal_index, d.set, d.count));
                     }
                     let i = out.binding_count as usize;
@@ -153,7 +215,7 @@ pub unsafe extern "C" fn rn_air_translate(
                 }
                 ResourceKind::Texture | ResourceKind::StorageImage | ResourceKind::Sampler | ResourceKind::StaticSampler => {
                     let d = b.descriptor.ok_or("a texture or sampler without a descriptor")?;
-                    if d.set != 0 || d.count != 1 {
+                    if d.set != out.set || d.count != 1 {
                         return Err(format!("resource {} is in set {} with count {}: not supported", b.metal_index, d.set, d.count));
                     }
                     let i = out.binding_count as usize;
