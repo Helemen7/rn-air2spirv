@@ -30,6 +30,7 @@ mod spirv_variable_ptr;
 pub mod tools;
 pub(crate) mod types;
 
+mod fc_static_init;
 pub use fc_air_specialize::specialize_air_function_constants;
 pub use fc_specialize::{
     specialize_function_constant_bytes, specialize_function_constants,
@@ -714,6 +715,9 @@ pub fn translate_reflected_specialized(
         }
     }
     let specialized = fc_air_specialize::specialize_air_function_constants(&san_ll, &values)?;
+    if let Some(path) = std::env::var_os("RN_AIR_DEBUG_LL") {
+        let _ = std::fs::write(path, specialized.as_ref());
+    }
     let parsed_datalayout = datalayout
         .as_deref()
         .map(layout::AirDataLayout::parse)

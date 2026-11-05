@@ -17,7 +17,7 @@ pub struct RnAirBinding {
     pub metal_index: u32,
     pub binding: u32,
     pub writable: u32,
-    /// 0 buffer, 1 sampled texture, 2 storage image, 3 sampler set by the app, 4 sampler written in the shader.
+    /// 0 buffer, 1 sampled texture, 2 storage image, 3 sampler set by the app, 4 sampler written in the shader (or one the translator adds to read a texture), 5 a texture the translator adds for a variant where the real one is absent (bind any texture of that dimension).
     pub kind: u32,
     /// For textures: 0 = 1D, 1 = 2D, 2 = 3D, 3 = cube, 4 = buffer; arrayed textures add 8. 0 for the rest.
     pub dim: u32,
@@ -266,7 +266,7 @@ unsafe fn stage_impl(
                     out.bindings[i] = RnAirBinding { metal_index: b.metal_index, binding: d.binding, writable: u32::from(b.access != Some(ResourceAccess::ReadOnly)), kind: 0, ..Default::default() };
                     out.binding_count += 1;
                 }
-                ResourceKind::Texture | ResourceKind::StorageImage | ResourceKind::Sampler | ResourceKind::StaticSampler => {
+                ResourceKind::Texture | ResourceKind::StorageImage | ResourceKind::Sampler | ResourceKind::StaticSampler | ResourceKind::SynthesizedNullTexture | ResourceKind::SynthesizedReadSampler => {
                     let d = b.descriptor.ok_or("a texture or sampler without a descriptor")?;
                     if d.set != out.set || d.count != 1 {
                         return Err(format!("resource {} is in set {} with count {}: not supported", b.metal_index, d.set, d.count));
@@ -276,7 +276,7 @@ unsafe fn stage_impl(
                         return Err("too many resources".into());
                     }
                     let (kind, dim) = match b.kind {
-                        ResourceKind::Texture | ResourceKind::StorageImage => {
+                        ResourceKind::Texture | ResourceKind::StorageImage | ResourceKind::SynthesizedNullTexture => {
                             let sh = b.texture_shape.ok_or("a texture without a shape")?;
                             if sh.multisampled {
                                 return Err("multisampled textures are not supported yet".into());
@@ -288,9 +288,9 @@ unsafe fn stage_impl(
                                 metal2vulkan::meta::TextureDimension::Cube => 3,
                                 metal2vulkan::meta::TextureDimension::Buffer => 4,
                             } + if sh.arrayed { 8 } else { 0 };
-                            (if b.kind == ResourceKind::StorageImage { 2 } else { 1 }, dim)
+                            (match b.kind { ResourceKind::StorageImage => 2, ResourceKind::SynthesizedNullTexture => 5, _ => 1 }, dim)
                         }
-                        ResourceKind::StaticSampler => (4, 0),
+                        ResourceKind::StaticSampler | ResourceKind::SynthesizedReadSampler => (4, 0),
                         _ => (3, 0),
                     };
                     let mut rb = RnAirBinding { metal_index: b.metal_index, binding: d.binding, writable: u32::from(b.access != Some(ResourceAccess::ReadOnly) && b.access != Some(ResourceAccess::Sampled)), kind, dim, ..Default::default() };

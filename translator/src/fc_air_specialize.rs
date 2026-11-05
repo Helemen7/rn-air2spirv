@@ -117,6 +117,8 @@ pub fn specialize_air_function_constants<'a>(
             "AIR function-constant specialization did not replace index(es) {missing:?}"
         ));
     }
+    let folded = crate::fc_static_init::fold_implicit_predicates(&output);
+    let output = folded.unwrap_or(output);
     Ok(Cow::Owned(
         crate::meta::specialize_function_constant_metadata(&output),
     ))
