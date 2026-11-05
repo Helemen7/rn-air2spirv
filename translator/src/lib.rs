@@ -686,6 +686,49 @@ pub fn translate_reflected_with_options(
     Ok((spv, reflection))
 }
 
+/// Like `translate_reflected_with_options`, with function constants supplied: by index and by name (a name is looked up among the module's `MTL_FC_INIT_<index>` globals; an
+/// index that is given as well wins). The module is specialized as LLVM text before it is translated, so a resource that a constant switches off is not in the reflection.
+pub fn translate_reflected_specialized(
+    src: &str,
+    stage: passes::Stage,
+    tmp: &Path,
+    options: passes::TransformOptions,
+    by_index: &[(u32, Vec<u8>)],
+    by_name: &[(String, Vec<u8>)],
+) -> Result<(Vec<u8>, reflect::ShaderReflection), String> {
+    let (san_ll, datalayout) = tools::air_to_sanitized_ll_with_datalayout(src, tmp)?;
+    let declared = meta::parse_function_constants(&san_ll);
+    if std::env::var_os("RN_AIR_DEBUG").is_some() {
+        for c in &declared {
+            eprintln!("function constant {} name {:?} type {:?}", c.index, c.name, c.type_name);
+        }
+    }
+    let mut values: Vec<(u32, Vec<u8>)> = by_index.to_vec();
+    for (name, bytes) in by_name {
+        // the module's globals carry the C++ mangled name of the constant: _Z<length><name>
+        let mangled = format!("_Z{}{}", name.len(), name);
+        if let Some(c) = declared.iter().find(|c| &c.name == name || c.name == mangled) {
+            if !values.iter().any(|(i, _)| *i == c.index) {
+                values.push((c.index, bytes.clone()));
+            }
+        }
+    }
+    let specialized = fc_air_specialize::specialize_air_function_constants(&san_ll, &values)?;
+    let parsed_datalayout = datalayout
+        .as_deref()
+        .map(layout::AirDataLayout::parse)
+        .transpose()?;
+    let (spv, mut reflection) = translate_sanitized_native_reflected_with_layout(
+        specialized.as_ref(),
+        stage,
+        tmp,
+        options,
+        parsed_datalayout,
+    )?;
+    reflection.datalayout = datalayout;
+    Ok((spv, reflection))
+}
+
 pub fn reflect_sanitized(
     san_ll: &str,
     stage: passes::Stage,

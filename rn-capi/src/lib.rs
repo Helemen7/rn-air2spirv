@@ -106,7 +106,7 @@ fn relax_storage_formats(spv: &mut Vec<u8>) {
     }
 }
 
-fn translate(bitcode: &[u8], stage: u32) -> Result<(Vec<u8>, metal2vulkan::reflect::ShaderReflection), String> {
+fn translate(bitcode: &[u8], stage: u32, by_index: &[(u32, Vec<u8>)], by_name: &[(String, Vec<u8>)]) -> Result<(Vec<u8>, metal2vulkan::reflect::ShaderReflection), String> {
     let dir = std::env::temp_dir().join(format!("rn_air2spirv-{}-{}", std::process::id(), SCRATCH.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).map_err(|e| format!("scratch directory: {e}"))?;
     // The translator's default is one big runtime array of images and a table of indices (the NVK runtime's model); the documented ABI of one descriptor per Metal texture is what
@@ -126,7 +126,7 @@ fn translate(bitcode: &[u8], stage: u32) -> Result<(Vec<u8>, metal2vulkan::refle
             STAGE_FRAGMENT => Stage::Fragment,
             _ => Stage::Kernel,
         };
-        metal2vulkan::translate_reflected_with_options(path.to_str().ok_or("scratch path")?, st, &dir, options)
+        metal2vulkan::translate_reflected_specialized(path.to_str().ok_or("scratch path")?, st, &dir, options, by_index, by_name)
     });
     let _ = std::fs::remove_dir_all(&dir);
     result
@@ -166,12 +166,68 @@ pub unsafe extern "C" fn rn_air_translate_stage(
     err: *mut c_char,
     errlen: usize,
 ) -> i32 {
+    stage_impl(stage, bitcode, bytes, entry, &(Vec::new(), Vec::new()), info, spirv, spirv_bytes, err, errlen)
+}
+
+/// A function constant value: `index` is the constant's index, or negative when it is given by `name`; `size` bytes at `data` are the value in Metal's layout for its data type.
+#[repr(C)]
+pub struct RnAirConst {
+    pub index: i32,
+    pub name: *const c_char,
+    pub size: u32,
+    pub data: *const u8,
+}
+
+/// `rn_air_translate_stage` for a function that is specialized with function constants (`newFunctionWithName:constantValues:error:`).
+///
+/// # Safety
+/// The pointers must be valid as described in rn_air.h; `consts` points to `nconsts` entries.
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate_stage_fc(
+    stage: u32,
+    bitcode: *const c_void,
+    bytes: usize,
+    entry: *const c_char,
+    consts: *const RnAirConst,
+    nconsts: u32,
+    info: *mut RnAirKernelInfo,
+    spirv: *mut *mut u32,
+    spirv_bytes: *mut usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> i32 {
+    let mut fcs: (Vec<(u32, Vec<u8>)>, Vec<(String, Vec<u8>)>) = (Vec::new(), Vec::new());
+    for i in 0..nconsts as usize {
+        let c = &*consts.add(i);
+        let data = if c.data.is_null() || c.size == 0 { Vec::new() } else { std::slice::from_raw_parts(c.data, c.size as usize).to_vec() };
+        if c.index >= 0 {
+            fcs.0.push((c.index as u32, data));
+        } else if !c.name.is_null() {
+            fcs.1.push((CStr::from_ptr(c.name).to_string_lossy().into_owned(), data));
+        }
+    }
+    stage_impl(stage, bitcode, bytes, entry, &fcs, info, spirv, spirv_bytes, err, errlen)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn stage_impl(
+    stage: u32,
+    bitcode: *const c_void,
+    bytes: usize,
+    entry: *const c_char,
+    fcs: &(Vec<(u32, Vec<u8>)>, Vec<(String, Vec<u8>)>),
+    info: *mut RnAirKernelInfo,
+    spirv: *mut *mut u32,
+    spirv_bytes: *mut usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> i32 {
     let outcome = std::panic::catch_unwind(|| -> Result<(Vec<u8>, RnAirKernelInfo), String> {
         if bitcode.is_null() || bytes == 0 {
             return Err("empty bitcode".into());
         }
         let data = std::slice::from_raw_parts(bitcode as *const u8, bytes);
-        let (mut spv, reflection) = translate(data, stage)?;
+        let (mut spv, reflection) = translate(data, stage, &fcs.0, &fcs.1)?;
         relax_storage_formats(&mut spv);
         if let Some(p) = std::env::var_os("RN_AIR_DEBUG_SPV") { let _ = std::fs::write(p, &spv); }
         if spv.len() % 4 != 0 {
