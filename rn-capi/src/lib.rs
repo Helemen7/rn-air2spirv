@@ -310,6 +310,15 @@ unsafe fn stage_impl(
                     out.bindings[i] = rb;
                     out.binding_count += 1;
                 }
+                ResourceKind::ColorInput => {   // [[color(n)]]: framebuffer fetch, an input attachment (set 3, binding 192 + n); the plug-in binds the pass's render target
+                    let d = b.descriptor.ok_or("a colour input without a descriptor")?;
+                    let i = out.binding_count as usize;
+                    if i >= RN_AIR_MAX_BINDINGS {
+                        return Err("too many resources".into());
+                    }
+                    out.bindings[i] = RnAirBinding { metal_index: b.metal_index, binding: d.binding, writable: 0, kind: 6, ..Default::default() };
+                    out.binding_count += 1;
+                }
                 ResourceKind::KernelStageInput => {}
                 other => return Err(format!("resource kind {other:?} (index {}) is not supported yet", b.metal_index)),
             }
