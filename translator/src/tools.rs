@@ -308,6 +308,10 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_bda_with_sidecar(
 }
 
 pub fn spirv_val(spv_path: &str) -> Result<(), String> {
+    // The caller cannot run spirv-val (the window server may run no tool): the module is returned without a verdict.
+    if crate::env_vars::no_validate() {
+        return Ok(());
+    }
     let _permit = ValPermit::acquire();
     let args = ["--target-env", VULKAN_TARGET_ENV, spv_path];
     const CAPS_SECS: [u64; 4] = [60, 120, 240, 600];

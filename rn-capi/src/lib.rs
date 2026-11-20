@@ -9,7 +9,7 @@ use metal2vulkan::reflect::{KernelDispatch, ResourceAccess, ResourceKind};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const RN_AIR_MAX_BINDINGS: usize = 32;
+pub const RN_AIR_MAX_BINDINGS: usize = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -74,6 +74,8 @@ fn put_err(err: *mut c_char, errlen: usize, msg: &str) {
 fn relax_storage_formats(spv: &mut Vec<u8>) {
     let mut w: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let (mut i, mut atomics, mut changed, mut last_cap) = (5usize, false, false, None);
+    // The capabilities the module declares, and whether it reads (OpImageRead, 98) or writes (OpImageWrite, 99) an image: a relaxed image needs the matching "without format" one.
+    let (mut declared, mut reads) = (Vec::<u32>::new(), false);
     while i < w.len() {
         let (op, n) = (w[i] & 0xffff, (w[i] >> 16) as usize);
         if n == 0 || i + n > w.len() {
@@ -81,7 +83,11 @@ fn relax_storage_formats(spv: &mut Vec<u8>) {
         }
         match op {
             60 => atomics = true,
-            17 => last_cap = Some(i + n),
+            17 => {
+                last_cap = Some(i + n);
+                declared.push(w[i + 1]);
+            }
+            98 => reads = true,
             _ => {}
         }
         i += n;
@@ -100,21 +106,45 @@ fn relax_storage_formats(spv: &mut Vec<u8>) {
     }
     if changed {
         if let Some(at) = last_cap {
-            w.splice(at..at, [(2u32 << 16) | 17, 56]);
+            // StorageImageWriteWithoutFormat (56), and StorageImageReadWithoutFormat (55) when the module reads an image: the validator refuses a read of a formatless image without it.
+            let mut add = Vec::new();
+            for cap in [56u32, 55] {
+                if (cap == 56 || reads) && !declared.contains(&cap) {
+                    add.extend([(2u32 << 16) | 17, cap]);
+                }
+            }
+            w.splice(at..at, add);
         }
         *spv = w.iter().flat_map(|x| x.to_le_bytes()).collect();
     }
 }
 
-fn translate(bitcode: &[u8], stage: u32, by_index: &[(u32, Vec<u8>)], by_name: &[(String, Vec<u8>)]) -> Result<(Vec<u8>, metal2vulkan::reflect::ShaderReflection), String> {
+fn translate(bitcode: &[u8], entry: &str, stage: u32, by_index: &[(u32, Vec<u8>)], by_name: &[(String, Vec<u8>)]) -> Result<(Vec<u8>, metal2vulkan::reflect::ShaderReflection), String> {
     let dir = std::env::temp_dir().join(format!("rn_air2spirv-{}-{}", std::process::id(), SCRATCH.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).map_err(|e| format!("scratch directory: {e}"))?;
     // The translator's default is one big runtime array of images and a table of indices (the NVK runtime's model); the documented ABI of one descriptor per Metal texture is what
     // a Vulkan pipeline layout can state, so the default is turned off here (once, before any thread runs a translation).
     static ABI: std::sync::Once = std::sync::Once::new();
     ABI.call_once(|| std::env::set_var("NVMTL_NO_BINDLESS_ALL", "1"));
-    let path = dir.join("in.air");
-    let result = std::fs::write(&path, bitcode).map_err(|e| format!("scratch file: {e}")).and_then(|_| {
+    // RN_AIR_CACHE_ONLY=1: the caller cannot run llvm-dis (the window server may run no tool), so the LLVM text of the function is read from $RN_AIR_LL_DIR/<entry>.ll, made
+    // beforehand with llvm-dis. The translator reads a path that ends in ".ll" as text and runs no tool on it.
+    let cache_only = std::env::var_os("RN_AIR_CACHE_ONLY").map_or(false, |v| v == "1");
+    let path = if cache_only {
+        let ll_dir = std::env::var_os("RN_AIR_LL_DIR").ok_or("RN_AIR_CACHE_ONLY is set but RN_AIR_LL_DIR is not")?;
+        if entry.is_empty() || entry.contains('/') || entry.starts_with('.') {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("entry name {entry:?} cannot name a prepared text file"));
+        }
+        let p = std::path::Path::new(&ll_dir).join(format!("{entry}.ll"));
+        if !p.is_file() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("no prepared text {} (RN_AIR_CACHE_ONLY=1)", p.display()));
+        }
+        p
+    } else {
+        dir.join("in.air")
+    };
+    let result = (if cache_only { Ok(()) } else { std::fs::write(&path, bitcode).map_err(|e| format!("scratch file: {e}")) }).and_then(|_| {
         let options = match stage {
             STAGE_KERNEL => TransformOptions::default().with_kernel_dispatch(KernelDispatch::ThreadsDynamic { offset: 0 })?,
             // the vertex and fragment modules of a pipeline are translated apart and both default to set 0: the fragment gets set 1 (sets 2 and 3 are the translator's own)
@@ -130,6 +160,12 @@ fn translate(bitcode: &[u8], stage: u32, by_index: &[(u32, Vec<u8>)], by_name: &
     });
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+/// Present in builds that read prepared LLVM text (`RN_AIR_CACHE_ONLY=1`, `RN_AIR_LL_DIR`); the caller looks this symbol up before it turns that mode on.
+#[no_mangle]
+pub extern "C" fn rn_air_cache_only_supported() -> i32 {
+    1
 }
 
 /// Returns 0 on success; otherwise a one-line reason in `err`. On success `*spirv` points to `*spirv_bytes` bytes, to be released with `rn_air_free`.
@@ -227,7 +263,8 @@ unsafe fn stage_impl(
             return Err("empty bitcode".into());
         }
         let data = std::slice::from_raw_parts(bitcode as *const u8, bytes);
-        let (mut spv, reflection) = translate(data, stage, &fcs.0, &fcs.1)?;
+        let entry_name = if entry.is_null() { String::new() } else { CStr::from_ptr(entry).to_string_lossy().into_owned() };
+        let (mut spv, reflection) = translate(data, &entry_name, stage, &fcs.0, &fcs.1)?;
         relax_storage_formats(&mut spv);
         if let Some(p) = std::env::var_os("RN_AIR_DEBUG_SPV") { let _ = std::fs::write(p, &spv); }
         if spv.len() % 4 != 0 {
@@ -323,7 +360,6 @@ unsafe fn stage_impl(
                 other => return Err(format!("resource kind {other:?} (index {}) is not supported yet", b.metal_index)),
             }
         }
-        let _ = entry;
         Ok((spv, out))
     });
     match outcome {
@@ -360,3 +396,61 @@ pub unsafe extern "C" fn rn_air_free(spirv: *mut u32, bytes: usize) {
 
 #[allow(dead_code)]
 fn _entry_doc(_: &CStr) {}
+
+#[cfg(test)]
+mod tests {
+    use super::relax_storage_formats;
+
+    fn module(ops: &[&[u32]]) -> Vec<u8> {
+        let mut w = vec![0x0723_0203, 0x0001_0500, 0, 100, 0];
+        for op in ops {
+            w.push(((op.len() as u32) << 16) | op[0]);
+            w.extend_from_slice(&op[1..]);
+        }
+        w.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn caps(spv: &[u8]) -> Vec<u32> {
+        let w: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let (mut i, mut out) = (5, Vec::new());
+        while i < w.len() {
+            let n = (w[i] >> 16) as usize;
+            if w[i] & 0xffff == 17 {
+                out.push(w[i + 1]);
+            }
+            i += n;
+        }
+        out
+    }
+
+    // OpTypeImage %1 %float 2D 0 0 0 sampled=2 Rgba32f, then an OpImageRead (98) or OpImageWrite (99).
+    fn image_module(access_op: u32) -> Vec<u8> {
+        module(&[&[17, 1], &[25, 1, 2, 1, 0, 0, 0, 2, 1], &[access_op, 3, 4, 5]])
+    }
+
+    #[test]
+    fn a_read_of_a_relaxed_image_declares_the_read_capability() {
+        let mut spv = image_module(98);
+        relax_storage_formats(&mut spv);
+        let c = caps(&spv);
+        assert!(c.contains(&55), "StorageImageReadWithoutFormat missing: {c:?}");
+        assert!(c.contains(&56));
+    }
+
+    #[test]
+    fn a_write_alone_does_not_declare_the_read_capability() {
+        let mut spv = image_module(99);
+        relax_storage_formats(&mut spv);
+        let c = caps(&spv);
+        assert!(!c.contains(&55) && c.contains(&56), "{c:?}");
+    }
+
+    #[test]
+    fn a_capability_already_declared_is_not_declared_twice() {
+        let mut spv = module(&[&[17, 1], &[17, 55], &[17, 56], &[25, 1, 2, 1, 0, 0, 0, 2, 1], &[98, 3, 4, 5]]);
+        relax_storage_formats(&mut spv);
+        let c = caps(&spv);
+        assert_eq!(c.iter().filter(|&&x| x == 55).count(), 1);
+        assert_eq!(c.iter().filter(|&&x| x == 56).count(), 1);
+    }
+}

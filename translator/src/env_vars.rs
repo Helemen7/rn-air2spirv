@@ -8,6 +8,7 @@ pub struct EnvVar {
 
 pub const REGISTRY: &[EnvVar] = &[
     EnvVar { name: "METAL2VULKAN_OWNED_DUMP", default: "unset", effect: "path to dump an owned SPIR-V contract failure (debug)" },
+    EnvVar { name: "METAL2VULKAN_NO_VALIDATE", default: "off", effect: "1: skip spirv-val; a translated module is returned without a validation verdict" },
     EnvVar { name: "METAL2VULKAN_RQ_DEBUG", default: "off", effect: "trace ray-query call lowering (debug)" },
 
     EnvVar {
@@ -227,6 +228,10 @@ pub fn help_text() -> String {
 
 fn present(name: &str) -> bool {
     std::env::var_os(name).is_some()
+}
+
+pub fn no_validate() -> bool {
+    std::env::var_os("METAL2VULKAN_NO_VALIDATE").map_or(false, |v| v == "1")
 }
 
 pub fn val_par() -> usize {
