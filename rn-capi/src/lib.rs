@@ -17,7 +17,7 @@ pub struct RnAirBinding {
     pub metal_index: u32,
     pub binding: u32,
     pub writable: u32,
-    /// 0 buffer, 1 sampled texture, 2 storage image, 3 sampler set by the app, 4 sampler written in the shader (or one the translator adds to read a texture), 5 a texture the translator adds for a variant where the real one is absent (bind any texture of that dimension).
+    /// 0 buffer, 1 sampled texture, 2 storage image, 3 sampler set by the app, 4 sampler written in the shader (or one the translator adds to read a texture), 5 a texture the translator adds for a variant where the real one is absent (bind any texture of that dimension), 6 a colour input (framebuffer fetch), 7 a threadgroup buffer ([[threadgroup(n)]]: metal_index is n, there is no descriptor; `dim` is the byte length the module was built for, 0 when the translator chose one).
     pub kind: u32,
     /// For textures: 0 = 1D, 1 = 2D, 2 = 3D, 3 = cube, 4 = buffer; arrayed textures add 8. 0 for the rest.
     pub dim: u32,
@@ -49,6 +49,14 @@ pub struct RnAirKernelInfo {
     /// Vertex stage: the shader reads the vertex and instance index builtins.
     pub uses_vertex_index: u32,
     pub uses_instance_index: u32,
+}
+
+/// The byte length of one threadgroup buffer (`setThreadgroupMemoryLength:atIndex:`), for `rn_air_translate_stage_tg`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RnAirThreadgroupLength {
+    pub index: u32,
+    pub bytes: u32,
 }
 
 pub const STAGE_KERNEL: u32 = 0;
@@ -119,7 +127,7 @@ fn relax_storage_formats(spv: &mut Vec<u8>) {
     }
 }
 
-fn translate(bitcode: &[u8], entry: &str, stage: u32, by_index: &[(u32, Vec<u8>)], by_name: &[(String, Vec<u8>)]) -> Result<(Vec<u8>, metal2vulkan::reflect::ShaderReflection), String> {
+fn translate(bitcode: &[u8], entry: &str, stage: u32, tgs: &[RnAirThreadgroupLength], by_index: &[(u32, Vec<u8>)], by_name: &[(String, Vec<u8>)]) -> Result<(Vec<u8>, metal2vulkan::reflect::ShaderReflection), String> {
     let dir = std::env::temp_dir().join(format!("rn_air2spirv-{}-{}", std::process::id(), SCRATCH.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).map_err(|e| format!("scratch directory: {e}"))?;
     // The translator's default is one big runtime array of images and a table of indices (the NVK runtime's model); the documented ABI of one descriptor per Metal texture is what
@@ -146,7 +154,13 @@ fn translate(bitcode: &[u8], entry: &str, stage: u32, by_index: &[(u32, Vec<u8>)
     };
     let result = (if cache_only { Ok(()) } else { std::fs::write(&path, bitcode).map_err(|e| format!("scratch file: {e}")) }).and_then(|_| {
         let options = match stage {
-            STAGE_KERNEL => TransformOptions::default().with_kernel_dispatch(KernelDispatch::ThreadsDynamic { offset: 0 })?,
+            STAGE_KERNEL => {
+                let mut o = TransformOptions::default().with_kernel_dispatch(KernelDispatch::ThreadsDynamic { offset: 0 })?;
+                for t in tgs {
+                    o = o.with_threadgroup_memory_length(t.index, t.bytes)?;
+                }
+                o
+            }
             // the vertex and fragment modules of a pipeline are translated apart and both default to set 0: the fragment gets set 1 (sets 2 and 3 are the translator's own)
             STAGE_FRAGMENT => TransformOptions::default().with_descriptor_layout(metal2vulkan::reflect::DescriptorLayout { set: FRAGMENT_SET, ..metal2vulkan::reflect::DEFAULT_DESCRIPTOR_LAYOUT }).map_err(|e| format!("{e:?}"))?,
             _ => TransformOptions::default(),
@@ -202,7 +216,7 @@ pub unsafe extern "C" fn rn_air_translate_stage(
     err: *mut c_char,
     errlen: usize,
 ) -> i32 {
-    stage_impl(stage, bitcode, bytes, entry, &(Vec::new(), Vec::new()), info, spirv, spirv_bytes, err, errlen)
+    stage_impl(stage, bitcode, bytes, entry, &(Vec::new(), Vec::new()), &[], info, spirv, spirv_bytes, err, errlen)
 }
 
 /// A function constant value: `index` is the constant's index, or negative when it is given by `name`; `size` bytes at `data` are the value in Metal's layout for its data type.
@@ -242,7 +256,43 @@ pub unsafe extern "C" fn rn_air_translate_stage_fc(
             fcs.1.push((CStr::from_ptr(c.name).to_string_lossy().into_owned(), data));
         }
     }
-    stage_impl(stage, bitcode, bytes, entry, &fcs, info, spirv, spirv_bytes, err, errlen)
+    stage_impl(stage, bitcode, bytes, entry, &fcs, &[], info, spirv, spirv_bytes, err, errlen)
+}
+
+/// `rn_air_translate_stage_fc` for a kernel with threadgroup buffers whose byte lengths the app has set: `tgs` points to `ntgs` entries. A threadgroup buffer that is not listed gets
+/// the length the translator chooses (reported with `dim` 0), and the listed ones are built into the module (reported with `dim` = their length), so a different length is a
+/// different module.
+///
+/// # Safety
+/// The pointers must be valid as described in rn_air.h; `consts` points to `nconsts` entries and `tgs` to `ntgs`.
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate_stage_tg(
+    stage: u32,
+    bitcode: *const c_void,
+    bytes: usize,
+    entry: *const c_char,
+    consts: *const RnAirConst,
+    nconsts: u32,
+    tgs: *const RnAirThreadgroupLength,
+    ntgs: u32,
+    info: *mut RnAirKernelInfo,
+    spirv: *mut *mut u32,
+    spirv_bytes: *mut usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> i32 {
+    let mut fcs: (Vec<(u32, Vec<u8>)>, Vec<(String, Vec<u8>)>) = (Vec::new(), Vec::new());
+    for i in 0..nconsts as usize {
+        let c = &*consts.add(i);
+        let data = if c.data.is_null() || c.size == 0 { Vec::new() } else { std::slice::from_raw_parts(c.data, c.size as usize).to_vec() };
+        if c.index >= 0 {
+            fcs.0.push((c.index as u32, data));
+        } else if !c.name.is_null() {
+            fcs.1.push((CStr::from_ptr(c.name).to_string_lossy().into_owned(), data));
+        }
+    }
+    let tgs = if tgs.is_null() || ntgs == 0 { &[][..] } else { std::slice::from_raw_parts(tgs, ntgs as usize) };
+    stage_impl(stage, bitcode, bytes, entry, &fcs, tgs, info, spirv, spirv_bytes, err, errlen)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -252,6 +302,7 @@ unsafe fn stage_impl(
     bytes: usize,
     entry: *const c_char,
     fcs: &(Vec<(u32, Vec<u8>)>, Vec<(String, Vec<u8>)>),
+    tgs: &[RnAirThreadgroupLength],
     info: *mut RnAirKernelInfo,
     spirv: *mut *mut u32,
     spirv_bytes: *mut usize,
@@ -264,7 +315,7 @@ unsafe fn stage_impl(
         }
         let data = std::slice::from_raw_parts(bitcode as *const u8, bytes);
         let entry_name = if entry.is_null() { String::new() } else { CStr::from_ptr(entry).to_string_lossy().into_owned() };
-        let (mut spv, reflection) = translate(data, &entry_name, stage, &fcs.0, &fcs.1)?;
+        let (mut spv, reflection) = translate(data, &entry_name, stage, tgs, &fcs.0, &fcs.1)?;
         relax_storage_formats(&mut spv);
         if let Some(p) = std::env::var_os("RN_AIR_DEBUG_SPV") { let _ = std::fs::write(p, &spv); }
         if spv.len() % 4 != 0 {
@@ -330,7 +381,7 @@ unsafe fn stage_impl(
                         ResourceKind::StaticSampler | ResourceKind::SynthesizedReadSampler => (4, 0),
                         _ => (3, 0),
                     };
-                    let mut rb = RnAirBinding { metal_index: b.metal_index, binding: d.binding, writable: u32::from(b.access != Some(ResourceAccess::ReadOnly) && b.access != Some(ResourceAccess::Sampled)), kind, dim, ..Default::default() };
+                    let mut rb = RnAirBinding { metal_index: b.metal_index, binding: d.binding, writable: u32::from(kind == 2 && b.access != Some(ResourceAccess::ReadOnly) && b.access != Some(ResourceAccess::Sampled)), kind, dim, ..Default::default() };
                     if let (4, Some(st)) = (kind, b.static_sampler) {
                         use metal2vulkan::reflect::{SamplerAddressMode as A, SamplerBorderColor as B, SamplerCoordinates as C, SamplerFilter as F, SamplerMipFilter as M};
                         let f = |x: F| u32::from(x != F::Nearest);
@@ -354,6 +405,15 @@ unsafe fn stage_impl(
                         return Err("too many resources".into());
                     }
                     out.bindings[i] = RnAirBinding { metal_index: b.metal_index, binding: d.binding, writable: 0, kind: 6, ..Default::default() };
+                    out.binding_count += 1;
+                }
+                ResourceKind::ThreadgroupBuffer => {
+                    let i = out.binding_count as usize;
+                    if i >= RN_AIR_MAX_BINDINGS {
+                        return Err("too many resources".into());
+                    }
+                    let built_for = tgs.iter().find(|t| t.index == b.metal_index).map_or(0, |t| t.bytes);
+                    out.bindings[i] = RnAirBinding { metal_index: b.metal_index, binding: 0, writable: 1, kind: 7, dim: built_for, ..Default::default() };
                     out.binding_count += 1;
                 }
                 ResourceKind::KernelStageInput => {}

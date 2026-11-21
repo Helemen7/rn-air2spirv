@@ -714,7 +714,7 @@ pub fn translate_reflected_specialized(
             }
         }
     }
-    let specialized = fc_air_specialize::specialize_air_function_constants(&san_ll, &values)?;
+    let specialized = fc_air_specialize::specialize_air_function_constants_defaulting(&san_ll, &values)?;
     if let Some(path) = std::env::var_os("RN_AIR_DEBUG_LL") {
         let _ = std::fs::write(path, specialized.as_ref());
     }

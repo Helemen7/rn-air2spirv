@@ -5,6 +5,24 @@ pub fn specialize_air_function_constants<'a>(
     air_ll: &'a str,
     values: &[(u32, Vec<u8>)],
 ) -> Result<Cow<'a, str>, String> {
+    specialize_impl(air_ll, values, false)
+}
+
+/// Like `specialize_air_function_constants`, and every function constant of the module that `values` does not give is "not defined": `air.is_function_constant_defined` of it is
+/// false and its value is zero, as a Metal pipeline that leaves the constant out sees it. The predicates that depend on it (`fc_generic || (fc_vertex_layout == 0 && tc != 0)`)
+/// then fold, instead of staying open and dropping the arguments they guard.
+pub fn specialize_air_function_constants_defaulting<'a>(
+    air_ll: &'a str,
+    values: &[(u32, Vec<u8>)],
+) -> Result<Cow<'a, str>, String> {
+    specialize_impl(air_ll, values, true)
+}
+
+fn specialize_impl<'a>(
+    air_ll: &'a str,
+    values: &[(u32, Vec<u8>)],
+    default_undefined: bool,
+) -> Result<Cow<'a, str>, String> {
     if values.is_empty() {
         return Ok(Cow::Borrowed(air_ll));
     }
@@ -44,6 +62,21 @@ pub fn specialize_air_function_constants<'a>(
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
 
+    // the constants the caller leaves out: value zero, not defined (only when asked for; a type this code cannot write a literal for stays as it is)
+    let mut defaults = BTreeMap::<u32, (&str, String)>::new();
+    if default_undefined {
+        for (index, constant) in &constants {
+            if requested.contains_key(index) {
+                continue;
+            }
+            if let Ok(zero) = zero_payload(&constant.type_name) {
+                if let Ok(literal) = llvm_typed_literal(&constant.type_name, &constant.abi_type_encoding, &zero) {
+                    defaults.insert(*index, (constant.type_name.as_str(), literal));
+                }
+            }
+        }
+    }
+
     let mut replaced = BTreeSet::new();
     let mut output = String::with_capacity(air_ll.len());
     for line in air_ll.split_inclusive('\n') {
@@ -57,14 +90,15 @@ pub fn specialize_air_function_constants<'a>(
                     "air.is_function_constant_defined has no MTL_FC_INIT operand".to_string(),
                 );
             };
-            if requested.contains_key(&index) {
+            let given = requested.contains_key(&index);
+            if given || defaults.contains_key(&index) {
                 let (result, _) = line.split_once(" = ").ok_or_else(|| {
                     format!(
                         "function constant {index}: malformed air.is_function_constant_defined call"
                     )
                 })?;
                 output.push_str(result);
-                output.push_str(" = icmp eq i32 0, 0");
+                output.push_str(if given { " = icmp eq i32 0, 0" } else { " = icmp eq i32 0, 1" });
                 if line.ends_with('\n') {
                     output.push('\n');
                 }
@@ -80,7 +114,7 @@ pub fn specialize_air_function_constants<'a>(
             output.push_str(line);
             continue;
         };
-        let Some((type_name, literal)) = literals.get(&index) else {
+        let Some((type_name, literal)) = literals.get(&index).or_else(|| defaults.get(&index)) else {
             output.push_str(line);
             continue;
         };
@@ -175,6 +209,17 @@ fn llvm_typed_literal(
     scalar_literal(type_name, bytes, bool_abi).map(|literal| format!("{type_name} {literal}"))
 }
 
+fn zero_payload(type_name: &str) -> Result<Vec<u8>, String> {
+    let (lanes, scalar) = match type_name.strip_prefix('<').and_then(|value| value.strip_suffix('>')) {
+        Some(inner) => {
+            let (lanes, scalar) = inner.split_once(" x ").ok_or_else(|| format!("unsupported vector type `{type_name}`"))?;
+            (lanes.parse::<usize>().map_err(|error| error.to_string())?, scalar)
+        }
+        None => (1, type_name),
+    };
+    Ok(vec![0; scalar_byte_size(scalar)? * lanes])
+}
+
 fn scalar_byte_size(type_name: &str) -> Result<usize, String> {
     match type_name {
         "i1" | "i8" => Ok(1),
@@ -224,6 +269,29 @@ fn scalar_literal(type_name: &str, bytes: &[u8], bool_abi: bool) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defaulting_makes_the_constants_that_are_left_out_not_defined_and_zero() {
+        let ll = r#"@given.MTL_FC_INIT_0_b = internal addrspace(2) externally_initialized constant i8 undef, section "air.fc_initializer", align 1
+@left_out.MTL_FC_INIT_1_b = internal addrspace(2) externally_initialized constant i8 undef, section "air.fc_initializer", align 1
+@lanes.MTL_FC_INIT_2_Dv2_j = internal addrspace(2) externally_initialized constant <2 x i32> undef, section "air.fc_initializer", align 8
+define void @init() {
+  %a = call i1 @air.is_function_constant_defined(ptr addrspace(2) @given.MTL_FC_INIT_0_b)
+  %b = call i1 @air.is_function_constant_defined(ptr addrspace(2) @left_out.MTL_FC_INIT_1_b)
+  ret void
+}
+"#;
+        let plain = specialize_air_function_constants(ll, &[(0, vec![1])]).expect("specialize");
+        assert!(plain.contains("@left_out.MTL_FC_INIT_1_b = internal addrspace(2) externally_initialized constant i8 undef"));
+        assert!(plain.contains("%b = call i1 @air.is_function_constant_defined"));
+
+        let defaulted = specialize_air_function_constants_defaulting(ll, &[(0, vec![1])]).expect("specialize with defaults");
+        assert!(defaulted.contains("constant i8 1, section"));
+        assert!(defaulted.contains("@left_out.MTL_FC_INIT_1_b = internal addrspace(2) externally_initialized constant i8 0, section"));
+        assert!(defaulted.contains("constant <2 x i32> <i32 0, i32 0>, section"));
+        assert!(defaulted.contains("%a = icmp eq i32 0, 0"));
+        assert!(defaulted.contains("%b = icmp eq i32 0, 1"));
+    }
 
     #[test]
     fn specializes_scalar_and_vector_initializer_globals() {
