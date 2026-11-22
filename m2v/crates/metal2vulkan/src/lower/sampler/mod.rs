@@ -1452,7 +1452,10 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         .saturating_add(count(heap_samplers.len()))
         .saturating_add(array_samplers);
     let limit = cx.profile.fields().limits.max_per_stage_descriptor_samplers;
-    let separate = combined > limit;
+    // RedNavi: the plug-in binds separate sampled-image and sampler descriptors only (its
+    // rn_vk.c descriptor table has no combined image sampler), so every stage takes the
+    // separate form, not only one past the sampler limit.
+    let separate = true || combined > limit;
     let uses: BTreeSet<CombinedSampler> = decls.values().map(|d| d.sampler).collect();
     counts.samplers = if separate {
         count(uses.len())

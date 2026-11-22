@@ -920,6 +920,34 @@ pub struct ColorAttachmentDescriptor {
 }
 
 impl ColorAttachmentDescriptor {
+    /// The attachment a render pipeline descriptor's color attachment states, field for
+    /// field: Metal's own enums, `MTLBlendFactorUnspecialized` and
+    /// `MTLBlendOperationUnspecialized` placeholders included (`specialized` resolves them
+    /// where the blend is read).
+    pub fn of_metal(
+        pixel_format: metal::PixelFormat,
+        blending_enabled: bool,
+        source_rgb_blend_factor: metal::BlendFactor,
+        destination_rgb_blend_factor: metal::BlendFactor,
+        rgb_blend_operation: metal::BlendOperation,
+        source_alpha_blend_factor: metal::BlendFactor,
+        destination_alpha_blend_factor: metal::BlendFactor,
+        alpha_blend_operation: metal::BlendOperation,
+        write_mask: metal::ColorWriteMask,
+    ) -> ColorAttachmentDescriptor {
+        ColorAttachmentDescriptor {
+            pixel_format,
+            blending_enabled,
+            source_rgb_blend_factor,
+            destination_rgb_blend_factor,
+            rgb_blend_operation,
+            source_alpha_blend_factor,
+            destination_alpha_blend_factor,
+            alpha_blend_operation,
+            write_mask,
+        }
+    }
+
     /// An attachment of `pixel_format` with Metal's defaults: blending off, `One`/`Zero`/`Add`,
     /// every channel written.
     pub fn new(pixel_format: metal::PixelFormat) -> ColorAttachmentDescriptor {

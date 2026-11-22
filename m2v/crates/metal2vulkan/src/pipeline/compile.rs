@@ -165,6 +165,39 @@ pub struct FragmentPass<'a> {
     pub(crate) color_group: Option<&'a crate::pipeline::lower_inputs::ColorGroup>,
 }
 
+impl<'a> FragmentPass<'a> {
+    /// The pass state a standalone fragment compile takes: the render pipeline descriptor's
+    /// attachments and raster state, with the private state Metal keeps off the public
+    /// descriptor unset (no sample mask, alpha test, logic operation, depth-compare clamp or
+    /// color group).
+    pub fn standalone(
+        color_attachments: &'a [Option<ColorAttachmentDescriptor>; 8],
+        depth_or_stencil: bool,
+        raster_sample_count: u32,
+        rasterization_enabled: bool,
+        alpha_to_coverage: bool,
+        max_vertex_amplification_count: u32,
+        max_call_stack_depth: u32,
+        texture_write_rounding_mode: crate::metal::TextureWriteRoundingMode,
+    ) -> FragmentPass<'a> {
+        FragmentPass {
+            color_attachments,
+            depth_or_stencil,
+            raster_sample_count,
+            rasterization_enabled,
+            alpha_to_coverage,
+            max_vertex_amplification_count,
+            max_call_stack_depth,
+            texture_write_rounding_mode,
+            sample_mask: None,
+            alpha_test: None,
+            logic_operation: None,
+            depth_compare_clamp_mask: 0,
+            color_group: None,
+        }
+    }
+}
+
 impl<'a> From<&'a RenderPipelineDescriptor> for FragmentPass<'a> {
     fn from(d: &'a RenderPipelineDescriptor) -> FragmentPass<'a> {
         FragmentPass {

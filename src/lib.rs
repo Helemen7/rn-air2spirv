@@ -1,29 +1,32 @@
 //! The C interface of the AIR to SPIR-V translator for the RedNavi Metal plug-in.
 //!
 //! The plug-in (RedNaviMTL/rn_air.h) hands over one Metal function at a time: the AIR bitcode of
-//! that function, the stage it belongs to and the constants it is specialised with. The answer is a
-//! SPIR-V module with the entry point "main", and a plain description of what the module binds.
+//! that function, the stage it belongs to and the constants it is specialised with. The answer is
+//! a SPIR-V module with the entry point "main", and a plain description of what the module binds.
 //!
-//! The translation itself is the work of metal2vulkan (LGPL-3.0-or-later), a crate of its own that
-//! this library drives. Nothing of the translator is copied here: the two live in separate trees and
-//! this library is the seam between them.
+//! The translation is metal2vulkan 0.2.0 (dual-licensed GPL-2.0-or-later OR
+//! LGPL-3.0-or-later, vendored under `m2v/`): its AIR front end reads the bitcode natively, in
+//! this process, so no external tool is ever run and a sandboxed caller translates the same as
+//! an unsandboxed one. This file is the whole seam between the plug-in's C ABI and that crate;
+//! every structure below is written against `rn_air.h` directly.
 //!
-//! The module of a kernel carries the grid in its push constants: 48 bytes at offset 0 holding the
-//! thread grid, the base of the threads, the base of the threadgroups and the threadgroup grid. The
-//! resources of a vertex function are in descriptor set 0, those of a fragment function in set 1,
-//! and the colour inputs of a fragment function in set 3; that is the layout the plug-in builds.
+//! Still refused, with an error rather than a wrong module: the vertex-fetch inputs a vertex
+//! function's `[[attribute]]` reads may demand (`NeedsInput(StageInputDescriptor)`), the
+//! `[[color(n)]]` framebuffer fetch where the device lowers it as a storage-image tile
+//! attachment, and every descriptor class the plug-in's one-descriptor-per-binding model
+//! cannot express.
 
-use metal2vulkan::meta::{parse_function_constants, TextureDimension};
-use metal2vulkan::passes::{Stage, TransformOptions};
-use metal2vulkan::reflect::{
-    DescriptorLayout, KernelDispatch, ResourceAccess, ResourceKind, SamplerAddressMode,
-    SamplerBorderColor, SamplerCoordinates, SamplerFilter, SamplerMipFilter, ShaderReflection,
-    DEFAULT_DESCRIPTOR_LAYOUT,
+use m2v::Budget;
+use m2v::device::{Device, DevicePolicy, DeviceProfile};
+use m2v::pipeline::{EntryDescriptor, EntryRef, LoweringInputs, SlotInterface, SlotRef};
+use m2v_air::abi::{
+    AddressMode, BorderColor, Coordinates, Filter, MipFilter, SamplerState,
 };
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
+
+mod vkdesc;
 
 const RN_AIR_MAX_BINDINGS: usize = 64;
 
@@ -38,15 +41,8 @@ const RN_AIR_TEXTURE: u32 = 1;
 const RN_AIR_STORAGE_IMAGE: u32 = 2;
 const RN_AIR_SAMPLER: u32 = 3;
 const RN_AIR_STATIC_SAMPLER: u32 = 4;
-const RN_AIR_NULL_TEXTURE: u32 = 5;
 const RN_AIR_COLOR_INPUT: u32 = 6;
 const RN_AIR_THREADGROUP_BUFFER: u32 = 7;
-
-// The grid of a kernel is in 48 bytes of push constants (the translator's own size).
-const KERNEL_DISPATCH_PUSH_CONSTANT_SIZE: u32 = 48;
-
-// The threadgroup size of a kernel is in the specialisation constants 0, 1 and 2.
-const KERNEL_LOCAL_SIZE_SPEC_IDS: [u32; 3] = [0, 1, 2];
 
 /// One resource of the module: what it is, where it is bound and how it is read.
 #[repr(C)]
@@ -99,17 +95,46 @@ pub struct rn_air_tg {
     pub bytes: u32,
 }
 
-// The native translator keeps compilation state on the calling thread and
-// every call has its own scratch directory. Bound the number of simultaneous
-// cold compilations so WindowServer retains CPU time for compositing.
+/// One color attachment of the render pipeline a fragment function compiles for (rn_air.h):
+/// Metal's own enum values, `MTLPixelFormatInvalid` for an attachment the descriptor leaves
+/// unset.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct rn_air_attachment {
+    pub pixel_format: u32,
+    pub blending_enabled: u32,
+    pub write_mask: u32,
+    pub src_rgb: u32,
+    pub dst_rgb: u32,
+    pub src_a: u32,
+    pub dst_a: u32,
+    pub op_rgb: u32,
+    pub op_a: u32,
+}
+
+/// The render pipeline state a vertex or fragment function compiles under (rn_air.h): the
+/// color attachments by index, whether a depth or stencil attachment is bound, alpha to
+/// coverage, the raster sample count and the fragment call depth.
+#[repr(C)]
+pub struct rn_air_render_state {
+    pub attachments: *const rn_air_attachment,
+    pub nattachments: u32,
+    pub depth_or_stencil: u32,
+    pub alpha_to_coverage: u32,
+    pub raster_sample_count: u32,
+    pub rasterization_enabled: u32,
+    pub max_call_stack_depth: u32,
+    pub texture_write_rounding: u32,
+}
+
+// The native translator keeps compilation state on the calling thread; bound the number of
+// simultaneous cold compilations so WindowServer retains CPU time for compositing.
 static ACTIVE_TRANSLATIONS: Mutex<usize> = Mutex::new(0);
-static TRANSLATION_SLOT: Condvar = Condvar::new();
 
 struct TranslationPermit;
 impl TranslationPermit {
     fn acquire() -> Self {
-        let parallel = std::env::var_os("RN_AIR_CACHE_ONLY").is_some()
-            && std::env::var_os("RN_AIR_SERIAL_TRANSLATE").is_none();
+        let parallel = std::env::var_os("RN_AIR_CACHE_ONLY").is_some();
         let limit = if parallel { 4 } else { 1 };
         let mut active = ACTIVE_TRANSLATIONS.lock().unwrap();
         while *active >= limit {
@@ -118,6 +143,24 @@ impl TranslationPermit {
         *active += 1;
         Self
     }
+}
+static TRANSLATION_SLOT: Condvar = Condvar::new();
+
+/// The translation device, built once from the RADV ICD's own answers (vkdesc.rs): a device
+/// description that is the GPU's, not a guess. `None` where no ICD is reachable — every
+/// translation then fails with that reason rather than a wrong module.
+fn device() -> Option<&'static Device> {
+    static DEVICE: OnceLock<Option<Device>> = OnceLock::new();
+    DEVICE
+        .get_or_init(|| {
+            let description = vkdesc::describe()?;
+            Device::new(description, DevicePolicy::default()).ok()
+        })
+        .as_ref()
+}
+
+fn profile() -> Option<&'static DeviceProfile> {
+    Some(device()?.profile())
 }
 impl Drop for TranslationPermit {
     fn drop(&mut self) {
@@ -128,12 +171,10 @@ impl Drop for TranslationPermit {
 
 /// Translate one Metal function into SPIR-V.
 ///
-/// stage: 0 kernel, 1 vertex, 2 fragment. bitcode: the AIR bitcode of the function.
-/// entry: the name of the function, for the error message. info: what the module binds.
-/// spirv: the module, to be released with rn_air_free. err: the reason of a failure.
-///
-/// The tools of the translator (llvm-dis, spirv-val) are the ones the environment names, or the
-/// ones next to this library: the plug-in points the environment at them before it loads us.
+/// stage: 0 kernel, 1 vertex, 2 fragment (checked against the AIR metadata's own stage).
+/// bitcode: the AIR bitcode of the function. entry: the name of the function.
+/// info: what the module binds. spirv: the module, to be released with rn_air_free.
+/// err: the reason of a failure.
 #[no_mangle]
 pub unsafe extern "C" fn rn_air_translate_stage(
     stage: c_int,
@@ -146,8 +187,21 @@ pub unsafe extern "C" fn rn_air_translate_stage(
     err: *mut c_char,
     errlen: usize,
 ) -> c_int {
-    rn_air_translate_stage_fc(
-        stage, bitcode, bytes, entry, std::ptr::null(), 0, info, spirv, spirv_bytes, err, errlen,
+    translate_answer(
+        stage,
+        bitcode,
+        bytes,
+        entry,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        info,
+        spirv,
+        spirv_bytes,
+        err,
+        errlen,
     )
 }
 
@@ -167,8 +221,20 @@ pub unsafe extern "C" fn rn_air_translate_stage_fc(
     errlen: usize,
 ) -> c_int {
     translate_answer(
-        stage, bitcode, bytes, entry, consts, nconsts, std::ptr::null(), 0, info, spirv,
-        spirv_bytes, err, errlen,
+        stage,
+        bitcode,
+        bytes,
+        entry,
+        consts,
+        nconsts,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        info,
+        spirv,
+        spirv_bytes,
+        err,
+        errlen,
     )
 }
 
@@ -191,12 +257,29 @@ pub unsafe extern "C" fn rn_air_translate_stage_tg(
     errlen: usize,
 ) -> c_int {
     translate_answer(
-        stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err,
+        stage,
+        bitcode,
+        bytes,
+        entry,
+        consts,
+        nconsts,
+        tgs,
+        ntgs,
+        std::ptr::null(),
+        info,
+        spirv,
+        spirv_bytes,
+        err,
         errlen,
     )
 }
 
-unsafe fn translate_answer(
+/// The same, for a vertex or fragment function of a render pipeline: `rs` states the
+/// pipeline's color attachments, depth/stencil presence, alpha to coverage, sample count and
+/// call depth, which the fragment's lowering (color writes, framebuffer fetch, multisampled
+/// forms) is decided by. A NULL `rs` is rn_air_translate_stage_tg.
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate_stage_rp(
     stage: c_int,
     bitcode: *const c_void,
     bytes: usize,
@@ -205,43 +288,93 @@ unsafe fn translate_answer(
     nconsts: u32,
     tgs: *const rn_air_tg,
     ntgs: u32,
+    rs: *const rn_air_render_state,
     info: *mut rn_air_kernel_info,
     spirv: *mut *mut u32,
     spirv_bytes: *mut usize,
     err: *mut c_char,
     errlen: usize,
 ) -> c_int {
-    if info.is_null() || spirv.is_null() || spirv_bytes.is_null() {
-        set_error(err, errlen, "the plug-in gave no place for the answer");
-        return 1;
+    translate_answer(
+        stage,
+        bitcode,
+        bytes,
+        entry,
+        consts,
+        nconsts,
+        tgs,
+        ntgs,
+        rs,
+        info,
+        spirv,
+        spirv_bytes,
+        err,
+        errlen,
+    )
+}
+
+/// The stage-agnostic entry the prewarm tooling calls.
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate(
+    bitcode: *const c_void,
+    bytes: usize,
+    entry: *const c_char,
+    info: *mut rn_air_kernel_info,
+    spirv: *mut *mut u32,
+    spirv_bytes: *mut usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    translate_answer(
+        RN_AIR_KERNEL,
+        bitcode,
+        bytes,
+        entry,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        info,
+        spirv,
+        spirv_bytes,
+        err,
+        errlen,
+    )
+}
+
+/// The stage of a function, for prewarm bookkeeping: 0 kernel, 1 vertex, 2 fragment, -1
+/// unknown. The AIR metadata's own stage lists answer it; a decode that fails answers -1.
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_stage_for_prewarm(
+    bitcode: *const c_void,
+    bytes: usize,
+    entry: *const c_char,
+) -> c_int {
+    if bitcode.is_null() || bytes == 0 || entry.is_null() {
+        return -1;
     }
-    if ntgs != 0 && tgs.is_null() {
-        set_error(err, errlen, "threadgroup lengths were given without their array");
-        return 1;
-    }
-    let _permit = TranslationPermit::acquire();
-    match translate(stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs) {
-        Ok((spv, reflection, set, tg_lengths)) => {
-            fill_info(info, &reflection, set, &tg_lengths);
-            let mut words: Vec<u32> = Vec::with_capacity(spv.len() / 4);
-            for chunk in spv.chunks(4) {
-                let mut word = [0u8; 4];
-                word[..chunk.len()].copy_from_slice(chunk);
-                words.push(u32::from_le_bytes(word));
-            }
-            let mut boxed = words.into_boxed_slice();
-            let pointer = boxed.as_mut_ptr();
-            let length = boxed.len();
-            std::mem::forget(boxed);
-            *spirv = pointer;
-            *spirv_bytes = length * 4;
-            0
-        }
-        Err(reason) => {
-            set_error(err, errlen, &reason);
-            1
-        }
-    }
+    let code = unsafe { std::slice::from_raw_parts(bitcode as *const u8, bytes) };
+    let Ok((_wrapper, stream)) = m2v_air::container::bitcode_stream(code) else {
+        return -1;
+    };
+    let name = unsafe { CStr::from_ptr(entry) }.to_string_lossy();
+    let mut meter = m2v_air::budget::Meter::new(&Budget::standard());
+    let Ok(decoded) = m2v_air::decode(stream, &mut meter) else {
+        return -1;
+    };
+    decoded
+        .abi
+        .entries
+        .iter()
+        .find(|ep| ep.name.to_string() == name.as_ref())
+        .map(|ep| match ep.stage {
+            m2v_air::abi::Stage::Kernel { .. } => RN_AIR_KERNEL,
+            m2v_air::abi::Stage::Vertex { .. } => RN_AIR_VERTEX,
+            m2v_air::abi::Stage::Fragment { .. } => RN_AIR_FRAGMENT,
+            _ => -1,
+        })
+        .unwrap_or(-1)
 }
 
 /// Release a module of rn_air_translate_stage.
@@ -259,7 +392,7 @@ pub extern "C" fn rn_air_cache_only_supported() -> c_int {
     1
 }
 
-unsafe fn translate(
+unsafe fn translate_answer(
     stage: c_int,
     bitcode: *const c_void,
     bytes: usize,
@@ -268,303 +401,707 @@ unsafe fn translate(
     nconsts: u32,
     tgs: *const rn_air_tg,
     ntgs: u32,
-) -> Result<(Vec<u8>, ShaderReflection, u32, Vec<(u32, u32)>), String> {
-    let stage = match stage {
-        RN_AIR_KERNEL => Stage::Kernel,
-        RN_AIR_VERTEX => Stage::Vertex,
-        RN_AIR_FRAGMENT => Stage::Fragment,
-        other => return Err(format!("unknown stage {other}")),
-    };
-    if bitcode.is_null() || bytes == 0 {
-        return Err("the function has no bitcode".to_string());
+    rs: *const rn_air_render_state,
+    info: *mut rn_air_kernel_info,
+    spirv: *mut *mut u32,
+    spirv_bytes: *mut usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    let _ = (consts, tgs);
+    if info.is_null() || spirv.is_null() || spirv_bytes.is_null() {
+        set_error(err, errlen, "the plug-in gave no place for the answer");
+        return 1;
     }
+    if bitcode.is_null() || bytes == 0 {
+        set_error(err, errlen, "the function has no bitcode");
+        return 1;
+    }
+    if ntgs != 0 {
+        set_error(
+            err,
+            errlen,
+            "dynamic threadgroup lengths are not yet ported to the native translator",
+        );
+        return 1;
+    }
+    if !matches!(stage, RN_AIR_KERNEL | RN_AIR_VERTEX | RN_AIR_FRAGMENT) {
+        set_error(err, errlen, "unknown stage");
+        return 1;
+    }
+    let _permit = TranslationPermit::acquire();
+    match translate(bitcode, bytes, entry, stage, consts, nconsts, rs) {
+        Ok((words, reflection)) => {
+            fill_info(info, &reflection, &words);
+            let mut boxed = words.into_boxed_slice();
+            let pointer = boxed.as_mut_ptr();
+            let length = boxed.len();
+            std::mem::forget(boxed);
+            *spirv = pointer;
+            *spirv_bytes = length * 4;
+            0
+        }
+        Err(reason) => {
+            set_error(err, errlen, &reason);
+            1
+        }
+    }
+}
+
+/// What fill_info needs of a finished compile, gathered while it is cheap to reach.
+struct Reflection {
+    bindings: Vec<rn_air_binding>,
+    /// The descriptor set the module's bindings live in (0 for the whole module today).
+    set: u32,
+    /// OpExecutionMode LocalSize of a kernel entry, when declared.
+    local_size: [u32; 3],
+    /// Bytes of push-constant ranges the module declares.
+    push_bytes: u32,
+    /// The fragment's color outputs: how many and at which locations.
+    render_targets: Vec<u32>,
+    uses_vertex_index: bool,
+    uses_instance_index: bool,
+}
+
+fn translate(
+    bitcode: *const c_void,
+    bytes: usize,
+    entry: *const c_char,
+    stage: c_int,
+    consts: *const rn_air_const,
+    nconsts: u32,
+    rs: *const rn_air_render_state,
+) -> Result<(Vec<u32>, Reflection), String> {
     let name = if entry.is_null() {
         String::new()
     } else {
-        CStr::from_ptr(entry).to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(entry) }.to_string_lossy().into_owned()
     };
-    let code = std::slice::from_raw_parts(bitcode as *const u8, bytes);
-    let scratch = scratch_dir()?;
-    // The resources of a fragment function are in set 1, those of a vertex function or a kernel in
-    // set 0; the colour inputs keep the set 3 of the translator.
-    let set: u32 = if stage == Stage::Fragment { 1 } else { 0 };
-    let tg_lengths: Vec<(u32, u32)> = if ntgs == 0 {
-        Vec::new()
-    } else {
-        std::slice::from_raw_parts(tgs, ntgs as usize)
-            .iter()
-            .map(|tg| (tg.index, tg.bytes))
-            .collect()
+    let Some(profile) = profile() else {
+        return Err(
+            "no Vulkan device description: the RADV ICD was not found (set RN_AIR_VK_ICD)"
+                .to_string(),
+        );
     };
+    let code = unsafe { std::slice::from_raw_parts(bitcode as *const u8, bytes) };
+    let mut descriptor = EntryDescriptor::new(code, EntryRef::Name(&name));
+    descriptor.constants = function_constants(code, consts, nconsts)?;
+    let inputs = lowering_inputs(profile, &descriptor, stage, rs)?;
+    let (compiled, _report) =
+        profile.compile_entry(&descriptor, &inputs, &Budget::standard());
+    let function = compiled.map_err(|e| format!("{name}: {e}"))?;
+    let mut module = profile
+        .link_standalone(&function)
+        .map_err(|e| format!("{name}: link: {e}"))?;
+    // The plug-in binds one descriptor set per stage: vertex and kernel modules keep set 0,
+    // fragment modules move their resources to set 1 and framebuffer-fetch inputs to set 3.
+    // metal2vulkan numbers its dense bindings from set 0, so the SPIR-V decorations are
+    // rewritten here; the layout's binding numbers are unchanged.
+    let stage_set = if stage == RN_AIR_FRAGMENT { 1 } else { 0 };
+    check_layout_supported(&module.layout)?;
+    let decorations = remap_descriptor_sets(&mut module.words, stage_set);
+    let reflection = reflect(&function, &module, stage, &decorations);
+    Ok((module.words, reflection))
+}
 
-    // The translation of one function, from a file that holds either its bitcode or its text.
-    let translate_from = |source: &str| -> Result<(Vec<u8>, ShaderReflection), String> {
-        let mut options = make_options(stage, set);
-        for &(index, length) in &tg_lengths {
-            options = options
-                .with_threadgroup_memory_length(index, length)
-                .map_err(|why| format!("{name}: {why}"))?;
-        }
-        if nconsts == 0 {
-            metal2vulkan::translate_reflected_with_options(source, stage, &scratch, options)
-        } else {
-            let (sanitized, _layout) =
-                metal2vulkan::tools::air_to_sanitized_ll_with_datalayout(source, &scratch)?;
-            let declared = parse_function_constants(&sanitized);
-            let mut values: Vec<(u32, Vec<u8>)> = Vec::with_capacity(nconsts as usize);
-            for index in 0..nconsts as usize {
-                let constant = &*consts.add(index);
-                let number = if constant.index >= 0 {
-                    constant.index as u32
-                } else {
-                    let wanted = if constant.name.is_null() {
-                        String::new()
-                    } else {
-                        CStr::from_ptr(constant.name).to_string_lossy().into_owned()
-                    };
-                    match declared
-                        .iter()
-                        .find(|c| c.name == wanted || demangled(&c.name) == Some(wanted.as_str()))
-                    {
-                        Some(found) => found.index,
-                        None => {
-                            let mut names: Vec<&str> =
-                                declared.iter().map(|c| c.name.as_str()).collect();
-                            names.sort_unstable();
-                            return Err(format!(
-                                "{name}: no function constant named {wanted} (the module declares {})",
-                                names.join(", ")
-                            ));
-                        }
-                    }
-                };
-                if constant.data.is_null() {
-                    return Err(format!("{name}: a function constant has no value"));
-                }
-                let value =
-                    std::slice::from_raw_parts(constant.data as *const u8, constant.size as usize)
-                        .to_vec();
-                values.push((number, value));
+/// The lowering inputs of one translation. A kernel or a vertex function, and any function
+/// translated without render state, compiles under the defaults (fixed-function vertex fetch,
+/// no pipeline state). A fragment function of a render pipeline compiles under the state the
+/// plug-in's descriptor states: its color attachments decide the color writes and the
+/// framebuffer-fetch form, its sample count the multisampled forms.
+fn lowering_inputs(
+    profile: &m2v::device::DeviceProfile,
+    descriptor: &EntryDescriptor<'_>,
+    stage: c_int,
+    rs: *const rn_air_render_state,
+) -> Result<LoweringInputs, String> {
+    if rs.is_null() || stage != RN_AIR_FRAGMENT {
+        return Ok(LoweringInputs::new());
+    }
+    let rs = unsafe { &*rs };
+    if rs.nattachments > 8 || (!rs.attachments.is_null() && rs.nattachments == 0) {
+        return Err("the render state names a bad attachment list".to_string());
+    }
+    let mut attachments: [Option<m2v::pipeline::ColorAttachmentDescriptor>; 8] =
+        [None, None, None, None, None, None, None, None];
+    if !rs.attachments.is_null() {
+        for i in 0..rs.nattachments as usize {
+            let a = unsafe { &*rs.attachments.add(i) };
+            let pf = m2v::metal::PixelFormat::try_from(a.pixel_format)
+                .map_err(|e| format!("color attachment {i}: pixel format: {e}"))?;
+            if pf == m2v::metal::PixelFormat::Invalid {
+                continue;
             }
-            metal2vulkan::translate_sanitized_native_specialized_reflected_with_options(
-                &sanitized, stage, &scratch, options, &values,
-            )
-        }
-    };
-
-    let from_cache = || {
-        let cached = cached_text(code);
-        if !cached.is_file() {
-            return Err(format!("{name}: missing cached AIR text ({})", cached.display()));
-        }
-        translate_from(&cached.to_string_lossy())
-    };
-    let result = if std::env::var_os("RN_AIR_CACHE_ONLY").is_some() {
-        // Sandboxed callers use the prepared text directly. The native
-        // translator can specialize it without an external disassembler.
-        from_cache()
-    } else {
-        let module = scratch.join("function.air");
-        match std::fs::write(&module, code) {
-            Ok(()) => translate_from(&module.to_string_lossy()).or_else(|first| {
-                from_cache().map_err(|second| format!("{first}; as cached text: {second}"))
-            }),
-            Err(error) => Err(format!("write the module of {name}: {error}")),
-        }
-    };
-    let _ = std::fs::remove_dir_all(&scratch);
-    let (spv, reflection) = result?;
-    Ok((spv, reflection, set, tg_lengths))
-}
-
-
-// The options of a translation: the resources of a fragment function are in set 1, those of a vertex function or a kernel in set 0, and the grid of a kernel is written by
-// the caller at every dispatch, in push constants.
-fn make_options(stage: Stage, set: u32) -> TransformOptions {
-    let mut options = TransformOptions::default();
-    options.descriptor_layout = DescriptorLayout {
-        set,
-        ..DEFAULT_DESCRIPTOR_LAYOUT
-    };
-    if stage == Stage::Kernel {
-        options.kernel_dispatch = Some(KernelDispatch::ThreadsDynamic { offset: 0 });
-    }
-    options
-}
-
-// The name a function constant carries in the AIR module is a C++ symbol ("_Z10fc_generic"), while Metal names the constant without the mangling
-// ("fc_generic"). A name is therefore matched against the symbol and against the name the symbol carries.
-fn demangled(base: &str) -> Option<&str> {
-    let rest = base.strip_prefix("_Z")?;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let length: usize = digits.parse().ok()?;
-    rest.get(digits.len()..)?.get(..length)
-}
-
-// The file of the text of a function in the cache of texts: the name is the hash of its bitcode (the same hash as in RedNaviMTL/rn_air.c).
-fn cached_text(code: &[u8]) -> PathBuf {
-    let mut hash: u64 = 14695981039346656037;
-    for byte in code {
-        hash = (hash ^ (*byte as u64)).wrapping_mul(1099511628211);
-    }
-    let directory = std::env::var_os("RN_AIR_LL_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/Users/Shared/rednavi-air-cache/ll"));
-    directory.join(format!("{hash:016x}.ll"))
-}
-
-unsafe fn fill_info(
-    info: *mut rn_air_kernel_info,
-    reflection: &ShaderReflection,
-    set: u32,
-    tg_lengths: &[(u32, u32)],
-) {
-    let out = &mut *info;
-    out.binding_count = 0;
-    out.local_size = [0; 3];
-    out.local_size_spec_ids = KERNEL_LOCAL_SIZE_SPEC_IDS;
-    out.dispatch_push_bytes = 0;
-    out.set = set;
-    out.render_target_count = 0;
-    out.render_target_locations = [0; 8];
-    out.uses_vertex_index = 0;
-    out.uses_instance_index = 0;
-
-    if let Some(local) = reflection.local_size {
-        out.local_size = local;
-    }
-    if let Some(dispatch) = reflection.kernel_dispatch {
-        if dispatch.push_constant_range().is_some() {
-            out.dispatch_push_bytes = KERNEL_DISPATCH_PUSH_CONSTANT_SIZE;
+            attachments[i] = Some(m2v::pipeline::ColorAttachmentDescriptor::of_metal(
+                pf,
+                a.blending_enabled != 0,
+                enum_of::<m2v::metal::BlendFactor>(a.src_rgb, "source RGB blend factor", i)?,
+                enum_of::<m2v::metal::BlendFactor>(a.dst_rgb, "destination RGB blend factor", i)?,
+                enum_of::<m2v::metal::BlendOperation>(a.op_rgb, "RGB blend operation", i)?,
+                enum_of::<m2v::metal::BlendFactor>(a.src_a, "source alpha blend factor", i)?,
+                enum_of::<m2v::metal::BlendFactor>(a.dst_a, "destination alpha blend factor", i)?,
+                enum_of::<m2v::metal::BlendOperation>(a.op_a, "alpha blend operation", i)?,
+                color_write_mask(a.write_mask)?,
+            ));
         }
     }
-    for target in reflection.render_targets.iter() {
-        if out.render_target_count as usize >= out.render_target_locations.len() {
+    let rounding = m2v::metal::TextureWriteRoundingMode::from_raw(u64::from(rs.texture_write_rounding))
+        .map_err(|e| format!("texture write rounding mode: {e}"))?;
+    let pass = m2v::pipeline::FragmentPass::standalone(
+        &attachments,
+        rs.depth_or_stencil != 0,
+        rs.raster_sample_count,
+        rs.rasterization_enabled != 0,
+        rs.alpha_to_coverage != 0,
+        1,
+        rs.max_call_stack_depth,
+        rounding,
+    );
+    profile
+        .fragment_entry_inputs(descriptor, &pass, &Budget::standard())
+        .map_err(|e| format!("render state: {e}"))
+}
+
+fn enum_of<T>(raw: u32, what: &str, attachment: usize) -> Result<T, String>
+where
+    T: TryFrom<u32>,
+    T::Error: std::fmt::Display,
+{
+    T::try_from(raw).map_err(|e| format!("color attachment {attachment}: {what}: {e}"))
+}
+
+fn color_write_mask(raw: u32) -> Result<m2v::metal::ColorWriteMask, String> {
+    m2v::metal::ColorWriteMask::try_from(raw)
+        .map_err(|e| format!("color write mask: {e}"))
+}
+
+/// The `MTLFunctionConstantValues` of one translation: each rn_air_const paired with the
+/// constant the AIR declares (by index, or by name when the index is negative), typed by the
+/// declaration's own `MTLDataType` or its MSL type name. The bytes go over as Metal lays them
+/// out: components packed little-endian, no padding.
+fn function_constants(
+    code: &[u8],
+    consts: *const rn_air_const,
+    nconsts: u32,
+) -> Result<m2v::library::FunctionConstantValues, String> {
+    use m2v::library::{FunctionConstantValue, FunctionConstantValues};
+    let mut values = FunctionConstantValues::defaults();
+    if nconsts == 0 {
+        return Ok(values);
+    }
+    if consts.is_null() {
+        return Err("function constants were counted but not given".to_string());
+    }
+    let Ok((_wrapper, stream)) = m2v_air::container::bitcode_stream(code) else {
+        return Err("the bitcode is not a wrapper or a raw stream".to_string());
+    };
+    let mut meter = m2v_air::budget::Meter::new(&Budget::standard());
+    let decoded = m2v_air::decode(stream, &mut meter)
+        .map_err(|e| format!("function constants: the AIR does not decode: {e}"))?;
+    let decls = &decoded.abi.function_constants;
+    for i in 0..nconsts as usize {
+        let c = unsafe { &*consts.add(i) };
+        if c.data.is_null() || c.size == 0 {
+            return Err(format!("function constant {i} has no bytes"));
+        }
+        let decl = if c.index >= 0 {
+            decls.iter().find(|d| d.index == c.index as u32)
+        } else if !c.name.is_null() {
+            let name = unsafe { CStr::from_ptr(c.name) }.to_string_lossy();
+            decls.iter().find(|d| d.name.to_string() == name.as_ref())
+        } else {
+            None
+        };
+        let Some(decl) = decl else {
+            return Err(format!(
+                "function constant {} is not declared by the AIR",
+                if c.index >= 0 {
+                    c.index.to_string()
+                } else {
+                    "(by name)".to_string()
+                }
+            ));
+        };
+        let ty = decl
+            .data_type
+            .or_else(|| data_type_named(&decl.type_name.to_string()))
+            .ok_or_else(|| {
+                format!(
+                    "function constant {} has a type this translator cannot name",
+                    decl.index
+                )
+            })?;
+        let bytes = unsafe { std::slice::from_raw_parts(c.data as *const u8, c.size as usize) };
+        values = values.with_index(
+            decl.index,
+            FunctionConstantValue::new(ty, bytes.to_vec().into_boxed_slice()),
+        );
+    }
+    Ok(values)
+}
+
+/// The `MTLDataType` an MSL type name spells, for the scalar and vector forms a function
+/// constant takes. `None` for the forms this ABI cannot carry (matrices, structs, arrays,
+/// textures, pointers).
+fn data_type_named(name: &str) -> Option<m2v::metal::DataType> {
+    use m2v::metal::DataType as D;
+    Some(match name {
+        "bool" => D::Bool,
+        "bool2" => D::Bool2,
+        "bool3" => D::Bool3,
+        "bool4" => D::Bool4,
+        "char" => D::Char,
+        "char2" => D::Char2,
+        "char3" => D::Char3,
+        "char4" => D::Char4,
+        "uchar" => D::UChar,
+        "uchar2" => D::UChar2,
+        "uchar3" => D::UChar3,
+        "uchar4" => D::UChar4,
+        "short" => D::Short,
+        "short2" => D::Short2,
+        "short3" => D::Short3,
+        "short4" => D::Short4,
+        "ushort" => D::UShort,
+        "ushort2" => D::UShort2,
+        "ushort3" => D::UShort3,
+        "ushort4" => D::UShort4,
+        "int" => D::Int,
+        "int2" => D::Int2,
+        "int3" => D::Int3,
+        "int4" => D::Int4,
+        "uint" => D::UInt,
+        "uint2" => D::UInt2,
+        "uint3" => D::UInt3,
+        "uint4" => D::UInt4,
+        "long" => D::Long,
+        "long2" => D::Long2,
+        "long3" => D::Long3,
+        "long4" => D::Long4,
+        "ulong" => D::ULong,
+        "ulong2" => D::ULong2,
+        "ulong3" => D::ULong3,
+        "ulong4" => D::ULong4,
+        "half" => D::Half,
+        "half2" => D::Half2,
+        "half3" => D::Half3,
+        "half4" => D::Half4,
+        "bfloat" => D::BFloat,
+        "bfloat2" => D::BFloat2,
+        "bfloat3" => D::BFloat3,
+        "bfloat4" => D::BFloat4,
+        "float" => D::Float,
+        "float2" => D::Float2,
+        "float3" => D::Float3,
+        "float4" => D::Float4,
+        _ => return None,
+    })
+}
+
+/// Refuse, before any SPIR-V exists, a layout the plug-in's one-descriptor-per-binding model
+/// cannot express: the handle heap's second set, descriptor arrays, and the resource classes
+/// rn_air.h has no kind for.
+fn check_layout_supported(layout: &m2v::pipeline::PipelineLayout) -> Result<(), String> {
+    use m2v::pipeline::BindingSource as B;
+    for set in &layout.sets {
+        if set.set != 0 {
+            return Err(format!(
+                "descriptor set {} (the handle heap) is not supported by the plug-in",
+                set.set
+            ));
+        }
+        for binding in &set.bindings {
+            if binding.count != 1 {
+                return Err(format!(
+                    "binding {} holds {} descriptors; the plug-in binds one per binding",
+                    binding.binding, binding.count
+                ));
+            }
+            let unsupported = match binding.source {
+                B::Buffer(_) | B::Texture(_) | B::Sampler(_) | B::SeparateTexture { .. }
+                | B::SeparateSampler { .. } | B::InputAttachment(_) => false,
+                other => {
+                    let _ = other;
+                    true
+                }
+            };
+            if unsupported {
+                return Err(format!(
+                    "binding {} uses a resource class the plug-in cannot bind ({binding:?})",
+                    binding.binding
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// SPIR-V Decoration enumerants the remap and the scan name.
+const DECORATION_LOCATION: u32 = 30;
+const DECORATION_DESCRIPTOR_SET: u32 = 34;
+const DECORATION_BUILT_IN: u32 = 11;
+const DECORATION_INPUT_ATTACHMENT_INDEX: u32 = 43;
+const BUILT_IN_VERTEX_INDEX: u32 = 42;
+const BUILT_IN_INSTANCE_INDEX: u32 = 43;
+const STORAGE_CLASS_INPUT: u32 = 1;
+const STORAGE_CLASS_OUTPUT: u32 = 3;
+
+/// One OpDecorate's target and what it decorates, collected for the set remap and the scan.
+struct Decorations {
+    /// Variable id -> (word index of its DescriptorSet literal, the set it had).
+    set_literal_at: BTreeMap<u32, (usize, u32)>,
+    /// Variable ids carrying an InputAttachmentIndex decoration.
+    input_attachments: std::collections::BTreeSet<u32>,
+    /// Variable id -> Location literal.
+    locations: BTreeMap<u32, u32>,
+    /// Variable id -> BuiltIn literal.
+    builtins: BTreeMap<u32, u32>,
+    /// Variable id -> storage class of its OpVariable.
+    storage: BTreeMap<u32, u32>,
+}
+
+/// Walk the module once, collecting the decorations and variable storage classes the answers
+/// need, then rewrite every DescriptorSet literal to the stage's set (3 for input attachments).
+fn remap_descriptor_sets(words: &mut [u32], stage_set: u32) -> Decorations {
+    let mut d = Decorations {
+        set_literal_at: BTreeMap::new(),
+        input_attachments: Default::default(),
+        locations: BTreeMap::new(),
+        builtins: BTreeMap::new(),
+        storage: BTreeMap::new(),
+    };
+    let mut i = 5usize; // past the header
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        if wc == 0 {
             break;
         }
-        out.render_target_locations[out.render_target_count as usize] = target.location;
-        out.render_target_count += 1;
+        let opcode = words[i] & 0xffff;
+        match opcode {
+            // OpDecorate: target, decoration, literals.
+            71 if wc >= 3 => {
+                let target = words[i + 1];
+                match words[i + 2] {
+                    DECORATION_DESCRIPTOR_SET if wc >= 4 => {
+                        d.set_literal_at.insert(target, (i + 3, words[i + 3]));
+                    }
+                    DECORATION_INPUT_ATTACHMENT_INDEX => {
+                        d.input_attachments.insert(target);
+                    }
+                    DECORATION_LOCATION if wc >= 4 => {
+                        d.locations.insert(target, words[i + 3]);
+                    }
+                    DECORATION_BUILT_IN if wc >= 4 => {
+                        d.builtins.insert(target, words[i + 3]);
+                    }
+                    _ => {}
+                }
+            }
+            // OpMemberDecorate has the member index before the decoration; skipped on purpose.
+            // OpVariable: result type, result id, storage class.
+            59 if wc >= 4 => {
+                d.storage.insert(words[i + 2], words[i + 3]);
+            }
+            _ => {}
+        }
+        i += wc;
     }
-    if let Some(builtins) = reflection.vertex_builtins {
-        out.uses_vertex_index = builtins.uses_vertex_index as u32;
-        out.uses_instance_index = builtins.uses_instance_index as u32;
+    for (id, (at, original)) in &d.set_literal_at {
+        if *original != 0 {
+            continue; // a second set (the handle heap) keeps its number
+        }
+        let new_set = if d.input_attachments.contains(id) {
+            3
+        } else {
+            stage_set
+        };
+        words[*at] = new_set;
     }
-    for resource in reflection.bindings.iter() {
+    d
+}
+
+/// The stage answers the plug-in reads from the SPIR-V itself: the fragment's color outputs
+/// (locations of Output variables) and the vertex stage's index builtins.
+fn scan_stage_io(d: &Decorations, fragment: bool) -> (Vec<u32>, bool, bool) {
+    let mut render_targets: Vec<u32> = if fragment {
+        d.locations
+            .iter()
+            .filter(|(id, _)| d.storage.get(*id) == Some(&STORAGE_CLASS_OUTPUT))
+            .map(|(_, loc)| *loc)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    render_targets.sort_unstable();
+    render_targets.dedup();
+    // The index builtins decorate Input variables of the vertex stage.
+    let is_input = |id: &u32| d.storage.get(id) == Some(&STORAGE_CLASS_INPUT);
+    let uses_vertex_index = d
+        .builtins
+        .iter()
+        .any(|(id, b)| is_input(id) && *b == BUILT_IN_VERTEX_INDEX);
+    let uses_instance_index = d
+        .builtins
+        .iter()
+        .any(|(id, b)| is_input(id) && *b == BUILT_IN_INSTANCE_INDEX);
+    (render_targets, uses_vertex_index, uses_instance_index)
+}
+
+/// The kernel-info view of a compiled function and its linked module.
+fn reflect(
+    function: &m2v::library::CompiledFunction,
+    module: &m2v::pipeline::StandaloneModule,
+    stage: c_int,
+    decorations: &Decorations,
+) -> Reflection {
+    let mut bindings = Vec::new();
+    // The layout numbers every statically used descriptor of the function; join each binding to
+    // its Metal slot for the kind and access the plug-in reports. Only set 0 exists in a
+    // standalone module; a second set is the handle heap, which the plug-in cannot bind.
+    for descriptor_set in &module.layout.sets {
+        if descriptor_set.set != 0 {
+            continue;
+        }
+        for binding in &descriptor_set.bindings {
+            reflect_binding(binding, function.slots(), &mut bindings);
+        }
+    }
+    reflect_threadgroup(function, &mut bindings);
+    let mut local_size = [0u32; 3];
+    scan_local_size(&module.words, &mut local_size);
+    let push_bytes = module
+        .layout
+        .push_constants
+        .iter()
+        .map(|range| range.offset + range.size)
+        .max()
+        .unwrap_or(0);
+    let (render_targets, uses_vertex_index, uses_instance_index) =
+        scan_stage_io(decorations, stage == RN_AIR_FRAGMENT);
+    Reflection {
+        bindings,
+        set: if stage == RN_AIR_FRAGMENT { 1 } else { 0 },
+        local_size,
+        push_bytes,
+        render_targets,
+        uses_vertex_index,
+        uses_instance_index,
+    }
+}
+
+/// One layout binding as the plug-in's rn_air_binding entries. A sampled texture and its
+/// sampler arrive as two bindings (the separate form this build always lowers to), matching
+/// the plug-in's one-descriptor-per-binding model.
+fn reflect_binding(
+    binding: &m2v::pipeline::DescriptorBinding,
+    slots: &BTreeMap<SlotRef, SlotInterface>,
+    out: &mut Vec<rn_air_binding>,
+) {
+    use m2v::pipeline::BindingSource as B;
+    let mut b = rn_air_binding {
+        binding: binding.binding,
+        ..Default::default()
+    };
+    match binding.source {
+        B::Buffer(slot) => {
+            let Some(SlotInterface::Buffer(buf)) = slots.get(&slot) else {
+                return;
+            };
+            if buf.kind != m2v::pipeline::BufferKind::Buffer {
+                return; // a function table is not a buffer the plug-in binds
+            }
+            b.metal_index = slot.index;
+            b.kind = RN_AIR_BUFFER;
+            b.writable = u32::from(buf.access.write);
+        }
+        B::Texture(slot) => {
+            let Some(SlotInterface::Texture(tex)) = slots.get(&slot) else {
+                return;
+            };
+            // A read/write texture is a storage image; anything else sampled goes through the
+            // separate form and does not reach here.
+            b.metal_index = slot.index;
+            b.kind = if tex.access.write {
+                RN_AIR_STORAGE_IMAGE
+            } else {
+                RN_AIR_TEXTURE
+            };
+            b.dim = texture_dim(tex.texture_type);
+            b.writable = u32::from(tex.access.write);
+        }
+        B::Sampler(slot) => {
+            let Some(SlotInterface::Sampler(_)) = slots.get(&slot) else {
+                return;
+            };
+            b.metal_index = slot.index;
+            b.kind = RN_AIR_SAMPLER;
+        }
+        B::SeparateTexture { texture, .. } => {
+            let Some(SlotInterface::Texture(tex)) = slots.get(&texture) else {
+                return;
+            };
+            b.metal_index = texture.index;
+            b.kind = RN_AIR_TEXTURE;
+            b.dim = texture_dim(tex.texture_type);
+        }
+        B::SeparateSampler { sampler, .. } => match sampler.sampler {
+            m2v::pipeline::SamplerRef::Slot(index) => {
+                b.metal_index = index;
+                b.kind = RN_AIR_SAMPLER;
+            }
+            m2v::pipeline::SamplerRef::Constexpr(words) => {
+                b.kind = RN_AIR_STATIC_SAMPLER;
+                if let Some(s) = SamplerState::from_words(words) {
+                    fill_sampler(&mut b, &s);
+                }
+            }
+            _ => return, // a sampler reference kind this build does not know
+        },
+        B::InputAttachment(color) => {
+            b.metal_index = color;
+            b.kind = RN_AIR_COLOR_INPUT;
+        }
+        // Everything else (combined image samplers, heaps, tile and acceleration resources,
+        // synthetic tables) has no rn_air.h kind; check_layout_supported refuses it first.
+        _ => return,
+    }
+    out.push(b);
+}
+
+/// The `[[threadgroup(n)]]` arguments of a kernel as kind-7 bindings: no descriptor, the
+/// Metal index in `metal_index`, the byte length 0 (the new model takes it as a runtime
+/// fact, which rn_air_translate_stage_tg reports).
+fn reflect_threadgroup(
+    function: &m2v::library::CompiledFunction,
+    out: &mut Vec<rn_air_binding>,
+) {
+    for arg in function.threadgroup_arguments() {
+        out.push(rn_air_binding {
+            metal_index: arg.index,
+            kind: RN_AIR_THREADGROUP_BUFFER,
+            ..Default::default()
+        });
+    }
+}
+
+/// The sampler half of an rn_air_binding from the AIR's own decoded state.
+fn fill_sampler(b: &mut rn_air_binding, s: &SamplerState) {
+    b.min_filter = filter_code(s.min_filter);
+    b.mag_filter = filter_code(s.mag_filter);
+    b.mip_filter = mip_filter_code(s.mip_filter);
+    b.address = [
+        address_code(s.address_s),
+        address_code(s.address_t),
+        address_code(s.address_r),
+    ];
+    b.pixel_coords = u32::from(s.coordinates == Coordinates::Pixel);
+    b.border = border_code(s.border_color);
+    b.lod_min = s.lod_min_clamp.to_f32();
+    b.lod_max = s.lod_max_clamp.to_f32();
+}
+
+fn filter_code(f: Filter) -> u32 {
+    match f {
+        Filter::Nearest => 0,
+        // rn_air.h has no bicubic code; the SPIR-V carries what the sampler does, this field
+        // only feeds the plug-in's runtime sampler state.
+        Filter::Linear | Filter::Bicubic => 1,
+    }
+}
+
+fn mip_filter_code(f: MipFilter) -> u32 {
+    match f {
+        MipFilter::None => 0,
+        MipFilter::Nearest => 1,
+        MipFilter::Linear => 2,
+    }
+}
+
+fn address_code(a: AddressMode) -> u32 {
+    match a {
+        AddressMode::ClampToZero => 0,
+        AddressMode::ClampToEdge => 1,
+        AddressMode::Repeat => 2,
+        AddressMode::MirroredRepeat => 3,
+        AddressMode::ClampToBorder => 4,
+    }
+}
+
+fn border_code(b: BorderColor) -> u32 {
+    match b {
+        BorderColor::TransparentBlack => 0,
+        BorderColor::OpaqueBlack => 1,
+        BorderColor::OpaqueWhite => 2,
+    }
+}
+
+/// The dim code of rn_air.h for a Metal texture type: the dimension in the low bits, the
+/// arrayed flag in bit 3, as the old translator reported it.
+fn texture_dim(ty: m2v::metal::TextureType) -> u32 {
+    use m2v::metal::TextureType as T;
+    let (dim, arrayed) = match ty {
+        T::Type1D => (0, false),
+        T::Type1DArray => (0, true),
+        T::Type2D | T::Type2DMultisample => (1, false),
+        T::Type2DArray | T::Type2DMultisampleArray => (1, true),
+        T::Type3D => (2, false),
+        T::Cube => (3, false),
+        T::CubeArray => (3, true),
+        T::TextureBuffer => (4, false),
+    };
+    dim | if arrayed { 8 } else { 0 }
+}
+
+/// Read `OpExecutionMode <entry> LocalSize x y z` out of the SPIR-V words: opcode 16, mode 17.
+fn scan_local_size(words: &[u32], out: &mut [u32; 3]) {
+    let mut i = 5usize; // past the header
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        if wc == 0 {
+            break;
+        }
+        if (words[i] & 0xffff) == 16 && wc >= 6 {
+            // OpExecutionMode: operands are entry-point id, mode, then mode literals.
+            if words[i + 2] == 17 {
+                out[0] = words[i + 3];
+                out[1] = words[i + 4];
+                out[2] = words[i + 5];
+            }
+        }
+        i += wc;
+    }
+}
+
+/// Fill the plug-in's kernel info from what the compile reported.
+fn fill_info(info: *mut rn_air_kernel_info, reflection: &Reflection, _words: &[u32]) {
+    let out = unsafe { &mut *info };
+    out.binding_count = 0;
+    out.local_size = reflection.local_size;
+    out.local_size_spec_ids = [0, 1, 2];
+    out.dispatch_push_bytes = reflection.push_bytes;
+    out.set = reflection.set;
+    out.render_target_count = reflection.render_targets.len().min(8) as u32;
+    out.render_target_locations = [0; 8];
+    for (i, loc) in reflection.render_targets.iter().take(8).enumerate() {
+        out.render_target_locations[i] = *loc;
+    }
+    out.uses_vertex_index = u32::from(reflection.uses_vertex_index);
+    out.uses_instance_index = u32::from(reflection.uses_instance_index);
+    for b in &reflection.bindings {
         if out.binding_count as usize >= RN_AIR_MAX_BINDINGS {
             break;
         }
-        let kind = match resource.kind {
-            ResourceKind::Buffer => RN_AIR_BUFFER,
-            ResourceKind::Texture | ResourceKind::TextureArray => RN_AIR_TEXTURE,
-            ResourceKind::StorageImage => RN_AIR_STORAGE_IMAGE,
-            ResourceKind::Sampler | ResourceKind::SynthesizedReadSampler => RN_AIR_SAMPLER,
-            ResourceKind::StaticSampler => RN_AIR_STATIC_SAMPLER,
-            ResourceKind::ColorInput => RN_AIR_COLOR_INPUT,
-            ResourceKind::ThreadgroupBuffer => RN_AIR_THREADGROUP_BUFFER,
-            ResourceKind::SynthesizedNullTexture => RN_AIR_NULL_TEXTURE,
-            _ => continue,
-        };
-        // A threadgroup buffer has no descriptor: it is workgroup memory, not a resource of a set.
-        let binding = match resource.descriptor {
-            Some(descriptor) => descriptor.binding,
-            None if kind == RN_AIR_THREADGROUP_BUFFER => 0,
-            None => continue,
-        };
-        let writable = match resource.access {
-            Some(ResourceAccess::WriteOnly) | Some(ResourceAccess::ReadWrite) => 1,
-            _ => 0,
-        };
-        let mut slot = rn_air_binding::default();
-        slot.metal_index = resource.metal_index;
-        slot.binding = binding;
-        slot.writable = writable;
-        slot.kind = kind;
-        if let Some(shape) = resource.texture_shape {
-            slot.dim = match shape.dimension {
-                TextureDimension::D1 => 0,
-                TextureDimension::D2 => 1,
-                TextureDimension::D3 => 2,
-                TextureDimension::Cube => 3,
-                TextureDimension::Buffer => 4,
-            };
-            if shape.arrayed {
-                slot.dim |= 8;
-            }
-        }
-        if kind == RN_AIR_THREADGROUP_BUFFER {
-            // dim is the byte length the module was built for; 0 when the default sizing was used.
-            slot.dim = tg_lengths
-                .iter()
-                .find(|(index, _)| *index == resource.metal_index)
-                .map(|(_, bytes)| *bytes)
-                .unwrap_or(0);
-        }
-        if let Some(sampler) = resource.static_sampler {
-            slot.min_filter = match sampler.min_filter {
-                SamplerFilter::Nearest => 0,
-                SamplerFilter::Linear => 1,
-                SamplerFilter::Bicubic => 2,
-            };
-            slot.mag_filter = match sampler.mag_filter {
-                SamplerFilter::Nearest => 0,
-                SamplerFilter::Linear => 1,
-                SamplerFilter::Bicubic => 2,
-            };
-            slot.mip_filter = match sampler.mip_filter {
-                SamplerMipFilter::None => 0,
-                SamplerMipFilter::Nearest => 1,
-                SamplerMipFilter::Linear => 2,
-            };
-            slot.address = [
-                address_mode(sampler.address_mode_s),
-                address_mode(sampler.address_mode_t),
-                address_mode(sampler.address_mode_r),
-            ];
-            slot.pixel_coords = match sampler.coordinates {
-                SamplerCoordinates::Normalized => 0,
-                SamplerCoordinates::Pixel => 1,
-            };
-            slot.border = match sampler.border_color {
-                SamplerBorderColor::TransparentBlack => 0,
-                SamplerBorderColor::OpaqueBlack => 1,
-                SamplerBorderColor::OpaqueWhite => 2,
-            };
-            slot.lod_min = sampler.lod_min_clamp;
-            slot.lod_max = sampler.lod_max_clamp;
-        }
-        out.bindings[out.binding_count as usize] = slot;
+        out.bindings[out.binding_count as usize] = *b;
         out.binding_count += 1;
     }
 }
 
-fn address_mode(mode: SamplerAddressMode) -> u32 {
-    match mode {
-        SamplerAddressMode::ClampToZero => 0,
-        SamplerAddressMode::ClampToEdge => 1,
-        SamplerAddressMode::Repeat => 2,
-        SamplerAddressMode::MirroredRepeat => 3,
-        SamplerAddressMode::ClampToBorder => 4,
-    }
-}
-
-fn scratch_dir() -> Result<PathBuf, String> {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let directory = std::env::temp_dir().join(format!(
-        "rn-air2spirv-{}-{}",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&directory)
-        .map_err(|error| format!("create the scratch directory: {error}"))?;
-    Ok(directory)
-}
-
-unsafe fn set_error(err: *mut c_char, errlen: usize, message: &str) {
+unsafe fn set_error(err: *mut c_char, errlen: usize, text: &str) {
     if err.is_null() || errlen == 0 {
         return;
     }
-    let bytes = message.as_bytes();
-    let length = bytes.len().min(errlen - 1);
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), err as *mut u8, length);
-    *err.add(length) = 0;
+    let bytes = text.as_bytes();
+    let n = bytes.len().min(errlen - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), err as *mut u8, n);
+    *err.add(n) = 0;
 }

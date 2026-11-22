@@ -145,7 +145,8 @@ pub use table::FunctionHandle;
 pub use compile::api::{CompileReport, RenderPipelineKeys};
 // Translating one entry of a bare module.
 pub use compile::{
-    EntryDescriptor, EntryPlan, EntryRef, LinkedSource, StageEntries, StandaloneModule,
+    EntryDescriptor, EntryPlan, EntryRef, FragmentPass, LinkedSource, StageEntries,
+    StandaloneModule,
 };
 pub use facts::{Mechanism, RuntimeFact, UniformViewChoice};
 pub use sym::{

@@ -8,7 +8,7 @@
 //!
 //! [`Device::compile_function`]: crate::device::Device::compile_function
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::air::Entry;
 use crate::budget::{Budget, Meter, SPIRV_WORDS};
@@ -19,8 +19,9 @@ use crate::library::{CompiledFunction, FunctionConstantValues};
 use crate::pipeline::artifact::StrategyUse;
 use crate::pipeline::compile::api::CompileReport;
 use crate::pipeline::compile::{
-    census, compile_one, guarded, lower_inputs, ordered_entry, plan_one, specialize_one, EntryRef,
-    InputsFrom, LinkedSource, Request,
+    census, compile_one, guarded, lower_inputs, ordered_entry, plan_one, specialize_one,
+    EntryRef, FragmentPass, InputsFrom, LinkedSource, RawIndices, Request,
+    NO_PRIMITIVE_VARYINGS,
 };
 use crate::pipeline::descriptor::VertexDescriptor;
 use crate::pipeline::layout::PipelineLayout;
@@ -162,6 +163,36 @@ impl DeviceProfile {
         let variant = VariantKey::new();
         guarded(|| {
             let r = d.request(InputsFrom::Vertex(vertex, &variant, 1, false, None));
+            let spec = specialize_one(&r, &mut m)?.spec;
+            lower_inputs(&spec, r.inputs, self, &mut m)
+        })
+    }
+
+    /// The lowering inputs a render pipeline's fragment stage compiles fragment function `d`
+    /// under with render pass `pass`, with no vertex stage's outputs named: the stage compiled
+    /// on its own for such a pipeline, as `Device::compile_function` of a fragment function
+    /// compiles it. The cross-stage sets are empty — no raw index the vertex stage writes is
+    /// claimed, no varying is known written, dropped or uniform — so the inputs that depend on
+    /// them stay at their conservative forms; the pipeline's own state (attachments, blending,
+    /// sample count, framebuffer fetch) is `pass`'s.
+    pub fn fragment_entry_inputs(
+        &self,
+        d: &EntryDescriptor<'_>,
+        pass: &FragmentPass<'_>,
+        budget: &Budget,
+    ) -> Result<LoweringInputs, Error> {
+        let mut m = Meter::new(budget);
+        let variant = VariantKey::new();
+        let uniform = BTreeSet::new();
+        guarded(|| {
+            let r = d.request(InputsFrom::Fragment(
+                *pass,
+                &variant,
+                RawIndices::default(),
+                &NO_PRIMITIVE_VARYINGS,
+                None,
+                &uniform,
+            ));
             let spec = specialize_one(&r, &mut m)?.spec;
             lower_inputs(&spec, r.inputs, self, &mut m)
         })

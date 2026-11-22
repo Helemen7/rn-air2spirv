@@ -346,6 +346,13 @@ impl CompiledFunction {
         &self.0.interface.slots
     }
 
+    /// The function's `[[threadgroup(n)]]` arguments (kernels): each Metal index and the
+    /// alignment the arena gives it. RedNavi's C ABI reports them to its plug-in, which sizes
+    /// and binds the threadgroup memory; the slot map does not carry them.
+    pub fn threadgroup_arguments(&self) -> &[crate::pipeline::ThreadgroupArgument] {
+        &self.0.interface.threadgroup
+    }
+
     /// How the function fetches each attribute it reads, by Metal attribute index: a vertex
     /// function's `[[attribute(n)]]` inputs, by fixed-function vertex input or in the shader, and a
     /// kernel's `[[stage_in]]` attributes, in the shader. Empty for a function that reads none.
