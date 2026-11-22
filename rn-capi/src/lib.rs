@@ -9,6 +9,7 @@ use metal2vulkan::reflect::{KernelDispatch, ResourceAccess, ResourceKind};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod bufarray;
 mod llvmc;
 mod stitch;
 
@@ -333,7 +334,12 @@ unsafe fn stage_impl(
         }
         let data = std::slice::from_raw_parts(bitcode as *const u8, bytes);
         let entry_name = if entry.is_null() { String::new() } else { CStr::from_ptr(entry).to_string_lossy().into_owned() };
-        let (mut spv, reflection) = translate(data, &entry_name, stage, tgs, &fcs.0, &fcs.1)?;
+        // buffer arrays (MPSNDArray kernels): the function constants are built in there, so the translator gets none
+        let lowered = if stage == STAGE_KERNEL { bufarray::lower(data, &entry_name, fcs)? } else { None };
+        let (mut spv, reflection) = match &lowered {
+            Some(text) => translate(text.as_bytes(), &entry_name, stage, tgs, &[], &[])?,
+            None => translate(data, &entry_name, stage, tgs, &fcs.0, &fcs.1)?,
+        };
         relax_storage_formats(&mut spv);
         if let Some(t) = llvmc::spirv_tools() {
             t.validate(&spv)?;
