@@ -329,6 +329,9 @@ pub fn spirv_val(spv_path: &str) -> Result<(), String> {
 }
 
 pub fn spirv_val_bytes(spv: &[u8], tmp: &Path) -> Result<(), String> {
+    if crate::env_vars::no_validate() {
+        return Ok(());
+    }
     std::fs::create_dir_all(tmp).map_err(|e| format!("spirv_val_bytes create tmp: {e}"))?;
     let path = scratch_file(tmp, "a2v_val", "spv");
     std::fs::write(&path, spv).map_err(|e| format!("spirv_val_bytes write: {e}"))?;

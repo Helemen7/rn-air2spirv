@@ -31,7 +31,7 @@ pub mod tools;
 pub(crate) mod types;
 
 mod fc_static_init;
-pub use fc_air_specialize::specialize_air_function_constants;
+pub use fc_air_specialize::{specialize_air_function_constants, specialize_air_function_constants_defaulting};
 pub use fc_specialize::{
     specialize_function_constant_bytes, specialize_function_constants,
     specialize_function_constants_zero,
@@ -698,6 +698,32 @@ pub fn translate_reflected_specialized(
     by_name: &[(String, Vec<u8>)],
 ) -> Result<(Vec<u8>, reflect::ShaderReflection), String> {
     let (san_ll, datalayout) = tools::air_to_sanitized_ll_with_datalayout(src, tmp)?;
+    translate_sanitized_specialized(san_ll, datalayout, stage, tmp, options, by_index, by_name)
+}
+
+/// The same for a function whose LLVM text is already in memory (a caller that disassembled the bitcode itself, or built the module): no tool is run and no file is read.
+/// `tmp` is passed on as for the other entry points; with validation off (`METAL2VULKAN_NO_VALIDATE`) nothing is written there.
+pub fn translate_text_reflected_specialized(
+    ll_text: &str,
+    stage: passes::Stage,
+    tmp: &Path,
+    options: passes::TransformOptions,
+    by_index: &[(u32, Vec<u8>)],
+    by_name: &[(String, Vec<u8>)],
+) -> Result<(Vec<u8>, reflect::ShaderReflection), String> {
+    let (san_ll, datalayout) = tools::sanitize_ll_text_with_datalayout(ll_text);
+    translate_sanitized_specialized(san_ll, datalayout, stage, tmp, options, by_index, by_name)
+}
+
+fn translate_sanitized_specialized(
+    san_ll: String,
+    datalayout: Option<String>,
+    stage: passes::Stage,
+    tmp: &Path,
+    options: passes::TransformOptions,
+    by_index: &[(u32, Vec<u8>)],
+    by_name: &[(String, Vec<u8>)],
+) -> Result<(Vec<u8>, reflect::ShaderReflection), String> {
     let declared = meta::parse_function_constants(&san_ll);
     if std::env::var_os("RN_AIR_DEBUG").is_some() {
         for c in &declared {

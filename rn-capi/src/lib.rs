@@ -9,6 +9,9 @@ use metal2vulkan::reflect::{KernelDispatch, ResourceAccess, ResourceKind};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod llvmc;
+mod stitch;
+
 pub const RN_AIR_MAX_BINDINGS: usize = 64;
 
 #[repr(C)]
@@ -127,51 +130,66 @@ fn relax_storage_formats(spv: &mut Vec<u8>) {
     }
 }
 
+/// True when the bytes are LLVM bitcode (raw, or in the 0x0B17C0DE wrapper of a metallib); anything else is taken as LLVM text (a stitched kernel the plug-in had built by `rn_air_stitch`).
+fn is_bitcode(b: &[u8]) -> bool {
+    b.len() >= 4 && (b[..4] == [b'B', b'C', 0xC0, 0xDE] || b[..4] == [0xDE, 0xC0, 0x17, 0x0B])
+}
+
 fn translate(bitcode: &[u8], entry: &str, stage: u32, tgs: &[RnAirThreadgroupLength], by_index: &[(u32, Vec<u8>)], by_name: &[(String, Vec<u8>)]) -> Result<(Vec<u8>, metal2vulkan::reflect::ShaderReflection), String> {
     let dir = std::env::temp_dir().join(format!("rn_air2spirv-{}-{}", std::process::id(), SCRATCH.fetch_add(1, Ordering::Relaxed)));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("scratch directory: {e}"))?;
     // The translator's default is one big runtime array of images and a table of indices (the NVK runtime's model); the documented ABI of one descriptor per Metal texture is what
-    // a Vulkan pipeline layout can state, so the default is turned off here (once, before any thread runs a translation).
+    // a Vulkan pipeline layout can state, so the default is turned off here (once, before any thread runs a translation). When SPIRV-Tools loads in this process, modules are
+    // validated here (stage_impl) and the translator's own run of spirv-val is turned off: a sandboxed caller cannot start it, and the plug-in does not ship it.
     static ABI: std::sync::Once = std::sync::Once::new();
-    ABI.call_once(|| std::env::set_var("NVMTL_NO_BINDLESS_ALL", "1"));
-    // RN_AIR_CACHE_ONLY=1: the caller cannot run llvm-dis (the window server may run no tool), so the LLVM text of the function is read from $RN_AIR_LL_DIR/<entry>.ll, made
-    // beforehand with llvm-dis. The translator reads a path that ends in ".ll" as text and runs no tool on it.
-    let cache_only = std::env::var_os("RN_AIR_CACHE_ONLY").map_or(false, |v| v == "1");
-    let path = if cache_only {
+    ABI.call_once(|| {
+        std::env::set_var("NVMTL_NO_BINDLESS_ALL", "1");
+        if llvmc::spirv_tools().is_some() {
+            std::env::set_var("METAL2VULKAN_NO_VALIDATE", "1");
+        }
+    });
+    let options = match stage {
+        STAGE_KERNEL => {
+            let mut o = TransformOptions::default().with_kernel_dispatch(KernelDispatch::ThreadsDynamic { offset: 0 })?;
+            for t in tgs {
+                o = o.with_threadgroup_memory_length(t.index, t.bytes)?;
+            }
+            o
+        }
+        // the vertex and fragment modules of a pipeline are translated apart and both default to set 0: the fragment gets set 1 (sets 2 and 3 are the translator's own)
+        STAGE_FRAGMENT => TransformOptions::default().with_descriptor_layout(metal2vulkan::reflect::DescriptorLayout { set: FRAGMENT_SET, ..metal2vulkan::reflect::DEFAULT_DESCRIPTOR_LAYOUT }).map_err(|e| format!("{e:?}"))?,
+        _ => TransformOptions::default(),
+    };
+    let st = match stage {
+        STAGE_VERTEX => Stage::Vertex,
+        STAGE_FRAGMENT => Stage::Fragment,
+        _ => Stage::Kernel,
+    };
+    // LLVM text, by the first way that works: the text itself (a stitched kernel); RN_AIR_CACHE_ONLY=1, a prepared file $RN_AIR_LL_DIR/<entry>.ll made beforehand with llvm-dis;
+    // LLVM in this process (llvmc.rs). Only when none applies is the bitcode written to a scratch file for the translator's own run of llvm-dis.
+    let text: Option<String> = if !is_bitcode(bitcode) {
+        Some(String::from_utf8(bitcode.to_vec()).map_err(|_| "the function is neither LLVM bitcode nor LLVM text")?)
+    } else if std::env::var_os("RN_AIR_CACHE_ONLY").map_or(false, |v| v == "1") {
         let ll_dir = std::env::var_os("RN_AIR_LL_DIR").ok_or("RN_AIR_CACHE_ONLY is set but RN_AIR_LL_DIR is not")?;
         if entry.is_empty() || entry.contains('/') || entry.starts_with('.') {
-            let _ = std::fs::remove_dir_all(&dir);
             return Err(format!("entry name {entry:?} cannot name a prepared text file"));
         }
         let p = std::path::Path::new(&ll_dir).join(format!("{entry}.ll"));
-        if !p.is_file() {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(format!("no prepared text {} (RN_AIR_CACHE_ONLY=1)", p.display()));
-        }
-        p
+        Some(std::fs::read_to_string(&p).map_err(|e| format!("no prepared text {} (RN_AIR_CACHE_ONLY=1): {e}", p.display()))?)
     } else {
-        dir.join("in.air")
+        match llvmc::bitcode_to_text(bitcode) {
+            Some(r) => Some(r?),
+            None => None,
+        }
     };
-    let result = (if cache_only { Ok(()) } else { std::fs::write(&path, bitcode).map_err(|e| format!("scratch file: {e}")) }).and_then(|_| {
-        let options = match stage {
-            STAGE_KERNEL => {
-                let mut o = TransformOptions::default().with_kernel_dispatch(KernelDispatch::ThreadsDynamic { offset: 0 })?;
-                for t in tgs {
-                    o = o.with_threadgroup_memory_length(t.index, t.bytes)?;
-                }
-                o
-            }
-            // the vertex and fragment modules of a pipeline are translated apart and both default to set 0: the fragment gets set 1 (sets 2 and 3 are the translator's own)
-            STAGE_FRAGMENT => TransformOptions::default().with_descriptor_layout(metal2vulkan::reflect::DescriptorLayout { set: FRAGMENT_SET, ..metal2vulkan::reflect::DEFAULT_DESCRIPTOR_LAYOUT }).map_err(|e| format!("{e:?}"))?,
-            _ => TransformOptions::default(),
-        };
-        let st = match stage {
-            STAGE_VERTEX => Stage::Vertex,
-            STAGE_FRAGMENT => Stage::Fragment,
-            _ => Stage::Kernel,
-        };
-        metal2vulkan::translate_reflected_specialized(path.to_str().ok_or("scratch path")?, st, &dir, options, by_index, by_name)
-    });
+    if let Some(text) = text {
+        // the directory is not made: with validation in this process the translator writes nothing there
+        return metal2vulkan::translate_text_reflected_specialized(&text, st, &dir, options, by_index, by_name);
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("scratch directory: {e}"))?;
+    let path = dir.join("in.air");
+    let result = std::fs::write(&path, bitcode)
+        .map_err(|e| format!("scratch file: {e}"))
+        .and_then(|_| metal2vulkan::translate_reflected_specialized(path.to_str().ok_or("scratch path")?, st, &dir, options, by_index, by_name));
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
@@ -317,6 +335,9 @@ unsafe fn stage_impl(
         let entry_name = if entry.is_null() { String::new() } else { CStr::from_ptr(entry).to_string_lossy().into_owned() };
         let (mut spv, reflection) = translate(data, &entry_name, stage, tgs, &fcs.0, &fcs.1)?;
         relax_storage_formats(&mut spv);
+        if let Some(t) = llvmc::spirv_tools() {
+            t.validate(&spv)?;
+        }
         if let Some(p) = std::env::var_os("RN_AIR_DEBUG_SPV") { let _ = std::fs::write(p, &spv); }
         if spv.len() % 4 != 0 {
             return Err("SPIR-V of a size that is not a whole number of words".into());
