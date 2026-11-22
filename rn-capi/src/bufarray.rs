@@ -81,14 +81,24 @@ pub fn lower(module: &[u8], entry: &str, fcs: &(Vec<(u32, Vec<u8>)>, Vec<(String
         }
     }
     let specialized = metal2vulkan::specialize_air_function_constants_defaulting(&text, &values)?.into_owned();
+    // Every function is inlined into the kernel: a callee that is given the array (MPS's AMDConvolution kernels pass it on to a fastcc helper) would index it where the index is not a
+    // constant of the kernel. Attribute groups lose noinline (and optnone, which needs it) and gain alwaysinline.
     let cleaned: String = specialized
         .lines()
         .map(|l| if l.contains("MTL_FC_INIT_") { l.replace("externally_initialized ", "") } else { l.to_string() })
+        .map(|l| {
+            if l.starts_with("attributes #") && l.ends_with('}') && !l.contains("alwaysinline") {
+                let body = l.replace(" noinline", "").replace(" optnone", "");
+                format!("{} alwaysinline }}", body.trim_end_matches('}').trim_end())
+            } else {
+                l
+            }
+        })
         .filter(|l| !l.starts_with("!air.function_constants ="))
         .flat_map(|l| [l, "\n".to_string()])
         .collect();
     let m2 = ctx.parse_text(&cleaned, entry)?;
-    ctx.run_passes(m2, "globalopt,cgscc(inline),function(sroa,instcombine,gvn,simplifycfg,instcombine,adce)")?;
+    ctx.run_passes(m2, "always-inline,globalopt,cgscc(inline),function(sroa,instcombine,gvn,simplifycfg,instcombine,adce)")?;
     ctx.drop_unused_internals(m2);
     let opt = ctx.print(m2);
     if std::env::var_os("RN_AIR_DEBUG_BUFARRAY").is_some() {
