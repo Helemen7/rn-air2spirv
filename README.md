@@ -40,6 +40,7 @@ x86_64 slice of `QuartzCore.framework/Resources/default.metallib` translated the
 functions as 22 vertex, 37 fragment and 1 kernel with zero failures — the same result the
 paired upstream build records in `docs/M6_AIR_TRANSLATOR_LICENCE.md`.
 
-Not yet at parity with the shipped 64-slot build: `rn_air_translate_stage_tg` (dynamic
-threadgroup lengths), `rn_air_stage_for_prewarm` and the `rn_air_translate` entry point are not
-exported yet, and `fill_info` does not report `RN_AIR_THREADGROUP_BUFFER` bindings.
+`rn_air_translate_stage_tg` was added the same day: all 18 kernels of that library translate
+through it, three report a `RN_AIR_THREADGROUP_BUFFER` binding whose `dim` is the byte length
+passed in `rn_air_tg`. `rn_air_stage_for_prewarm` and `rn_air_translate` are plug-in-side
+wrappers in `RedNaviMTL/rn_air.c` and need no export here.
