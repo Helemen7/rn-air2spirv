@@ -40,6 +40,7 @@ const RN_AIR_SAMPLER: u32 = 3;
 const RN_AIR_STATIC_SAMPLER: u32 = 4;
 const RN_AIR_NULL_TEXTURE: u32 = 5;
 const RN_AIR_COLOR_INPUT: u32 = 6;
+const RN_AIR_THREADGROUP_BUFFER: u32 = 7;
 
 // The grid of a kernel is in 48 bytes of push constants (the translator's own size).
 const KERNEL_DISPATCH_PUSH_CONSTANT_SIZE: u32 = 48;
@@ -88,6 +89,14 @@ pub struct rn_air_const {
     pub name: *const c_char,
     pub size: u32,
     pub data: *const c_void,
+}
+
+/// A dynamic [[threadgroup(index)]] byte length the application asked for (rn_air.h).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rn_air_tg {
+    pub index: u32,
+    pub bytes: u32,
 }
 
 // The native translator keeps compilation state on the calling thread and
@@ -157,14 +166,63 @@ pub unsafe extern "C" fn rn_air_translate_stage_fc(
     err: *mut c_char,
     errlen: usize,
 ) -> c_int {
+    translate_answer(
+        stage, bitcode, bytes, entry, consts, nconsts, std::ptr::null(), 0, info, spirv,
+        spirv_bytes, err, errlen,
+    )
+}
+
+/// The same, for a function whose [[threadgroup(index)]] buffers the application sized with
+/// setThreadgroupMemoryLength:atIndex: (rn_air.h).
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate_stage_tg(
+    stage: c_int,
+    bitcode: *const c_void,
+    bytes: usize,
+    entry: *const c_char,
+    consts: *const rn_air_const,
+    nconsts: u32,
+    tgs: *const rn_air_tg,
+    ntgs: u32,
+    info: *mut rn_air_kernel_info,
+    spirv: *mut *mut u32,
+    spirv_bytes: *mut usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    translate_answer(
+        stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err,
+        errlen,
+    )
+}
+
+unsafe fn translate_answer(
+    stage: c_int,
+    bitcode: *const c_void,
+    bytes: usize,
+    entry: *const c_char,
+    consts: *const rn_air_const,
+    nconsts: u32,
+    tgs: *const rn_air_tg,
+    ntgs: u32,
+    info: *mut rn_air_kernel_info,
+    spirv: *mut *mut u32,
+    spirv_bytes: *mut usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
     if info.is_null() || spirv.is_null() || spirv_bytes.is_null() {
         set_error(err, errlen, "the plug-in gave no place for the answer");
         return 1;
     }
+    if ntgs != 0 && tgs.is_null() {
+        set_error(err, errlen, "threadgroup lengths were given without their array");
+        return 1;
+    }
     let _permit = TranslationPermit::acquire();
-    match translate(stage, bitcode, bytes, entry, consts, nconsts) {
-        Ok((spv, reflection, set)) => {
-            fill_info(info, &reflection, set);
+    match translate(stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs) {
+        Ok((spv, reflection, set, tg_lengths)) => {
+            fill_info(info, &reflection, set, &tg_lengths);
             let mut words: Vec<u32> = Vec::with_capacity(spv.len() / 4);
             for chunk in spv.chunks(4) {
                 let mut word = [0u8; 4];
@@ -208,7 +266,9 @@ unsafe fn translate(
     entry: *const c_char,
     consts: *const rn_air_const,
     nconsts: u32,
-) -> Result<(Vec<u8>, ShaderReflection, u32), String> {
+    tgs: *const rn_air_tg,
+    ntgs: u32,
+) -> Result<(Vec<u8>, ShaderReflection, u32, Vec<(u32, u32)>), String> {
     let stage = match stage {
         RN_AIR_KERNEL => Stage::Kernel,
         RN_AIR_VERTEX => Stage::Vertex,
@@ -228,10 +288,23 @@ unsafe fn translate(
     // The resources of a fragment function are in set 1, those of a vertex function or a kernel in
     // set 0; the colour inputs keep the set 3 of the translator.
     let set: u32 = if stage == Stage::Fragment { 1 } else { 0 };
+    let tg_lengths: Vec<(u32, u32)> = if ntgs == 0 {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(tgs, ntgs as usize)
+            .iter()
+            .map(|tg| (tg.index, tg.bytes))
+            .collect()
+    };
 
     // The translation of one function, from a file that holds either its bitcode or its text.
     let translate_from = |source: &str| -> Result<(Vec<u8>, ShaderReflection), String> {
-        let options = make_options(stage, set);
+        let mut options = make_options(stage, set);
+        for &(index, length) in &tg_lengths {
+            options = options
+                .with_threadgroup_memory_length(index, length)
+                .map_err(|why| format!("{name}: {why}"))?;
+        }
         if nconsts == 0 {
             metal2vulkan::translate_reflected_with_options(source, stage, &scratch, options)
         } else {
@@ -301,7 +374,7 @@ unsafe fn translate(
     };
     let _ = std::fs::remove_dir_all(&scratch);
     let (spv, reflection) = result?;
-    Ok((spv, reflection, set))
+    Ok((spv, reflection, set, tg_lengths))
 }
 
 
@@ -340,7 +413,12 @@ fn cached_text(code: &[u8]) -> PathBuf {
     directory.join(format!("{hash:016x}.ll"))
 }
 
-unsafe fn fill_info(info: *mut rn_air_kernel_info, reflection: &ShaderReflection, set: u32) {
+unsafe fn fill_info(
+    info: *mut rn_air_kernel_info,
+    reflection: &ShaderReflection,
+    set: u32,
+    tg_lengths: &[(u32, u32)],
+) {
     let out = &mut *info;
     out.binding_count = 0;
     out.local_size = [0; 3];
@@ -382,11 +460,14 @@ unsafe fn fill_info(info: *mut rn_air_kernel_info, reflection: &ShaderReflection
             ResourceKind::Sampler | ResourceKind::SynthesizedReadSampler => RN_AIR_SAMPLER,
             ResourceKind::StaticSampler => RN_AIR_STATIC_SAMPLER,
             ResourceKind::ColorInput => RN_AIR_COLOR_INPUT,
+            ResourceKind::ThreadgroupBuffer => RN_AIR_THREADGROUP_BUFFER,
             ResourceKind::SynthesizedNullTexture => RN_AIR_NULL_TEXTURE,
             _ => continue,
         };
-        let descriptor = match resource.descriptor {
-            Some(descriptor) => descriptor,
+        // A threadgroup buffer has no descriptor: it is workgroup memory, not a resource of a set.
+        let binding = match resource.descriptor {
+            Some(descriptor) => descriptor.binding,
+            None if kind == RN_AIR_THREADGROUP_BUFFER => 0,
             None => continue,
         };
         let writable = match resource.access {
@@ -395,7 +476,7 @@ unsafe fn fill_info(info: *mut rn_air_kernel_info, reflection: &ShaderReflection
         };
         let mut slot = rn_air_binding::default();
         slot.metal_index = resource.metal_index;
-        slot.binding = descriptor.binding;
+        slot.binding = binding;
         slot.writable = writable;
         slot.kind = kind;
         if let Some(shape) = resource.texture_shape {
@@ -409,6 +490,14 @@ unsafe fn fill_info(info: *mut rn_air_kernel_info, reflection: &ShaderReflection
             if shape.arrayed {
                 slot.dim |= 8;
             }
+        }
+        if kind == RN_AIR_THREADGROUP_BUFFER {
+            // dim is the byte length the module was built for; 0 when the default sizing was used.
+            slot.dim = tg_lengths
+                .iter()
+                .find(|(index, _)| *index == resource.metal_index)
+                .map(|(_, bytes)| *bytes)
+                .unwrap_or(0);
         }
         if let Some(sampler) = resource.static_sampler {
             slot.min_filter = match sampler.min_filter {
