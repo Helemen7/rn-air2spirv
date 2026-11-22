@@ -1,0 +1,26 @@
+# The vendored slice of steelbrain/metal2vulkan 0.2.0 that rn-air2spirv drives: the translator
+# (`metal2vulkan`, which parses AIR bitcode natively through `metal2vulkan-air`) and nothing
+# else. The manifests keep their `workspace = true` inheritance; this manifest carries the
+# workspace tables they name. The other crates of the upstream workspace (runtime, validation,
+# conformance, devtools) are not vendored: the shell uses the translator's public API alone.
+
+[workspace]
+members = [
+    "crates/metal2vulkan",
+    "crates/metal2vulkan-air",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.98"
+license = "GPL-2.0-or-later OR LGPL-3.0-or-later"
+authors = ["Anees Iqbal <hello@aneesiqbal.ai>"]
+repository = "https://github.com/steelbrain/metal2vulkan"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
+ash = { version = "0.38", default-features = false }
+libc = "0.2"

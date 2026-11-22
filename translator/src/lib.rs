@@ -17,6 +17,7 @@ pub mod fxhash;
 pub mod ift_runtime;
 mod layout;
 pub mod linked_functions;
+pub mod llvm_dis;
 pub mod mesh_lower;
 pub mod meta;
 pub mod native;

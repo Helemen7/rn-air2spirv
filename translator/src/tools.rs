@@ -139,13 +139,21 @@ pub fn air_to_sanitized_ll_with_datalayout(
     let ll_text = if src.ends_with(".ll") {
         std::fs::read_to_string(src).map_err(|e| format!("read {src}: {e}"))?
     } else {
-        let ll = scratch_file(tmp, "k", "ll");
-        let text = (|| {
-            run("llvm-dis", &[src, "-o", ll.to_str().unwrap()])?;
-            std::fs::read_to_string(&ll).map_err(|e| format!("read {}: {e}", ll.display()))
-        })();
-        let _ = std::fs::remove_file(&ll);
-        text?
+        // In-process first: a sandboxed caller may not exec llvm-dis at all. The text is the
+        // same either way; the child process stays as the fallback for a build without the
+        // LLVM archives (feature llvm-inproc) or an input the in-process reader refuses.
+        match crate::llvm_dis::disassemble_file(src) {
+            Ok(text) => text,
+            Err(_) => {
+                let ll = scratch_file(tmp, "k", "ll");
+                let text = (|| {
+                    run("llvm-dis", &[src, "-o", ll.to_str().unwrap()])?;
+                    std::fs::read_to_string(&ll).map_err(|e| format!("read {}: {e}", ll.display()))
+                })();
+                let _ = std::fs::remove_file(&ll);
+                text?
+            }
+        }
     };
 
     Ok(sanitize_ll_text_with_datalayout(&ll_text))

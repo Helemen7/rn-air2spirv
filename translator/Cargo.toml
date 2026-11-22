@@ -51,6 +51,9 @@ serde_json = { version = "1", optional = true }
 [features]
 default = []
 serde = ["dep:serde", "dep:serde_json"]
+# Disassemble bitcode in this process through LLVM's C API instead of running llvm-dis; the
+# LLVM archives are linked by build.rs (RN_LLVM_LIB_DIR or ../llvm/LLVM-19.1.7-macOS-X64/lib).
+llvm-inproc = []
 
 [dev-dependencies]
 serde_json = "1"

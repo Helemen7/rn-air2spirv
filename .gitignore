@@ -1,2 +1,5 @@
 target/
 Cargo.lock
+# The LLVM static archives build.rs links for feature llvm-inproc: fetched from an LLVM release,
+# never committed (see README).
+llvm/

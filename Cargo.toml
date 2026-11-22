@@ -15,4 +15,4 @@ crate-type = ["cdylib"]
 [dependencies]
 # The translator itself: metal2vulkan, LGPL-3.0-or-later, a crate of its own. Nothing of it is
 # copied here; this library drives it and answers in the structures of RedNaviMTL/rn_air.h.
-metal2vulkan = { path = "translator" }
+metal2vulkan = { path = "translator", features = ["llvm-inproc"] }
