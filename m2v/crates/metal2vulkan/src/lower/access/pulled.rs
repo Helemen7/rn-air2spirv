@@ -358,7 +358,12 @@ fn source(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, buffer: u32) -> BRe
     };
     match (lowering, view) {
         (Some(SlotLowering::View(ViewKind::Storage)), Some(view)) => {
-            let residual = cx.push_field(fb, PushField::SlotBindOffset(slot))?;
+            let residual = if cx.plan.families.access.direct_storage_buffers {
+                let c = fb.u32_const(0)?;
+                fb.module().const_value(c)?
+            } else {
+                cx.push_field(fb, PushField::SlotBindOffset(slot))?
+            };
             Ok(Source::View { view, residual })
         }
         (Some(SlotLowering::Psb { start }), _) => {

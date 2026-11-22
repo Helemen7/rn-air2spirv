@@ -234,6 +234,9 @@ pub fn function_key(
     if inputs.merged_draws {
         h.bytes(b"merged-draws");
     }
+    if inputs.direct_storage_buffers {
+        h.bytes(b"direct-storage-buffers");
+    }
     // Appended only when set, in its derived `Debug` form (ordered maps of plain enums, flags, and
     // booleans, a total encoding as `inputs_encoding`'s).
     if let Some(f) = &inputs.framebuffer_fetch {

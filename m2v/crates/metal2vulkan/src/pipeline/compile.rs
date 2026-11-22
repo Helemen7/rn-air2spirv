@@ -60,7 +60,7 @@ use crate::pipeline::sym::VaryingKey;
 use crate::reflection;
 use crate::spirv::ir::TypedModule;
 
-pub use entry::{EntryDescriptor, EntryPlan, StandaloneModule};
+pub use entry::{EntryDescriptor, EntryPlan, LinkedRenderPair, StandaloneModule};
 pub(crate) use stage_bound::StageBounds;
 
 /// Which entry of a bitcode module to compile.

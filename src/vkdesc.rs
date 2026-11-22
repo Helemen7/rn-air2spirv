@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use ash::vk as avk;
 use libc::{dladdr, dlopen, dlsym, Dl_info, RTLD_LOCAL, RTLD_NOW};
 
-use m2v::device::{ApiVersion, DeviceDescription};
+use m2v::device::{ApiVersion, DeviceDescription, EnableSet, VkExtension, VkFeature};
 
 /// The loaded ICD: its image stays mapped and its instance alive for the process.
 struct Icd {
@@ -37,16 +37,73 @@ fn icd() -> Option<&'static Icd> {
     ICD.get_or_init(open).as_ref()
 }
 
-/// A `DeviceDescription` of the first physical device the ICD reports, or `None` where no ICD
-/// is reachable.
+/// A `DeviceDescription` of the first physical device the ICD reports, restricted to the
+/// Vulkan 1.2 API version, features and extensions that `RedNaviMTL/rn_vk.c` actually enables
+/// when it calls `vkCreateDevice`, so emitted SPIR-V never requires an unenabled extension or
+/// feature (such as `VK_KHR_maintenance8`, `VK_KHR_shader_fma`, or `VK_KHR_shader_float_controls2`).
 pub fn describe() -> Option<DeviceDescription> {
     let icd = icd()?;
     // SAFETY: the instance is live; enumeration is a physical-device-level query.
     let devices = unsafe { icd.instance.enumerate_physical_devices() }.ok()?;
     let device = devices.first().copied()?;
     // SAFETY: `device` was enumerated from `icd.instance`, and the instance was created with
-    // apiVersion 1.3, the version handed here.
-    unsafe { DeviceDescription::query(&icd.instance, device, ApiVersion::V1_3) }.ok()
+    // apiVersion 1.3; querying at V1_2 matches rn_vk.c's Vulkan 1.2 device creation.
+    let desc = unsafe { DeviceDescription::query(&icd.instance, device, ApiVersion::V1_2) }.ok()?;
+    let enabled = rn_vk_enables(&desc);
+    desc.with_enabled(&enabled).ok()
+}
+
+/// The exact feature/extension subset `RedNaviMTL/rn_vk.c` enables on its `VkDevice`
+/// (intersected with what this physical device actually exposes).
+fn rn_vk_enables(desc: &DeviceDescription) -> EnableSet {
+    use VkFeature as F;
+    let mut set = EnableSet::new();
+    // Core 1.0 + Vulkan 1.2 features enabled by rn_vk.c (VkPhysicalDeviceFeatures +
+    // VkPhysicalDeviceVulkan12Features).
+    const WANT_FEATURES: &[VkFeature] = &[
+        F::RobustBufferAccess,
+        F::ShaderInt8,
+        F::ShaderInt16,
+        F::ShaderInt64,
+        F::ShaderFloat16,
+        F::StorageBuffer8BitAccess,
+        F::UniformAndStorageBuffer8BitAccess,
+        F::ShaderBufferInt64Atomics,
+        F::ShaderSharedInt64Atomics,
+        F::BufferDeviceAddress,
+        F::ScalarBlockLayout,
+        F::UniformBufferStandardLayout,
+        F::VulkanMemoryModel,
+        F::VulkanMemoryModelDeviceScope,
+        F::VertexPipelineStoresAndAtomics,
+        F::FragmentStoresAndAtomics,
+        F::SampleRateShading,
+        F::DualSrcBlend,
+        F::IndependentBlend,
+        F::ShaderClipDistance,
+        F::ShaderOutputLayer,
+        F::ShaderOutputViewportIndex,
+        F::DrawIndirectFirstInstance,
+        F::DepthClamp,
+        F::FillModeNonSolid,
+        F::ImageCubeArray,
+        F::ShaderImageGatherExtended,
+        F::SamplerAnisotropy,
+        F::SamplerFilterMinmax,
+        F::SamplerMirrorClampToEdge,
+        F::ShaderStorageImageReadWithoutFormat,
+        F::ShaderStorageImageWriteWithoutFormat,
+        F::ShaderSubgroupExtendedTypes,
+    ];
+    for &f in WANT_FEATURES {
+        if desc.features.contains(&f) {
+            set.features.insert(f);
+        }
+    }
+    if desc.extensions.contains(&VkExtension::ExtExternalMemoryHost) {
+        set.extensions.insert(VkExtension::ExtExternalMemoryHost);
+    }
+    set
 }
 
 fn open() -> Option<Icd> {

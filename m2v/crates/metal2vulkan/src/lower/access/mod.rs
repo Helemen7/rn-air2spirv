@@ -807,6 +807,9 @@ pub struct AccessPlan {
     /// (`SyntheticBinding::ExecutionStatus`), one more storage descriptor, on a device that does
     /// not address buffers, and why ([`absent::StatusBinding`]).
     pub status_binding: Option<absent::StatusBinding>,
+    /// Direct storage-buffer binding (`LoweringInputs::direct_storage_buffers`): every buffer view
+    /// is `StorageBuffer` and starts at its bind offset, so `SlotBindOffset` is omitted and zero.
+    pub direct_storage_buffers: bool,
 }
 
 impl AccessPlan {
@@ -1264,7 +1267,7 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
             continue;
         }
         // The fetch's unbounded read needs a storage view.
-        let kind = if shared {
+        let kind = if shared || cx.inputs.direct_storage_buffers {
             ViewKind::Storage
         } else {
             view_kind(p, plan)
@@ -1310,6 +1313,10 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
     // The push fields as they will be once the slot forms are final: a device-address slot reads
     // the root table instead of its residual. The `ArgumentTable` is one more uniform buffer when
     // they spill (the synthetic bindings count against the limits).
+    let direct_storage = cx.inputs.direct_storage_buffers;
+    if direct_storage {
+        cx.push.retain(|f| !matches!(f, PushField::SlotBindOffset(_)));
+    }
     let forms = memory
         .slots
         .iter()
@@ -1323,7 +1330,7 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
     // keeps (`LowerInputs::storage_view_slots`), a pulled fetch's source, and slots a volatile,
     // coherent, or atomic access reaches stay storage views.
     let inputs = cx.inputs;
-    let fallback = !addressed && contain::encoding(p) == Check::None;
+    let fallback = !addressed && !direct_storage && contain::encoding(p) == Check::None;
     let candidates: Vec<(usize, u8)> = if fallback {
         memory
             .slots
@@ -1547,6 +1554,7 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
     cx.families.access.slots = lowering;
     cx.families.access.psb_contained = p.fields().containment != Containment::UnsafeOff;
     cx.families.access.psb_units = psb::narrow_units(p);
+    cx.families.access.direct_storage_buffers = direct_storage;
     Ok(slots)
 }
 

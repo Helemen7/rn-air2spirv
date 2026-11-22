@@ -95,6 +95,9 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<Option<A
 /// as `FunctionConstantArgument`, naming what it needs. The texture and sampler families' arms on
 /// the absent handle need the same.
 pub fn require(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+    if cx.inputs.direct_storage_buffers {
+        return Ok(());
+    }
     if let Some(StatusShort::Stores(f)) = status_short(cx) {
         return Err(
             Unsupported::needs(Feature::FunctionConstantArgument, Capability::Feature(f)).into(),
@@ -239,6 +242,9 @@ pub fn mark(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
 /// ([`require`]'s needs: the stage's stores and atomics), stating how it reaches the buffer where
 /// it can ([`StatusBinding::CubicMark`]).
 pub fn status_writable(cx: &mut SelectCx<'_>) -> bool {
+    if cx.inputs.direct_storage_buffers {
+        return false;
+    }
     let writable = status_short(cx).is_none();
     if writable {
         state_status(cx, StatusBinding::CubicMark);
@@ -254,6 +260,9 @@ pub fn mark_bits(
     fb: &mut FunctionBuilder<'_>,
     bits: StatusBits,
 ) -> BResult<()> {
+    if cx.plan.families.access.direct_storage_buffers {
+        return Ok(());
+    }
     let word = status_word(cx, fb, StatusWord::Status)?;
     let bit = k32(fb, bits.0)?;
     fb.atomic(AtomicOp::Or, word, Scope::Device, Semantics::RELAXED, bit)?;

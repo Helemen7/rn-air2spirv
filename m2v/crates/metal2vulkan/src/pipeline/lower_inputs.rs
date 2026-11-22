@@ -923,6 +923,11 @@ pub struct LoweringInputs {
     /// other stage compiles as without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub unit_axes: u8,
+    /// Bind every descriptor-form buffer slot directly as a storage buffer at its bind offset:
+    /// no uniform views, no `RangeAtBindOffset` specialization, and no `SlotBindOffset` push
+    /// constant residual (the consumer places each buffer descriptor at its exact bind offset).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub direct_storage_buffers: bool,
 }
 
 /// One group of a render pipeline's color attachments (`LoweringInputs::color_group`,

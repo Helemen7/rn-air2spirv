@@ -20,7 +20,7 @@ use m2v::Budget;
 use m2v::device::{Device, DevicePolicy, DeviceProfile};
 use m2v::pipeline::{EntryDescriptor, EntryRef, LoweringInputs, SlotInterface, SlotRef};
 use m2v_air::abi::{
-    AddressMode, BorderColor, Coordinates, Filter, MipFilter, SamplerState,
+    AddressMode, BorderColor, Filter, MipFilter, SamplerState,
 };
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -313,6 +313,77 @@ pub unsafe extern "C" fn rn_air_translate_stage_rp(
     )
 }
 
+/// Translate a vertex and fragment function of one render pipeline together so their cross-stage
+/// varyings match by exact `VaryingKey` (no hash collisions, no ordinal drift), fragment inputs
+/// absent from the vertex stage lower to zero, and each stage keeps its own descriptor set
+/// (vertex in set 0, fragment in set 1, input attachments in set 3).
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate_render_pair(
+    vs_bitcode: *const c_void,
+    vs_bytes: usize,
+    vs_entry: *const c_char,
+    vs_consts: *const rn_air_const,
+    vs_nconsts: u32,
+    fs_bitcode: *const c_void,
+    fs_bytes: usize,
+    fs_entry: *const c_char,
+    fs_consts: *const rn_air_const,
+    fs_nconsts: u32,
+    rs: *const rn_air_render_state,
+    vs_info: *mut rn_air_kernel_info,
+    vs_spirv: *mut *mut u32,
+    vs_spirv_bytes: *mut usize,
+    fs_info: *mut rn_air_kernel_info,
+    fs_spirv: *mut *mut u32,
+    fs_spirv_bytes: *mut usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    if vs_bitcode.is_null()
+        || vs_bytes == 0
+        || fs_bitcode.is_null()
+        || fs_bytes == 0
+        || vs_info.is_null()
+        || vs_spirv.is_null()
+        || vs_spirv_bytes.is_null()
+        || fs_info.is_null()
+        || fs_spirv.is_null()
+        || fs_spirv_bytes.is_null()
+    {
+        set_error(err, errlen, "invalid argument");
+        return 1;
+    }
+    *vs_spirv = std::ptr::null_mut();
+    *vs_spirv_bytes = 0;
+    *fs_spirv = std::ptr::null_mut();
+    *fs_spirv_bytes = 0;
+
+    let _permit = TranslationPermit::acquire();
+    match translate_render_pair(
+        vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+        fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
+        rs,
+    ) {
+        Ok(((vw, vr), (fw, fr))) => {
+            fill_info(vs_info, &vr, &vw);
+            fill_info(fs_info, &fr, &fw);
+            let vb = vw.into_boxed_slice();
+            let vlen = vb.len() * 4;
+            let fb = fw.into_boxed_slice();
+            let flen = fb.len() * 4;
+            *vs_spirv = Box::into_raw(vb) as *mut u32;
+            *vs_spirv_bytes = vlen;
+            *fs_spirv = Box::into_raw(fb) as *mut u32;
+            *fs_spirv_bytes = flen;
+            0
+        }
+        Err(reason) => {
+            set_error(err, errlen, &reason);
+            1
+        }
+    }
+}
+
 /// The stage-agnostic entry the prewarm tooling calls.
 #[no_mangle]
 pub unsafe extern "C" fn rn_air_translate(
@@ -390,6 +461,14 @@ pub unsafe extern "C" fn rn_air_free(spirv: *mut u32, bytes: usize) {
 #[no_mangle]
 pub extern "C" fn rn_air_cache_only_supported() -> c_int {
     1
+}
+
+/// The ABI this shell answers. Version 2 is the native metal2vulkan 0.2.0 shell: it reads the
+/// AIR bitcode itself and runs no external tool, so the plug-in's llvm-dis/spirv-val probes do
+/// not apply to it. Older shells have no symbol and are recognised by their Mach-O UUID.
+#[no_mangle]
+pub extern "C" fn rn_air_abi_version() -> c_int {
+    2
 }
 
 unsafe fn translate_answer(
@@ -486,38 +565,120 @@ fn translate(
     let code = unsafe { std::slice::from_raw_parts(bitcode as *const u8, bytes) };
     let mut descriptor = EntryDescriptor::new(code, EntryRef::Name(&name));
     descriptor.constants = function_constants(code, consts, nconsts)?;
-    let inputs = lowering_inputs(profile, &descriptor, stage, rs)?;
+    let mut inputs = lowering_inputs(profile, &descriptor, stage, rs)?;
+    inputs.direct_storage_buffers = true;
     let (compiled, _report) =
         profile.compile_entry(&descriptor, &inputs, &Budget::standard());
     let function = compiled.map_err(|e| format!("{name}: {e}"))?;
     let mut module = profile
-        .link_standalone(&function)
+        .link_standalone_direct(&function)
         .map_err(|e| format!("{name}: link: {e}"))?;
     // The plug-in binds one descriptor set per stage: vertex and kernel modules keep set 0,
     // fragment modules move their resources to set 1 and framebuffer-fetch inputs to set 3.
     // metal2vulkan numbers its dense bindings from set 0, so the SPIR-V decorations are
     // rewritten here; the layout's binding numbers are unchanged.
     let stage_set = if stage == RN_AIR_FRAGMENT { 1 } else { 0 };
-    check_layout_supported(&module.layout)?;
+    check_layout_supported(&module.layout, stage)?;
     let decorations = remap_descriptor_sets(&mut module.words, stage_set);
     let reflection = reflect(&function, &module, stage, &decorations);
     Ok((module.words, reflection))
 }
 
-/// The lowering inputs of one translation. A kernel or a vertex function, and any function
-/// translated without render state, compiles under the defaults (fixed-function vertex fetch,
-/// no pipeline state). A fragment function of a render pipeline compiles under the state the
-/// plug-in's descriptor states: its color attachments decide the color writes and the
-/// framebuffer-fetch form, its sample count the multisampled forms.
-fn lowering_inputs(
-    profile: &m2v::device::DeviceProfile,
-    descriptor: &EntryDescriptor<'_>,
-    stage: c_int,
+#[allow(clippy::too_many_arguments)]
+fn translate_render_pair(
+    vs_bitcode: *const c_void,
+    vs_bytes: usize,
+    vs_entry: *const c_char,
+    vs_consts: *const rn_air_const,
+    vs_nconsts: u32,
+    fs_bitcode: *const c_void,
+    fs_bytes: usize,
+    fs_entry: *const c_char,
+    fs_consts: *const rn_air_const,
+    fs_nconsts: u32,
     rs: *const rn_air_render_state,
-) -> Result<LoweringInputs, String> {
-    if rs.is_null() || stage != RN_AIR_FRAGMENT {
-        return Ok(LoweringInputs::new());
-    }
+) -> Result<((Vec<u32>, Reflection), (Vec<u32>, Reflection)), String> {
+    let vs_name = if vs_entry.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(vs_entry) }.to_string_lossy().into_owned()
+    };
+    let fs_name = if fs_entry.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(fs_entry) }.to_string_lossy().into_owned()
+    };
+    let Some(profile) = profile() else {
+        return Err(
+            "no Vulkan device description: the RADV ICD was not found (set RN_AIR_VK_ICD)"
+                .to_string(),
+        );
+    };
+    let vs_code = unsafe { std::slice::from_raw_parts(vs_bitcode as *const u8, vs_bytes) };
+    let fs_code = unsafe { std::slice::from_raw_parts(fs_bitcode as *const u8, fs_bytes) };
+
+    let mut vs_desc = EntryDescriptor::new(vs_code, EntryRef::Name(&vs_name));
+    vs_desc.constants = function_constants(vs_code, vs_consts, vs_nconsts)?;
+    let mut vs_inputs = LoweringInputs::new();
+    vs_inputs.direct_storage_buffers = true;
+    let (vs_compiled, _) = profile.compile_entry(&vs_desc, &vs_inputs, &Budget::standard());
+    let vs_fn = vs_compiled.map_err(|e| format!("vertex {vs_name}: {e}"))?;
+
+    let mut fs_desc = EntryDescriptor::new(fs_code, EntryRef::Name(&fs_name));
+    fs_desc.constants = function_constants(fs_code, fs_consts, fs_nconsts)?;
+    let mut fs_inputs = if rs.is_null() {
+        profile
+            .fragment_entry_inputs_for_vertex(&fs_desc, &vs_fn, None, &Budget::standard())
+            .map_err(|e| format!("fragment {fs_name}: {e}"))?
+    } else {
+        let (attachments, rounding, depth_or_stencil, sample_count, rasterization_enabled, alpha_to_coverage, call_depth) =
+            parse_render_state(rs)?;
+        let pass = m2v::pipeline::FragmentPass::standalone(
+            &attachments,
+            depth_or_stencil,
+            sample_count,
+            rasterization_enabled,
+            alpha_to_coverage,
+            1,
+            call_depth,
+            rounding,
+        );
+        profile
+            .fragment_entry_inputs_for_vertex(&fs_desc, &vs_fn, Some(&pass), &Budget::standard())
+            .map_err(|e| format!("fragment {fs_name}: render state: {e}"))?
+    };
+    fs_inputs.direct_storage_buffers = true;
+    let (fs_compiled, _) = profile.compile_entry(&fs_desc, &fs_inputs, &Budget::standard());
+    let fs_fn = fs_compiled.map_err(|e| format!("fragment {fs_name}: {e}"))?;
+
+    let mut pair = profile
+        .link_render_pair(&vs_fn, &fs_fn)
+        .map_err(|e| format!("{vs_name}+{fs_name}: link: {e}"))?;
+    check_layout_supported(&pair.vertex.layout, RN_AIR_VERTEX)
+        .map_err(|e| format!("vertex {vs_name}: {e}"))?;
+    check_layout_supported(&pair.fragment.layout, RN_AIR_FRAGMENT)
+        .map_err(|e| format!("fragment {fs_name}: {e}"))?;
+    let v_dec = remap_descriptor_sets(&mut pair.vertex.words, 0);
+    let f_dec = remap_descriptor_sets(&mut pair.fragment.words, 1);
+    let v_refl = reflect(&vs_fn, &pair.vertex, RN_AIR_VERTEX, &v_dec);
+    let f_refl = reflect(&fs_fn, &pair.fragment, RN_AIR_FRAGMENT, &f_dec);
+    Ok(((pair.vertex.words, v_refl), (pair.fragment.words, f_refl)))
+}
+
+fn parse_render_state(
+    rs: *const rn_air_render_state,
+) -> Result<
+    (
+        [Option<m2v::pipeline::ColorAttachmentDescriptor>; 8],
+        m2v::metal::TextureWriteRoundingMode,
+        bool,
+        u32,
+        bool,
+        bool,
+        u32,
+    ),
+    String,
+> {
     let rs = unsafe { &*rs };
     if rs.nattachments > 8 || (!rs.attachments.is_null() && rs.nattachments == 0) {
         return Err("the render state names a bad attachment list".to_string());
@@ -545,16 +706,51 @@ fn lowering_inputs(
             ));
         }
     }
-    let rounding = m2v::metal::TextureWriteRoundingMode::from_raw(u64::from(rs.texture_write_rounding))
-        .map_err(|e| format!("texture write rounding mode: {e}"))?;
-    let pass = m2v::pipeline::FragmentPass::standalone(
-        &attachments,
+    let rounding =
+        m2v::metal::TextureWriteRoundingMode::from_raw(u64::from(rs.texture_write_rounding))
+            .map_err(|e| format!("texture write rounding mode: {e}"))?;
+    Ok((
+        attachments,
+        rounding,
         rs.depth_or_stencil != 0,
         rs.raster_sample_count,
         rs.rasterization_enabled != 0,
         rs.alpha_to_coverage != 0,
-        1,
         rs.max_call_stack_depth,
+    ))
+}
+
+/// The lowering inputs of one translation. A kernel or a vertex function, and any function
+/// translated without render state, compiles under the defaults (fixed-function vertex fetch,
+/// no pipeline state). A fragment function of a render pipeline compiles under the state the
+/// plug-in's descriptor states: its color attachments decide the color writes and the
+/// framebuffer-fetch form, its sample count the multisampled forms.
+fn lowering_inputs(
+    profile: &m2v::device::DeviceProfile,
+    descriptor: &EntryDescriptor<'_>,
+    stage: c_int,
+    rs: *const rn_air_render_state,
+) -> Result<LoweringInputs, String> {
+    if rs.is_null() || stage != RN_AIR_FRAGMENT {
+        return Ok(LoweringInputs::new());
+    }
+    let (
+        attachments,
+        rounding,
+        depth_or_stencil,
+        sample_count,
+        rasterization_enabled,
+        alpha_to_coverage,
+        call_depth,
+    ) = parse_render_state(rs)?;
+    let pass = m2v::pipeline::FragmentPass::standalone(
+        &attachments,
+        depth_or_stencil,
+        sample_count,
+        rasterization_enabled,
+        alpha_to_coverage,
+        1,
+        call_depth,
         rounding,
     );
     profile
@@ -613,14 +809,9 @@ fn function_constants(
             None
         };
         let Some(decl) = decl else {
-            return Err(format!(
-                "function constant {} is not declared by the AIR",
-                if c.index >= 0 {
-                    c.index.to_string()
-                } else {
-                    "(by name)".to_string()
-                }
-            ));
+            // Metal's MTLFunctionConstantValues ignores constants the function does not declare:
+            // callers routinely share one constant table across a vertex/fragment pair.
+            continue;
         };
         let ty = decl
             .data_type
@@ -699,10 +890,16 @@ fn data_type_named(name: &str) -> Option<m2v::metal::DataType> {
 }
 
 /// Refuse, before any SPIR-V exists, a layout the plug-in's one-descriptor-per-binding model
-/// cannot express: the handle heap's second set, descriptor arrays, and the resource classes
-/// rn_air.h has no kind for.
-fn check_layout_supported(layout: &m2v::pipeline::PipelineLayout) -> Result<(), String> {
+/// cannot express: the handle heap's second set, descriptor arrays, unbound push constants on
+/// graphics stages, and the resource classes rn_air.h has no kind for.
+fn check_layout_supported(layout: &m2v::pipeline::PipelineLayout, stage: c_int) -> Result<(), String> {
     use m2v::pipeline::BindingSource as B;
+    if stage != RN_AIR_KERNEL && !layout.push_constants.is_empty() {
+        return Err(format!(
+            "graphics stage needs push constants ({:?}) which the plug-in does not push",
+            layout.push_constants
+        ));
+    }
     for set in &layout.sets {
         if set.set != 0 {
             return Err(format!(
@@ -952,7 +1149,7 @@ fn reflect_binding(
             m2v::pipeline::SamplerRef::Constexpr(words) => {
                 b.kind = RN_AIR_STATIC_SAMPLER;
                 if let Some(s) = SamplerState::from_words(words) {
-                    fill_sampler(&mut b, &s);
+                    fill_sampler(&mut b, &s, sampler.unnormalized);
                 }
             }
             _ => return, // a sampler reference kind this build does not know
@@ -985,7 +1182,7 @@ fn reflect_threadgroup(
 }
 
 /// The sampler half of an rn_air_binding from the AIR's own decoded state.
-fn fill_sampler(b: &mut rn_air_binding, s: &SamplerState) {
+fn fill_sampler(b: &mut rn_air_binding, s: &SamplerState, unnormalized: bool) {
     b.min_filter = filter_code(s.min_filter);
     b.mag_filter = filter_code(s.mag_filter);
     b.mip_filter = mip_filter_code(s.mip_filter);
@@ -994,7 +1191,9 @@ fn fill_sampler(b: &mut rn_air_binding, s: &SamplerState) {
         address_code(s.address_t),
         address_code(s.address_r),
     ];
-    b.pixel_coords = u32::from(s.coordinates == Coordinates::Pixel);
+    // metal2vulkan normalizes pixel coordinates in-shader whenever Vulkan's unnormalized sampler
+    // cannot represent the sample; only request VK unnormalizedCoordinates when m2v chose it.
+    b.pixel_coords = u32::from(unnormalized);
     b.border = border_code(s.border_color);
     b.lod_min = s.lod_min_clamp.to_f32();
     b.lod_max = s.lod_max_clamp.to_f32();

@@ -520,10 +520,15 @@ fn table(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, slot: u32) -> BResul
             "intersection function table slot {slot} is not declared"
         )));
     };
-    let residual = cx.push_field(
-        fb,
-        PushField::SlotBindOffset(table_slot(cx.plan.stage, slot)),
-    )?;
+    let residual = if cx.plan.families.access.direct_storage_buffers {
+        let c = fb.u32_const(0)?;
+        fb.module().const_value(c)?
+    } else {
+        cx.push_field(
+            fb,
+            PushField::SlotBindOffset(table_slot(cx.plan.stage, slot)),
+        )?
+    };
     let two = fb.u32_const(2)?;
     let two = fb.module().const_value(two)?;
     let base = fb.binary(crate::spirv::ir::BinOp::ShiftRightLogical, residual, two)?;

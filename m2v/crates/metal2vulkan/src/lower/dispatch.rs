@@ -894,8 +894,12 @@ pub fn declare(
     let Some(dp) = &plan.dispatch else {
         return Ok(Declared::default());
     };
+    let defaults = SpecDefaults {
+        multi_region: plan.families.access.direct_storage_buffers,
+        ..SpecDefaults::default()
+    };
     Ok(Declared {
-        kernel: Some(KernelDecl::declare(mb, dp, &SpecDefaults::default())?),
+        kernel: Some(KernelDecl::declare(mb, dp, &defaults)?),
     })
 }
 
