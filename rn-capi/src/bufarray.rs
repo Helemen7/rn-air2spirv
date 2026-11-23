@@ -98,7 +98,7 @@ pub fn lower(module: &[u8], entry: &str, fcs: &(Vec<(u32, Vec<u8>)>, Vec<(String
         .flat_map(|l| [l, "\n".to_string()])
         .collect();
     let m2 = ctx.parse_text(&cleaned, entry)?;
-    ctx.run_passes(m2, "always-inline,globalopt,cgscc(inline),function(sroa,instcombine,gvn,simplifycfg,instcombine,adce)")?;
+    ctx.run_passes(m2, "always-inline,globalopt,cgscc(inline),function(sroa,instcombine<no-verify-fixpoint>,gvn,simplifycfg,instcombine<no-verify-fixpoint>,adce)")?;
     ctx.drop_unused_internals(m2);
     let opt = ctx.print(m2);
     if std::env::var_os("RN_AIR_DEBUG_BUFARRAY").is_some() {
