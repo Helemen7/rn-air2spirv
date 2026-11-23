@@ -355,6 +355,63 @@ impl DeviceProfile {
         })
     }
 
+    /// Compile fragment function `d` paired with compiled vertex function `vertex` in a single
+    /// decode+specialize+lower pass (avoiding the double decode of computing inputs separately).
+    pub fn compile_fragment_for_vertex(
+        &self,
+        d: &EntryDescriptor<'_>,
+        vertex: &CompiledFunction,
+        pass: Option<&FragmentPass<'_>>,
+        direct_storage_buffers: bool,
+        budget: &Budget,
+    ) -> (Result<CompiledFunction, Error>, CompileReport) {
+        let va = vertex.artifact();
+        let written: BTreeSet<VaryingKey> = va
+            .interface
+            .io
+            .outputs
+            .iter()
+            .filter(|o| matches!(o.role, IoRole::Varying { .. }))
+            .map(|o| o.key.clone())
+            .collect();
+        let uniform: BTreeSet<VaryingKey> =
+            va.interface.io.uniform_outputs.iter().cloned().collect();
+        let writes = |role: IoRole| va.interface.io.outputs.iter().any(|o| o.role == role);
+        let raw_indices = RawIndices {
+            viewport: writes(IoRole::ViewportIndex),
+            layer: writes(IoRole::RenderTargetArrayIndex),
+            primitive_id: writes(IoRole::PrimitiveId),
+        };
+        let mut m = Meter::new(budget);
+        let compiled = guarded(|| {
+            if let Some(p) = pass {
+                let variant = VariantKey::new();
+                let r = d.request(InputsFrom::Fragment(
+                    *p,
+                    &variant,
+                    raw_indices,
+                    &NO_PRIMITIVE_VARYINGS,
+                    Some(&written),
+                    &uniform,
+                ));
+                let spec = specialize_one(&r, &mut m)?.spec;
+                let mut inputs = lower_inputs(&spec, r.inputs, self, &mut m)?;
+                inputs.direct_storage_buffers = direct_storage_buffers;
+                compile_one(&d.request(InputsFrom::Given(&inputs)), self, &mut m, SPIRV_WORDS)
+                    .map(CompiledFunction::new)
+            } else {
+                let r = d.request(InputsFrom::FragmentForVertex {
+                    raw: raw_indices,
+                    written: &written,
+                    uniform: &uniform,
+                    direct_storage_buffers,
+                });
+                compile_one(&r, self, &mut m, SPIRV_WORDS).map(CompiledFunction::new)
+            }
+        });
+        (compiled, CompileReport::of(&m))
+    }
+
     /// Everything [`DeviceProfile::compile_entry`] does before emission (decode, specialize,
     /// analyze, select), and what it cost against `budget`: its first plan, which a kernel whose
     /// emitted module passes a bound its driver compiles within replaces

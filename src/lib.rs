@@ -134,8 +134,7 @@ static ACTIVE_TRANSLATIONS: Mutex<usize> = Mutex::new(0);
 struct TranslationPermit;
 impl TranslationPermit {
     fn acquire() -> Self {
-        let parallel = std::env::var_os("RN_AIR_CACHE_ONLY").is_some();
-        let limit = if parallel { 4 } else { 1 };
+        let limit = 4usize;
         let mut active = ACTIVE_TRANSLATIONS.lock().unwrap();
         while *active >= limit {
             active = TRANSLATION_SLOT.wait(active).unwrap();
@@ -626,10 +625,8 @@ fn translate_render_pair(
 
     let mut fs_desc = EntryDescriptor::new(fs_code, EntryRef::Name(&fs_name));
     fs_desc.constants = function_constants(fs_code, fs_consts, fs_nconsts)?;
-    let mut fs_inputs = if rs.is_null() {
-        profile
-            .fragment_entry_inputs_for_vertex(&fs_desc, &vs_fn, None, &Budget::standard())
-            .map_err(|e| format!("fragment {fs_name}: {e}"))?
+    let (fs_compiled, _) = if rs.is_null() {
+        profile.compile_fragment_for_vertex(&fs_desc, &vs_fn, None, true, &Budget::standard())
     } else {
         let (attachments, rounding, depth_or_stencil, sample_count, rasterization_enabled, alpha_to_coverage, call_depth) =
             parse_render_state(rs)?;
@@ -643,12 +640,14 @@ fn translate_render_pair(
             call_depth,
             rounding,
         );
-        profile
-            .fragment_entry_inputs_for_vertex(&fs_desc, &vs_fn, Some(&pass), &Budget::standard())
-            .map_err(|e| format!("fragment {fs_name}: render state: {e}"))?
+        profile.compile_fragment_for_vertex(
+            &fs_desc,
+            &vs_fn,
+            Some(&pass),
+            true,
+            &Budget::standard(),
+        )
     };
-    fs_inputs.direct_storage_buffers = true;
-    let (fs_compiled, _) = profile.compile_entry(&fs_desc, &fs_inputs, &Budget::standard());
     let fs_fn = fs_compiled.map_err(|e| format!("fragment {fs_name}: {e}"))?;
 
     let mut pair = profile
@@ -771,6 +770,58 @@ fn color_write_mask(raw: u32) -> Result<m2v::metal::ColorWriteMask, String> {
         .map_err(|e| format!("color write mask: {e}"))
 }
 
+#[derive(Clone)]
+struct CachedFcDecl {
+    index: u32,
+    name: String,
+    data_type: Option<m2v::metal::DataType>,
+}
+
+static FC_DECL_CACHE: OnceLock<Mutex<std::collections::HashMap<(u64, usize), std::sync::Arc<[CachedFcDecl]>>>> =
+    OnceLock::new();
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn cached_fc_decls(code: &[u8]) -> Result<std::sync::Arc<[CachedFcDecl]>, String> {
+    let key = (fnv1a_64(code), code.len());
+    let cache = FC_DECL_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&key).cloned() {
+        return Ok(hit);
+    }
+    let Ok((_wrapper, stream)) = m2v_air::container::bitcode_stream(code) else {
+        return Err("the bitcode is not a wrapper or a raw stream".to_string());
+    };
+    let mut meter = m2v_air::budget::Meter::new(&Budget::standard());
+    let decoded = m2v_air::decode(stream, &mut meter)
+        .map_err(|e| format!("function constants: the AIR does not decode: {e}"))?;
+    let decls: std::sync::Arc<[CachedFcDecl]> = decoded
+        .abi
+        .function_constants
+        .iter()
+        .map(|d| CachedFcDecl {
+            index: d.index,
+            name: d.name.to_string(),
+            data_type: d
+                .data_type
+                .or_else(|| data_type_named(&d.type_name.to_string())),
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let mut guard = cache.lock().unwrap();
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    guard.insert(key, decls.clone());
+    Ok(decls)
+}
+
 /// The `MTLFunctionConstantValues` of one translation: each rn_air_const paired with the
 /// constant the AIR declares (by index, or by name when the index is negative), typed by the
 /// declaration's own `MTLDataType` or its MSL type name. The bytes go over as Metal lays them
@@ -788,13 +839,7 @@ fn function_constants(
     if consts.is_null() {
         return Err("function constants were counted but not given".to_string());
     }
-    let Ok((_wrapper, stream)) = m2v_air::container::bitcode_stream(code) else {
-        return Err("the bitcode is not a wrapper or a raw stream".to_string());
-    };
-    let mut meter = m2v_air::budget::Meter::new(&Budget::standard());
-    let decoded = m2v_air::decode(stream, &mut meter)
-        .map_err(|e| format!("function constants: the AIR does not decode: {e}"))?;
-    let decls = &decoded.abi.function_constants;
+    let decls = cached_fc_decls(code)?;
     for i in 0..nconsts as usize {
         let c = unsafe { &*consts.add(i) };
         if c.data.is_null() || c.size == 0 {
@@ -804,7 +849,7 @@ fn function_constants(
             decls.iter().find(|d| d.index == c.index as u32)
         } else if !c.name.is_null() {
             let name = unsafe { CStr::from_ptr(c.name) }.to_string_lossy();
-            decls.iter().find(|d| d.name.to_string() == name.as_ref())
+            decls.iter().find(|d| d.name == name.as_ref())
         } else {
             None
         };
@@ -813,15 +858,12 @@ fn function_constants(
             // callers routinely share one constant table across a vertex/fragment pair.
             continue;
         };
-        let ty = decl
-            .data_type
-            .or_else(|| data_type_named(&decl.type_name.to_string()))
-            .ok_or_else(|| {
-                format!(
-                    "function constant {} has a type this translator cannot name",
-                    decl.index
-                )
-            })?;
+        let ty = decl.data_type.ok_or_else(|| {
+            format!(
+                "function constant {} has a type this translator cannot name",
+                decl.index
+            )
+        })?;
         let bytes = unsafe { std::slice::from_raw_parts(c.data as *const u8, c.size as usize) };
         values = values.with_index(
             decl.index,

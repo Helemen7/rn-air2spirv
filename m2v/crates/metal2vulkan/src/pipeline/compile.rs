@@ -124,6 +124,14 @@ pub enum InputsFrom<'a> {
         Option<&'a BTreeSet<VaryingKey>>,
         &'a BTreeSet<VaryingKey>,
     ),
+    /// Standalone fragment paired with a compiled vertex stage (keeps all color outputs, populates
+    /// cross-stage varying/index inputs in one decode+specialize pass).
+    FragmentForVertex {
+        raw: RawIndices,
+        written: &'a BTreeSet<VaryingKey>,
+        uniform: &'a BTreeSet<VaryingKey>,
+        direct_storage_buffers: bool,
+    },
 }
 
 /// No varying written per primitive: a render pipeline's fragment stage's
@@ -263,6 +271,7 @@ impl<'a> InputsFrom<'a> {
             InputsFrom::Given(i) => i.max_call_stack_depth.unwrap_or(1),
             InputsFrom::Vertex(_, _, depth, _, _) => (*depth).max(1),
             InputsFrom::Fragment(pass, ..) => pass.max_call_stack_depth.max(1),
+            InputsFrom::FragmentForVertex { .. } => 1,
         }
     }
 
@@ -271,7 +280,9 @@ impl<'a> InputsFrom<'a> {
     fn one_row(&self) -> bool {
         match self {
             InputsFrom::Given(i) => i.one_row,
-            InputsFrom::Vertex(..) | InputsFrom::Fragment(..) => false,
+            InputsFrom::Vertex(..)
+            | InputsFrom::Fragment(..)
+            | InputsFrom::FragmentForVertex { .. } => false,
         }
     }
 
@@ -281,7 +292,9 @@ impl<'a> InputsFrom<'a> {
     fn open_cl_mode(&self) -> bool {
         match self {
             InputsFrom::Given(i) => i.open_cl_mode,
-            InputsFrom::Vertex(..) | InputsFrom::Fragment(..) => false,
+            InputsFrom::Vertex(..)
+            | InputsFrom::Fragment(..)
+            | InputsFrom::FragmentForVertex { .. } => false,
         }
     }
 
@@ -290,7 +303,7 @@ impl<'a> InputsFrom<'a> {
     fn color_group(&self) -> Option<&'a crate::pipeline::lower_inputs::ColorGroup> {
         match self {
             InputsFrom::Given(i) => i.color_group.as_ref(),
-            InputsFrom::Vertex(..) => None,
+            InputsFrom::Vertex(..) | InputsFrom::FragmentForVertex { .. } => None,
             InputsFrom::Fragment(pass, ..) => pass.color_group,
         }
     }
@@ -2574,6 +2587,31 @@ fn lower_inputs(
 ) -> Result<LowerInputs, Error> {
     match inputs {
         InputsFrom::Given(i) => Ok(given_inputs(spec, i)),
+        InputsFrom::FragmentForVertex {
+            raw,
+            written,
+            uniform,
+            direct_storage_buffers,
+        } => {
+            let mut out = LowerInputs::new();
+            out.direct_storage_buffers = direct_storage_buffers;
+            for p in &spec.ep.params {
+                if let crate::air::abi::ParamRole::FragmentInput(v) = &p.role {
+                    let vk = VaryingKey(crate::pipeline::sym::AirUserKey(v.key.0.clone()));
+                    if !written.contains(&vk) {
+                        out.absent_varyings.insert(vk);
+                    } else if !matches!(v.interpolation, crate::air::abi::Interpolation::Flat)
+                        && uniform.contains(&vk)
+                    {
+                        out.uniform_varyings.insert(vk);
+                    }
+                }
+            }
+            out.viewport_index_varying = raw.viewport;
+            out.render_target_array_index_varying = raw.layer;
+            out.primitive_id_varying = raw.primitive_id;
+            Ok(out)
+        }
         // A post-tessellation vertex function pulls every attribute it reads.
         InputsFrom::Vertex(desc, variant, depth, primitive_id, tessellation)
             if matches!(spec.ep.stage, AbiStage::Vertex { patch: Some(_) }) =>
