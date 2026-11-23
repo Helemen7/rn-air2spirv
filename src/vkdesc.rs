@@ -14,7 +14,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use ash::vk as avk;
+use ash::vk::{self as avk, Handle};
 use libc::{dladdr, dlopen, dlsym, Dl_info, RTLD_LOCAL, RTLD_NOW};
 
 use m2v::device::{ApiVersion, DeviceDescription, EnableSet, VkExtension, VkFeature};
@@ -25,30 +25,65 @@ struct Icd {
     instance: ash::Instance,
 }
 
+/// Borrowed Vulkan handles handed in by RedNaviMTL (`rn_vk`), so we query the physical device
+/// through the plug-in's already-open `VkInstance` without opening a second RADV probe device
+/// (which would overwrite RADV's process-global `last_dev` and break `rn_bridge_scanout`).
+struct Borrowed {
+    instance: usize,
+    physical_device: usize,
+    gipa: usize,
+}
+
 // The raw handles are process-wide Vulkan objects; the ICD serializes its own queries.
 unsafe impl Send for Icd {}
 unsafe impl Sync for Icd {}
 
 static ICD: OnceLock<Option<Icd>> = OnceLock::new();
+static BORROWED: OnceLock<Borrowed> = OnceLock::new();
 static SELF_TAG: u8 = 0;
 
-/// The process's ICD, opened on first use.
+/// Register the plug-in's already-open Vulkan handles before the first translation.
+pub fn set_borrowed(instance: *mut c_void, physical_device: *mut c_void, gipa: *mut c_void) {
+    if instance.is_null() || physical_device.is_null() || gipa.is_null() {
+        return;
+    }
+    let _ = BORROWED.set(Borrowed {
+        instance: instance as usize,
+        physical_device: physical_device as usize,
+        gipa: gipa as usize,
+    });
+}
+
+/// The process's ICD, opened on first use (offline / standalone callers only).
 fn icd() -> Option<&'static Icd> {
     ICD.get_or_init(open).as_ref()
 }
 
-/// A `DeviceDescription` of the first physical device the ICD reports, restricted to the
-/// Vulkan 1.2 API version, features and extensions that `RedNaviMTL/rn_vk.c` actually enables
-/// when it calls `vkCreateDevice`, so emitted SPIR-V never requires an unenabled extension or
-/// feature (such as `VK_KHR_maintenance8`, `VK_KHR_shader_fma`, or `VK_KHR_shader_float_controls2`).
+/// A `DeviceDescription` of the physical device, restricted to the Vulkan 1.2 API version,
+/// features and extensions that `RedNaviMTL/rn_vk.c` actually enables on `vkCreateDevice`.
+/// Uses the plug-in's borrowed `VkInstance` + `VkPhysicalDevice` when provided so RADV's
+/// `last_dev` scanout device is never clobbered by a second probe instance.
 pub fn describe() -> Option<DeviceDescription> {
-    let icd = icd()?;
-    // SAFETY: the instance is live; enumeration is a physical-device-level query.
-    let devices = unsafe { icd.instance.enumerate_physical_devices() }.ok()?;
-    let device = devices.first().copied()?;
-    // SAFETY: `device` was enumerated from `icd.instance`, and the instance was created with
-    // apiVersion 1.3; querying at V1_2 matches rn_vk.c's Vulkan 1.2 device creation.
-    let desc = unsafe { DeviceDescription::query(&icd.instance, device, ApiVersion::V1_2) }.ok()?;
+    let desc = if let Some(b) = BORROWED.get() {
+        let gipa: avk::PFN_vkGetInstanceProcAddr = unsafe { std::mem::transmute(b.gipa) };
+        let static_fn = ash::StaticFn {
+            get_instance_proc_addr: gipa,
+        };
+        let inst_handle = avk::Instance::from_raw(b.instance as u64);
+        let pd_handle = avk::PhysicalDevice::from_raw(b.physical_device as u64);
+        // SAFETY: `inst_handle` and `pd_handle` are live handles from `rn_vk_open` (Vulkan 1.2)
+        // and remain valid for the process; `DeviceDescription::query` issues read-only physical
+        // device queries and never destroys `instance`.
+        let instance = unsafe { ash::Instance::load(&static_fn, inst_handle) };
+        unsafe { DeviceDescription::query(&instance, pd_handle, ApiVersion::V1_2) }.ok()?
+    } else {
+        let icd = icd()?;
+        // SAFETY: the instance is live; enumeration is a physical-device-level query.
+        let devices = unsafe { icd.instance.enumerate_physical_devices() }.ok()?;
+        let device = devices.first().copied()?;
+        // SAFETY: `device` was enumerated from `icd.instance`; querying at V1_2 matches rn_vk.c.
+        unsafe { DeviceDescription::query(&icd.instance, device, ApiVersion::V1_2) }.ok()?
+    };
     let enabled = rn_vk_enables(&desc);
     desc.with_enabled(&enabled).ok()
 }

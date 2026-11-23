@@ -470,6 +470,19 @@ pub extern "C" fn rn_air_abi_version() -> c_int {
     2
 }
 
+/// Hand in the plug-in's already-open Vulkan instance, physical device, and
+/// `vk_icdGetInstanceProcAddr` before the first translation so the translator queries device
+/// capabilities without opening a second RADV probe instance (which would overwrite RADV's
+/// `last_dev` and break `rn_bridge_scanout`).
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_set_vk_device(
+    vk_instance: *mut c_void,
+    vk_physical_device: *mut c_void,
+    vk_get_instance_proc_addr: *mut c_void,
+) {
+    vkdesc::set_borrowed(vk_instance, vk_physical_device, vk_get_instance_proc_addr);
+}
+
 unsafe fn translate_answer(
     stage: c_int,
     bitcode: *const c_void,
