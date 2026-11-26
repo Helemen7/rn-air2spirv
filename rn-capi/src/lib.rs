@@ -131,6 +131,71 @@ fn relax_storage_formats(spv: &mut Vec<u8>) {
     }
 }
 
+/// Device atomics that PCIe cannot carry, rewritten as compare-and-swap loops. The plug-in keeps Metal buffers in host memory, and an atomic on host memory leaves the GPU as a PCIe
+/// AtomicOp, which knows only FetchAdd, Swap and CAS: min, max, and, or, xor (and sub, to be safe) on a buffer did nothing (measured 2026-11-23 on the RX 7800 XT with the kext
+/// enabling AtomicOps; add, exchange and compare-exchange worked). Each call of `air.atomic.global.<op>.<s|u>.i32` becomes a call of an internal function with the same
+/// parameters: a plain load of the old value, the new value computed, nothing done when it equals the old one (min, max, and, or: the memory already holds the result), else
+/// `air.atomic.global.cmpxchg.weak.i32` until the value it found is the one the new value was computed from. The function is inlined. Threadgroup atomics are left alone.
+/// RN_AIR_NO_CAS_ATOMICS=1 turns it off.
+fn lower_pcie_atomics(text: String) -> Result<String, String> {
+    const OPS: [(&str, &str); 12] = [
+        ("max.s", "%c = icmp sgt i32 %old, %v\n  %new = select i1 %c, i32 %old, i32 %v"),
+        ("max.u", "%c = icmp ugt i32 %old, %v\n  %new = select i1 %c, i32 %old, i32 %v"),
+        ("min.s", "%c = icmp slt i32 %old, %v\n  %new = select i1 %c, i32 %old, i32 %v"),
+        ("min.u", "%c = icmp ult i32 %old, %v\n  %new = select i1 %c, i32 %old, i32 %v"),
+        ("and.s", "%new = and i32 %old, %v"),
+        ("and.u", "%new = and i32 %old, %v"),
+        ("or.s", "%new = or i32 %old, %v"),
+        ("or.u", "%new = or i32 %old, %v"),
+        ("xor.s", "%new = xor i32 %old, %v"),
+        ("xor.u", "%new = xor i32 %old, %v"),
+        ("sub.s", "%new = sub i32 %old, %v"),
+        ("sub.u", "%new = sub i32 %old, %v"),
+    ];
+    if !text.contains("@air.atomic.global.") || std::env::var_os("RN_AIR_NO_CAS_ATOMICS").map_or(false, |v| v == "1") {
+        return Ok(text);
+    }
+    let used: Vec<&(&str, &str)> = OPS.iter().filter(|(op, _)| text.contains(&format!("@air.atomic.global.{op}.i32("))).collect();
+    if used.is_empty() {
+        return Ok(text);
+    }
+    let Some(l) = llvmc::llvm() else { return Ok(text) };
+    let mut out = String::with_capacity(text.len() + 2048);
+    let mut have_cmpxchg = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("declare ") && used.iter().any(|(op, _)| t.contains(&format!("@air.atomic.global.{op}.i32("))) {
+            continue;                                   // replaced by the definitions below
+        }
+        if t.starts_with("declare ") && t.contains("@air.atomic.global.cmpxchg.weak.i32(") {
+            have_cmpxchg = true;
+        }
+        let mut l2 = line.to_string();
+        for (op, _) in &used {
+            l2 = l2.replace(&format!("@air.atomic.global.{op}.i32("), &format!("@rn.cas.{op}.i32("));
+        }
+        out.push_str(&l2);
+        out.push('\n');
+    }
+    if !have_cmpxchg {
+        out.push_str("\ndeclare i32 @air.atomic.global.cmpxchg.weak.i32(ptr addrspace(1) nocapture, ptr nocapture, i32, i32, i32, i32, i1)\n");
+    }
+    for (op, body) in &used {
+        out.push_str(&format!(
+            "\ndefine internal i32 @rn.cas.{op}.i32(ptr addrspace(1) %p, i32 %v, i32 %order, i32 %scope, i1 %vol) alwaysinline {{\n\
+entry:\n  %e = alloca i32, align 4\n  %init = load volatile i32, ptr addrspace(1) %p, align 4\n  br label %loop\n\
+loop:\n  %old = phi i32 [ %init, %entry ], [ %seen, %cas ]\n  {body}\n  %same = icmp eq i32 %new, %old\n  br i1 %same, label %done, label %cas\n\
+cas:\n  store i32 %old, ptr %e, align 4\n  %r = call i32 @air.atomic.global.cmpxchg.weak.i32(ptr addrspace(1) %p, ptr %e, i32 %new, i32 0, i32 0, i32 2, i1 true)\n\
+  %seen = load i32, ptr %e, align 4\n  %ok = icmp eq i32 %seen, %old\n  br i1 %ok, label %done, label %loop\n\
+done:\n  ret i32 %old\n}}\n"
+        ));
+    }
+    let mut ctx = llvmc::Ctx::new(l);
+    let m = ctx.parse_text(&out, "pcie-atomics")?;
+    ctx.run_passes(m, "cgscc(inline),globaldce")?;
+    Ok(ctx.print(m))
+}
+
 /// True when the bytes are LLVM bitcode (raw, or in the 0x0B17C0DE wrapper of a metallib); anything else is taken as LLVM text (a stitched kernel the plug-in had built by `rn_air_stitch`).
 fn is_bitcode(b: &[u8]) -> bool {
     b.len() >= 4 && (b[..4] == [b'B', b'C', 0xC0, 0xDE] || b[..4] == [0xDE, 0xC0, 0x17, 0x0B])
@@ -183,6 +248,7 @@ fn translate(bitcode: &[u8], entry: &str, stage: u32, tgs: &[RnAirThreadgroupLen
         }
     };
     if let Some(text) = text {
+        let text = lower_pcie_atomics(text)?;
         // the directory is not made: with validation in this process the translator writes nothing there
         return metal2vulkan::translate_text_reflected_specialized(&text, st, &dir, options, by_index, by_name);
     }
@@ -393,8 +459,8 @@ unsafe fn stage_impl(
                     let (kind, dim) = match b.kind {
                         ResourceKind::Texture | ResourceKind::StorageImage | ResourceKind::SynthesizedNullTexture => {
                             let sh = b.texture_shape.ok_or("a texture without a shape")?;
-                            if sh.multisampled {
-                                return Err("multisampled textures are not supported yet".into());
+                            if sh.multisampled && (sh.dimension != metal2vulkan::meta::TextureDimension::D2 || b.kind == ResourceKind::StorageImage) {
+                                return Err("only sampled 2D multisampled textures (texture2d_ms, depth2d_ms and their arrays) are supported".into());
                             }
                             let dim = match sh.dimension {
                                 metal2vulkan::meta::TextureDimension::D1 => 0,
@@ -402,7 +468,7 @@ unsafe fn stage_impl(
                                 metal2vulkan::meta::TextureDimension::D3 => 2,
                                 metal2vulkan::meta::TextureDimension::Cube => 3,
                                 metal2vulkan::meta::TextureDimension::Buffer => 4,
-                            } + if sh.arrayed { 8 } else { 0 };
+                            } + if sh.arrayed { 8 } else { 0 } + if sh.multisampled { 16 } else { 0 };   // 16: RN_AIR_DIM_MS of rn_air.h, the plug-in binds a multisample image
                             (match b.kind { ResourceKind::StorageImage => 2, ResourceKind::SynthesizedNullTexture => 5, _ => 1 }, dim)
                         }
                         ResourceKind::StaticSampler | ResourceKind::SynthesizedReadSampler => (4, 0),

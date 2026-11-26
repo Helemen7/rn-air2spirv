@@ -2630,12 +2630,15 @@ impl Emitter {
                     Some(loaded),
                     vec![Operand::IdRef(ptr)],
                 ));
-                instructions.push(Self::inst(
-                    Op::Bitcast,
-                    Some(result_type),
-                    Some(result),
-                    vec![Operand::IdRef(loaded)],
-                ));
+                // a byte vector or array on either side is an array in SPIR-V: unpacked or packed byte by byte, not an OpBitcast
+                if !self.emit_i8_array_integer_bitcast(loaded, &pointee, &result_ty, result, instructions)? {
+                    instructions.push(Self::inst(
+                        Op::Bitcast,
+                        Some(result_type),
+                        Some(result),
+                        vec![Operand::IdRef(loaded)],
+                    ));
+                }
                 return Ok(());
             }
         }

@@ -956,10 +956,26 @@ fn stitch_function(function: &str, fns: &[DagFunction], nodes: &[Node], output: 
 fn link_visible(kernel: &[u8], fns: &[(String, Vec<u8>)]) -> Result<String, String> {
     let l = llvmc::llvm().ok_or("libLLVM.dylib cannot be loaded next to the translator: linking needs it")?;
     let mut ctx = Ctx::new(l);
-    let km = if kernel.starts_with(b"BC\xC0\xDE") || kernel.starts_with(&[0xDE, 0xC0, 0x17, 0x0B]) { ctx.parse_bitcode(kernel, "kernel")? } else { ctx.parse_text(&String::from_utf8_lossy(kernel), "kernel")? };
+    let is_bc = |b: &[u8]| b.starts_with(b"BC\xC0\xDE") || b.starts_with(&[0xDE, 0xC0, 0x17, 0x0B]);
+    let km = if is_bc(kernel) { ctx.parse_bitcode(kernel, "kernel")? } else { ctx.parse_text(&String::from_utf8_lossy(kernel), "kernel")? };
+    // Everything is linked first, then the references are resolved in the whole module: a linked function can itself call another of `fns` (a stitched function calls a
+    // visible function of its library that the plug-in found for it). A function given as bitcode is a visible function of a metallib, made ready as a DAG callee is
+    // (its function constants take their defaults).
+    for (name, t) in fns {
+        let m = if is_bc(t) {
+            dag_callee_module(&mut ctx, &DagFunction { name: name.clone(), symbol: name.clone(), bitcode: t.clone(), consts: Vec::new() })?
+        } else {
+            ctx.parse_text(&String::from_utf8_lossy(t), name)?
+        };
+        ctx.link(km, m)?;
+    }
     let mut text = ctx.print(km);
     for (name, _) in fns {
-        text = rename_global(&text, &format!("{name}.MTL_VISIBLE_FN_REF"), name);
+        let from = format!("{name}.MTL_VISIBLE_FN_REF");
+        let (plain, quoted) = (format!("@{from}("), format!("@\"{from}\"("));
+        // the reference's declaration goes; its uses then name the definition
+        text = text.lines().filter(|l| !(l.starts_with("declare ") && (l.contains(&plain) || l.contains(&quoted)))).collect::<Vec<_>>().join("\n");
+        text = rename_global(&text, &from, name);
     }
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
@@ -979,6 +995,9 @@ fn link_visible(kernel: &[u8], fns: &[(String, Vec<u8>)]) -> Result<String, Stri
                 let open = tail.find('(').ok_or_else(|| format!("cannot read {line}"))?;
                 let close = tail.rfind(')').ok_or_else(|| format!("cannot read {line}"))?;
                 let body = if ret.trim() == "void" { "ret void".to_string() } else { format!("ret {} zeroinitializer", ret.trim()) };
+                if std::env::var_os("RN_AIR_DEBUG").is_some() {
+                    eprintln!("link_visible: {} is not given, it returns zero", &tail[..open]);
+                }
                 writeln!(out, "define internal {} {}({}) {{\n  {body}\n}}", ret.trim(), &tail[..open], &tail[open + 1..close]).unwrap();
             } else {
                 out.push_str(&line.replace(" section \"air.externally_defined\"", ""));
@@ -990,10 +1009,6 @@ fn link_visible(kernel: &[u8], fns: &[(String, Vec<u8>)]) -> Result<String, Stri
         out.push('\n');
     }
     let dest = ctx.parse_text(&out, "kernel")?;
-    for (name, t) in fns {
-        let m = ctx.parse_text(&String::from_utf8_lossy(t), name)?;
-        ctx.link(dest, m)?;
-    }
     ctx.run_passes(dest, "cgscc(inline)")?;
     ctx.drop_unused_internals(dest);
     Ok(ctx.print(dest))

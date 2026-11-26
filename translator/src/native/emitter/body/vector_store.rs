@@ -502,12 +502,15 @@ impl Emitter {
         let object_id = self.value_id_in(&object.value, &object.ty, instructions)?;
         let pointee_ty = self.type_id(pointee)?;
         let stored = self.fresh();
-        instructions.push(Self::inst(
-            Op::Bitcast,
-            Some(pointee_ty),
-            Some(stored),
-            vec![Operand::IdRef(object_id)],
-        ));
+        // a byte vector or array is an array in SPIR-V, which OpBitcast does not take: packed byte by byte (MPS softmax stores an <8 x i8> reduction state into an i64 slot)
+        if !self.emit_i8_array_integer_bitcast(object_id, object_ty, pointee, stored, instructions)? {
+            instructions.push(Self::inst(
+                Op::Bitcast,
+                Some(pointee_ty),
+                Some(stored),
+                vec![Operand::IdRef(object_id)],
+            ));
+        }
         instructions.push(Self::inst(
             Op::Store,
             None,

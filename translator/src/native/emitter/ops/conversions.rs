@@ -9,6 +9,35 @@ impl Emitter {
         result: Word,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
+        // A wide byte vector (an array in SPIR-V) and a non-integer numeric type of the same width (<8 x i8> and <2 x float>, which SROA makes of an 8-byte struct): through
+        // an integer of that width, packed or unpacked byte by byte below, and an OpBitcast.
+        let wide_bytes = |ty: &LlType| match ty {
+            LlType::Array(elem, lanes) => **elem == LlType::Int(8) && *lanes > 0 && *lanes <= 8,
+            LlType::Vector(elem, lanes) => **elem == LlType::Int(8) && *lanes > 4 && *lanes <= 8,
+            _ => false,
+        };
+        let byte_count = |ty: &LlType| match ty {
+            LlType::Array(_, lanes) | LlType::Vector(_, lanes) => *lanes,
+            _ => 0,
+        };
+        let other_numeric = |ty: &LlType| !matches!(ty, LlType::Int(_) | LlType::Array(_, _) | LlType::Struct(_) | LlType::Ptr(_) | LlType::Named(_)) && !(matches!(ty, LlType::Vector(_, l) if *l > 4));
+        if wide_bytes(src_ty) && other_numeric(dst_ty) && bitcast_width(dst_ty) == Some(byte_count(src_ty) * 8) {
+            let int_ty = LlType::Int(byte_count(src_ty) * 8);
+            let packed = self.fresh();
+            if !self.emit_i8_array_integer_bitcast(src, src_ty, &int_ty, packed, instructions)? {
+                return Ok(false);
+            }
+            let dst_type = self.type_id(dst_ty)?;
+            instructions.push(Self::inst(Op::Bitcast, Some(dst_type), Some(result), vec![Operand::IdRef(packed)]));
+            return Ok(true);
+        }
+        if wide_bytes(dst_ty) && other_numeric(src_ty) && bitcast_width(src_ty) == Some(byte_count(dst_ty) * 8) {
+            let int_ty = LlType::Int(byte_count(dst_ty) * 8);
+            let int_type = self.type_id(&int_ty)?;
+            let as_int = self.fresh();
+            instructions.push(Self::inst(Op::Bitcast, Some(int_type), Some(as_int), vec![Operand::IdRef(src)]));
+            return self.emit_i8_array_integer_bitcast(as_int, &int_ty, dst_ty, result, instructions);
+        }
         match (src_ty, dst_ty) {
             (LlType::Array(elem, lanes) | LlType::Vector(elem, lanes), LlType::Int(bits))
                 if **elem == LlType::Int(8)
