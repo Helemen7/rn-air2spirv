@@ -17,7 +17,9 @@
 //! cannot express.
 
 use m2v::Budget;
-use m2v::device::{Device, DevicePolicy, DeviceProfile};
+use m2v::device::{
+    ContainmentPolicy, Device, DevicePolicy, DeviceProfile, GuestIsolation,
+};
 use m2v::pipeline::{EntryDescriptor, EntryRef, LoweringInputs, SlotInterface, SlotRef};
 use m2v_air::abi::{
     AddressMode, BorderColor, Filter, MipFilter, SamplerState,
@@ -43,6 +45,7 @@ const RN_AIR_SAMPLER: u32 = 3;
 const RN_AIR_STATIC_SAMPLER: u32 = 4;
 const RN_AIR_COLOR_INPUT: u32 = 6;
 const RN_AIR_THREADGROUP_BUFFER: u32 = 7;
+const RN_AIR_UNIFORM_BUFFER: u32 = 10;
 
 /// One resource of the module: what it is, where it is bound and how it is read.
 #[repr(C)]
@@ -76,6 +79,10 @@ pub struct rn_air_kernel_info {
     pub render_target_locations: [u32; 8],
     pub uses_vertex_index: u32,
     pub uses_instance_index: u32,
+    /// Pinned subgroup width the compiled stage requires (0 = none, 32 = Wave32, 64 = Wave64).
+    pub required_subgroup_size: u32,
+    /// Non-zero when a compute stage requires VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT.
+    pub requires_full_subgroups: u32,
 }
 
 /// A value of a function constant, given by its index or by its name.
@@ -153,7 +160,12 @@ fn device() -> Option<&'static Device> {
     DEVICE
         .get_or_init(|| {
             let description = vkdesc::describe()?;
-            Device::new(description, DevicePolicy::default()).ok()
+            let mut policy = DevicePolicy::default();
+            if std::env::var("RN_AIR_UNSAFE_NO_CONTAINMENT").as_deref() == Ok("1") {
+                policy.containment = ContainmentPolicy::UnsafeOff;
+                policy.isolation = GuestIsolation::Off;
+            }
+            Device::new(description, policy).ok()
         })
         .as_ref()
 }
@@ -462,12 +474,12 @@ pub extern "C" fn rn_air_cache_only_supported() -> c_int {
     1
 }
 
-/// The ABI this shell answers. Version 2 is the native metal2vulkan 0.2.0 shell: it reads the
-/// AIR bitcode itself and runs no external tool, so the plug-in's llvm-dis/spirv-val probes do
-/// not apply to it. Older shells have no symbol and are recognised by their Mach-O UUID.
+/// The ABI this shell answers. Version 3 extends the native metal2vulkan 0.2.0 shell with
+/// Vulkan 1.3 lowering, uniform-buffer descriptors (`RN_AIR_UNIFORM_BUFFER = 10`), and
+/// subgroup-size requirements (`required_subgroup_size`, `requires_full_subgroups`).
 #[no_mangle]
 pub extern "C" fn rn_air_abi_version() -> c_int {
-    2
+    3
 }
 
 /// Hand in the plug-in's already-open Vulkan instance, physical device, and
@@ -552,6 +564,8 @@ struct Reflection {
     render_targets: Vec<u32>,
     uses_vertex_index: bool,
     uses_instance_index: bool,
+    required_subgroup_size: u32,
+    requires_full_subgroups: bool,
 }
 
 fn translate(
@@ -963,10 +977,10 @@ fn check_layout_supported(layout: &m2v::pipeline::PipelineLayout, stage: c_int) 
             ));
         }
         for binding in &set.bindings {
-            if binding.count != 1 {
+            if binding.count == 0 {
                 return Err(format!(
-                    "binding {} holds {} descriptors; the plug-in binds one per binding",
-                    binding.binding, binding.count
+                    "binding {} uses an unsized descriptor array; the plug-in requires a fixed descriptor count",
+                    binding.binding
                 ));
             }
             let unsupported = match binding.source {
@@ -1138,6 +1152,8 @@ fn reflect(
         render_targets,
         uses_vertex_index,
         uses_instance_index,
+        required_subgroup_size: function.required_subgroup_size().unwrap_or(0),
+        requires_full_subgroups: function.requires_full_subgroups(),
     }
 }
 
@@ -1163,7 +1179,11 @@ fn reflect_binding(
                 return; // a function table is not a buffer the plug-in binds
             }
             b.metal_index = slot.index;
-            b.kind = RN_AIR_BUFFER;
+            b.kind = if binding.ty == m2v::vk::DescriptorType::UNIFORM_BUFFER {
+                RN_AIR_UNIFORM_BUFFER
+            } else {
+                RN_AIR_BUFFER
+            };
             b.writable = u32::from(buf.access.write);
         }
         B::Texture(slot) => {
@@ -1290,20 +1310,22 @@ fn border_code(b: BorderColor) -> u32 {
 }
 
 /// The dim code of rn_air.h for a Metal texture type: the dimension in the low bits, the
-/// arrayed flag in bit 3, as the old translator reported it.
+/// arrayed flag in bit 3 (+8), and the multisampled flag in bit 4 (+16).
 fn texture_dim(ty: m2v::metal::TextureType) -> u32 {
     use m2v::metal::TextureType as T;
-    let (dim, arrayed) = match ty {
-        T::Type1D => (0, false),
-        T::Type1DArray => (0, true),
-        T::Type2D | T::Type2DMultisample => (1, false),
-        T::Type2DArray | T::Type2DMultisampleArray => (1, true),
-        T::Type3D => (2, false),
-        T::Cube => (3, false),
-        T::CubeArray => (3, true),
-        T::TextureBuffer => (4, false),
+    let (dim, arrayed, ms) = match ty {
+        T::Type1D => (0, false, false),
+        T::Type1DArray => (0, true, false),
+        T::Type2D => (1, false, false),
+        T::Type2DMultisample => (1, false, true),
+        T::Type2DArray => (1, true, false),
+        T::Type2DMultisampleArray => (1, true, true),
+        T::Type3D => (2, false, false),
+        T::Cube => (3, false, false),
+        T::CubeArray => (3, true, false),
+        T::TextureBuffer => (4, false, false),
     };
-    dim | if arrayed { 8 } else { 0 }
+    dim | if arrayed { 8 } else { 0 } | if ms { 16 } else { 0 }
 }
 
 /// Read `OpExecutionMode <entry> LocalSize x y z` out of the SPIR-V words: opcode 16, mode 17.
@@ -1341,6 +1363,8 @@ fn fill_info(info: *mut rn_air_kernel_info, reflection: &Reflection, _words: &[u
     }
     out.uses_vertex_index = u32::from(reflection.uses_vertex_index);
     out.uses_instance_index = u32::from(reflection.uses_instance_index);
+    out.required_subgroup_size = reflection.required_subgroup_size;
+    out.requires_full_subgroups = u32::from(reflection.requires_full_subgroups);
     for b in &reflection.bindings {
         if out.binding_count as usize >= RN_AIR_MAX_BINDINGS {
             break;

@@ -1012,6 +1012,37 @@ pub fn view_kind(p: &DeviceProfile, s: &SlotPlan) -> ViewKind {
     }
 }
 
+/// Direct-bind variant of [`view_kind`]: the consumer binds the descriptor at exact `bind_offset`
+/// (zero residual), so a `Bounded { start, len }` window with `start >= 0` spans `[0, start + len)`
+/// from the descriptor base and needs a uniform block covering `start + len` bytes. Negative starts
+/// stay storage views.
+fn direct_view_kind(p: &DeviceProfile, s: &SlotPlan) -> ViewKind {
+    let limits = &p.fields().limits;
+    let uniform = match s.window {
+        Some(Window::Bounded { start, len })
+            if start >= 0
+                && s.space == AddrSpace::Constant
+                && !s.access.write
+                && !s.atomic
+                && contain::encoding(p) == Check::None =>
+        {
+            (start as u64)
+                .checked_add(len)
+                .and_then(|end| {
+                    let align = views::base_alignment(limits.min_uniform_buffer_offset_alignment);
+                    views::uniform_range(end, align)
+                })
+                .filter(|r| *r <= u64::from(limits.max_uniform_buffer_range))
+                .and_then(|r| u32::try_from(r).ok())
+        }
+        _ => None,
+    };
+    match uniform {
+        Some(bytes) => uniform_view(p, bytes),
+        None => ViewKind::Storage,
+    }
+}
+
 /// The uniform view of `bytes` bytes (a multiple of 16) on `p`: `u32[]` with
 /// `uniformBufferStandardLayout`, `uvec4[]` without.
 fn uniform_view(p: &DeviceProfile, bytes: u32) -> ViewKind {
@@ -1266,9 +1297,12 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
             lowering.push(Some(psb_lowering(window)?));
             continue;
         }
-        // The fetch's unbounded read needs a storage view.
-        let kind = if shared || cx.inputs.direct_storage_buffers {
+        // The fetch's unbounded read needs a storage view. Bounded read-only `constant` slots
+        // still take a uniform view when robustness permits so RDNA3 can use scalar loads.
+        let kind = if shared {
             ViewKind::Storage
+        } else if cx.inputs.direct_storage_buffers {
+            direct_view_kind(p, plan)
         } else {
             view_kind(p, plan)
         };
@@ -1850,7 +1884,9 @@ pub fn declare(
         }
         d.views.push(view);
         d.at_bind.push(match (s, view.map(|v| v.kind)) {
-            (Some(c), Some(ViewKind::UniformWords { .. } | ViewKind::UniformVec4 { .. })) => {
+            (Some(c), Some(ViewKind::UniformWords { .. } | ViewKind::UniformVec4 { .. }))
+                if !plan.families.access.direct_storage_buffers =>
+            {
                 Some(range_at_bind_offset(mb, c.slot)?)
             }
             _ => None,

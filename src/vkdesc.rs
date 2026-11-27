@@ -59,11 +59,18 @@ fn icd() -> Option<&'static Icd> {
     ICD.get_or_init(open).as_ref()
 }
 
-/// A `DeviceDescription` of the physical device, restricted to the Vulkan 1.2 API version,
-/// features and extensions that `RedNaviMTL/rn_vk.c` actually enables on `vkCreateDevice`.
-/// Uses the plug-in's borrowed `VkInstance` + `VkPhysicalDevice` when provided so RADV's
-/// `last_dev` scanout device is never clobbered by a second probe instance.
+/// A `DeviceDescription` of the physical device, restricted to the Vulkan 1.3 (or 1.2 fallback)
+/// API version, features and extensions that `RedNaviMTL/rn_vk.c` actually enables on
+/// `vkCreateDevice`. Uses the plug-in's borrowed `VkInstance` + `VkPhysicalDevice` when provided
+/// so RADV's `last_dev` scanout device is never clobbered by a second probe instance.
 pub fn describe() -> Option<DeviceDescription> {
+    let query = |instance: &ash::Instance, pd: avk::PhysicalDevice| -> Option<DeviceDescription> {
+        // SAFETY: `instance` and `pd` are live handles; `DeviceDescription::query` issues
+        // read-only physical-device queries and never destroys `instance`.
+        unsafe { DeviceDescription::query(instance, pd, ApiVersion::V1_3) }
+            .or_else(|_| unsafe { DeviceDescription::query(instance, pd, ApiVersion::V1_2) })
+            .ok()
+    };
     let desc = if let Some(b) = BORROWED.get() {
         let gipa: avk::PFN_vkGetInstanceProcAddr = unsafe { std::mem::transmute(b.gipa) };
         let static_fn = ash::StaticFn {
@@ -71,18 +78,14 @@ pub fn describe() -> Option<DeviceDescription> {
         };
         let inst_handle = avk::Instance::from_raw(b.instance as u64);
         let pd_handle = avk::PhysicalDevice::from_raw(b.physical_device as u64);
-        // SAFETY: `inst_handle` and `pd_handle` are live handles from `rn_vk_open` (Vulkan 1.2)
-        // and remain valid for the process; `DeviceDescription::query` issues read-only physical
-        // device queries and never destroys `instance`.
         let instance = unsafe { ash::Instance::load(&static_fn, inst_handle) };
-        unsafe { DeviceDescription::query(&instance, pd_handle, ApiVersion::V1_2) }.ok()?
+        query(&instance, pd_handle)?
     } else {
         let icd = icd()?;
         // SAFETY: the instance is live; enumeration is a physical-device-level query.
         let devices = unsafe { icd.instance.enumerate_physical_devices() }.ok()?;
         let device = devices.first().copied()?;
-        // SAFETY: `device` was enumerated from `icd.instance`; querying at V1_2 matches rn_vk.c.
-        unsafe { DeviceDescription::query(&icd.instance, device, ApiVersion::V1_2) }.ok()?
+        query(&icd.instance, device)?
     };
     let enabled = rn_vk_enables(&desc);
     desc.with_enabled(&enabled).ok()
@@ -91,18 +94,52 @@ pub fn describe() -> Option<DeviceDescription> {
 /// The exact feature/extension subset `RedNaviMTL/rn_vk.c` enables on its `VkDevice`
 /// (intersected with what this physical device actually exposes).
 fn rn_vk_enables(desc: &DeviceDescription) -> EnableSet {
+    use VkExtension as E;
     use VkFeature as F;
     let mut set = EnableSet::new();
-    // Core 1.0 + Vulkan 1.2 features enabled by rn_vk.c (VkPhysicalDeviceFeatures +
-    // VkPhysicalDeviceVulkan12Features).
-    const WANT_FEATURES: &[VkFeature] = &[
+    let v1_3 = desc.api_version >= ApiVersion::V1_3;
+
+    // Core Vulkan 1.0, 1.1 and 1.2 features enabled by rn_vk.c.
+    const CORE_1_2_FEATURES: &[VkFeature] = &[
+        // 1.0
         F::RobustBufferAccess,
-        F::ShaderInt8,
         F::ShaderInt16,
         F::ShaderInt64,
+        F::VertexPipelineStoresAndAtomics,
+        F::FragmentStoresAndAtomics,
+        F::SampleRateShading,
+        F::DualSrcBlend,
+        F::IndependentBlend,
+        F::ShaderClipDistance,
+        F::ShaderCullDistance,
+        F::DrawIndirectFirstInstance,
+        F::DepthClamp,
+        F::DepthBiasClamp,
+        F::FillModeNonSolid,
+        F::AlphaToOne,
+        F::MultiViewport,
+        F::OcclusionQueryPrecise,
+        F::ImageCubeArray,
+        F::ShaderImageGatherExtended,
+        F::SamplerAnisotropy,
+        F::WideLines,
+        F::ShaderStorageImageReadWithoutFormat,
+        F::ShaderStorageImageWriteWithoutFormat,
+        F::ShaderStorageImageExtendedFormats,
+        F::ShaderStorageImageMultisample,
+        F::ShaderStorageImageArrayDynamicIndexing,
+        // 1.1 (VkPhysicalDeviceVulkan11Features)
+        F::StorageBuffer16BitAccess,
+        F::UniformAndStorageBuffer16BitAccess,
+        F::StoragePushConstant16,
+        F::StorageInputOutput16,
+        F::ShaderDrawParameters,
+        // 1.2 (VkPhysicalDeviceVulkan12Features)
         F::ShaderFloat16,
+        F::ShaderInt8,
         F::StorageBuffer8BitAccess,
         F::UniformAndStorageBuffer8BitAccess,
+        F::StoragePushConstant8,
         F::ShaderBufferInt64Atomics,
         F::ShaderSharedInt64Atomics,
         F::BufferDeviceAddress,
@@ -110,33 +147,121 @@ fn rn_vk_enables(desc: &DeviceDescription) -> EnableSet {
         F::UniformBufferStandardLayout,
         F::VulkanMemoryModel,
         F::VulkanMemoryModelDeviceScope,
-        F::VertexPipelineStoresAndAtomics,
-        F::FragmentStoresAndAtomics,
-        F::SampleRateShading,
-        F::DualSrcBlend,
-        F::IndependentBlend,
-        F::ShaderClipDistance,
+        F::ShaderSubgroupExtendedTypes,
         F::ShaderOutputLayer,
         F::ShaderOutputViewportIndex,
-        F::DrawIndirectFirstInstance,
-        F::DepthClamp,
-        F::FillModeNonSolid,
-        F::ImageCubeArray,
-        F::ShaderImageGatherExtended,
-        F::SamplerAnisotropy,
         F::SamplerFilterMinmax,
         F::SamplerMirrorClampToEdge,
-        F::ShaderStorageImageReadWithoutFormat,
-        F::ShaderStorageImageWriteWithoutFormat,
-        F::ShaderSubgroupExtendedTypes,
     ];
-    for &f in WANT_FEATURES {
+    for &f in CORE_1_2_FEATURES {
         if desc.features.contains(&f) {
             set.features.insert(f);
         }
     }
-    if desc.extensions.contains(&VkExtension::ExtExternalMemoryHost) {
-        set.extensions.insert(VkExtension::ExtExternalMemoryHost);
+
+    // Core Vulkan 1.3 features enabled by rn_vk.c (VkPhysicalDeviceVulkan13Features).
+    if v1_3 {
+        const CORE_1_3_FEATURES: &[VkFeature] = &[
+            F::RobustImageAccess,
+            F::ShaderZeroInitializeWorkgroupMemory,
+            F::ShaderDemoteToHelperInvocation,
+            F::ShaderTerminateInvocation,
+            F::SubgroupSizeControl,
+            F::ComputeFullSubgroups,
+            F::Maintenance4,
+            F::Synchronization2,
+            F::ExtendedDynamicState,
+            F::ExtendedDynamicState2,
+        ];
+        for &f in CORE_1_3_FEATURES {
+            if desc.features.contains(&f) {
+                set.features.insert(f);
+            }
+        }
+    } else {
+        if desc.extensions.contains(&E::ExtExtendedDynamicState) {
+            set.extensions.insert(E::ExtExtendedDynamicState);
+            if desc.features.contains(&F::ExtendedDynamicState) {
+                set.features.insert(F::ExtendedDynamicState);
+            }
+        }
+        if desc.extensions.contains(&E::ExtExtendedDynamicState2) {
+            set.extensions.insert(E::ExtExtendedDynamicState2);
+            if desc.features.contains(&F::ExtendedDynamicState2) {
+                set.features.insert(F::ExtendedDynamicState2);
+            }
+        }
+    }
+
+    // Extension-gated features enabled by rn_vk.c when the extension is exposed.
+    if desc.extensions.contains(&E::ExtRobustness2) {
+        set.extensions.insert(E::ExtRobustness2);
+        // VUID-VkPhysicalDeviceRobustness2FeaturesKHR-robustBufferAccess2-04000 requires
+        // robustBufferAccess alongside robustBufferAccess2.
+        if set.features.contains(&F::RobustBufferAccess)
+            && desc.features.contains(&F::RobustBufferAccess2)
+        {
+            set.features.insert(F::RobustBufferAccess2);
+        }
+        if desc.features.contains(&F::RobustImageAccess2) {
+            set.features.insert(F::RobustImageAccess2);
+        }
+        if desc.features.contains(&F::NullDescriptor) {
+            set.features.insert(F::NullDescriptor);
+        }
+    }
+    if desc.extensions.contains(&E::KhrShaderFma) {
+        set.extensions.insert(E::KhrShaderFma);
+        for f in [F::ShaderFmaFloat16, F::ShaderFmaFloat32] {
+            if desc.features.contains(&f) {
+                set.features.insert(f);
+            }
+        }
+    }
+    if desc.extensions.contains(&E::KhrShaderSubgroupUniformControlFlow) {
+        set.extensions.insert(E::KhrShaderSubgroupUniformControlFlow);
+        if desc.features.contains(&F::ShaderSubgroupUniformControlFlow) {
+            set.features.insert(F::ShaderSubgroupUniformControlFlow);
+        }
+    }
+    if desc.extensions.contains(&E::KhrShaderMaximalReconvergence) {
+        set.extensions.insert(E::KhrShaderMaximalReconvergence);
+        if desc.features.contains(&F::ShaderMaximalReconvergence) {
+            set.features.insert(F::ShaderMaximalReconvergence);
+        }
+    }
+    if desc.extensions.contains(&E::KhrWorkgroupMemoryExplicitLayout) {
+        set.extensions.insert(E::KhrWorkgroupMemoryExplicitLayout);
+        for f in [
+            F::WorkgroupMemoryExplicitLayout,
+            F::WorkgroupMemoryExplicitLayoutScalarBlockLayout,
+            F::WorkgroupMemoryExplicitLayout8BitAccess,
+            F::WorkgroupMemoryExplicitLayout16BitAccess,
+        ] {
+            if desc.features.contains(&f) {
+                set.features.insert(f);
+            }
+        }
+    }
+    if desc.extensions.contains(&E::ExtVertexAttributeDivisor) {
+        set.extensions.insert(E::ExtVertexAttributeDivisor);
+        for f in [
+            F::VertexAttributeInstanceRateDivisor,
+            F::VertexAttributeInstanceRateZeroDivisor,
+        ] {
+            if desc.features.contains(&f) {
+                set.features.insert(f);
+            }
+        }
+    }
+    if desc.extensions.contains(&E::ExtProvokingVertex) {
+        set.extensions.insert(E::ExtProvokingVertex);
+        if desc.features.contains(&F::ProvokingVertexLast) {
+            set.features.insert(F::ProvokingVertexLast);
+        }
+    }
+    if desc.extensions.contains(&E::ExtExternalMemoryHost) {
+        set.extensions.insert(E::ExtExternalMemoryHost);
     }
     set
 }
