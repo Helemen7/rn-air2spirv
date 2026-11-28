@@ -28,30 +28,48 @@ struct Icd {
 /// Borrowed Vulkan handles handed in by RedNaviMTL (`rn_vk`), so we query the physical device
 /// through the plug-in's already-open `VkInstance` without opening a second RADV probe device
 /// (which would overwrite RADV's process-global `last_dev` and break `rn_bridge_scanout`).
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Borrowed {
     instance: usize,
     physical_device: usize,
     gipa: usize,
+    /// Optional device features the plug-in actually enabled on its VkDevice (`FLAG_*`).
+    flags: u32,
 }
+
+/// `rn_air_set_vk_device_features_v1` flag: VK_EXT_rasterization_order_attachment_access, colour access.
+pub const FLAG_ORDERED_COLOR: u32 = 1;
 
 // The raw handles are process-wide Vulkan objects; the ICD serializes its own queries.
 unsafe impl Send for Icd {}
 unsafe impl Sync for Icd {}
 
 static ICD: OnceLock<Option<Icd>> = OnceLock::new();
-static BORROWED: OnceLock<Borrowed> = OnceLock::new();
+// The first registration (or the first description without one) is frozen for the process: later callers get the frozen answer, never an upgrade.
+static BORROWED: OnceLock<Option<Borrowed>> = OnceLock::new();
 static SELF_TAG: u8 = 0;
 
-/// Register the plug-in's already-open Vulkan handles before the first translation.
-pub fn set_borrowed(instance: *mut c_void, physical_device: *mut c_void, gipa: *mut c_void) {
-    if instance.is_null() || physical_device.is_null() || gipa.is_null() {
-        return;
+/// Register the plug-in's already-open Vulkan handles before the first translation. Returns the flags
+/// that are now registered: the requested ones when this call set, or repeated, the frozen registration;
+/// 0 for null handles, unknown flag bits, a conflict with the frozen registration, or a profile already
+/// chosen without borrowed handles.
+pub fn set_borrowed(instance: *mut c_void, physical_device: *mut c_void, gipa: *mut c_void, flags: u32) -> u32 {
+    if instance.is_null() || physical_device.is_null() || gipa.is_null() || flags & !FLAG_ORDERED_COLOR != 0 {
+        return 0;
     }
-    let _ = BORROWED.set(Borrowed {
+    let wanted = Borrowed {
         instance: instance as usize,
         physical_device: physical_device as usize,
         gipa: gipa as usize,
-    });
+        flags,
+    };
+    match BORROWED.set(Some(wanted)) {
+        Ok(()) => flags,
+        Err(_) => match BORROWED.get() {
+            Some(Some(frozen)) if *frozen == wanted => flags,
+            _ => 0,
+        },
+    }
 }
 
 /// The process's ICD, opened on first use (offline / standalone callers only).
@@ -71,7 +89,8 @@ pub fn describe() -> Option<DeviceDescription> {
             .or_else(|_| unsafe { DeviceDescription::query(instance, pd, ApiVersion::V1_2) })
             .ok()
     };
-    let desc = if let Some(b) = BORROWED.get() {
+    let registered = BORROWED.get_or_init(|| None).as_ref();
+    let desc = if let Some(b) = registered {
         let gipa: avk::PFN_vkGetInstanceProcAddr = unsafe { std::mem::transmute(b.gipa) };
         let static_fn = ash::StaticFn {
             get_instance_proc_addr: gipa,
@@ -87,13 +106,13 @@ pub fn describe() -> Option<DeviceDescription> {
         let device = devices.first().copied()?;
         query(&icd.instance, device)?
     };
-    let enabled = rn_vk_enables(&desc);
+    let enabled = rn_vk_enables(&desc, registered.map_or(0, |b| b.flags));
     desc.with_enabled(&enabled).ok()
 }
 
 /// The exact feature/extension subset `RedNaviMTL/rn_vk.c` enables on its `VkDevice`
 /// (intersected with what this physical device actually exposes).
-fn rn_vk_enables(desc: &DeviceDescription) -> EnableSet {
+fn rn_vk_enables(desc: &DeviceDescription, flags: u32) -> EnableSet {
     use VkExtension as E;
     use VkFeature as F;
     let mut set = EnableSet::new();
@@ -263,6 +282,14 @@ fn rn_vk_enables(desc: &DeviceDescription) -> EnableSet {
     }
     if desc.extensions.contains(&E::ExtExternalMemoryHost) {
         set.extensions.insert(E::ExtExternalMemoryHost);
+    }
+    // Order inside a draw: only when the plug-in registered that it enabled the colour access, and the device exposes both the extension and the feature (never depth or stencil).
+    if flags & FLAG_ORDERED_COLOR != 0
+        && desc.extensions.contains(&E::ExtRasterizationOrderAttachmentAccess)
+        && desc.features.contains(&F::RasterizationOrderColorAttachmentAccess)
+    {
+        set.extensions.insert(E::ExtRasterizationOrderAttachmentAccess);
+        set.features.insert(F::RasterizationOrderColorAttachmentAccess);
     }
     set
 }

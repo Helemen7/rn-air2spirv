@@ -22,13 +22,14 @@ use m2v::device::{
 };
 use m2v::pipeline::{EntryDescriptor, EntryRef, LoweringInputs, SlotInterface, SlotRef};
 use m2v_air::abi::{
-    AddressMode, BorderColor, Filter, MipFilter, SamplerState,
+    AddressMode, BorderColor, CompareFunction, Filter, MipFilter, Reduction, SamplerState,
 };
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 mod vkdesc;
+mod inline_layout;
 
 const RN_AIR_MAX_BINDINGS: usize = 64;
 
@@ -100,6 +101,25 @@ pub struct rn_air_const {
 pub struct rn_air_tg {
     pub index: u32,
     pub bytes: u32,
+}
+
+/// One array of storage images the module binds as a mip chain (rn_air.h).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct rn_air_storage_mips {
+    pub binding: u32,
+    pub count: u32,
+    pub push_offset: u32,
+}
+
+/// What a compute module needs beyond its SPIR-V (rn_air.h): its constant blob and its mip-chain arrays.
+#[repr(C)]
+pub struct rn_air_compute_resources {
+    pub data: *mut c_void,
+    pub size: usize,
+    pub binding: u32,
+    pub mip_count: u32,
+    pub mips: [rn_air_storage_mips; RN_AIR_MAX_BINDINGS],
 }
 
 /// One color attachment of the render pipeline a fragment function compiles for (rn_air.h):
@@ -213,6 +233,7 @@ pub unsafe extern "C" fn rn_air_translate_stage(
         spirv_bytes,
         err,
         errlen,
+        std::ptr::null_mut(),
     )
 }
 
@@ -246,6 +267,7 @@ pub unsafe extern "C" fn rn_air_translate_stage_fc(
         spirv_bytes,
         err,
         errlen,
+        std::ptr::null_mut(),
     )
 }
 
@@ -282,6 +304,7 @@ pub unsafe extern "C" fn rn_air_translate_stage_tg(
         spirv_bytes,
         err,
         errlen,
+        std::ptr::null_mut(),
     )
 }
 
@@ -321,6 +344,7 @@ pub unsafe extern "C" fn rn_air_translate_stage_rp(
         spirv_bytes,
         err,
         errlen,
+        std::ptr::null_mut(),
     )
 }
 
@@ -422,6 +446,45 @@ pub unsafe extern "C" fn rn_air_translate(
         spirv_bytes,
         err,
         errlen,
+        std::ptr::null_mut(),
+    )
+}
+
+/// rn_air_translate_stage_tg for a compute function whose module reads its pipeline constant blob or
+/// binds storage image mip chains: the resources come back in `blob` (rn_air.h), and the module's
+/// descriptors for them are not Metal arguments.
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate_compute_resources(
+    bitcode: *const c_void,
+    bytes: usize,
+    entry: *const c_char,
+    consts: *const rn_air_const,
+    nconsts: u32,
+    tgs: *const rn_air_tg,
+    ntgs: u32,
+    info: *mut rn_air_kernel_info,
+    spirv: *mut *mut u32,
+    spirv_bytes: *mut usize,
+    blob: *mut rn_air_compute_resources,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    translate_answer(
+        RN_AIR_KERNEL,
+        bitcode,
+        bytes,
+        entry,
+        consts,
+        nconsts,
+        tgs,
+        ntgs,
+        std::ptr::null(),
+        info,
+        spirv,
+        spirv_bytes,
+        err,
+        errlen,
+        blob,
     )
 }
 
@@ -492,7 +555,21 @@ pub unsafe extern "C" fn rn_air_set_vk_device(
     vk_physical_device: *mut c_void,
     vk_get_instance_proc_addr: *mut c_void,
 ) {
-    vkdesc::set_borrowed(vk_instance, vk_physical_device, vk_get_instance_proc_addr);
+    let _ = vkdesc::set_borrowed(vk_instance, vk_physical_device, vk_get_instance_proc_addr, 0);
+}
+
+/// Versioned form of `rn_air_set_vk_device`: also says which optional device features the plug-in
+/// enabled (`flags & 1`: rasterization-order colour attachment access). Returns the flags that are
+/// registered, 0 on null handles, unknown bits, or a conflict with the first registration (which
+/// stays frozen for the process).
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_set_vk_device_features_v1(
+    vk_instance: *mut c_void,
+    vk_physical_device: *mut c_void,
+    vk_get_instance_proc_addr: *mut c_void,
+    flags: u32,
+) -> u32 {
+    vkdesc::set_borrowed(vk_instance, vk_physical_device, vk_get_instance_proc_addr, flags)
 }
 
 unsafe fn translate_answer(
@@ -510,8 +587,12 @@ unsafe fn translate_answer(
     spirv_bytes: *mut usize,
     err: *mut c_char,
     errlen: usize,
+    blob: *mut rn_air_compute_resources,
 ) -> c_int {
-    let _ = (consts, tgs);
+    let _ = consts;
+    if !blob.is_null() {
+        std::ptr::write_bytes(blob, 0, 1);
+    }
     if info.is_null() || spirv.is_null() || spirv_bytes.is_null() {
         set_error(err, errlen, "the plug-in gave no place for the answer");
         return 1;
@@ -520,20 +601,21 @@ unsafe fn translate_answer(
         set_error(err, errlen, "the function has no bitcode");
         return 1;
     }
-    if ntgs != 0 {
-        set_error(
-            err,
-            errlen,
-            "dynamic threadgroup lengths are not yet ported to the native translator",
-        );
+    if ntgs != 0 && (tgs.is_null() || stage != RN_AIR_KERNEL) {
+        set_error(err, errlen, "threadgroup lengths come with a list of them, for a kernel");
         return 1;
     }
+    let tg_slice: &[rn_air_tg] = if ntgs == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(tgs, ntgs as usize) }
+    };
     if !matches!(stage, RN_AIR_KERNEL | RN_AIR_VERTEX | RN_AIR_FRAGMENT) {
         set_error(err, errlen, "unknown stage");
         return 1;
     }
     let _permit = TranslationPermit::acquire();
-    match translate(bitcode, bytes, entry, stage, consts, nconsts, rs) {
+    match translate(bitcode, bytes, entry, stage, consts, nconsts, rs, tg_slice, blob) {
         Ok((words, reflection)) => {
             fill_info(info, &reflection, &words);
             let mut boxed = words.into_boxed_slice();
@@ -566,6 +648,10 @@ struct Reflection {
     uses_instance_index: bool,
     required_subgroup_size: u32,
     requires_full_subgroups: bool,
+    /// A kernel's facts behind Metal's per-pipeline compute queries (rn_air.h's
+    /// RN_AIR_KERNEL_FACTS): the static threadgroup memory in bytes, rounded up to 16 as Metal
+    /// reports it, and the most threads per threadgroup the function was written for (0: none).
+    kernel_facts: Option<[u32; 2]>,
 }
 
 fn translate(
@@ -576,6 +662,8 @@ fn translate(
     consts: *const rn_air_const,
     nconsts: u32,
     rs: *const rn_air_render_state,
+    tgs: &[rn_air_tg],
+    blob: *mut rn_air_compute_resources,
 ) -> Result<(Vec<u32>, Reflection), String> {
     let name = if entry.is_null() {
         String::new()
@@ -599,15 +687,331 @@ fn translate(
     let mut module = profile
         .link_standalone_direct(&function)
         .map_err(|e| format!("{name}: link: {e}"))?;
+    let tg_bindings = if stage == RN_AIR_KERNEL {
+        specialize_tg(&mut module, tgs, profile.limits().max_compute_shared_memory_size)
+            .map_err(|e| format!("{name}: {e}"))?
+    } else {
+        Vec::new()
+    };
     // The plug-in binds one descriptor set per stage: vertex and kernel modules keep set 0,
     // fragment modules move their resources to set 1 and framebuffer-fetch inputs to set 3.
     // metal2vulkan numbers its dense bindings from set 0, so the SPIR-V decorations are
     // rewritten here; the layout's binding numbers are unchanged.
     let stage_set = if stage == RN_AIR_FRAGMENT { 1 } else { 0 };
-    check_layout_supported(&module.layout, stage)?;
+    let want_sidecar = stage == RN_AIR_KERNEL && !blob.is_null();
+    check_layout_supported(&module.layout, stage, want_sidecar)?;
     let decorations = remap_descriptor_sets(&mut module.words, stage_set);
-    let reflection = reflect(&function, &module, stage, &decorations);
+    let mut reflection = reflect(&function, &module, stage, &decorations);
+    for binding in tg_bindings {
+        let known = reflection
+            .bindings
+            .iter()
+            .any(|b| b.kind == RN_AIR_THREADGROUP_BUFFER && b.metal_index == binding.metal_index);
+        if !known {
+            reflection.bindings.push(binding);
+        }
+    }
+    if reflection.bindings.len() > RN_AIR_MAX_BINDINGS {
+        return Err(format!("{name}: {} bindings, more than the {RN_AIR_MAX_BINDINGS} the plug-in takes", reflection.bindings.len()));
+    }
+    if want_sidecar {
+        let number = constant_blob_binding(&module.layout).map_err(|e| format!("{name}: {e}"))?;
+        let data = function.constant_blob().filter(|d| !d.is_empty());
+        let mips = storage_mip_arrays(&module.layout, &function, reflection.push_bytes)
+            .map_err(|e| format!("{name}: {e}"))?;
+        let copy = match (data, number) {
+            (None, None) => None,
+            (Some(data), Some(number)) => {
+                if data.len() > 64usize << 20 {
+                    return Err(format!("{name}: the constant blob is {} bytes, over 64 MiB", data.len()));
+                }
+                if reflection.bindings.len() >= RN_AIR_MAX_BINDINGS {
+                    return Err(format!("{name}: no room in the bindings for the constant blob"));
+                }
+                Some((data, number))
+            }
+            (Some(_), None) => {
+                return Err(format!("{name}: reads a constant blob the module does not bind"));
+            }
+            (None, Some(_)) => {
+                return Err(format!("{name}: binds a constant blob the function does not read"));
+            }
+        };
+        let mut resources: rn_air_compute_resources = unsafe { std::mem::zeroed() };
+        resources.mip_count = mips.len() as u32;
+        for (slot, mip) in resources.mips.iter_mut().zip(&mips) {
+            *slot = rn_air_storage_mips {
+                binding: mip.binding,
+                count: mip.count,
+                push_offset: mip.push_offset,
+            };
+        }
+        if let Some((data, number)) = copy {
+            let bytes = unsafe { libc::malloc(data.len()) } as *mut u8;
+            if bytes.is_null() {
+                return Err(format!("{name}: out of memory for the constant blob"));
+            }
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), bytes, data.len()) };
+            resources.data = bytes as *mut c_void;
+            resources.size = data.len();
+            resources.binding = number;
+        }
+        unsafe { std::ptr::write(blob, resources) };
+    }
     Ok((module.words, reflection))
+}
+
+/// A storage image array the module binds as a mip chain: its descriptor binding, its element count, the push-constant
+/// offset of the level count the module reads for it, and the Metal slot whose level count that is.
+struct MipArray {
+    binding: u32,
+    count: u32,
+    push_offset: u32,
+    slot: m2v::pipeline::SlotRef,
+}
+
+/// The storage image arrays of a compute module and the push constants they read: each array needs its level count
+/// (`PushField::TextureLevels` of its slot) in the 32..=124 window, and the module's only push fields are its
+/// `DispatchRegion` at offset 0 and those level counts. A module without arrays has none to check.
+fn storage_mip_arrays(
+    layout: &m2v::pipeline::PipelineLayout,
+    function: &m2v::library::CompiledFunction,
+    push_bytes: u32,
+) -> Result<Vec<MipArray>, String> {
+    use m2v::pipeline::{BindingSource as B, PushField, PushLoc};
+    let mut arrays = Vec::new();
+    for set in &layout.sets {
+        if set.set != 0 {
+            continue;
+        }
+        for binding in &set.bindings {
+            let B::Texture(slot) = binding.source else {
+                continue;
+            };
+            if binding.ty != m2v::vk::DescriptorType::STORAGE_IMAGE || binding.count < 2 {
+                continue;
+            }
+            if arrays.len() >= RN_AIR_MAX_BINDINGS || binding.count > RN_AIR_MAX_BINDINGS as u32 {
+                return Err(format!(
+                    "binding {} is an array of {} storage images, more than the plug-in can bind",
+                    binding.binding, binding.count
+                ));
+            }
+            let levels: Vec<_> = function
+                .push_placement()
+                .fields
+                .iter()
+                .filter(|f| f.field == PushField::TextureLevels(slot))
+                .collect();
+            let [field] = levels.as_slice() else {
+                return Err(format!(
+                    "binding {} is an array of {} storage images with no level count in the push constants",
+                    binding.binding, binding.count
+                ));
+            };
+            let PushLoc::Push { offset } = field.loc else {
+                return Err(format!(
+                    "the level count of binding {} is in the argument table, which the plug-in does not fill",
+                    binding.binding
+                ));
+            };
+            if field.size != 4 || offset < 32 || offset % 4 != 0 || offset > 124 || offset + 4 > push_bytes {
+                return Err(format!(
+                    "the level count of binding {} at push offset {offset} does not fit the push block of {push_bytes} bytes",
+                    binding.binding
+                ));
+            }
+            arrays.push(MipArray {
+                binding: binding.binding,
+                count: binding.count,
+                push_offset: offset,
+                slot,
+            });
+        }
+    }
+    if arrays.is_empty() {
+        return Ok(arrays);
+    }
+    let fields = &function.push_placement().fields;
+    let grid = fields.iter().any(|f| {
+        f.field == PushField::DispatchRegion && matches!(f.loc, PushLoc::Push { offset: 0 }) && f.size == 32
+    });
+    if !grid {
+        return Err("a mip-chain module reads no DispatchRegion at offset 0".to_string());
+    }
+    for field in fields {
+        match &field.field {
+            PushField::DispatchRegion if matches!(field.loc, PushLoc::Push { offset: 0 }) && field.size == 32 => {}
+            PushField::TextureLevels(slot) if arrays.iter().any(|a| a.slot == *slot) => {}
+            other => return Err(format!("the push constant {other:?} is not handled for a mip-chain module")),
+        }
+    }
+    Ok(arrays)
+}
+
+/// The threadgroup lengths of a kernel: the requests (rn_air_tg) for its declared `TgLength` slots, each rounded up to 16 bytes (Metal's
+/// alignment) and zero where no length was requested. `declared` is (slot index, SpecId). A request for an undeclared slot, a second
+/// request for one, or a slot past 32 is refused, and so is a total over `limit`, the device's threadgroup memory.
+fn tg_lengths(declared: &[(u32, u32)], tgs: &[rn_air_tg], limit: u32) -> Result<Vec<(u32, u32, u32)>, String> {
+    if tgs.len() > 32 {
+        return Err(format!("{} threadgroup lengths, more than the 32 slots", tgs.len()));
+    }
+    let mut requested = BTreeMap::new();
+    for t in tgs {
+        if t.index >= 32 {
+            return Err(format!("threadgroup slot {} is past the 32 slots", t.index));
+        }
+        if !declared.iter().any(|(index, _)| *index == t.index) {
+            return Err(format!("the kernel declares no threadgroup slot {}", t.index));
+        }
+        if requested.insert(t.index, t.bytes).is_some() {
+            return Err(format!("threadgroup slot {} is requested twice", t.index));
+        }
+    }
+    let mut out = Vec::with_capacity(declared.len());
+    let mut total = 0u64;
+    for &(index, spec) in declared {
+        let bytes = requested.get(&index).copied().unwrap_or(0);
+        let rounded = bytes
+            .checked_add(15)
+            .ok_or_else(|| format!("threadgroup slot {index} length {bytes} overflows"))?
+            & !15u32;
+        total += u64::from(rounded);
+        if total > u64::from(limit) {
+            return Err(format!("threadgroup memory of {total} bytes exceeds the device limit of {limit}"));
+        }
+        out.push((index, spec, rounded));
+    }
+    Ok(out)
+}
+
+/// Bakes the threadgroup lengths of a kernel's `TgLength` specializations (`module.spec_ids`) into its SPIR-V, and returns the
+/// threadgroup arguments they make (kind 7, no descriptor). Other specialization keys are left to the pipeline.
+fn specialize_tg(
+    module: &mut m2v::pipeline::StandaloneModule,
+    tgs: &[rn_air_tg],
+    limit: u32,
+) -> Result<Vec<rn_air_binding>, String> {
+    use m2v::pipeline::SpecKey;
+    let declared: Vec<(u32, u32)> = module
+        .spec_ids
+        .iter()
+        .filter_map(|(key, &id)| match key {
+            SpecKey::TgLength(index) => Some((*index, id)),
+            _ => None,
+        })
+        .collect();
+    if declared.is_empty() && tgs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lengths = tg_lengths(&declared, tgs, limit)?;
+    let mut bindings = Vec::with_capacity(lengths.len());
+    for (index, spec, rounded) in lengths {
+        bake_spec_constant(&mut module.words, spec, rounded)?;
+        bindings.push(rn_air_binding {
+            metal_index: index,
+            binding: 0,
+            writable: 1,
+            kind: RN_AIR_THREADGROUP_BUFFER,
+            dim: rounded,
+            ..Default::default()
+        });
+    }
+    Ok(bindings)
+}
+
+const SPIRV_OP_TYPE_INT: u32 = 21;
+const SPIRV_OP_CONSTANT: u32 = 43;
+const SPIRV_OP_SPEC_CONSTANT: u32 = 50;
+const SPIRV_OP_DECORATE: u32 = 71;
+const SPIRV_DECORATION_SPEC_ID: u32 = 1;
+
+/// The (word offset, word count) of each instruction of a SPIR-V module, the header excepted.
+fn spirv_instructions(words: &[u32]) -> Result<Vec<(usize, usize)>, String> {
+    if words.len() < 5 {
+        return Err("SPIR-V module shorter than its header".to_string());
+    }
+    let mut out = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let wc = (words[at] >> 16) as usize;
+        if wc == 0 || at + wc > words.len() {
+            return Err(format!("malformed SPIR-V instruction at word {at}"));
+        }
+        out.push((at, wc));
+        at += wc;
+    }
+    Ok(out)
+}
+
+/// Replaces the 32-bit unsigned specialization constant with SpecId `spec_id` by an OpConstant of `value`. The constant and its
+/// SpecId decoration must each be unique; only that decoration goes, and the result id, the other decorations, the local size
+/// specializations and every other instruction stay as they are.
+fn bake_spec_constant(words: &mut Vec<u32>, spec_id: u32, value: u32) -> Result<(), String> {
+    let insts = spirv_instructions(words)?;
+    let mut unsigned32 = std::collections::BTreeSet::new();
+    let mut specs = Vec::new();
+    let mut decs = Vec::new();
+    for &(at, wc) in &insts {
+        match words[at] & 0xffff {
+            SPIRV_OP_TYPE_INT if wc == 4 && words[at + 2] == 32 && words[at + 3] == 0 => {
+                unsigned32.insert(words[at + 1]);
+            }
+            SPIRV_OP_SPEC_CONSTANT if wc == 4 => specs.push((at, words[at + 1], words[at + 2])),
+            SPIRV_OP_DECORATE
+                if wc == 4 && words[at + 2] == SPIRV_DECORATION_SPEC_ID && words[at + 3] == spec_id =>
+            {
+                decs.push((at, words[at + 1]))
+            }
+            _ => {}
+        }
+    }
+    if decs.len() != 1 {
+        return Err(format!("specialization id {spec_id} is decorated {} times", decs.len()));
+    }
+    let (dec_at, target) = decs[0];
+    let defs: Vec<_> = specs.iter().copied().filter(|&(_, _, id)| id == target).collect();
+    if defs.len() != 1 {
+        return Err(format!("specialization id {spec_id} is defined {} times", defs.len()));
+    }
+    let (def_at, ty, _) = defs[0];
+    if !unsigned32.contains(&ty) {
+        return Err(format!("specialization id {spec_id} is not a 32-bit unsigned integer"));
+    }
+    let mut rebuilt = words[..5].to_vec();
+    for &(at, wc) in &insts {
+        if at == dec_at {
+            continue;
+        }
+        if at == def_at {
+            rebuilt.extend_from_slice(&[SPIRV_OP_CONSTANT | (4 << 16), ty, target, value]);
+            continue;
+        }
+        rebuilt.extend_from_slice(&words[at..at + wc]);
+    }
+    *words = rebuilt;
+    Ok(())
+}
+
+/// The binding of the module's constant blob, the one descriptor of its kernel's ConstantBlob
+/// source. More than one is refused.
+fn constant_blob_binding(layout: &m2v::pipeline::PipelineLayout) -> Result<Option<u32>, String> {
+    use m2v::pipeline::{BindingSource as B, Stage, SyntheticBinding};
+    let mut found = None;
+    for set in &layout.sets {
+        for binding in &set.bindings {
+            if let B::Synthetic {
+                stage: Stage::Kernel,
+                binding: SyntheticBinding::ConstantBlob,
+            } = binding.source
+            {
+                if found.replace(binding.binding).is_some() {
+                    return Err("the module binds more than one constant blob".to_string());
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -680,9 +1084,9 @@ fn translate_render_pair(
     let mut pair = profile
         .link_render_pair(&vs_fn, &fs_fn)
         .map_err(|e| format!("{vs_name}+{fs_name}: link: {e}"))?;
-    check_layout_supported(&pair.vertex.layout, RN_AIR_VERTEX)
+    check_layout_supported(&pair.vertex.layout, RN_AIR_VERTEX, false)
         .map_err(|e| format!("vertex {vs_name}: {e}"))?;
-    check_layout_supported(&pair.fragment.layout, RN_AIR_FRAGMENT)
+    check_layout_supported(&pair.fragment.layout, RN_AIR_FRAGMENT, false)
         .map_err(|e| format!("fragment {fs_name}: {e}"))?;
     let v_dec = remap_descriptor_sets(&mut pair.vertex.words, 0);
     let f_dec = remap_descriptor_sets(&mut pair.fragment.words, 1);
@@ -961,7 +1365,11 @@ fn data_type_named(name: &str) -> Option<m2v::metal::DataType> {
 /// Refuse, before any SPIR-V exists, a layout the plug-in's one-descriptor-per-binding model
 /// cannot express: the handle heap's second set, descriptor arrays, unbound push constants on
 /// graphics stages, and the resource classes rn_air.h has no kind for.
-fn check_layout_supported(layout: &m2v::pipeline::PipelineLayout, stage: c_int) -> Result<(), String> {
+fn check_layout_supported(
+    layout: &m2v::pipeline::PipelineLayout,
+    stage: c_int,
+    allow_sidecar: bool,
+) -> Result<(), String> {
     use m2v::pipeline::BindingSource as B;
     if stage != RN_AIR_KERNEL && !layout.push_constants.is_empty() {
         return Err(format!(
@@ -983,9 +1391,24 @@ fn check_layout_supported(layout: &m2v::pipeline::PipelineLayout, stage: c_int) 
                     binding.binding
                 ));
             }
+            if binding.count > 1 && binding.ty == m2v::vk::DescriptorType::STORAGE_IMAGE && !allow_sidecar {
+                return Err(format!(
+                    "binding {} is an array of storage images, which the plug-in binds only as a compute mip chain",
+                    binding.binding
+                ));
+            }
             let unsupported = match binding.source {
                 B::Buffer(_) | B::Texture(_) | B::Sampler(_) | B::SeparateTexture { .. }
                 | B::SeparateSampler { .. } | B::InputAttachment(_) => false,
+                B::Synthetic {
+                    stage: m2v::pipeline::Stage::Kernel,
+                    binding: m2v::pipeline::SyntheticBinding::ConstantBlob,
+                } if allow_sidecar
+                    && binding.count == 1
+                    && binding.ty == m2v::vk::DescriptorType::STORAGE_BUFFER =>
+                {
+                    false
+                }
                 other => {
                     let _ = other;
                     true
@@ -1154,8 +1577,30 @@ fn reflect(
         uses_instance_index,
         required_subgroup_size: function.required_subgroup_size().unwrap_or(0),
         requires_full_subgroups: function.requires_full_subgroups(),
+        kernel_facts: (stage == RN_AIR_KERNEL).then(|| kernel_facts(function)),
     }
 }
+
+/// The static threadgroup bytes as Metal reports them (rounded up to 16, its threadgroup
+/// memory's granularity) and the least of the function's thread caps: its
+/// `[[max_total_threads_per_threadgroup(n)]]` and the product of a required work-group size.
+fn kernel_facts(function: &m2v::library::CompiledFunction) -> [u32; 2] {
+    let static_bytes = function.static_threadgroup_bytes().saturating_add(15) & !15;
+    let required = function
+        .required_work_group_size()
+        .map(|[x, y, z]| x.saturating_mul(y).saturating_mul(z));
+    let cap = [function.max_total_threads_attribute(), required]
+        .into_iter()
+        .flatten()
+        .filter(|&n| n > 0)
+        .min()
+        .unwrap_or(0);
+    [u32::try_from(static_bytes).unwrap_or(u32::MAX), cap]
+}
+
+/// rn_air.h's RN_AIR_KERNEL_FACTS: a kernel's `render_target_count` holds it when its
+/// `render_target_locations` carry [`Reflection::kernel_facts`].
+const RN_AIR_KERNEL_FACTS: u32 = 0x4b46_4143;
 
 /// One layout binding as the plug-in's rn_air_binding entries. A sampled texture and its
 /// sampler arrive as two bindings (the separate form this build always lowers to), matching
@@ -1272,6 +1717,41 @@ fn fill_sampler(b: &mut rn_air_binding, s: &SamplerState, unnormalized: bool) {
     b.border = border_code(s.border_color);
     b.lod_min = s.lod_min_clamp.to_f32();
     b.lod_max = s.lod_max_clamp.to_f32();
+    // The rest of the state rides in `dim`, which rn_air.h leaves unused for a static sampler
+    // (RN_AIR_SAMPLER_EXT): the compare function in MTLCompareFunction's values, the maximum
+    // anisotropy and the reduction. Whether the sampler compares at all is in the SPIR-V (a Dref
+    // instruction), not here.
+    b.dim = RN_AIR_SAMPLER_EXT
+        | compare_code(s.compare)
+        | (s.max_anisotropy.clamp(1, 16) << 4)
+        | (reduction_code(s.reduction) << 9);
+}
+
+/// rn_air.h's RN_AIR_SAMPLER_EXT: a static sampler's `dim` carries its extended state.
+const RN_AIR_SAMPLER_EXT: u32 = 0x8000_0000;
+
+/// A constexpr sampler's compare function as MTLCompareFunction numbers it (never 0, less 1,
+/// equal 2, less-equal 3, greater 4, not-equal 5, greater-equal 6, always 7). No function stated
+/// is Metal's default, never.
+fn compare_code(c: CompareFunction) -> u32 {
+    match c {
+        CompareFunction::None | CompareFunction::Never => 0,
+        CompareFunction::Less => 1,
+        CompareFunction::Equal => 2,
+        CompareFunction::LessEqual => 3,
+        CompareFunction::Greater => 4,
+        CompareFunction::NotEqual => 5,
+        CompareFunction::GreaterEqual => 6,
+        CompareFunction::Always => 7,
+    }
+}
+
+fn reduction_code(r: Reduction) -> u32 {
+    match r {
+        Reduction::WeightedAverage => 0,
+        Reduction::Minimum => 1,
+        Reduction::Maximum => 2,
+    }
 }
 
 fn filter_code(f: Filter) -> u32 {
@@ -1361,6 +1841,12 @@ fn fill_info(info: *mut rn_air_kernel_info, reflection: &Reflection, _words: &[u
     for (i, loc) in reflection.render_targets.iter().take(8).enumerate() {
         out.render_target_locations[i] = *loc;
     }
+    if let Some(facts) = reflection.kernel_facts {
+        // A kernel has no render targets: the fields carry its facts instead.
+        out.render_target_count = RN_AIR_KERNEL_FACTS;
+        out.render_target_locations[0] = facts[0];
+        out.render_target_locations[1] = facts[1];
+    }
     out.uses_vertex_index = u32::from(reflection.uses_vertex_index);
     out.uses_instance_index = u32::from(reflection.uses_instance_index);
     out.required_subgroup_size = reflection.required_subgroup_size;
@@ -1382,4 +1868,62 @@ unsafe fn set_error(err: *mut c_char, errlen: usize, text: &str) {
     let n = bytes.len().min(errlen - 1);
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), err as *mut u8, n);
     *err.add(n) = 0;
+}
+
+#[cfg(test)]
+mod tg_tests {
+    use super::*;
+
+    // A kernel's words: a 32-bit unsigned type (id 1), a grid local size specialization (SpecId 0, id 2 = 8) and a
+    // threadgroup length specialization (SpecId 3, id 3 = 0), each decorated once.
+    fn module() -> Vec<u32> {
+        vec![
+            0x0723_0203, 0x0001_0500, 0, 10, 0,
+            (4 << 16) | SPIRV_OP_TYPE_INT, 1, 32, 0,
+            (4 << 16) | SPIRV_OP_SPEC_CONSTANT, 1, 2, 8,
+            (4 << 16) | SPIRV_OP_SPEC_CONSTANT, 1, 3, 0,
+            (4 << 16) | SPIRV_OP_DECORATE, 2, SPIRV_DECORATION_SPEC_ID, 0,
+            (4 << 16) | SPIRV_OP_DECORATE, 3, SPIRV_DECORATION_SPEC_ID, 3,
+        ]
+    }
+
+    #[test]
+    fn bake_keeps_the_local_size_and_only_the_length_becomes_a_constant() {
+        let mut words = module();
+        bake_spec_constant(&mut words, 3, 48).unwrap();
+        let mut expected = module()[..5].to_vec();
+        expected.extend_from_slice(&[
+            (4 << 16) | SPIRV_OP_TYPE_INT, 1, 32, 0,
+            (4 << 16) | SPIRV_OP_SPEC_CONSTANT, 1, 2, 8,
+            (4 << 16) | SPIRV_OP_CONSTANT, 1, 3, 48,
+            (4 << 16) | SPIRV_OP_DECORATE, 2, SPIRV_DECORATION_SPEC_ID, 0,
+        ]);
+        assert_eq!(words, expected);
+    }
+
+    #[test]
+    fn bake_refuses_a_missing_duplicate_or_signed_constant() {
+        let mut words = module();
+        assert!(bake_spec_constant(&mut words, 5, 16).is_err());
+        let mut twice = module();
+        twice.extend_from_slice(&[(4 << 16) | SPIRV_OP_DECORATE, 3, SPIRV_DECORATION_SPEC_ID, 3]);
+        assert!(bake_spec_constant(&mut twice, 3, 16).is_err());
+        let mut signed = module();
+        signed[7] = 1;
+        assert!(bake_spec_constant(&mut signed, 3, 16).is_err());
+        assert_eq!(words, module());
+    }
+
+    #[test]
+    fn tg_lengths_round_check_slots_and_limit() {
+        let declared = [(0u32, 3u32), (1, 4)];
+        let one = |index, bytes| rn_air_tg { index, bytes };
+        assert_eq!(tg_lengths(&declared, &[one(0, 17)], 32768).unwrap(), vec![(0, 3, 32), (1, 4, 0)]);
+        assert_eq!(tg_lengths(&declared, &[], 32768).unwrap(), vec![(0, 3, 0), (1, 4, 0)]);
+        assert!(tg_lengths(&declared, &[one(2, 16)], 32768).is_err());
+        assert!(tg_lengths(&declared, &[one(0, 16), one(0, 16)], 32768).is_err());
+        assert!(tg_lengths(&declared, &[one(32, 16)], 32768).is_err());
+        assert!(tg_lengths(&declared, &[one(0, 20000), one(1, 20000)], 32768).is_err());
+        assert!(tg_lengths(&declared, &[one(0, u32::MAX)], 32768).is_err());
+    }
 }

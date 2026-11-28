@@ -243,6 +243,17 @@ impl CompiledFunction {
         &self.0
     }
 
+    /// The constant data the function reads through its pipeline constant blob (the bytes of
+    /// `WriteSource::ConstantBlob`), `None` where it reads none.
+    pub fn constant_blob(&self) -> Option<&[u8]> {
+        self.0.blob.as_deref()
+    }
+
+    /// Where each push field of the function lives in the stage's push-constant block.
+    pub fn push_placement(&self) -> &crate::pipeline::PushPlacement {
+        &self.0.interface.push
+    }
+
     /// The stage the function compiled as.
     pub fn stage(&self) -> Stage {
         self.0.interface.stage
@@ -324,6 +335,20 @@ impl CompiledFunction {
     /// `None` without one: the most threads Metal compiles a threadgroup of the function for.
     pub fn max_total_threads_attribute(&self) -> Option<u32> {
         self.0.kernel.max_total_threads.filter(|&n| n > 0)
+    }
+
+    /// A kernel's required work-group size (`air.work_group_size`), `None` without one: Metal
+    /// caps the pipeline's `maxTotalThreadsPerThreadgroup` at its product. RedNavi's C ABI
+    /// reports the cap to its plug-in.
+    pub fn required_work_group_size(&self) -> Option<[u32; 3]> {
+        self.0.kernel.work_group_size
+    }
+
+    /// Bytes of the static part of the kernel's threadgroup memory, before Metal's rounding up
+    /// to 16: what `staticThreadgroupMemoryLength` reports once rounded. RedNavi's C ABI reports
+    /// it to its plug-in.
+    pub fn static_threadgroup_bytes(&self) -> u64 {
+        self.0.kernel.static_threadgroup_bytes
     }
 
     /// Whether the function is a vertex function whose module writes its `[[point_size]]`
