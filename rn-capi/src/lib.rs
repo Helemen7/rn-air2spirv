@@ -201,7 +201,7 @@ fn is_bitcode(b: &[u8]) -> bool {
     b.len() >= 4 && (b[..4] == [b'B', b'C', 0xC0, 0xDE] || b[..4] == [0xDE, 0xC0, 0x17, 0x0B])
 }
 
-fn translate(bitcode: &[u8], entry: &str, stage: u32, tgs: &[RnAirThreadgroupLength], by_index: &[(u32, Vec<u8>)], by_name: &[(String, Vec<u8>)]) -> Result<(Vec<u8>, metal2vulkan::reflect::ShaderReflection), String> {
+fn translate(bitcode: &[u8], entry: &str, stage: u32, samples: u32, tgs: &[RnAirThreadgroupLength], by_index: &[(u32, Vec<u8>)], by_name: &[(String, Vec<u8>)]) -> Result<(Vec<u8>, metal2vulkan::reflect::ShaderReflection), String> {
     let dir = std::env::temp_dir().join(format!("rn_air2spirv-{}-{}", std::process::id(), SCRATCH.fetch_add(1, Ordering::Relaxed)));
     // The translator's default is one big runtime array of images and a table of indices (the NVK runtime's model); the documented ABI of one descriptor per Metal texture is what
     // a Vulkan pipeline layout can state, so the default is turned off here (once, before any thread runs a translation). When SPIRV-Tools loads in this process, modules are
@@ -222,7 +222,12 @@ fn translate(bitcode: &[u8], entry: &str, stage: u32, tgs: &[RnAirThreadgroupLen
             o
         }
         // the vertex and fragment modules of a pipeline are translated apart and both default to set 0: the fragment gets set 1 (sets 2 and 3 are the translator's own)
-        STAGE_FRAGMENT => TransformOptions::default().with_descriptor_layout(metal2vulkan::reflect::DescriptorLayout { set: FRAGMENT_SET, ..metal2vulkan::reflect::DEFAULT_DESCRIPTOR_LAYOUT }).map_err(|e| format!("{e:?}"))?,
+        // air.get_num_samples needs the pipeline's raster sample count: the plug-in passes it in the stage word (rn_air_raster_samples_supported); without it, one sample
+        STAGE_FRAGMENT => {
+            let mut o = TransformOptions::default().with_descriptor_layout(metal2vulkan::reflect::DescriptorLayout { set: FRAGMENT_SET, ..metal2vulkan::reflect::DEFAULT_DESCRIPTOR_LAYOUT }).map_err(|e| format!("{e:?}"))?;
+            o.raster_sample_count = Some(if matches!(samples, 1 | 2 | 4 | 8 | 16 | 32 | 64) { samples } else { 1 });
+            o
+        }
         _ => TransformOptions::default(),
     };
     let st = match stage {
@@ -259,6 +264,12 @@ fn translate(bitcode: &[u8], entry: &str, stage: u32, tgs: &[RnAirThreadgroupLen
         .and_then(|_| metal2vulkan::translate_reflected_specialized(path.to_str().ok_or("scratch path")?, st, &dir, options, by_index, by_name));
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+/// Present in builds that take a fragment function's raster sample count in bits 8 and up of the stage argument (for air.get_num_samples); the caller looks this symbol up first.
+#[no_mangle]
+pub extern "C" fn rn_air_raster_samples_supported() -> i32 {
+    1
 }
 
 /// Present in builds that read prepared LLVM text (`RN_AIR_CACHE_ONLY=1`, `RN_AIR_LL_DIR`); the caller looks this symbol up before it turns that mode on.
@@ -394,6 +405,9 @@ unsafe fn stage_impl(
     err: *mut c_char,
     errlen: usize,
 ) -> i32 {
+    // bits 8 and up of the stage word: the raster sample count of the pipeline a fragment function is translated for (0: not given)
+    let samples = stage >> 8;
+    let stage = stage & 0xff;
     let outcome = std::panic::catch_unwind(|| -> Result<(Vec<u8>, RnAirKernelInfo), String> {
         if bitcode.is_null() || bytes == 0 {
             return Err("empty bitcode".into());
@@ -403,8 +417,8 @@ unsafe fn stage_impl(
         // buffer arrays (MPSNDArray kernels): the function constants are built in there, so the translator gets none
         let lowered = if stage == STAGE_KERNEL { bufarray::lower(data, &entry_name, fcs)? } else { None };
         let (mut spv, reflection) = match &lowered {
-            Some(text) => translate(text.as_bytes(), &entry_name, stage, tgs, &[], &[])?,
-            None => translate(data, &entry_name, stage, tgs, &fcs.0, &fcs.1)?,
+            Some(text) => translate(text.as_bytes(), &entry_name, stage, samples, tgs, &[], &[])?,
+            None => translate(data, &entry_name, stage, samples, tgs, &fcs.0, &fcs.1)?,
         };
         relax_storage_formats(&mut spv);
         if let Some(t) = llvmc::spirv_tools() {

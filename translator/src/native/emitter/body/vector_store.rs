@@ -152,6 +152,64 @@ impl Emitter {
         Ok(true)
     }
 
+    /// A scalar array wrapped in one-member structs (any depth) loaded as a vector: step to the array at offset 0.
+    pub(in crate::native::emitter) fn emit_wrapped_scalar_array_as_vector_load(
+        &mut self,
+        result: Word,
+        pointee: &LlType,
+        result_ty: &LlType,
+        ptr_value: &TypedValue,
+        ptr: Word,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let mut inner = pointee.clone();
+        let mut depth = 0;
+        while let LlType::Struct(members) = &inner {
+            if members.len() != 1 {
+                return Ok(false);
+            }
+            inner = self.resolve_type(&members[0])?;
+            depth += 1;
+        }
+        let (LlType::Array(array_elem, array_len), LlType::Vector(vector_elem, vector_len)) =
+            (&inner, result_ty)
+        else {
+            return Ok(false);
+        };
+        // Checked before anything is emitted: the array load below must accept the pair.
+        if depth == 0
+            || array_len != vector_len
+            || !is_scalar_storage_type(array_elem)
+            || !is_scalar_storage_type(vector_elem)
+            || (!types_compatible(array_elem, vector_elem)
+                && (bitcast_width(array_elem).is_none()
+                    || bitcast_width(array_elem) != bitcast_width(vector_elem)))
+        {
+            return Ok(false);
+        }
+        let storage = match self.resolve_type(&ptr_value.ty)? {
+            LlType::Ptr(addrspace) => self.pointer_storage_for(&ptr_value.value, addrspace)?,
+            other => {
+                return Err(format!(
+                    "native emitter: load pointer is not a pointer: {other:?}"
+                ))
+            }
+        };
+        let array_ptr_ty = self.ptr_type_id(storage, &inner)?;
+        let array_ptr = self.fresh();
+        let mut ops = vec![Operand::IdRef(ptr)];
+        for _ in 0..depth {
+            ops.push(Operand::IdRef(self.const_uint(0)?));
+        }
+        instructions.push(Self::inst(
+            Op::InBoundsAccessChain,
+            Some(array_ptr_ty),
+            Some(array_ptr),
+            ops,
+        ));
+        self.emit_scalar_array_as_vector_load(result, &inner, result_ty, array_ptr, instructions)
+    }
+
     pub(in crate::native::emitter) fn emit_narrowing_vector_store(
         &mut self,
         object: &TypedValue,

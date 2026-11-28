@@ -32,11 +32,33 @@ int  rn_air_translate(const void *bitcode, size_t bytes, const char *entry, rn_a
 void rn_air_free(uint32_t *spirv, size_t bytes);
 ```
 
-Compute kernels only for now. They are translated with `KernelDispatch::Workgroups` (Metal's `dispatchThreadgroups:` covers whole threadgroups): storage buffers at set 0, binding
-numbers reported in `info`, the threadgroup size as specialization constants 0, 1, 2, no push constants. Kernels that use textures, samplers or other resources are refused
-with a message. Not covered: `dispatchThreads:` with a grid that is not a multiple of the threadgroup, function constants, argument buffers, textures.
+Besides compute kernels (`rn_air_translate`), the library translates vertex and fragment functions (`rn_air_translate_stage`, fragment functions in descriptor set 1) and takes
+function constants by index and by name (`rn_air_translate_stage_fc`). The raster sample count of a pipeline goes in bits 8 and up of the stage word, for `air.get_num_samples`; a
+caller finds out whether a build reads it by looking up `rn_air_raster_samples_supported`. The info struct reports the resources a function uses (buffers, textures, samplers,
+`[[color(n)]]` inputs as binding kind 6). Other entry points exist for the RedNavi plug-in (prepared LLVM text, `RN_AIR_CACHE_ONLY`); `rn-capi/src/lib.rs` is the reference.
 
 ## Status
 
-Tested (2026-11-05) on one kernel (`v[i] = i * 3 + constant`, built with `xcrun metal`): translated, accepted by `spirv-val` for Vulkan 1.2. Not yet run on the GPU through the plug-in.
-metal2vulkan describes itself as alpha; anything beyond that kernel is unverified.
+What this branch (`stitching`) does, and where it has been run: on one machine (RX 7800 XT on macOS, through the RedNavi Metal plug-in and RADV), as of 2026-11-28.
+
+- Compute, vertex and fragment functions translate; the Metal test suite of the RedNavi repository passes (19 of 19), and the Geekbench GPU workloads and WebGL in Brave run on it.
+- MetalPerformanceShaders graphs: stitched functions (sret callees, INPUT arguments, built-in function constants), visible functions linked into a kernel, buffer arrays (`array_ref<void>`,
+  MPSNDArray kernels) lowered to one buffer argument per element, byte vectors reinterpreted as integers, PCIe atomics, multisampled textures.
+- DaVinci Resolve's display shader loads a float4 through structs that wrap an int array: `translator/tests/nested_struct_vector_load.rs`. It is the only test added by this
+  work that runs under `cargo test`; everything else was checked on the GPU through the plug-in, not by tests in this repository.
+- Not covered or known to fail: `maxpool` (MPSGraph) does not translate (a buffer array index that is not constant), and `avgpool3` (`ndArrayPooling_tgMem`) hangs the GPU. `dispatchThreads:` with a grid
+  that is not a multiple of the threadgroup is not covered.
+- metal2vulkan describes itself as alpha.
+
+### Other work, not in this branch
+
+darrenintr (GitHub `@darrenintr`) wrote the translator's other line of work on the branches `for-darren` and `translator(darren)` of this repository: the 0.2.0 API port (native function
+constants, render-state lowering, full reflection), the fixes for the native translator's ABI, varying, push-constant and Vulkan 1.2 mismatches, a 2.2 times faster cold translation of a
+render pipeline pair, borrowed Vulkan handles (`rn_air_set_vk_device`), and Vulkan 1.3 lowering with UBO descriptors and subgroup size control (ABI v3, 2026-11-27). None of it is merged
+into `stitching`, and `stitching` has not been run against it: the two lines have diverged, and merging them is still to be done. The RedNavi plug-in's use of ABI v3 is not integrated either.
+
+## Credits
+
+- **Anees Iqbal**: metal2vulkan. **NullMoth Systems**: the version and the history of `translator/` kept here.
+- **darrenintr**: the translator work described above, and the first working version of the translator for the Metal plug-in on the RX 7600.
+- **Helemen7**: `rn-capi/` and the changes for MetalPerformanceShaders, stitching and buffer arrays on this branch.
