@@ -125,6 +125,7 @@ fn private_store(reach: Reach) -> Result<Entry, Error> {
                     dst: AddrSpace::Device,
                     src: AddrSpace::Thread,
                     len: Elem::I64,
+                    legacy_align: None,
                     volatile: false,
                 },
             };
@@ -175,6 +176,7 @@ fn private_store(reach: Reach) -> Result<Entry, Error> {
                         dst: AddrSpace::Thread,
                         src: AddrSpace::Thread,
                         len: Elem::I64,
+                        legacy_align: None,
                         volatile: false,
                     };
                     let callee = Callee::Llvm {

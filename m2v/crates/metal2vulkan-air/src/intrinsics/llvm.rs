@@ -268,7 +268,7 @@ pub enum LlvmIntrinsic {
         /// The `isvolatile` immediate.
         volatile: bool,
     },
-    /// `llvm.memcpy(dst, src, len, i1 volatile)`.
+    /// `llvm.memcpy(dst, src, len, i1 volatile)`, or the legacy `(dst, src, len, i32 align, i1 volatile)`.
     Memcpy {
         /// The destination pointer's address space.
         dst: AddrSpace,
@@ -276,6 +276,9 @@ pub enum LlvmIntrinsic {
         src: AddrSpace,
         /// The length operand's type: `I32` or `I64`.
         len: Elem,
+        /// The legacy fourth operand: a shared alignment in bytes (0 is unspecified).
+        /// Absent for the modern four-operand declaration.
+        legacy_align: Option<u32>,
         /// The `isvolatile` immediate.
         volatile: bool,
     },
@@ -574,6 +577,7 @@ pub(super) fn parse(
                     dst,
                     src,
                     len,
+                    legacy_align: (params.len() == 5).then_some(0),
                     volatile: false,
                 }
             } else {
@@ -670,6 +674,22 @@ impl LlvmIntrinsic {
                 Signature::new(Operand::Num(ty), &[Operand::Num(ty), flag])
             }
             LlvmIntrinsic::Memset { dst, len, .. } => mem(dst, None, len),
+            LlvmIntrinsic::Memcpy {
+                dst,
+                src,
+                len,
+                legacy_align: Some(_),
+                ..
+            } => Signature::new(
+                Operand::Void,
+                &[
+                    Operand::Ptr(dst),
+                    Operand::Ptr(src),
+                    Operand::Num(NumTy::scalar(len)),
+                    Operand::Imm(ImmKind::I32),
+                    flag,
+                ],
+            ),
             LlvmIntrinsic::Memcpy { dst, src, len, .. }
             | LlvmIntrinsic::Memmove { dst, src, len, .. } => mem(dst, Some(src), len),
             LlvmIntrinsic::Agx(op) => return op.signature(),
@@ -696,12 +716,24 @@ impl LlvmIntrinsic {
                 len,
                 volatile: imm.flag(3)?,
             },
-            LlvmIntrinsic::Memcpy { dst, src, len, .. } => LlvmIntrinsic::Memcpy {
-                dst,
-                src,
-                len,
-                volatile: imm.flag(3)?,
-            },
+            LlvmIntrinsic::Memcpy { dst, src, len, legacy_align, .. } => {
+                let align = if legacy_align.is_some() {
+                    let n = u32::try_from(imm.get(3)?).map_err(|_| IntrinsicError::InvalidAlignment)?;
+                    if n != 0 && !n.is_power_of_two() {
+                        return Err(IntrinsicError::InvalidAlignment);
+                    }
+                    Some(n)
+                } else {
+                    None
+                };
+                LlvmIntrinsic::Memcpy {
+                    dst,
+                    src,
+                    len,
+                    legacy_align: align,
+                    volatile: imm.flag(if align.is_some() { 4 } else { 3 })?,
+                }
+            }
             LlvmIntrinsic::Memmove { dst, src, len, .. } => LlvmIntrinsic::Memmove {
                 dst,
                 src,

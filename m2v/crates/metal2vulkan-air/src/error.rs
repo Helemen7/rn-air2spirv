@@ -531,6 +531,8 @@ pub enum IntrinsicError {
     },
     /// An operand that must be an immediate is not a constant.
     ImmediateNotConstant,
+    /// A memory intrinsic's alignment is neither zero nor a power of two.
+    InvalidAlignment,
 }
 
 /// AIR metadata ABI errors (the ABI's cross-checks).

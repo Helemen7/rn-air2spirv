@@ -879,6 +879,7 @@ fn llvm_bases_decode_against_their_declarations() {
                 dst: AddrSpace::Thread,
                 src: AddrSpace::Device,
                 len: Elem::I64,
+                legacy_align: None,
                 volatile: false,
             }),
             "{name}"

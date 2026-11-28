@@ -136,6 +136,7 @@ fn rn_vk_enables(desc: &DeviceDescription) -> EnableSet {
         F::ShaderDrawParameters,
         // 1.2 (VkPhysicalDeviceVulkan12Features)
         F::ShaderFloat16,
+        F::ShaderStorageImageArrayNonUniformIndexing,
         F::ShaderInt8,
         F::StorageBuffer8BitAccess,
         F::UniformAndStorageBuffer8BitAccess,

@@ -80,6 +80,7 @@ fn table_copy(what: Copied) -> Result<Entry, Error> {
         dst: AddrSpace::Thread,
         src: AddrSpace::Thread,
         len: Elem::I64,
+        legacy_align: None,
         volatile: false,
     };
     call(

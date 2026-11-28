@@ -364,11 +364,19 @@ fn unit_leaf(n: u32) -> Leaf {
 
 /// The call-site `align` of argument `i` in bytes (1 when unstated).
 pub fn arg_align(call: &crate::air::ir::Call, i: usize) -> u64 {
+    let legacy = match call.callee {
+        Callee::Llvm {
+            op: LlvmIntrinsic::Memcpy { legacy_align: Some(n), .. },
+            ..
+        } if i < 2 => u64::from(n),
+        _ => 0,
+    };
     call.attrs
         .as_ref()
         .and_then(|a| a.params.get(i))
         .and_then(|p| p.align)
         .map_or(1, |a| a.bytes())
+        .max(legacy)
 }
 
 /// Resolve pointer `v` as a memory intrinsic's endpoint, written when `write`. The simd family

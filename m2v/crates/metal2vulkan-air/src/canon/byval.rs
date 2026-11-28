@@ -314,6 +314,7 @@ fn copied(parts: &ModuleParts, body: &Body, shared: &Shared, m: &mut Meter) -> R
                                         dst: AddrSpace::Thread,
                                         src: AddrSpace::Thread,
                                         len: Elem::I64,
+                                        legacy_align: None,
                                         volatile: false,
                                     },
                                 },
