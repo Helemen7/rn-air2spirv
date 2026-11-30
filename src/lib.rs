@@ -20,7 +20,7 @@ use m2v::Budget;
 use m2v::device::{
     ContainmentPolicy, Device, DevicePolicy, DeviceProfile, GuestIsolation,
 };
-use m2v::pipeline::{EntryDescriptor, EntryRef, LoweringInputs, SlotInterface, SlotRef};
+use m2v::pipeline::{EntryDescriptor, EntryRef, LinkedSource, LoweringInputs, SlotInterface, SlotRef};
 use m2v_air::abi::{
     AddressMode, BorderColor, CompareFunction, Filter, MipFilter, Reduction, SamplerState,
 };
@@ -93,6 +93,18 @@ pub struct rn_air_const {
     pub name: *const c_char,
     pub size: u32,
     pub data: *const c_void,
+}
+
+/// One visible AIR definition and its pipeline link name (rn_air.h).
+#[repr(C)]
+pub struct rn_air_linked_function {
+    pub bitcode: *const c_void,
+    pub bytes: usize,
+    pub name: *const c_char,
+    pub link_name: *const c_char,
+    pub consts: *const rn_air_const,
+    pub nconsts: u32,
+    pub specialized: u32,
 }
 
 /// A dynamic [[threadgroup(index)]] byte length the application asked for (rn_air.h).
@@ -234,6 +246,7 @@ pub unsafe extern "C" fn rn_air_translate_stage(
         err,
         errlen,
         std::ptr::null_mut(),
+        &[],
     )
 }
 
@@ -268,6 +281,7 @@ pub unsafe extern "C" fn rn_air_translate_stage_fc(
         err,
         errlen,
         std::ptr::null_mut(),
+        &[],
     )
 }
 
@@ -305,6 +319,7 @@ pub unsafe extern "C" fn rn_air_translate_stage_tg(
         err,
         errlen,
         std::ptr::null_mut(),
+        &[],
     )
 }
 
@@ -345,6 +360,7 @@ pub unsafe extern "C" fn rn_air_translate_stage_rp(
         err,
         errlen,
         std::ptr::null_mut(),
+        &[],
     )
 }
 
@@ -400,8 +416,8 @@ pub unsafe extern "C" fn rn_air_translate_render_pair(
         rs,
     ) {
         Ok(((vw, vr), (fw, fr))) => {
-            fill_info(vs_info, &vr, &vw);
-            fill_info(fs_info, &fr, &fw);
+            fill_info(vs_info, &vr);
+            fill_info(fs_info, &fr);
             let vb = vw.into_boxed_slice();
             let vlen = vb.len() * 4;
             let fb = fw.into_boxed_slice();
@@ -447,6 +463,7 @@ pub unsafe extern "C" fn rn_air_translate(
         err,
         errlen,
         std::ptr::null_mut(),
+        &[],
     )
 }
 
@@ -485,6 +502,43 @@ pub unsafe extern "C" fn rn_air_translate_compute_resources(
         err,
         errlen,
         blob,
+        &[],
+    )
+}
+
+/// Compile a compute entry with visible functions supplied by its pipeline descriptor.
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate_compute_linked_v1(
+    bitcode: *const c_void,
+    bytes: usize,
+    entry: *const c_char,
+    consts: *const rn_air_const,
+    nconsts: u32,
+    tgs: *const rn_air_tg,
+    ntgs: u32,
+    links: *const rn_air_linked_function,
+    nlinks: u32,
+    info: *mut rn_air_kernel_info,
+    spirv: *mut *mut u32,
+    spirv_bytes: *mut usize,
+    blob: *mut rn_air_compute_resources,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    if nlinks != 0 && (links.is_null()
+        || nlinks as usize > isize::MAX as usize / std::mem::size_of::<rn_air_linked_function>())
+    {
+        set_error(err, errlen, "invalid linked function list");
+        return 1;
+    }
+    let links = if nlinks == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(links, nlinks as usize)
+    };
+    translate_answer(
+        RN_AIR_KERNEL, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, std::ptr::null(),
+        info, spirv, spirv_bytes, err, errlen, blob, links,
     )
 }
 
@@ -588,8 +642,8 @@ unsafe fn translate_answer(
     err: *mut c_char,
     errlen: usize,
     blob: *mut rn_air_compute_resources,
+    links: &[rn_air_linked_function],
 ) -> c_int {
-    let _ = consts;
     if !blob.is_null() {
         std::ptr::write_bytes(blob, 0, 1);
     }
@@ -597,6 +651,8 @@ unsafe fn translate_answer(
         set_error(err, errlen, "the plug-in gave no place for the answer");
         return 1;
     }
+    *spirv = std::ptr::null_mut();
+    *spirv_bytes = 0;
     if bitcode.is_null() || bytes == 0 {
         set_error(err, errlen, "the function has no bitcode");
         return 1;
@@ -615,9 +671,9 @@ unsafe fn translate_answer(
         return 1;
     }
     let _permit = TranslationPermit::acquire();
-    match translate(bitcode, bytes, entry, stage, consts, nconsts, rs, tg_slice, blob) {
+    match translate(bitcode, bytes, entry, stage, consts, nconsts, rs, tg_slice, blob, links) {
         Ok((words, reflection)) => {
-            fill_info(info, &reflection, &words);
+            fill_info(info, &reflection);
             let mut boxed = words.into_boxed_slice();
             let pointer = boxed.as_mut_ptr();
             let length = boxed.len();
@@ -654,6 +710,18 @@ struct Reflection {
     kernel_facts: Option<[u32; 2]>,
 }
 
+impl Reflection {
+    fn check_binding_count(&self, name: &str) -> Result<(), String> {
+        let count = self.bindings.len();
+        if count > RN_AIR_MAX_BINDINGS {
+            return Err(format!(
+                "{name}: {count} bindings, more than the {RN_AIR_MAX_BINDINGS} the plug-in takes"
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn translate(
     bitcode: *const c_void,
     bytes: usize,
@@ -664,6 +732,7 @@ fn translate(
     rs: *const rn_air_render_state,
     tgs: &[rn_air_tg],
     blob: *mut rn_air_compute_resources,
+    links: &[rn_air_linked_function],
 ) -> Result<(Vec<u32>, Reflection), String> {
     let name = if entry.is_null() {
         String::new()
@@ -679,6 +748,25 @@ fn translate(
     let code = unsafe { std::slice::from_raw_parts(bitcode as *const u8, bytes) };
     let mut descriptor = EntryDescriptor::new(code, EntryRef::Name(&name));
     descriptor.constants = function_constants(code, consts, nconsts)?;
+    if !links.is_empty() {
+        let (_, stream) = m2v_air::container::bitcode_stream(code).map_err(|e| e.to_string())?;
+        let mut meter = m2v_air::budget::Meter::new(&Budget::standard());
+        let decoded = m2v_air::decode(stream, &mut meter).map_err(|e| e.to_string())?;
+        if decoded.abi.entries.iter().any(|entry| {
+            entry.name.to_string() == name && decoded.abi.reaches_function_tables(entry)
+        }) {
+            return Err(format!("{name}: compute function tables are not supported by the plug-in"));
+        }
+    }
+    let linked = links.iter().map(linked_definition).collect::<Result<Vec<_>, _>>()?;
+    for definition in &linked {
+        let mut source = LinkedSource::new(definition.name, definition.code, &definition.constants)
+            .with_specialized(definition.specialized);
+        if let Some(alias) = definition.alias {
+            source = source.with_specialized_name(alias);
+        }
+        descriptor.linked.push(source);
+    }
     let mut inputs = lowering_inputs(profile, &descriptor, stage, rs)?;
     inputs.direct_storage_buffers = true;
     let (compiled, _report) =
@@ -711,9 +799,7 @@ fn translate(
             reflection.bindings.push(binding);
         }
     }
-    if reflection.bindings.len() > RN_AIR_MAX_BINDINGS {
-        return Err(format!("{name}: {} bindings, more than the {RN_AIR_MAX_BINDINGS} the plug-in takes", reflection.bindings.len()));
-    }
+    reflection.check_binding_count(&name)?;
     if want_sidecar {
         let number = constant_blob_binding(&module.layout).map_err(|e| format!("{name}: {e}"))?;
         let data = function.constant_blob().filter(|d| !d.is_empty());
@@ -759,6 +845,38 @@ fn translate(
         unsafe { std::ptr::write(blob, resources) };
     }
     Ok((module.words, reflection))
+}
+
+struct LinkedDefinition<'a> {
+    name: &'a str,
+    alias: Option<&'a str>,
+    code: &'a [u8],
+    constants: m2v::library::FunctionConstantValues,
+    specialized: bool,
+}
+
+fn linked_definition(link: &rn_air_linked_function) -> Result<LinkedDefinition<'_>, String> {
+    if link.name.is_null() || link.bitcode.is_null() || link.bytes == 0 || link.bytes > isize::MAX as usize {
+        return Err("linked function is missing its name or AIR bitcode".into());
+    }
+    let name = unsafe { CStr::from_ptr(link.name) }
+        .to_str().map_err(|_| "linked function name is not UTF-8")?;
+    let alias = if link.link_name.is_null() {
+        None
+    } else {
+        let alias = unsafe { CStr::from_ptr(link.link_name) }
+            .to_str().map_err(|_| "linked function alias is not UTF-8")?;
+        Some(alias).filter(|alias| *alias != name)
+    };
+    if name.is_empty() || alias == Some("") {
+        return Err("linked function name or alias is empty".into());
+    }
+    let code = unsafe { std::slice::from_raw_parts(link.bitcode.cast::<u8>(), link.bytes) };
+    let constants = function_constants(code, link.consts, link.nconsts)?;
+    Ok(LinkedDefinition {
+        name, alias, code, constants,
+        specialized: link.specialized != 0 || link.nconsts != 0,
+    })
 }
 
 /// A storage image array the module binds as a mip chain: its descriptor binding, its element count, the push-constant
@@ -1092,6 +1210,8 @@ fn translate_render_pair(
     let f_dec = remap_descriptor_sets(&mut pair.fragment.words, 1);
     let v_refl = reflect(&vs_fn, &pair.vertex, RN_AIR_VERTEX, &v_dec);
     let f_refl = reflect(&fs_fn, &pair.fragment, RN_AIR_FRAGMENT, &f_dec);
+    v_refl.check_binding_count(&vs_name)?;
+    f_refl.check_binding_count(&fs_name)?;
     Ok(((pair.vertex.words, v_refl), (pair.fragment.words, f_refl)))
 }
 
@@ -1829,9 +1949,11 @@ fn scan_local_size(words: &[u32], out: &mut [u32; 3]) {
 }
 
 /// Fill the plug-in's kernel info from what the compile reported.
-fn fill_info(info: *mut rn_air_kernel_info, reflection: &Reflection, _words: &[u32]) {
+fn fill_info(info: *mut rn_air_kernel_info, reflection: &Reflection) {
     let out = unsafe { &mut *info };
-    out.binding_count = 0;
+    let count = reflection.bindings.len();
+    out.bindings[..count].copy_from_slice(&reflection.bindings);
+    out.binding_count = count as u32;
     out.local_size = reflection.local_size;
     out.local_size_spec_ids = [0, 1, 2];
     out.dispatch_push_bytes = reflection.push_bytes;
@@ -1851,13 +1973,6 @@ fn fill_info(info: *mut rn_air_kernel_info, reflection: &Reflection, _words: &[u
     out.uses_instance_index = u32::from(reflection.uses_instance_index);
     out.required_subgroup_size = reflection.required_subgroup_size;
     out.requires_full_subgroups = u32::from(reflection.requires_full_subgroups);
-    for b in &reflection.bindings {
-        if out.binding_count as usize >= RN_AIR_MAX_BINDINGS {
-            break;
-        }
-        out.bindings[out.binding_count as usize] = *b;
-        out.binding_count += 1;
-    }
 }
 
 unsafe fn set_error(err: *mut c_char, errlen: usize, text: &str) {
