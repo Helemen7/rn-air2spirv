@@ -28,8 +28,11 @@ use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-mod vkdesc;
+mod abi_layout;
 mod inline_layout;
+mod vkdesc;
+
+pub use abi_layout::{rn_air_abi_layout, rn_air_abi_layout_v1};
 
 const RN_AIR_MAX_BINDINGS: usize = 64;
 
