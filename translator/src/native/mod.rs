@@ -31,6 +31,7 @@ mod vec_scalar_merge;
 mod atomic_image_format;
 mod copy_memory_logical;
 mod stencil_export;
+mod byte_view_access_chain;
 mod punned_access_chain;
 mod short_access_chain;
 mod wg_atomic;
@@ -247,4 +248,11 @@ pub(crate) fn decay_short_access_chains_module(module: &mut crate::spirv_module:
 /// See punned_access_chain: a chain landing on a member whose scalar type differs from its result pointee.
 pub(crate) fn retype_punned_access_chains_module(module: &mut crate::spirv_module::Module) -> usize {
     punned_access_chain::retype_punned_access_chains(module)
+}
+
+/// See byte_view_access_chain: a dynamic byte read through a local aggregate of 32-bit words.
+pub(crate) fn lower_byte_views_of_word_aggregates_module(
+    module: &mut crate::spirv_module::Module,
+) -> usize {
+    byte_view_access_chain::lower_byte_views_of_word_aggregates(module)
 }
