@@ -35,6 +35,10 @@ struct NestedPhiNode {
     site: Site,
     result: Word,
     arms: Vec<NestedPhiArm>,
+    /// Set when the node is an `OpSelect` (arms are then its true and false values and carry no
+    /// label): a pointer select of image loads feeding a phi, as `select (c1) a, (select (c2) b c)`
+    /// does on the path into a phi after SimplifyCFG. It becomes an integer select of the tags.
+    select_cond: Option<Word>,
 }
 
 #[derive(Clone)]
@@ -787,23 +791,48 @@ fn collect_nested_phi_tree(
     }
     let definition = value_defs.get(&result)?;
     let site = *positions.get(&result)?;
+    let is_select = definition.class.opcode == Op::Select;
     if site.function != function
-        || definition.class.opcode != Op::Phi
+        || !matches!(definition.class.opcode, Op::Phi | Op::Select)
         || !definition
             .result_type
             .is_some_and(|ty| is_pointer_type(type_defs, ty))
-        || definition.operands.len() < 4
-        || !definition.operands.len().is_multiple_of(2)
+        || (is_select && definition.operands.len() != 3)
+        || (!is_select
+            && (definition.operands.len() < 4 || !definition.operands.len().is_multiple_of(2)))
     {
         visiting.remove(&result);
         return None;
     }
     let mut image_ty = None;
     let mut arms = Vec::new();
-    for pair in definition.operands.chunks_exact(2) {
-        let (Operand::IdRef(value), Operand::IdRef(label)) = (&pair[0], &pair[1]) else {
+    let mut select_cond = None;
+    let incoming: Vec<(&Operand, Option<&Operand>)> = if is_select {
+        let Operand::IdRef(cond) = &definition.operands[0] else {
             visiting.remove(&result);
             return None;
+        };
+        select_cond = Some(*cond);
+        definition.operands[1..].iter().map(|v| (v, None)).collect()
+    } else {
+        definition
+            .operands
+            .chunks_exact(2)
+            .map(|pair| (&pair[0], Some(&pair[1])))
+            .collect()
+    };
+    for (value_operand, label_operand) in incoming {
+        let Operand::IdRef(value) = value_operand else {
+            visiting.remove(&result);
+            return None;
+        };
+        let label = match label_operand {
+            Some(Operand::IdRef(label)) => label,
+            None => &0,
+            _ => {
+                visiting.remove(&result);
+                return None;
+            }
         };
         let value_ty = *value_types.get(value)?;
         let (arm, arm_image_ty) = if is_image_type(type_defs, value_ty) {
@@ -818,7 +847,7 @@ fn collect_nested_phi_tree(
             )
         } else if value_defs
             .get(value)
-            .is_some_and(|inst| inst.class.opcode == Op::Phi)
+            .is_some_and(|inst| matches!(inst.class.opcode, Op::Phi | Op::Select))
         {
             let child_image_ty = collect_nested_phi_tree(
                 *value,
@@ -853,7 +882,12 @@ fn collect_nested_phi_tree(
     visiting.remove(&result);
     let image_ty = image_ty?;
     image_types.insert(result, image_ty);
-    nodes.push(NestedPhiNode { site, result, arms });
+    nodes.push(NestedPhiNode {
+        site,
+        result,
+        arms,
+        select_cond,
+    });
     Some(image_ty)
 }
 
@@ -1001,9 +1035,12 @@ fn rewrite_nested_opaque_image_phis(module: &mut Module) -> bool {
                     valid = false;
                     break;
                 };
-                let tree_parent = consumer.class.opcode == Op::Phi
-                    && consumer.result_id.is_some_and(|id| node_ids.contains(&id))
-                    && use_site.operand.is_multiple_of(2);
+                let tree_parent = consumer.result_id.is_some_and(|id| node_ids.contains(&id))
+                    && match consumer.class.opcode {
+                        Op::Phi => use_site.operand.is_multiple_of(2),
+                        Op::Select => use_site.operand >= 1,
+                        _ => false,
+                    };
                 if tree_parent {
                     continue;
                 }
@@ -1173,15 +1210,32 @@ fn rewrite_nested_opaque_image_phis(module: &mut Module) -> bool {
                     ],
                 })
                 .collect();
-            replacements.insert(
-                node.site,
-                vec![Instruction::new(
+            let instruction = if let Some(cond) = node.select_cond {
+                let tags = node
+                    .arms
+                    .iter()
+                    .map(|arm| match arm {
+                        NestedPhiArm::Image { ordinal, .. } => Operand::IdRef(constants[ordinal]),
+                        NestedPhiArm::Phi { result, .. } => Operand::IdRef(tag_by_result[result]),
+                    })
+                    .collect::<Vec<_>>();
+                let mut select_operands = vec![Operand::IdRef(cond)];
+                select_operands.extend(tags);
+                Instruction::new(
+                    Op::Select,
+                    Some(uint_ty),
+                    Some(tag_by_result[&node.result]),
+                    select_operands,
+                )
+            } else {
+                Instruction::new(
                     Op::Phi,
                     Some(uint_ty),
                     Some(tag_by_result[&node.result]),
                     operands,
-                )],
-            );
+                )
+            };
+            replacements.insert(node.site, vec![instruction]);
             removed_ids.insert(node.result);
         }
         let root = plan

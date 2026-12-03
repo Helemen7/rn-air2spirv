@@ -5327,6 +5327,57 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
 }
 
 #[test]
+fn native_kernel_texture_phi_with_a_select_arm_constructs_integer_tag_tree() {
+    // A phi of textures one of whose incoming values is a select tree of textures (a lighting
+    // shader that picks its gobo texture by light type): the select takes part in the tag tree.
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c, ptr addrspace(1) %d, ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %is0 = icmp eq i32 %tid, 0
+  br i1 %is0, label %merge, label %pick
+
+pick:
+  %is3 = icmp eq i32 %tid, 3
+  %is4 = icmp eq i32 %tid, 4
+  %inner = select i1 %is4, ptr addrspace(1) %c, ptr addrspace(1) %b
+  %outer = select i1 %is3, ptr addrspace(1) %d, ptr addrspace(1) %inner
+  br label %merge
+
+merge:
+  %texture = phi ptr addrspace(1) [ %a, %entry ], [ %outer, %pick ]
+  %width = tail call i32 @air.get_width_texture_2d(ptr addrspace(1) %texture, i32 0)
+  store i32 %width, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !8, !6, !7}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"b"}
+!5 = !{i32 2, !"air.texture", !"air.location_index", i32 2, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"c"}
+!8 = !{i32 3, !"air.texture", !"air.location_index", i32 3, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"d"}
+!6 = !{i32 4, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!7 = !{i32 5, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_texture_phi_select_arm_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert_eq!(asm.matches("OpImageQuerySizeLod").count(), 4, "{asm}");
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
 fn native_shared_imageblock_without_a_stride_parameter_uses_the_workgroup_size() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
