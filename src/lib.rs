@@ -32,6 +32,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 mod abi_layout;
 mod bindless;
 mod inline_layout;
+mod pipelines;
 mod vkdesc;
 
 pub use abi_layout::{rn_air_abi_layout, rn_air_abi_layout_v1};
@@ -2114,9 +2115,26 @@ fn reflect_binding(
                     b.kind = bindless::RN_AIR_EXEC_STATUS;
                     b.writable = 1;
                 }
-                S::TessellationFactors => b.kind = bindless::RN_AIR_TESS_FACTORS,
+                S::TessellationFactors => {
+                    b.kind = bindless::RN_AIR_TESS_FACTORS;
+                    b.metal_index = 0;
+                }
+                S::PatchIndices => {
+                    b.kind = bindless::RN_AIR_TESS_FACTORS;
+                    b.metal_index = 1;
+                }
+                S::ControlPointIndices => {
+                    b.kind = bindless::RN_AIR_TESS_FACTORS;
+                    b.metal_index = 2;
+                }
                 S::Imageblock => {
                     b.kind = bindless::RN_AIR_IMAGEBLOCK;
+                    b.metal_index = 0;
+                    b.writable = 1;
+                }
+                S::TileMemory => {
+                    b.kind = bindless::RN_AIR_IMAGEBLOCK;
+                    b.metal_index = 1;
                     b.writable = 1;
                 }
                 S::ShadowStencil => {
