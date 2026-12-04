@@ -397,6 +397,26 @@ impl CompiledFunction {
     pub fn resolves_handles(&self) -> bool {
         self.0.interface.needs_handle_translation
     }
+
+    /// Push-constant field placement for the compiled stage.
+    pub fn push_placement(&self) -> &crate::pipeline::PushPlacement {
+        &self.0.interface.push
+    }
+
+    /// Static constant blob read through `WriteSource::ConstantBlob`, if any.
+    pub fn constant_blob(&self) -> Option<&[u8]> {
+        self.0.blob.as_deref()
+    }
+
+    /// Static threadgroup memory in bytes (before 16-byte rounding).
+    pub fn static_threadgroup_bytes(&self) -> u64 {
+        self.0.kernel.static_threadgroup_bytes
+    }
+
+    /// `reqd_work_group_size(x, y, z)` attribute, if declared.
+    pub fn required_work_group_size(&self) -> Option<[u32; 3]> {
+        self.0.kernel.work_group_size
+    }
 }
 
 /// What one per-function compile retains, with its provenance: the profile it was compiled for and

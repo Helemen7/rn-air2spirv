@@ -48,6 +48,8 @@ pub struct EntryDescriptor<'a> {
     /// `MTLLinkedFunctions.functions`: the functions that resolve the entry's visible-function
     /// references.
     pub linked: Vec<LinkedSource<'a>>,
+    /// Preloaded/dependent `MTLDynamicLibrary` modules searched in order for dynamic imports.
+    pub dynamic_libraries: &'a [crate::library::DynamicLibrary],
 }
 
 impl<'a> EntryDescriptor<'a> {
@@ -58,6 +60,7 @@ impl<'a> EntryDescriptor<'a> {
             entry,
             constants: FunctionConstantValues::defaults(),
             linked: Vec::new(),
+            dynamic_libraries: &[],
         }
     }
 
@@ -71,7 +74,10 @@ impl<'a> EntryDescriptor<'a> {
             container: None,
             consts: &self.constants,
             linked: &self.linked,
-            dynamic: super::DynamicOrder::default(),
+            dynamic: super::DynamicOrder {
+                libraries: self.dynamic_libraries.iter().collect(),
+                unloaded: None,
+            },
             inputs,
             shared: super::Shared::Nothing,
         }

@@ -28,30 +28,63 @@ struct Icd {
 /// Borrowed Vulkan handles handed in by RedNaviMTL (`rn_vk`), so we query the physical device
 /// through the plug-in's already-open `VkInstance` without opening a second RADV probe device
 /// (which would overwrite RADV's process-global `last_dev` and break `rn_bridge_scanout`).
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Borrowed {
     instance: usize,
     physical_device: usize,
     gipa: usize,
+    /// Optional device features the plug-in actually enabled on its VkDevice (`FLAG_*`).
+    flags: u32,
 }
+
+/// `rn_air_set_vk_device_features_v1` flags matching `RedNaviMTL/rn_air.h` (`RN_AIR_VK_*`).
+pub const FLAG_ORDERED_COLOR: u32 = 1 << 0;
+pub const FLAG_DESCRIPTOR_INDEXING: u32 = 1 << 1;
+pub const FLAG_PIXEL_INTERLOCK: u32 = 1 << 2;
+pub const FLAG_BARYCENTRIC: u32 = 1 << 3;
+pub const FLAG_TESSELLATION: u32 = 1 << 4;
+pub const FLAG_MESH_SHADER: u32 = 1 << 5;
+pub const FLAG_RAY_TRACING: u32 = 1 << 6;
+pub const FLAG_SPARSE_RESIDENCY: u32 = 1 << 7;
+#[allow(dead_code)]
+pub const FLAG_SHADING_RATE: u32 = 1 << 8;
+pub const FLAG_STENCIL_EXPORT: u32 = 1 << 9;
+pub const FLAG_ATOMIC_FLOAT: u32 = 1 << 10;
+pub const FLAG_DEPTH_CLIP_ENABLE: u32 = 1 << 11;
+pub const FLAG_CUSTOM_BORDER_COLOR: u32 = 1 << 12;
+pub const FLAG_SUBGROUP_EXT: u32 = 1 << 13;
+pub const FLAG_ALL: u32 = (1 << 14) - 1;
 
 // The raw handles are process-wide Vulkan objects; the ICD serializes its own queries.
 unsafe impl Send for Icd {}
 unsafe impl Sync for Icd {}
 
 static ICD: OnceLock<Option<Icd>> = OnceLock::new();
-static BORROWED: OnceLock<Borrowed> = OnceLock::new();
+// The first registration (or the first description without one) is frozen for the process: later callers get the frozen answer, never an upgrade.
+static BORROWED: OnceLock<Option<Borrowed>> = OnceLock::new();
 static SELF_TAG: u8 = 0;
 
-/// Register the plug-in's already-open Vulkan handles before the first translation.
-pub fn set_borrowed(instance: *mut c_void, physical_device: *mut c_void, gipa: *mut c_void) {
-    if instance.is_null() || physical_device.is_null() || gipa.is_null() {
-        return;
+/// Register the plug-in's already-open Vulkan handles before the first translation. Returns the flags
+/// that are now registered: the supported subset of requested ones when this call set, or repeated,
+/// the frozen registration; 0 for null handles, unknown flag bits, a conflict with the frozen
+/// registration, or a profile already chosen without borrowed handles.
+pub fn set_borrowed(instance: *mut c_void, physical_device: *mut c_void, gipa: *mut c_void, flags: u32) -> u32 {
+    if instance.is_null() || physical_device.is_null() || gipa.is_null() || flags & !FLAG_ALL != 0 {
+        return 0;
     }
-    let _ = BORROWED.set(Borrowed {
+    let wanted = Borrowed {
         instance: instance as usize,
         physical_device: physical_device as usize,
         gipa: gipa as usize,
-    });
+        flags,
+    };
+    match BORROWED.set(Some(wanted)) {
+        Ok(()) => flags,
+        Err(_) => match BORROWED.get() {
+            Some(Some(frozen)) if *frozen == wanted => flags,
+            _ => 0,
+        },
+    }
 }
 
 /// The process's ICD, opened on first use (offline / standalone callers only).
@@ -71,7 +104,8 @@ pub fn describe() -> Option<DeviceDescription> {
             .or_else(|_| unsafe { DeviceDescription::query(instance, pd, ApiVersion::V1_2) })
             .ok()
     };
-    let desc = if let Some(b) = BORROWED.get() {
+    let registered = BORROWED.get_or_init(|| None).as_ref();
+    let desc = if let Some(b) = registered {
         let gipa: avk::PFN_vkGetInstanceProcAddr = unsafe { std::mem::transmute(b.gipa) };
         let static_fn = ash::StaticFn {
             get_instance_proc_addr: gipa,
@@ -87,13 +121,16 @@ pub fn describe() -> Option<DeviceDescription> {
         let device = devices.first().copied()?;
         query(&icd.instance, device)?
     };
-    let enabled = rn_vk_enables(&desc);
+    // Standalone offline callers (air_batch, prewarm) have no borrowed VkDevice; mirror the full
+    // RADV feature set (each feature is still intersected with what the physical device exposes).
+    let flags = registered.map_or(FLAG_ALL, |b| b.flags);
+    let enabled = rn_vk_enables(&desc, flags);
     desc.with_enabled(&enabled).ok()
 }
 
 /// The exact feature/extension subset `RedNaviMTL/rn_vk.c` enables on its `VkDevice`
 /// (intersected with what this physical device actually exposes).
-fn rn_vk_enables(desc: &DeviceDescription) -> EnableSet {
+fn rn_vk_enables(desc: &DeviceDescription, flags: u32) -> EnableSet {
     use VkExtension as E;
     use VkFeature as F;
     let mut set = EnableSet::new();
@@ -128,6 +165,16 @@ fn rn_vk_enables(desc: &DeviceDescription) -> EnableSet {
         F::ShaderStorageImageExtendedFormats,
         F::ShaderStorageImageMultisample,
         F::ShaderStorageImageArrayDynamicIndexing,
+        F::ShaderUniformBufferArrayDynamicIndexing,
+        F::ShaderSampledImageArrayDynamicIndexing,
+        F::ShaderStorageBufferArrayDynamicIndexing,
+        F::GeometryShader,
+        F::ShaderTessellationAndGeometryPointSize,
+        F::MultiDrawIndirect,
+        F::LogicOp,
+        F::ShaderResourceMinLod,
+        F::FullDrawIndexUint32,
+        F::ShaderFloat64,
         // 1.1 (VkPhysicalDeviceVulkan11Features)
         F::StorageBuffer16BitAccess,
         F::UniformAndStorageBuffer16BitAccess,
@@ -136,6 +183,7 @@ fn rn_vk_enables(desc: &DeviceDescription) -> EnableSet {
         F::ShaderDrawParameters,
         // 1.2 (VkPhysicalDeviceVulkan12Features)
         F::ShaderFloat16,
+        F::ShaderStorageImageArrayNonUniformIndexing,
         F::ShaderInt8,
         F::StorageBuffer8BitAccess,
         F::UniformAndStorageBuffer8BitAccess,
@@ -152,6 +200,7 @@ fn rn_vk_enables(desc: &DeviceDescription) -> EnableSet {
         F::ShaderOutputViewportIndex,
         F::SamplerFilterMinmax,
         F::SamplerMirrorClampToEdge,
+        F::DrawIndirectCount,
     ];
     for &f in CORE_1_2_FEATURES {
         if desc.features.contains(&f) {
@@ -262,6 +311,149 @@ fn rn_vk_enables(desc: &DeviceDescription) -> EnableSet {
     }
     if desc.extensions.contains(&E::ExtExternalMemoryHost) {
         set.extensions.insert(E::ExtExternalMemoryHost);
+    }
+    // Order inside a draw: only when the plug-in registered that it enabled the colour access, and the device exposes both the extension and the feature (never depth or stencil).
+    if flags & FLAG_ORDERED_COLOR != 0
+        && desc.extensions.contains(&E::ExtRasterizationOrderAttachmentAccess)
+        && desc.features.contains(&F::RasterizationOrderColorAttachmentAccess)
+    {
+        set.extensions.insert(E::ExtRasterizationOrderAttachmentAccess);
+        set.features.insert(F::RasterizationOrderColorAttachmentAccess);
+    }
+    // Bindless / Argument Buffers Tier 2: Vulkan 1.2 descriptor indexing features.
+    if flags & FLAG_DESCRIPTOR_INDEXING != 0 {
+        const DESC_INDEXING_FEATURES: &[VkFeature] = &[
+            F::RuntimeDescriptorArray,
+            F::DescriptorBindingPartiallyBound,
+            F::DescriptorBindingVariableDescriptorCount,
+            F::DescriptorBindingUpdateUnusedWhilePending,
+            F::DescriptorBindingSampledImageUpdateAfterBind,
+            F::DescriptorBindingStorageImageUpdateAfterBind,
+            F::DescriptorBindingStorageBufferUpdateAfterBind,
+            F::DescriptorBindingUniformTexelBufferUpdateAfterBind,
+            F::DescriptorBindingStorageTexelBufferUpdateAfterBind,
+            F::ShaderSampledImageArrayNonUniformIndexing,
+            F::ShaderStorageBufferArrayNonUniformIndexing,
+            F::ShaderUniformTexelBufferArrayNonUniformIndexing,
+            F::ShaderStorageTexelBufferArrayNonUniformIndexing,
+            F::ShaderUniformTexelBufferArrayDynamicIndexing,
+            F::ShaderStorageTexelBufferArrayDynamicIndexing,
+            F::ShaderInputAttachmentArrayDynamicIndexing,
+        ];
+        for &f in DESC_INDEXING_FEATURES {
+            if desc.features.contains(&f) {
+                set.features.insert(f);
+            }
+        }
+    }
+    // Raster Order Groups (VK_EXT_fragment_shader_interlock).
+    if flags & FLAG_PIXEL_INTERLOCK != 0
+        && desc.extensions.contains(&E::ExtFragmentShaderInterlock)
+    {
+        set.extensions.insert(E::ExtFragmentShaderInterlock);
+        for f in [F::FragmentShaderPixelInterlock, F::FragmentShaderSampleInterlock] {
+            if desc.features.contains(&f) {
+                set.features.insert(f);
+            }
+        }
+    }
+    // Barycentric coordinates / pull-model interpolation (VK_KHR_fragment_shader_barycentric).
+    if flags & FLAG_BARYCENTRIC != 0
+        && desc.extensions.contains(&E::KhrFragmentShaderBarycentric)
+        && desc.features.contains(&F::FragmentShaderBarycentric)
+    {
+        set.extensions.insert(E::KhrFragmentShaderBarycentric);
+        set.features.insert(F::FragmentShaderBarycentric);
+    }
+    // Hardware tessellation (tessellationShader).
+    if flags & FLAG_TESSELLATION != 0 && desc.features.contains(&F::TessellationShader) {
+        set.features.insert(F::TessellationShader);
+    }
+    // Mesh & Object shaders (VK_EXT_mesh_shader).
+    if flags & FLAG_MESH_SHADER != 0 && desc.extensions.contains(&E::ExtMeshShader) {
+        set.extensions.insert(E::ExtMeshShader);
+        for f in [F::TaskShader, F::MeshShader] {
+            if desc.features.contains(&f) {
+                set.features.insert(f);
+            }
+        }
+    }
+    // Hardware Ray Tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query).
+    if flags & FLAG_RAY_TRACING != 0
+        && desc.extensions.contains(&E::KhrDeferredHostOperations)
+        && desc.extensions.contains(&E::KhrAccelerationStructure)
+        && desc.extensions.contains(&E::KhrRayQuery)
+        && desc.features.contains(&F::AccelerationStructure)
+        && desc.features.contains(&F::RayQuery)
+    {
+        set.extensions.insert(E::KhrDeferredHostOperations);
+        set.extensions.insert(E::KhrAccelerationStructure);
+        set.extensions.insert(E::KhrRayQuery);
+        set.features.insert(F::AccelerationStructure);
+        set.features.insert(F::RayQuery);
+    }
+    // Sparse texture residency (shaderResourceResidency).
+    if flags & FLAG_SPARSE_RESIDENCY != 0 && desc.features.contains(&F::ShaderResourceResidency) {
+        set.features.insert(F::ShaderResourceResidency);
+    }
+    // Fragment stencil export (VK_EXT_shader_stencil_export).
+    if flags & FLAG_STENCIL_EXPORT != 0 && desc.extensions.contains(&E::ExtShaderStencilExport) {
+        set.extensions.insert(E::ExtShaderStencilExport);
+    }
+    // Float32 atomics (VK_EXT_shader_atomic_float).
+    if flags & FLAG_ATOMIC_FLOAT != 0 && desc.extensions.contains(&E::ExtShaderAtomicFloat) {
+        set.extensions.insert(E::ExtShaderAtomicFloat);
+        for f in [
+            F::ShaderBufferFloat32Atomics,
+            F::ShaderBufferFloat32AtomicAdd,
+            F::ShaderSharedFloat32Atomics,
+            F::ShaderSharedFloat32AtomicAdd,
+        ] {
+            if desc.features.contains(&f) {
+                set.features.insert(f);
+            }
+        }
+    }
+    // Depth clip enable + unrestricted depth range.
+    if flags & FLAG_DEPTH_CLIP_ENABLE != 0 {
+        if desc.extensions.contains(&E::ExtDepthClipEnable)
+            && desc.features.contains(&F::DepthClipEnable)
+        {
+            set.extensions.insert(E::ExtDepthClipEnable);
+            set.features.insert(F::DepthClipEnable);
+        }
+        if desc.extensions.contains(&E::ExtDepthRangeUnrestricted) {
+            set.extensions.insert(E::ExtDepthRangeUnrestricted);
+        }
+    }
+    // Custom border color & border color swizzle.
+    if flags & FLAG_CUSTOM_BORDER_COLOR != 0 && desc.extensions.contains(&E::ExtCustomBorderColor) {
+        set.extensions.insert(E::ExtCustomBorderColor);
+        if desc.extensions.contains(&E::ExtBorderColorSwizzle) {
+            set.extensions.insert(E::ExtBorderColorSwizzle);
+            for f in [F::BorderColorSwizzle, F::BorderColorSwizzleFromImage] {
+                if desc.features.contains(&f) {
+                    set.features.insert(f);
+                }
+            }
+        }
+    }
+    // Subgroup rotate & fragment full-quad control.
+    if flags & FLAG_SUBGROUP_EXT != 0 {
+        if desc.extensions.contains(&E::KhrShaderSubgroupRotate) {
+            set.extensions.insert(E::KhrShaderSubgroupRotate);
+            for f in [F::ShaderSubgroupRotate, F::ShaderSubgroupRotateClustered] {
+                if desc.features.contains(&f) {
+                    set.features.insert(f);
+                }
+            }
+        }
+        if desc.extensions.contains(&E::KhrShaderQuadControl)
+            && desc.features.contains(&F::ShaderQuadControl)
+        {
+            set.extensions.insert(E::KhrShaderQuadControl);
+            set.features.insert(F::ShaderQuadControl);
+        }
     }
     set
 }
