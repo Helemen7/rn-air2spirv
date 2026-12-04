@@ -53,6 +53,10 @@ const RN_AIR_COLOR_INPUT: u32 = 6;
 const RN_AIR_THREADGROUP_BUFFER: u32 = 7;
 const RN_AIR_UNIFORM_BUFFER: u32 = 10;
 
+const RN_AIR_LINK_SPECIALIZED: u32 = 1 << 0;
+const RN_AIR_LINK_PRIVATE: u32 = 1 << 1;
+const RN_AIR_LINK_BINARY: u32 = 1 << 2;
+
 /// One resource of the module: what it is, where it is bound and how it is read.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -409,7 +413,7 @@ pub unsafe extern "C" fn rn_air_translate_render_pair(
     render_pair_answer(
         vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
         fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
-        rs, &[], &[], vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
+        rs, &[], &[], &[], &[], vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
         err, errlen,
     )
 }
@@ -440,6 +444,52 @@ pub unsafe extern "C" fn rn_air_translate_render_dynamic_v1(
     err: *mut c_char,
     errlen: usize,
 ) -> c_int {
+    rn_air_translate_render_linked_v1(
+        vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+        fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
+        rs, std::ptr::null(), 0, std::ptr::null(), 0,
+        vs_libraries, vs_nlibraries, fs_libraries, fs_nlibraries,
+        vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
+        err, errlen,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate_render_linked_v1(
+    vs_bitcode: *const c_void,
+    vs_bytes: usize,
+    vs_entry: *const c_char,
+    vs_consts: *const rn_air_const,
+    vs_nconsts: u32,
+    fs_bitcode: *const c_void,
+    fs_bytes: usize,
+    fs_entry: *const c_char,
+    fs_consts: *const rn_air_const,
+    fs_nconsts: u32,
+    rs: *const rn_air_render_state,
+    vs_links: *const rn_air_linked_function,
+    vs_nlinks: u32,
+    fs_links: *const rn_air_linked_function,
+    fs_nlinks: u32,
+    vs_libraries: *const rn_air_dynamic_library,
+    vs_nlibraries: u32,
+    fs_libraries: *const rn_air_dynamic_library,
+    fs_nlibraries: u32,
+    vs_info: *mut rn_air_kernel_info,
+    vs_spirv: *mut *mut u32,
+    vs_spirv_bytes: *mut usize,
+    fs_info: *mut rn_air_kernel_info,
+    fs_spirv: *mut *mut u32,
+    fs_spirv_bytes: *mut usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    if (vs_nlinks != 0 && vs_links.is_null()) || (fs_nlinks != 0 && fs_links.is_null()) {
+        set_error(err, errlen, "invalid linked function list");
+        return 1;
+    }
+    let v_links = if vs_nlinks == 0 { &[] } else { std::slice::from_raw_parts(vs_links, vs_nlinks as usize) };
+    let f_links = if fs_nlinks == 0 { &[] } else { std::slice::from_raw_parts(fs_links, fs_nlinks as usize) };
     let parsed = parse_dynamic_libraries(vs_libraries, vs_nlibraries).and_then(|vertex| {
         parse_dynamic_libraries(fs_libraries, fs_nlibraries).map(|fragment| (vertex, fragment))
     });
@@ -447,19 +497,51 @@ pub unsafe extern "C" fn rn_air_translate_render_dynamic_v1(
         Ok(stages) => stages,
         Err(reason) => { set_error(err, errlen, &reason); return 1; }
     };
-    if fs_bitcode.is_null() && fs_bytes == 0 && fragment.is_empty() {
+    if fs_bitcode.is_null() && fs_bytes == 0 && fragment.is_empty() && f_links.is_empty() {
         return translate_answer(
             RN_AIR_VERTEX, vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
             std::ptr::null(), 0, std::ptr::null(), vs_info, vs_spirv, vs_spirv_bytes,
-            err, errlen, std::ptr::null_mut(), &[], &vertex,
+            err, errlen, std::ptr::null_mut(), v_links, &vertex,
         );
     }
     render_pair_answer(
         vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
         fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
-        rs, &vertex, &fragment, vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
+        rs, v_links, f_links, &vertex, &fragment,
+        vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
         err, errlen,
     )
+}
+
+/// Computes the visible/intersection function table handle words assigned by metal2vulkan for
+/// each entry of `links` (0 for private/non-callable entries, 2+k for callable entries).
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_function_table_handles_v1(
+    links: *const rn_air_linked_function,
+    nlinks: u32,
+    out_words: *mut u32,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    if nlinks == 0 {
+        return 0;
+    }
+    if links.is_null() || out_words.is_null() {
+        set_error(err, errlen, "invalid function table handle query");
+        return 1;
+    }
+    let slice = std::slice::from_raw_parts(links, nlinks as usize);
+    let defs = match slice.iter().map(linked_definition).collect::<Result<Vec<_>, _>>() {
+        Ok(d) => d,
+        Err(reason) => { set_error(err, errlen, &reason); return 1; }
+    };
+    let sources = make_linked_sources(&defs);
+    let handles = LinkedSource::table_handles(&sources);
+    let out = std::slice::from_raw_parts_mut(out_words, nlinks as usize);
+    for (dst, handle) in out.iter_mut().zip(handles) {
+        *dst = handle.map_or(0, |h| h.word());
+    }
+    0
 }
 
 unsafe fn render_pair_answer(
@@ -474,6 +556,8 @@ unsafe fn render_pair_answer(
     fs_consts: *const rn_air_const,
     fs_nconsts: u32,
     rs: *const rn_air_render_state,
+    vs_links: &[rn_air_linked_function],
+    fs_links: &[rn_air_linked_function],
     vs_libraries: &[DynamicLibrary],
     fs_libraries: &[DynamicLibrary],
     vs_info: *mut rn_air_kernel_info,
@@ -508,7 +592,7 @@ unsafe fn render_pair_answer(
     match translate_render_pair(
         vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
         fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
-        rs, vs_libraries, fs_libraries,
+        rs, vs_links, fs_links, vs_libraries, fs_libraries,
     ) {
         Ok(((vw, vr), (fw, fr))) => {
             fill_info(vs_info, &vr);
@@ -938,14 +1022,7 @@ fn translate(
     descriptor.constants = function_constants(code, consts, nconsts)?;
     descriptor.dynamic_libraries = libraries;
     let linked = links.iter().map(linked_definition).collect::<Result<Vec<_>, _>>()?;
-    for definition in &linked {
-        let mut source = LinkedSource::new(definition.name, definition.code, &definition.constants)
-            .with_specialized(definition.specialized);
-        if let Some(alias) = definition.alias {
-            source = source.with_specialized_name(alias);
-        }
-        descriptor.linked.push(source);
-    }
+    descriptor.linked = make_linked_sources(&linked);
     let mut inputs = lowering_inputs(profile, &descriptor, stage, rs)?;
     inputs.direct_storage_buffers = true;
     let (compiled, _report) =
@@ -1033,6 +1110,26 @@ struct LinkedDefinition<'a> {
     code: &'a [u8],
     constants: m2v::library::FunctionConstantValues,
     specialized: bool,
+    is_private: bool,
+    is_binary: bool,
+}
+
+fn make_linked_sources<'a>(linked: &'a [LinkedDefinition<'a>]) -> Vec<LinkedSource<'a>> {
+    let mut out = Vec::with_capacity(linked.len());
+    for definition in linked {
+        let mut source = LinkedSource::new(definition.name, definition.code, &definition.constants)
+            .with_specialized(definition.specialized);
+        if let Some(alias) = definition.alias {
+            source = source.with_specialized_name(alias);
+        }
+        if definition.is_private {
+            source = source.with_private();
+        } else if definition.is_binary {
+            source = source.with_binary();
+        }
+        out.push(source);
+    }
+    out
 }
 
 fn linked_definition(link: &rn_air_linked_function) -> Result<LinkedDefinition<'_>, String> {
@@ -1055,7 +1152,9 @@ fn linked_definition(link: &rn_air_linked_function) -> Result<LinkedDefinition<'
     let constants = function_constants(code, link.consts, link.nconsts)?;
     Ok(LinkedDefinition {
         name, alias, code, constants,
-        specialized: link.specialized != 0 || link.nconsts != 0,
+        specialized: (link.specialized & RN_AIR_LINK_SPECIALIZED) != 0 || link.nconsts != 0,
+        is_private: (link.specialized & RN_AIR_LINK_PRIVATE) != 0,
+        is_binary: (link.specialized & RN_AIR_LINK_BINARY) != 0,
     })
 }
 
@@ -1332,6 +1431,8 @@ fn translate_render_pair(
     fs_consts: *const rn_air_const,
     fs_nconsts: u32,
     rs: *const rn_air_render_state,
+    vs_links: &[rn_air_linked_function],
+    fs_links: &[rn_air_linked_function],
     vs_libraries: &[DynamicLibrary],
     fs_libraries: &[DynamicLibrary],
 ) -> Result<((Vec<u32>, Reflection), (Vec<u32>, Reflection)), String> {
@@ -1353,9 +1454,12 @@ fn translate_render_pair(
     };
     let vs_code = unsafe { std::slice::from_raw_parts(vs_bitcode as *const u8, vs_bytes) };
     let fs_code = unsafe { std::slice::from_raw_parts(fs_bitcode as *const u8, fs_bytes) };
+    let vs_linked_defs = vs_links.iter().map(linked_definition).collect::<Result<Vec<_>, _>>()?;
+    let fs_linked_defs = fs_links.iter().map(linked_definition).collect::<Result<Vec<_>, _>>()?;
 
     let mut vs_desc = EntryDescriptor::new(vs_code, EntryRef::Name(&vs_name));
     vs_desc.constants = function_constants(vs_code, vs_consts, vs_nconsts)?;
+    vs_desc.linked = make_linked_sources(&vs_linked_defs);
     vs_desc.dynamic_libraries = vs_libraries;
     let mut vs_inputs = LoweringInputs::new();
     vs_inputs.direct_storage_buffers = true;
@@ -1364,6 +1468,7 @@ fn translate_render_pair(
 
     let mut fs_desc = EntryDescriptor::new(fs_code, EntryRef::Name(&fs_name));
     fs_desc.constants = function_constants(fs_code, fs_consts, fs_nconsts)?;
+    fs_desc.linked = make_linked_sources(&fs_linked_defs);
     fs_desc.dynamic_libraries = fs_libraries;
     let (fs_compiled, _) = if rs.is_null() {
         profile.compile_fragment_for_vertex(&fs_desc, &vs_fn, None, true, &Budget::standard())
