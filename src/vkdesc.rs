@@ -125,7 +125,13 @@ pub fn describe() -> Option<DeviceDescription> {
     // RADV feature set (each feature is still intersected with what the physical device exposes).
     let flags = registered.map_or(FLAG_ALL, |b| b.flags);
     let enabled = rn_vk_enables(&desc, flags);
-    desc.with_enabled(&enabled).ok()
+    match desc.with_enabled(&enabled) {
+        Ok(d) => Some(d),
+        Err(err) => {
+            eprintln!("rn-air2spirv: DeviceDescription::with_enabled rejected enable set: {err}");
+            None
+        }
+    }
 }
 
 /// The exact feature/extension subset `RedNaviMTL/rn_vk.c` enables on its `VkDevice`
@@ -455,6 +461,54 @@ fn rn_vk_enables(desc: &DeviceDescription, flags: u32) -> EnableSet {
             set.features.insert(F::ShaderQuadControl);
         }
     }
+    // Close extension dependencies and enforce Vulkan co-enable & exposure invariants so
+    // `DeviceDescription::with_enabled` never fails on partial ICDs (e.g. SwiftShader).
+    if desc.extensions.contains(&E::KhrPortabilitySubset) {
+        set.extensions.insert(E::KhrPortabilitySubset);
+    }
+    loop {
+        let mut add = Vec::new();
+        let mut drop_ext = Vec::new();
+        for &e in &set.extensions {
+            let mut ok = true;
+            for req in e.requires(desc.api_version) {
+                if !desc.extensions.contains(&req) {
+                    ok = false;
+                    break;
+                }
+                if !set.extensions.contains(&req) {
+                    add.push(req);
+                }
+            }
+            if !ok {
+                drop_ext.push(e);
+            }
+        }
+        if add.is_empty() && drop_ext.is_empty() {
+            break;
+        }
+        for e in add {
+            set.extensions.insert(e);
+        }
+        for e in drop_ext {
+            set.extensions.remove(&e);
+        }
+    }
+    // VUID-VkDeviceCreateInfo-robustBufferAccess-10247
+    if !desc.robust_buffer_access_update_after_bind && set.features.contains(&F::RobustBufferAccess) {
+        set.features.remove(&F::DescriptorBindingStorageBufferUpdateAfterBind);
+        set.features.remove(&F::DescriptorBindingUniformTexelBufferUpdateAfterBind);
+        set.features.remove(&F::DescriptorBindingStorageTexelBufferUpdateAfterBind);
+    }
+    if !set.features.contains(&F::RobustBufferAccess) {
+        set.features.remove(&F::RobustBufferAccess2);
+    }
+    if !set.features.contains(&F::Multiview) {
+        set.features.remove(&F::MultiviewTessellationShader);
+        set.features.remove(&F::MultiviewGeometryShader);
+    }
+    set.features
+        .retain(|f| f.exposure().exposed(desc.api_version, &set.extensions));
     set
 }
 
