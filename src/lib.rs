@@ -20,6 +20,7 @@ use m2v::Budget;
 use m2v::device::{
     ContainmentPolicy, Device, DevicePolicy, DeviceProfile, GuestIsolation,
 };
+use m2v::library::{DynamicLibrary, Library};
 use m2v::pipeline::{EntryDescriptor, EntryRef, LinkedSource, LoweringInputs, SlotInterface, SlotRef};
 use m2v_air::abi::{
     AddressMode, BorderColor, CompareFunction, Filter, MipFilter, Reduction, SamplerState,
@@ -108,6 +109,13 @@ pub struct rn_air_linked_function {
     pub consts: *const rn_air_const,
     pub nconsts: u32,
     pub specialized: u32,
+}
+
+/// A serialized dynamic metallib or universal Metal library.
+#[repr(C)]
+pub struct rn_air_dynamic_library {
+    pub data: *const c_void,
+    pub size: usize,
 }
 
 /// A dynamic [[threadgroup(index)]] byte length the application asked for (rn_air.h).
@@ -250,6 +258,7 @@ pub unsafe extern "C" fn rn_air_translate_stage(
         errlen,
         std::ptr::null_mut(),
         &[],
+        &[],
     )
 }
 
@@ -284,6 +293,7 @@ pub unsafe extern "C" fn rn_air_translate_stage_fc(
         err,
         errlen,
         std::ptr::null_mut(),
+        &[],
         &[],
     )
 }
@@ -322,6 +332,7 @@ pub unsafe extern "C" fn rn_air_translate_stage_tg(
         err,
         errlen,
         std::ptr::null_mut(),
+        &[],
         &[],
     )
 }
@@ -364,6 +375,7 @@ pub unsafe extern "C" fn rn_air_translate_stage_rp(
         errlen,
         std::ptr::null_mut(),
         &[],
+        &[],
     )
 }
 
@@ -384,6 +396,85 @@ pub unsafe extern "C" fn rn_air_translate_render_pair(
     fs_consts: *const rn_air_const,
     fs_nconsts: u32,
     rs: *const rn_air_render_state,
+    vs_info: *mut rn_air_kernel_info,
+    vs_spirv: *mut *mut u32,
+    vs_spirv_bytes: *mut usize,
+    fs_info: *mut rn_air_kernel_info,
+    fs_spirv: *mut *mut u32,
+    fs_spirv_bytes: *mut usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    render_pair_answer(
+        vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+        fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
+        rs, &[], &[], vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
+        err, errlen,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate_render_dynamic_v1(
+    vs_bitcode: *const c_void,
+    vs_bytes: usize,
+    vs_entry: *const c_char,
+    vs_consts: *const rn_air_const,
+    vs_nconsts: u32,
+    fs_bitcode: *const c_void,
+    fs_bytes: usize,
+    fs_entry: *const c_char,
+    fs_consts: *const rn_air_const,
+    fs_nconsts: u32,
+    rs: *const rn_air_render_state,
+    vs_libraries: *const rn_air_dynamic_library,
+    vs_nlibraries: u32,
+    fs_libraries: *const rn_air_dynamic_library,
+    fs_nlibraries: u32,
+    vs_info: *mut rn_air_kernel_info,
+    vs_spirv: *mut *mut u32,
+    vs_spirv_bytes: *mut usize,
+    fs_info: *mut rn_air_kernel_info,
+    fs_spirv: *mut *mut u32,
+    fs_spirv_bytes: *mut usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    let parsed = parse_dynamic_libraries(vs_libraries, vs_nlibraries).and_then(|vertex| {
+        parse_dynamic_libraries(fs_libraries, fs_nlibraries).map(|fragment| (vertex, fragment))
+    });
+    let (vertex, fragment) = match parsed {
+        Ok(stages) => stages,
+        Err(reason) => { set_error(err, errlen, &reason); return 1; }
+    };
+    if fs_bitcode.is_null() && fs_bytes == 0 && fragment.is_empty() {
+        return translate_answer(
+            RN_AIR_VERTEX, vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+            std::ptr::null(), 0, std::ptr::null(), vs_info, vs_spirv, vs_spirv_bytes,
+            err, errlen, std::ptr::null_mut(), &[], &vertex,
+        );
+    }
+    render_pair_answer(
+        vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+        fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
+        rs, &vertex, &fragment, vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
+        err, errlen,
+    )
+}
+
+unsafe fn render_pair_answer(
+    vs_bitcode: *const c_void,
+    vs_bytes: usize,
+    vs_entry: *const c_char,
+    vs_consts: *const rn_air_const,
+    vs_nconsts: u32,
+    fs_bitcode: *const c_void,
+    fs_bytes: usize,
+    fs_entry: *const c_char,
+    fs_consts: *const rn_air_const,
+    fs_nconsts: u32,
+    rs: *const rn_air_render_state,
+    vs_libraries: &[DynamicLibrary],
+    fs_libraries: &[DynamicLibrary],
     vs_info: *mut rn_air_kernel_info,
     vs_spirv: *mut *mut u32,
     vs_spirv_bytes: *mut usize,
@@ -416,7 +507,7 @@ pub unsafe extern "C" fn rn_air_translate_render_pair(
     match translate_render_pair(
         vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
         fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
-        rs,
+        rs, vs_libraries, fs_libraries,
     ) {
         Ok(((vw, vr), (fw, fr))) => {
             fill_info(vs_info, &vr);
@@ -467,6 +558,7 @@ pub unsafe extern "C" fn rn_air_translate(
         errlen,
         std::ptr::null_mut(),
         &[],
+        &[],
     )
 }
 
@@ -506,6 +598,7 @@ pub unsafe extern "C" fn rn_air_translate_compute_resources(
         errlen,
         blob,
         &[],
+        &[],
     )
 }
 
@@ -541,8 +634,97 @@ pub unsafe extern "C" fn rn_air_translate_compute_linked_v1(
     };
     translate_answer(
         RN_AIR_KERNEL, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, std::ptr::null(),
-        info, spirv, spirv_bytes, err, errlen, blob, links,
+        info, spirv, spirv_bytes, err, errlen, blob, links, &[],
     )
+}
+
+unsafe fn dynamic_library_bytes(library: &rn_air_dynamic_library) -> Result<&[u8], String> {
+    if library.data.is_null() || library.size == 0 || library.size > 64 * 1024 * 1024 {
+        return Err("invalid dynamic library byte range".into());
+    }
+    Ok(std::slice::from_raw_parts(library.data.cast(), library.size))
+}
+
+unsafe fn parse_dynamic_libraries(
+    libraries: *const rn_air_dynamic_library,
+    count: u32,
+) -> Result<Vec<DynamicLibrary>, String> {
+    if count == 0 { return Ok(Vec::new()); }
+    if libraries.is_null() || count > 64 { return Err("invalid dynamic library list".into()); }
+    let libraries = std::slice::from_raw_parts(libraries, count as usize);
+    let mut total = 0;
+    libraries.iter().map(|library| {
+        let bytes = dynamic_library_bytes(library)?;
+        total += bytes.len();
+        if total > 64 * 1024 * 1024 { return Err("dynamic libraries exceed the total size limit".into()); }
+        let library = Library::parse(bytes).map_err(|e| e.to_string())?;
+        DynamicLibrary::loaded(library).map_err(|e| e.to_string())
+    }).collect()
+}
+
+/// Verify a Metal dynamic library and write its install name.
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_dynamic_library_info_v1(
+    data: *const c_void,
+    size: usize,
+    name: *mut c_char,
+    namelen: usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    let input = rn_air_dynamic_library { data, size };
+    let result = dynamic_library_bytes(&input).and_then(|bytes| {
+        let library = Library::parse(bytes).map_err(|e| e.to_string())?;
+        let library = DynamicLibrary::new(library, &Budget::standard()).map_err(|e| e.to_string())?;
+        let install_name = library.install_name();
+        if name.is_null() || install_name.is_empty() || install_name.len() >= namelen || install_name.contains('\0') {
+            return Err("invalid dynamic library install name".into());
+        }
+        set_error(name, namelen, install_name);
+        Ok(())
+    });
+    match result {
+        Ok(()) => 0,
+        Err(reason) => { set_error(err, errlen, &reason); 1 }
+    }
+}
+
+/// Compile one compute entry with visible definitions and native dynamic libraries.
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate_compute_dynamic_v1(
+    bitcode: *const c_void,
+    bytes: usize,
+    entry: *const c_char,
+    consts: *const rn_air_const,
+    nconsts: u32,
+    tgs: *const rn_air_tg,
+    ntgs: u32,
+    links: *const rn_air_linked_function,
+    nlinks: u32,
+    libraries: *const rn_air_dynamic_library,
+    nlibraries: u32,
+    info: *mut rn_air_kernel_info,
+    spirv: *mut *mut u32,
+    spirv_bytes: *mut usize,
+    blob: *mut rn_air_compute_resources,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    if !blob.is_null() { std::ptr::write_bytes(blob, 0, 1); }
+    if !spirv.is_null() { *spirv = std::ptr::null_mut(); }
+    if !spirv_bytes.is_null() { *spirv_bytes = 0; }
+    if (nlinks != 0 && links.is_null()) || nlinks > 4096 || libraries.is_null() || nlibraries == 0 || nlibraries > 64 {
+        set_error(err, errlen, "invalid dynamic compute link list");
+        return 1;
+    }
+    let links = if nlinks == 0 { &[] } else { std::slice::from_raw_parts(links, nlinks as usize) };
+    match parse_dynamic_libraries(libraries, nlibraries) {
+        Ok(libraries) => translate_answer(
+            RN_AIR_KERNEL, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, std::ptr::null(),
+            info, spirv, spirv_bytes, err, errlen, blob, links, &libraries,
+        ),
+        Err(reason) => { set_error(err, errlen, &reason); 1 }
+    }
 }
 
 /// The stage of a function, for prewarm bookkeeping: 0 kernel, 1 vertex, 2 fragment, -1
@@ -646,6 +828,7 @@ unsafe fn translate_answer(
     errlen: usize,
     blob: *mut rn_air_compute_resources,
     links: &[rn_air_linked_function],
+    libraries: &[DynamicLibrary],
 ) -> c_int {
     if !blob.is_null() {
         std::ptr::write_bytes(blob, 0, 1);
@@ -674,7 +857,7 @@ unsafe fn translate_answer(
         return 1;
     }
     let _permit = TranslationPermit::acquire();
-    match translate(bitcode, bytes, entry, stage, consts, nconsts, rs, tg_slice, blob, links) {
+    match translate(bitcode, bytes, entry, stage, consts, nconsts, rs, tg_slice, blob, links, libraries) {
         Ok((words, reflection)) => {
             fill_info(info, &reflection);
             let mut boxed = words.into_boxed_slice();
@@ -736,6 +919,7 @@ fn translate(
     tgs: &[rn_air_tg],
     blob: *mut rn_air_compute_resources,
     links: &[rn_air_linked_function],
+    libraries: &[DynamicLibrary],
 ) -> Result<(Vec<u32>, Reflection), String> {
     let name = if entry.is_null() {
         String::new()
@@ -751,6 +935,7 @@ fn translate(
     let code = unsafe { std::slice::from_raw_parts(bitcode as *const u8, bytes) };
     let mut descriptor = EntryDescriptor::new(code, EntryRef::Name(&name));
     descriptor.constants = function_constants(code, consts, nconsts)?;
+    descriptor.dynamic_libraries = libraries;
     if !links.is_empty() {
         let (_, stream) = m2v_air::container::bitcode_stream(code).map_err(|e| e.to_string())?;
         let mut meter = m2v_air::budget::Meter::new(&Budget::standard());
@@ -1148,6 +1333,8 @@ fn translate_render_pair(
     fs_consts: *const rn_air_const,
     fs_nconsts: u32,
     rs: *const rn_air_render_state,
+    vs_libraries: &[DynamicLibrary],
+    fs_libraries: &[DynamicLibrary],
 ) -> Result<((Vec<u32>, Reflection), (Vec<u32>, Reflection)), String> {
     let vs_name = if vs_entry.is_null() {
         String::new()
@@ -1170,6 +1357,7 @@ fn translate_render_pair(
 
     let mut vs_desc = EntryDescriptor::new(vs_code, EntryRef::Name(&vs_name));
     vs_desc.constants = function_constants(vs_code, vs_consts, vs_nconsts)?;
+    vs_desc.dynamic_libraries = vs_libraries;
     let mut vs_inputs = LoweringInputs::new();
     vs_inputs.direct_storage_buffers = true;
     let (vs_compiled, _) = profile.compile_entry(&vs_desc, &vs_inputs, &Budget::standard());
@@ -1177,6 +1365,7 @@ fn translate_render_pair(
 
     let mut fs_desc = EntryDescriptor::new(fs_code, EntryRef::Name(&fs_name));
     fs_desc.constants = function_constants(fs_code, fs_consts, fs_nconsts)?;
+    fs_desc.dynamic_libraries = fs_libraries;
     let (fs_compiled, _) = if rs.is_null() {
         profile.compile_fragment_for_vertex(&fs_desc, &vs_fn, None, true, &Budget::standard())
     } else {

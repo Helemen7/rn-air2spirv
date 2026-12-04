@@ -15,7 +15,7 @@ use crate::budget::{Budget, Meter, SPIRV_WORDS};
 use crate::cache::VariantKey;
 use crate::device::DeviceProfile;
 use crate::error::{DescriptorError, Error};
-use crate::library::{CompiledFunction, FunctionConstantValues};
+use crate::library::{CompiledFunction, DynamicLibrary, FunctionConstantValues};
 use crate::pipeline::artifact::StrategyUse;
 use crate::pipeline::compile::api::CompileReport;
 use crate::pipeline::compile::{
@@ -48,6 +48,8 @@ pub struct EntryDescriptor<'a> {
     /// `MTLLinkedFunctions.functions`: the functions that resolve the entry's visible-function
     /// references.
     pub linked: Vec<LinkedSource<'a>>,
+    /// The dynamic libraries this entry searches, in pipeline link order.
+    pub dynamic_libraries: &'a [DynamicLibrary],
 }
 
 impl<'a> EntryDescriptor<'a> {
@@ -58,6 +60,7 @@ impl<'a> EntryDescriptor<'a> {
             entry,
             constants: FunctionConstantValues::defaults(),
             linked: Vec::new(),
+            dynamic_libraries: &[],
         }
     }
 
@@ -71,7 +74,11 @@ impl<'a> EntryDescriptor<'a> {
             container: None,
             consts: &self.constants,
             linked: &self.linked,
-            dynamic: super::DynamicOrder::default(),
+            dynamic: super::DynamicOrder {
+                libraries: self.dynamic_libraries.iter().collect(),
+                unloaded: self.dynamic_libraries.iter().flat_map(|library| library.library().dependencies())
+                    .find(|name| !self.dynamic_libraries.iter().any(|library| library.install_name() == *name)),
+            },
             inputs,
             shared: super::Shared::Nothing,
         }
