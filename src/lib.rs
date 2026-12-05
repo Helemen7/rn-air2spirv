@@ -30,7 +30,9 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 mod abi_layout;
+mod bindless;
 mod inline_layout;
+mod pipelines;
 mod vkdesc;
 
 pub use abi_layout::{rn_air_abi_layout, rn_air_abi_layout_v1};
@@ -51,6 +53,10 @@ const RN_AIR_STATIC_SAMPLER: u32 = 4;
 const RN_AIR_COLOR_INPUT: u32 = 6;
 const RN_AIR_THREADGROUP_BUFFER: u32 = 7;
 const RN_AIR_UNIFORM_BUFFER: u32 = 10;
+
+const RN_AIR_LINK_SPECIALIZED: u32 = 1 << 0;
+const RN_AIR_LINK_PRIVATE: u32 = 1 << 1;
+const RN_AIR_LINK_BINARY: u32 = 1 << 2;
 
 /// One resource of the module: what it is, where it is bound and how it is read.
 #[repr(C)]
@@ -408,7 +414,7 @@ pub unsafe extern "C" fn rn_air_translate_render_pair(
     render_pair_answer(
         vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
         fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
-        rs, &[], &[], vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
+        rs, &[], &[], &[], &[], vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
         err, errlen,
     )
 }
@@ -439,6 +445,52 @@ pub unsafe extern "C" fn rn_air_translate_render_dynamic_v1(
     err: *mut c_char,
     errlen: usize,
 ) -> c_int {
+    rn_air_translate_render_linked_v1(
+        vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+        fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
+        rs, std::ptr::null(), 0, std::ptr::null(), 0,
+        vs_libraries, vs_nlibraries, fs_libraries, fs_nlibraries,
+        vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
+        err, errlen,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate_render_linked_v1(
+    vs_bitcode: *const c_void,
+    vs_bytes: usize,
+    vs_entry: *const c_char,
+    vs_consts: *const rn_air_const,
+    vs_nconsts: u32,
+    fs_bitcode: *const c_void,
+    fs_bytes: usize,
+    fs_entry: *const c_char,
+    fs_consts: *const rn_air_const,
+    fs_nconsts: u32,
+    rs: *const rn_air_render_state,
+    vs_links: *const rn_air_linked_function,
+    vs_nlinks: u32,
+    fs_links: *const rn_air_linked_function,
+    fs_nlinks: u32,
+    vs_libraries: *const rn_air_dynamic_library,
+    vs_nlibraries: u32,
+    fs_libraries: *const rn_air_dynamic_library,
+    fs_nlibraries: u32,
+    vs_info: *mut rn_air_kernel_info,
+    vs_spirv: *mut *mut u32,
+    vs_spirv_bytes: *mut usize,
+    fs_info: *mut rn_air_kernel_info,
+    fs_spirv: *mut *mut u32,
+    fs_spirv_bytes: *mut usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    if (vs_nlinks != 0 && vs_links.is_null()) || (fs_nlinks != 0 && fs_links.is_null()) {
+        set_error(err, errlen, "invalid linked function list");
+        return 1;
+    }
+    let v_links = if vs_nlinks == 0 { &[] } else { std::slice::from_raw_parts(vs_links, vs_nlinks as usize) };
+    let f_links = if fs_nlinks == 0 { &[] } else { std::slice::from_raw_parts(fs_links, fs_nlinks as usize) };
     let parsed = parse_dynamic_libraries(vs_libraries, vs_nlibraries).and_then(|vertex| {
         parse_dynamic_libraries(fs_libraries, fs_nlibraries).map(|fragment| (vertex, fragment))
     });
@@ -446,19 +498,51 @@ pub unsafe extern "C" fn rn_air_translate_render_dynamic_v1(
         Ok(stages) => stages,
         Err(reason) => { set_error(err, errlen, &reason); return 1; }
     };
-    if fs_bitcode.is_null() && fs_bytes == 0 && fragment.is_empty() {
+    if fs_bitcode.is_null() && fs_bytes == 0 && fragment.is_empty() && f_links.is_empty() {
         return translate_answer(
             RN_AIR_VERTEX, vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
             std::ptr::null(), 0, std::ptr::null(), vs_info, vs_spirv, vs_spirv_bytes,
-            err, errlen, std::ptr::null_mut(), &[], &vertex,
+            err, errlen, std::ptr::null_mut(), v_links, &vertex,
         );
     }
     render_pair_answer(
         vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
         fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
-        rs, &vertex, &fragment, vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
+        rs, v_links, f_links, &vertex, &fragment,
+        vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
         err, errlen,
     )
+}
+
+/// Computes the visible/intersection function table handle words assigned by metal2vulkan for
+/// each entry of `links` (0 for private/non-callable entries, 2+k for callable entries).
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_function_table_handles_v1(
+    links: *const rn_air_linked_function,
+    nlinks: u32,
+    out_words: *mut u32,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    if nlinks == 0 {
+        return 0;
+    }
+    if links.is_null() || out_words.is_null() {
+        set_error(err, errlen, "invalid function table handle query");
+        return 1;
+    }
+    let slice = std::slice::from_raw_parts(links, nlinks as usize);
+    let defs = match slice.iter().map(linked_definition).collect::<Result<Vec<_>, _>>() {
+        Ok(d) => d,
+        Err(reason) => { set_error(err, errlen, &reason); return 1; }
+    };
+    let sources = make_linked_sources(&defs);
+    let handles = LinkedSource::table_handles(&sources);
+    let out = std::slice::from_raw_parts_mut(out_words, nlinks as usize);
+    for (dst, handle) in out.iter_mut().zip(handles) {
+        *dst = handle.map_or(0, |h| h.word());
+    }
+    0
 }
 
 unsafe fn render_pair_answer(
@@ -473,6 +557,8 @@ unsafe fn render_pair_answer(
     fs_consts: *const rn_air_const,
     fs_nconsts: u32,
     rs: *const rn_air_render_state,
+    vs_links: &[rn_air_linked_function],
+    fs_links: &[rn_air_linked_function],
     vs_libraries: &[DynamicLibrary],
     fs_libraries: &[DynamicLibrary],
     vs_info: *mut rn_air_kernel_info,
@@ -507,7 +593,7 @@ unsafe fn render_pair_answer(
     match translate_render_pair(
         vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
         fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
-        rs, vs_libraries, fs_libraries,
+        rs, vs_links, fs_links, vs_libraries, fs_libraries,
     ) {
         Ok(((vw, vr), (fw, fr))) => {
             fill_info(vs_info, &vr);
@@ -936,25 +1022,8 @@ fn translate(
     let mut descriptor = EntryDescriptor::new(code, EntryRef::Name(&name));
     descriptor.constants = function_constants(code, consts, nconsts)?;
     descriptor.dynamic_libraries = libraries;
-    if !links.is_empty() {
-        let (_, stream) = m2v_air::container::bitcode_stream(code).map_err(|e| e.to_string())?;
-        let mut meter = m2v_air::budget::Meter::new(&Budget::standard());
-        let decoded = m2v_air::decode(stream, &mut meter).map_err(|e| e.to_string())?;
-        if decoded.abi.entries.iter().any(|entry| {
-            entry.name.to_string() == name && decoded.abi.reaches_function_tables(entry)
-        }) {
-            return Err(format!("{name}: compute function tables are not supported by the plug-in"));
-        }
-    }
     let linked = links.iter().map(linked_definition).collect::<Result<Vec<_>, _>>()?;
-    for definition in &linked {
-        let mut source = LinkedSource::new(definition.name, definition.code, &definition.constants)
-            .with_specialized(definition.specialized);
-        if let Some(alias) = definition.alias {
-            source = source.with_specialized_name(alias);
-        }
-        descriptor.linked.push(source);
-    }
+    descriptor.linked = make_linked_sources(&linked);
     let mut inputs = lowering_inputs(profile, &descriptor, stage, rs)?;
     inputs.direct_storage_buffers = true;
     let (compiled, _report) =
@@ -969,15 +1038,16 @@ fn translate(
     } else {
         Vec::new()
     };
-    // The plug-in binds one descriptor set per stage: vertex and kernel modules keep set 0,
-    // fragment modules move their resources to set 1 and framebuffer-fetch inputs to set 3.
-    // metal2vulkan numbers its dense bindings from set 0, so the SPIR-V decorations are
-    // rewritten here; the layout's binding numbers are unchanged.
+    // The plug-in binds one descriptor set per stage (0 compute/vertex, 1 fragment), Set 2 for
+    // the device-global bindless descriptor heap (m2v's Set 1), and Set 3 for fragment input
+    // attachments.
     let stage_set = if stage == RN_AIR_FRAGMENT { 1 } else { 0 };
     let want_sidecar = stage == RN_AIR_KERNEL && !blob.is_null();
     check_layout_supported(&module.layout, stage, want_sidecar)?;
-    let decorations = remap_descriptor_sets(&mut module.words, stage_set);
-    let mut reflection = reflect(&function, &module, stage, &decorations);
+    let (decorations, uses_heap) =
+        bindless::remap_sets_and_heap(&mut module.words, stage_set, &module.layout)
+            .map_err(|e| format!("{name}: {e}"))?;
+    let mut reflection = reflect(&function, &module, stage, &decorations, uses_heap, want_sidecar);
     for binding in tg_bindings {
         let known = reflection
             .bindings
@@ -1041,6 +1111,26 @@ struct LinkedDefinition<'a> {
     code: &'a [u8],
     constants: m2v::library::FunctionConstantValues,
     specialized: bool,
+    is_private: bool,
+    is_binary: bool,
+}
+
+fn make_linked_sources<'a>(linked: &'a [LinkedDefinition<'a>]) -> Vec<LinkedSource<'a>> {
+    let mut out = Vec::with_capacity(linked.len());
+    for definition in linked {
+        let mut source = LinkedSource::new(definition.name, definition.code, &definition.constants)
+            .with_specialized(definition.specialized);
+        if let Some(alias) = definition.alias {
+            source = source.with_specialized_name(alias);
+        }
+        if definition.is_private {
+            source = source.with_private();
+        } else if definition.is_binary {
+            source = source.with_binary();
+        }
+        out.push(source);
+    }
+    out
 }
 
 fn linked_definition(link: &rn_air_linked_function) -> Result<LinkedDefinition<'_>, String> {
@@ -1063,7 +1153,9 @@ fn linked_definition(link: &rn_air_linked_function) -> Result<LinkedDefinition<'
     let constants = function_constants(code, link.consts, link.nconsts)?;
     Ok(LinkedDefinition {
         name, alias, code, constants,
-        specialized: link.specialized != 0 || link.nconsts != 0,
+        specialized: (link.specialized & RN_AIR_LINK_SPECIALIZED) != 0 || link.nconsts != 0,
+        is_private: (link.specialized & RN_AIR_LINK_PRIVATE) != 0,
+        is_binary: (link.specialized & RN_AIR_LINK_BINARY) != 0,
     })
 }
 
@@ -1149,6 +1241,13 @@ fn storage_mip_arrays(
         match &field.field {
             PushField::DispatchRegion if matches!(field.loc, PushLoc::Push { offset: 0 }) && field.size == 32 => {}
             PushField::TextureLevels(slot) if arrays.iter().any(|a| a.slot == *slot) => {}
+            PushField::RootTableAddress
+            | PushField::ExecutionStatusAddress
+            | PushField::SlotBindOffset(_)
+            | PushField::SlotGuestBase(_)
+            | PushField::StageInRegion
+            | PushField::InstanceCount(_)
+            | PushField::StageInStride(_) => {}
             other => return Err(format!("the push constant {other:?} is not handled for a mip-chain module")),
         }
     }
@@ -1333,6 +1432,8 @@ fn translate_render_pair(
     fs_consts: *const rn_air_const,
     fs_nconsts: u32,
     rs: *const rn_air_render_state,
+    vs_links: &[rn_air_linked_function],
+    fs_links: &[rn_air_linked_function],
     vs_libraries: &[DynamicLibrary],
     fs_libraries: &[DynamicLibrary],
 ) -> Result<((Vec<u32>, Reflection), (Vec<u32>, Reflection)), String> {
@@ -1354,9 +1455,12 @@ fn translate_render_pair(
     };
     let vs_code = unsafe { std::slice::from_raw_parts(vs_bitcode as *const u8, vs_bytes) };
     let fs_code = unsafe { std::slice::from_raw_parts(fs_bitcode as *const u8, fs_bytes) };
+    let vs_linked_defs = vs_links.iter().map(linked_definition).collect::<Result<Vec<_>, _>>()?;
+    let fs_linked_defs = fs_links.iter().map(linked_definition).collect::<Result<Vec<_>, _>>()?;
 
     let mut vs_desc = EntryDescriptor::new(vs_code, EntryRef::Name(&vs_name));
     vs_desc.constants = function_constants(vs_code, vs_consts, vs_nconsts)?;
+    vs_desc.linked = make_linked_sources(&vs_linked_defs);
     vs_desc.dynamic_libraries = vs_libraries;
     let mut vs_inputs = LoweringInputs::new();
     vs_inputs.direct_storage_buffers = true;
@@ -1365,6 +1469,7 @@ fn translate_render_pair(
 
     let mut fs_desc = EntryDescriptor::new(fs_code, EntryRef::Name(&fs_name));
     fs_desc.constants = function_constants(fs_code, fs_consts, fs_nconsts)?;
+    fs_desc.linked = make_linked_sources(&fs_linked_defs);
     fs_desc.dynamic_libraries = fs_libraries;
     let (fs_compiled, _) = if rs.is_null() {
         profile.compile_fragment_for_vertex(&fs_desc, &vs_fn, None, true, &Budget::standard())
@@ -1398,10 +1503,12 @@ fn translate_render_pair(
         .map_err(|e| format!("vertex {vs_name}: {e}"))?;
     check_layout_supported(&pair.fragment.layout, RN_AIR_FRAGMENT, false)
         .map_err(|e| format!("fragment {fs_name}: {e}"))?;
-    let v_dec = remap_descriptor_sets(&mut pair.vertex.words, 0);
-    let f_dec = remap_descriptor_sets(&mut pair.fragment.words, 1);
-    let v_refl = reflect(&vs_fn, &pair.vertex, RN_AIR_VERTEX, &v_dec);
-    let f_refl = reflect(&fs_fn, &pair.fragment, RN_AIR_FRAGMENT, &f_dec);
+    let (v_dec, v_heap) = bindless::remap_sets_and_heap(&mut pair.vertex.words, 0, &pair.vertex.layout)
+        .map_err(|e| format!("vertex {vs_name}: {e}"))?;
+    let (f_dec, f_heap) = bindless::remap_sets_and_heap(&mut pair.fragment.words, 1, &pair.fragment.layout)
+        .map_err(|e| format!("fragment {fs_name}: {e}"))?;
+    let v_refl = reflect(&vs_fn, &pair.vertex, RN_AIR_VERTEX, &v_dec, v_heap, false);
+    let f_refl = reflect(&fs_fn, &pair.fragment, RN_AIR_FRAGMENT, &f_dec, f_heap, false);
     v_refl.check_binding_count(&vs_name)?;
     f_refl.check_binding_count(&fs_name)?;
     Ok(((pair.vertex.words, v_refl), (pair.fragment.words, f_refl)))
@@ -1674,25 +1781,45 @@ fn data_type_named(name: &str) -> Option<m2v::metal::DataType> {
     })
 }
 
-/// Refuse, before any SPIR-V exists, a layout the plug-in's one-descriptor-per-binding model
-/// cannot express: the handle heap's second set, descriptor arrays, unbound push constants on
-/// graphics stages, and the resource classes rn_air.h has no kind for.
+/// Check that the linked module's descriptor layout and push constants fit RedNaviMTL's runtime
+/// model: per-stage Set 0 (remapped to 0/1/3), canonical Set 2 bindless descriptor heap (m2v Set 1),
+/// synthetic runtime tables, and <= 128-byte push constant ranges on any stage.
 fn check_layout_supported(
     layout: &m2v::pipeline::PipelineLayout,
-    stage: c_int,
+    _stage: c_int,
     allow_sidecar: bool,
 ) -> Result<(), String> {
-    use m2v::pipeline::BindingSource as B;
-    if stage != RN_AIR_KERNEL && !layout.push_constants.is_empty() {
-        return Err(format!(
-            "graphics stage needs push constants ({:?}) which the plug-in does not push",
-            layout.push_constants
-        ));
+    use m2v::pipeline::{BindingSource as B, Stage, SyntheticBinding as S};
+    for range in &layout.push_constants {
+        if range.offset.saturating_add(range.size) > 128 {
+            return Err(format!(
+                "push constant range {}..{} exceeds 128-byte Vulkan guarantee",
+                range.offset,
+                range.offset.saturating_add(range.size)
+            ));
+        }
     }
     for set in &layout.sets {
+        if set.set == 1 {
+            for binding in &set.bindings {
+                let B::Heap(class) = binding.source else {
+                    return Err(format!(
+                        "set 1 binding {} is not a bindless heap array ({binding:?})",
+                        binding.binding
+                    ));
+                };
+                if bindless::canonical_heap_binding(class).is_none() {
+                    return Err(format!(
+                        "set 1 binding {} uses an unsupported heap class ({class:?})",
+                        binding.binding
+                    ));
+                }
+            }
+            continue;
+        }
         if set.set != 0 {
             return Err(format!(
-                "descriptor set {} (the handle heap) is not supported by the plug-in",
+                "descriptor set {} is not supported by the plug-in",
                 set.set
             ));
         }
@@ -1710,21 +1837,40 @@ fn check_layout_supported(
                 ));
             }
             let unsupported = match binding.source {
-                B::Buffer(_) | B::Texture(_) | B::Sampler(_) | B::SeparateTexture { .. }
-                | B::SeparateSampler { .. } | B::InputAttachment(_) => false,
+                B::Buffer(_)
+                | B::Texture(_)
+                | B::Sampler(_)
+                | B::SeparateTexture { .. }
+                | B::SeparateSampler { .. }
+                | B::HeapSampler { .. }
+                | B::InputAttachment(_)
+                | B::AccelerationStructure { .. }
+                | B::TileAttachment(_) => false,
                 B::Synthetic {
-                    stage: m2v::pipeline::Stage::Kernel,
-                    binding: m2v::pipeline::SyntheticBinding::ConstantBlob,
+                    binding:
+                        S::HandleTable
+                        | S::SamplerTable
+                        | S::RootTable
+                        | S::FunctionTableDirectory
+                        | S::ExecutionStatus
+                        | S::TessellationFactors
+                        | S::PatchIndices
+                        | S::ControlPointIndices
+                        | S::Imageblock
+                        | S::ShadowStencil
+                        | S::TileMemory,
+                    ..
+                } => false,
+                B::Synthetic {
+                    stage: Stage::Kernel,
+                    binding: S::ConstantBlob,
                 } if allow_sidecar
                     && binding.count == 1
                     && binding.ty == m2v::vk::DescriptorType::STORAGE_BUFFER =>
                 {
                     false
                 }
-                other => {
-                    let _ = other;
-                    true
-                }
+                _ => true,
             };
             if unsupported {
                 return Err(format!(
@@ -1738,87 +1884,23 @@ fn check_layout_supported(
 }
 
 // SPIR-V Decoration enumerants the remap and the scan name.
-const DECORATION_LOCATION: u32 = 30;
-const DECORATION_DESCRIPTOR_SET: u32 = 34;
-const DECORATION_BUILT_IN: u32 = 11;
-const DECORATION_INPUT_ATTACHMENT_INDEX: u32 = 43;
 const BUILT_IN_VERTEX_INDEX: u32 = 42;
 const BUILT_IN_INSTANCE_INDEX: u32 = 43;
 const STORAGE_CLASS_INPUT: u32 = 1;
 const STORAGE_CLASS_OUTPUT: u32 = 3;
 
 /// One OpDecorate's target and what it decorates, collected for the set remap and the scan.
-struct Decorations {
+pub(crate) struct Decorations {
     /// Variable id -> (word index of its DescriptorSet literal, the set it had).
-    set_literal_at: BTreeMap<u32, (usize, u32)>,
+    pub(crate) set_literal_at: BTreeMap<u32, (usize, u32)>,
     /// Variable ids carrying an InputAttachmentIndex decoration.
-    input_attachments: std::collections::BTreeSet<u32>,
+    pub(crate) input_attachments: std::collections::BTreeSet<u32>,
     /// Variable id -> Location literal.
-    locations: BTreeMap<u32, u32>,
+    pub(crate) locations: BTreeMap<u32, u32>,
     /// Variable id -> BuiltIn literal.
-    builtins: BTreeMap<u32, u32>,
+    pub(crate) builtins: BTreeMap<u32, u32>,
     /// Variable id -> storage class of its OpVariable.
-    storage: BTreeMap<u32, u32>,
-}
-
-/// Walk the module once, collecting the decorations and variable storage classes the answers
-/// need, then rewrite every DescriptorSet literal to the stage's set (3 for input attachments).
-fn remap_descriptor_sets(words: &mut [u32], stage_set: u32) -> Decorations {
-    let mut d = Decorations {
-        set_literal_at: BTreeMap::new(),
-        input_attachments: Default::default(),
-        locations: BTreeMap::new(),
-        builtins: BTreeMap::new(),
-        storage: BTreeMap::new(),
-    };
-    let mut i = 5usize; // past the header
-    while i < words.len() {
-        let wc = (words[i] >> 16) as usize;
-        if wc == 0 {
-            break;
-        }
-        let opcode = words[i] & 0xffff;
-        match opcode {
-            // OpDecorate: target, decoration, literals.
-            71 if wc >= 3 => {
-                let target = words[i + 1];
-                match words[i + 2] {
-                    DECORATION_DESCRIPTOR_SET if wc >= 4 => {
-                        d.set_literal_at.insert(target, (i + 3, words[i + 3]));
-                    }
-                    DECORATION_INPUT_ATTACHMENT_INDEX => {
-                        d.input_attachments.insert(target);
-                    }
-                    DECORATION_LOCATION if wc >= 4 => {
-                        d.locations.insert(target, words[i + 3]);
-                    }
-                    DECORATION_BUILT_IN if wc >= 4 => {
-                        d.builtins.insert(target, words[i + 3]);
-                    }
-                    _ => {}
-                }
-            }
-            // OpMemberDecorate has the member index before the decoration; skipped on purpose.
-            // OpVariable: result type, result id, storage class.
-            59 if wc >= 4 => {
-                d.storage.insert(words[i + 2], words[i + 3]);
-            }
-            _ => {}
-        }
-        i += wc;
-    }
-    for (id, (at, original)) in &d.set_literal_at {
-        if *original != 0 {
-            continue; // a second set (the handle heap) keeps its number
-        }
-        let new_set = if d.input_attachments.contains(id) {
-            3
-        } else {
-            stage_set
-        };
-        words[*at] = new_set;
-    }
-    d
+    pub(crate) storage: BTreeMap<u32, u32>,
 }
 
 /// The stage answers the plug-in reads from the SPIR-V itself: the fragment's color outputs
@@ -1854,11 +1936,12 @@ fn reflect(
     module: &m2v::pipeline::StandaloneModule,
     stage: c_int,
     decorations: &Decorations,
+    uses_heap: bool,
+    want_sidecar: bool,
 ) -> Reflection {
     let mut bindings = Vec::new();
-    // The layout numbers every statically used descriptor of the function; join each binding to
-    // its Metal slot for the kind and access the plug-in reports. Only set 0 exists in a
-    // standalone module; a second set is the handle heap, which the plug-in cannot bind.
+    // Reflect set 0 (per-stage descriptors + synthetic tables). Set 1 (m2v's handle heap) is
+    // remapped to RedNaviMTL's fixed canonical Set 2 layout and signalled with RN_AIR_HEAP_MARKER.
     for descriptor_set in &module.layout.sets {
         if descriptor_set.set != 0 {
             continue;
@@ -1868,6 +1951,20 @@ fn reflect(
         }
     }
     reflect_threadgroup(function, &mut bindings);
+    if uses_heap {
+        bindings.push(rn_air_binding {
+            metal_index: bindless::RN_VK_HEAP_SET,
+            binding: bindless::RN_HEAP_BINDING_COUNT,
+            kind: bindless::RN_AIR_HEAP_MARKER,
+            ..Default::default()
+        });
+    }
+    bindless::reflect_push_fields(
+        function,
+        stage == RN_AIR_KERNEL,
+        stage == RN_AIR_KERNEL && want_sidecar,
+        &mut bindings,
+    );
     let mut local_size = [0u32; 3];
     scan_local_size(&module.words, &mut local_size);
     let push_bytes = module
@@ -1932,14 +2029,14 @@ fn reflect_binding(
             let Some(SlotInterface::Buffer(buf)) = slots.get(&slot) else {
                 return;
             };
-            if buf.kind != m2v::pipeline::BufferKind::Buffer {
-                return; // a function table is not a buffer the plug-in binds
-            }
             b.metal_index = slot.index;
-            b.kind = if binding.ty == m2v::vk::DescriptorType::UNIFORM_BUFFER {
-                RN_AIR_UNIFORM_BUFFER
-            } else {
-                RN_AIR_BUFFER
+            b.kind = match buf.kind {
+                m2v::pipeline::BufferKind::VisibleFunctionTable => bindless::RN_AIR_VISIBLE_FUNC_TABLE,
+                m2v::pipeline::BufferKind::IntersectionFunctionTable => {
+                    bindless::RN_AIR_INTERSECTION_FUNC_TABLE
+                }
+                _ if binding.ty == m2v::vk::DescriptorType::UNIFORM_BUFFER => RN_AIR_UNIFORM_BUFFER,
+                _ => RN_AIR_BUFFER,
             };
             b.writable = u32::from(buf.access.write);
         }
@@ -1973,7 +2070,7 @@ fn reflect_binding(
             b.kind = RN_AIR_TEXTURE;
             b.dim = texture_dim(tex.texture_type);
         }
-        B::SeparateSampler { sampler, .. } => match sampler.sampler {
+        B::SeparateSampler { sampler, .. } | B::HeapSampler { sampler, .. } => match sampler.sampler {
             m2v::pipeline::SamplerRef::Slot(index) => {
                 b.metal_index = index;
                 b.kind = RN_AIR_SAMPLER;
@@ -1990,8 +2087,65 @@ fn reflect_binding(
             b.metal_index = color;
             b.kind = RN_AIR_COLOR_INPUT;
         }
-        // Everything else (combined image samplers, heaps, tile and acceleration resources,
-        // synthetic tables) has no rn_air.h kind; check_layout_supported refuses it first.
+        B::AccelerationStructure { slot, level } => {
+            b.metal_index = slot.index;
+            b.kind = bindless::RN_AIR_ACCELERATION_STRUCTURE;
+            b.dim = match level {
+                m2v::pipeline::AccelerationStructureLevel::Primitive => 0,
+                m2v::pipeline::AccelerationStructureLevel::Instance => 1,
+                _ => 0,
+            };
+        }
+        B::TileAttachment(color) => {
+            b.metal_index = color;
+            b.kind = bindless::RN_AIR_TILE_ATTACHMENT;
+            b.writable = 1;
+            b.dim = 1; // 2D
+        }
+        B::Synthetic {
+            binding: synth, ..
+        } => {
+            use m2v::pipeline::SyntheticBinding as S;
+            match synth {
+                S::HandleTable => b.kind = bindless::RN_AIR_HANDLE_TABLE,
+                S::SamplerTable => b.kind = bindless::RN_AIR_SAMPLER_TABLE,
+                S::RootTable => b.kind = bindless::RN_AIR_ROOT_TABLE,
+                S::FunctionTableDirectory => b.kind = bindless::RN_AIR_FUNC_TABLE_DIR,
+                S::ExecutionStatus => {
+                    b.kind = bindless::RN_AIR_EXEC_STATUS;
+                    b.writable = 1;
+                }
+                S::TessellationFactors => {
+                    b.kind = bindless::RN_AIR_TESS_FACTORS;
+                    b.metal_index = 0;
+                }
+                S::PatchIndices => {
+                    b.kind = bindless::RN_AIR_TESS_FACTORS;
+                    b.metal_index = 1;
+                }
+                S::ControlPointIndices => {
+                    b.kind = bindless::RN_AIR_TESS_FACTORS;
+                    b.metal_index = 2;
+                }
+                S::Imageblock => {
+                    b.kind = bindless::RN_AIR_IMAGEBLOCK;
+                    b.metal_index = 0;
+                    b.writable = 1;
+                }
+                S::TileMemory => {
+                    b.kind = bindless::RN_AIR_IMAGEBLOCK;
+                    b.metal_index = 1;
+                    b.writable = 1;
+                }
+                S::ShadowStencil => {
+                    b.kind = bindless::RN_AIR_SHADOW_STENCIL;
+                    b.writable = 1;
+                }
+                // ConstantBlob is reported through rn_air_compute_resources sidecar.
+                S::ConstantBlob => return,
+                _ => return,
+            }
+        }
         _ => return,
     }
     out.push(b);

@@ -429,6 +429,25 @@ impl<'a> LinkedSource<'a> {
         self.key.specialized = specialized;
         self
     }
+
+    /// Place this function in `MTLLinkedFunctions.privateFunctions` (reference-only, no table handle).
+    pub fn with_private(mut self) -> LinkedSource<'a> {
+        self.key.list = LinkedList::PrivateFunctions;
+        self
+    }
+
+    /// Place this function in `MTLLinkedFunctions.binaryFunctions` (table-callable, not reference-resolved).
+    pub fn with_binary(mut self) -> LinkedSource<'a> {
+        self.key.list = LinkedList::BinaryFunctions;
+        self
+    }
+
+    /// Compute the `FunctionHandle` assigned to each source in `sources`, matching what
+    /// canonicalization switches on for visible/intersection function table calls.
+    pub fn table_handles(sources: &[LinkedSource<'_>]) -> Vec<Option<crate::pipeline::FunctionHandle>> {
+        let keys: Vec<LinkedKey<'_>> = sources.iter().map(|s| s.key).collect();
+        crate::pipeline::table::handles(&keys)
+    }
 }
 
 /// The key of `f`, listed in `list`.
