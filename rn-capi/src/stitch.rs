@@ -1014,6 +1014,64 @@ fn link_visible(kernel: &[u8], fns: &[(String, Vec<u8>)]) -> Result<String, Stri
     Ok(ctx.print(dest))
 }
 
+/// The kernel `kernel` (bitcode or text) linked with the visible functions of its pipeline (`linkedFunctions`), `fns` in the order of the pipeline's function list, the function at
+/// position k having the handle word k + 1 (0 is the null function). A kernel that reads a visible function table (`visible_function_table`) is specialized for the whole list: its
+/// table parameter becomes a buffer of 64-bit handle words, one per slot, and every lookup dispatches on the word read there (`specialize_runtime_table_module`), so
+/// `setFunction:atIndex:` after the pipeline exists is only a store into that buffer. A kernel without a table is linked as `link_visible` does it.
+fn link_runtime(kernel: &[u8], fns: &[(String, Vec<u8>)]) -> Result<String, String> {
+    let is_bc = |b: &[u8]| b.starts_with(b"BC\xC0\xDE") || b.starts_with(&[0xDE, 0xC0, 0x17, 0x0B]);
+    let text_of = |b: &[u8], what: &str| -> Result<String, String> {
+        if is_bc(b) {
+            llvmc::bitcode_to_text(b).ok_or("libLLVM.dylib cannot be loaded next to the translator: linking needs it")?.map_err(|e| format!("{what}: {e}"))
+        } else {
+            Ok(String::from_utf8_lossy(b).into_owned())
+        }
+    };
+    let kernel_ll = text_of(kernel, "kernel")?;
+    if !kernel_ll.contains("air.visible_function_table") && !kernel_ll.contains("@air.get_function_pointer_visible_function_table(") {
+        return link_visible(kernel, fns);
+    }
+    let mut candidates = Vec::with_capacity(fns.len());
+    for (name, b) in fns {
+        candidates.push((name.clone(), text_of(b, name)?));
+    }
+    let references = candidates
+        .iter()
+        .map(|(symbol, module_ll)| metal2vulkan::linked_functions::LinkedFunctionReference { symbol: symbol.clone(), module_ll: module_ll.clone() })
+        .collect();
+    metal2vulkan::specialize_runtime_table_module(&kernel_ll, metal2vulkan::passes::Stage::Kernel, references, &candidates)
+}
+
+/// `rn_air_link_visible` for a pipeline whose kernel reads visible function tables: see `link_runtime`. The text it returns goes to rn_air_translate_stage_fc in place of the
+/// kernel's bitcode. Returns 0 and a text released with free(), or a reason in `err`.
+///
+/// # Safety
+/// `kernel` points to `bytes` bytes; `fns` to `nfns` entries.
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_link_runtime(
+    kernel: *const c_void,
+    bytes: usize,
+    fns: *const RnAirStitchFunction,
+    nfns: u32,
+    text: *mut *mut c_char,
+    text_bytes: *mut usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> i32 {
+    let outcome = std::panic::catch_unwind(|| -> Result<String, String> {
+        if kernel.is_null() || bytes == 0 || (nfns > 0 && fns.is_null()) {
+            return Err("null argument".into());
+        }
+        let k = std::slice::from_raw_parts(kernel as *const u8, bytes);
+        let fs: Vec<(String, Vec<u8>)> = std::slice::from_raw_parts(fns, nfns as usize)
+            .iter()
+            .map(|f| (cstr(f.name), if f.bitcode.is_null() { Vec::new() } else { std::slice::from_raw_parts(f.bitcode as *const u8, f.bytes).to_vec() }))
+            .collect();
+        link_runtime(k, &fs)
+    });
+    finish(outcome, text, text_bytes, err, errlen)
+}
+
 extern "C" {
     fn malloc(n: usize) -> *mut c_void;
 }
