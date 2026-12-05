@@ -9,6 +9,7 @@ use metal2vulkan::reflect::{KernelDispatch, ResourceAccess, ResourceKind};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod argbuf;
 mod bufarray;
 mod llvmc;
 mod stitch;
@@ -524,6 +525,20 @@ unsafe fn stage_impl(
                     out.binding_count += 1;
                 }
                 ResourceKind::KernelStageInput => {}
+                // a buffer an argument buffer points to: the kernel loads its 64-bit GPU address out of the argument buffer (a device-address module) and the app made that address with
+                // MTLBuffer.gpuAddress, so there is nothing to bind for it
+                ResourceKind::EmbeddedArgBufferBuffer => {}
+                // the table of GPU addresses of the kernel's buffers (a kernel that works with device addresses reads the address of a buffer it was given from it, entry n for the buffer at
+                // index n): a storage buffer of the module's own binding, reported as a buffer whose dim is RN_AIR_DIM_ADDRESS_TABLE; the plug-in fills it at each dispatch
+                ResourceKind::BufferAddressTable => {
+                    let d = b.descriptor.ok_or("an address table without a descriptor")?;
+                    let i = out.binding_count as usize;
+                    if i >= RN_AIR_MAX_BINDINGS {
+                        return Err("too many buffers".into());
+                    }
+                    out.bindings[i] = RnAirBinding { metal_index: 0xFFFF, binding: d.binding, writable: 0, kind: 0, dim: 0x100, ..Default::default() };
+                    out.binding_count += 1;
+                }
                 other => return Err(format!("resource kind {other:?} (index {}) is not supported yet", b.metal_index)),
             }
         }
