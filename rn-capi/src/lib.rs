@@ -417,9 +417,15 @@ unsafe fn stage_impl(
         let entry_name = if entry.is_null() { String::new() } else { CStr::from_ptr(entry).to_string_lossy().into_owned() };
         // buffer arrays (MPSNDArray kernels): the function constants are built in there, so the translator gets none
         let lowered = if stage == STAGE_KERNEL { bufarray::lower(data, &entry_name, fcs)? } else { None };
-        let (mut spv, reflection) = match &lowered {
-            Some(text) => translate(text.as_bytes(), &entry_name, stage, samples, tgs, &[], &[])?,
-            None => translate(data, &entry_name, stage, samples, tgs, &fcs.0, &fcs.1)?,
+        let run = || match &lowered {
+            Some(text) => translate(text.as_bytes(), &entry_name, stage, samples, tgs, &[], &[]),
+            None => translate(data, &entry_name, stage, samples, tgs, &fcs.0, &fcs.1),
+        };
+        // A sampler an argument buffer holds is read through the sampler heap (set 2, binding 1), which the translator keeps for the retry of a module that failed without it
+        let (mut spv, reflection) = match run() {
+            Ok(r) => r,
+            Err(e) if e.contains("sampler operand") => metal2vulkan::with_argument_buffer_samplers(run).map_err(|e2| format!("{e}; with the sampler heap: {e2}"))?,
+            Err(e) => return Err(e),
         };
         relax_storage_formats(&mut spv);
         if let Some(t) = llvmc::spirv_tools() {
@@ -527,7 +533,8 @@ unsafe fn stage_impl(
                 ResourceKind::KernelStageInput => {}
                 // a buffer an argument buffer points to: the kernel loads its 64-bit GPU address out of the argument buffer (a device-address module) and the app made that address with
                 // MTLBuffer.gpuAddress, so there is nothing to bind for it
-                ResourceKind::EmbeddedArgBufferBuffer => {}
+                // a field of an argument buffer: the handle is read from the buffer and indexes the bindless set 2, which is no binding of set 0
+                ResourceKind::EmbeddedArgBufferBuffer | ResourceKind::EmbeddedArgBufferTexture | ResourceKind::EmbeddedArgBufferSampler => {}
                 // the table of GPU addresses of the kernel's buffers (a kernel that works with device addresses reads the address of a buffer it was given from it, entry n for the buffer at
                 // index n): a storage buffer of the module's own binding, reported as a buffer whose dim is RN_AIR_DIM_ADDRESS_TABLE; the plug-in fills it at each dispatch
                 ResourceKind::BufferAddressTable => {
