@@ -36,6 +36,10 @@ pub struct RnAirBinding {
     pub border: u32,
     pub lod_min: f32,
     pub lod_max: f32,
+    /// An array of textures (`array<texture2d<float>, N>` at `[[texture(n)]]`): one entry per element, `metal_index` n + `array_element`, all with the same `binding`, which holds
+    /// `array_count` descriptors. 0 for the rest.
+    pub array_element: u32,
+    pub array_count: u32,
 }
 
 #[repr(C)]
@@ -545,6 +549,30 @@ unsafe fn stage_impl(
                     }
                     out.bindings[i] = RnAirBinding { metal_index: 0xFFFF, binding: d.binding, writable: 0, kind: 0, dim: 0x100, ..Default::default() };
                     out.binding_count += 1;
+                }
+                // array<texture2d<float>, N>: one descriptor binding with N descriptors; the plug-in binds the texture at metal_index + k as element k
+                ResourceKind::TextureArray => {
+                    let d = b.descriptor.ok_or("a texture array without a descriptor")?;
+                    let sh = b.texture_shape.ok_or("a texture array without a shape")?;
+                    if d.set != out.set || d.count == 0 || sh.multisampled || sh.arrayed {
+                        return Err(format!("texture array {} (set {}, count {}, multisampled {}, arrayed {}): not supported", b.metal_index, d.set, d.count, sh.multisampled, sh.arrayed));
+                    }
+                    let dim = match sh.dimension {
+                        metal2vulkan::meta::TextureDimension::D1 => 0,
+                        metal2vulkan::meta::TextureDimension::D2 => 1,
+                        metal2vulkan::meta::TextureDimension::D3 => 2,
+                        metal2vulkan::meta::TextureDimension::Cube => 3,
+                        metal2vulkan::meta::TextureDimension::Buffer => 4,
+                    };
+                    let storage = b.access == Some(ResourceAccess::Storage);
+                    for k in 0..d.count {
+                        let i = out.binding_count as usize;
+                        if i >= RN_AIR_MAX_BINDINGS {
+                            return Err("too many resources".into());
+                        }
+                        out.bindings[i] = RnAirBinding { metal_index: b.metal_index + k, binding: d.binding, writable: u32::from(storage), kind: if storage { 2 } else { 1 }, dim, array_element: k, array_count: d.count, ..Default::default() };
+                        out.binding_count += 1;
+                    }
                 }
                 other => return Err(format!("resource kind {other:?} (index {}) is not supported yet", b.metal_index)),
             }
