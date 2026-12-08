@@ -46,7 +46,7 @@
 //! stage-in fetch and its fixed-function vertex fetch answer the same bits for.
 
 use crate::air::abi::{AbiInt, ParamBinding, Slot};
-use crate::error::{DescriptorError, Error, Feature, RuntimeInput, Unsupported};
+use crate::error::{DescriptorError, Error, RuntimeInput};
 use crate::lower::arith::Form;
 use crate::lower::dispatch::Projection;
 use crate::lower::emit::EmitCx;
@@ -161,9 +161,7 @@ fn select(
         }
         StepFunction::ThreadPositionInGridXIndexed | StepFunction::ThreadPositionInGridYIndexed => {
             let axis = u8::from(f.step_function == StepFunction::ThreadPositionInGridYIndexed);
-            if rate(f.step_rate)? != 1 {
-                return Err(Unsupported::not_implemented(Feature::KernelStageIn).into());
-            }
+            let rate = rate(f.step_rate)?;
             let Some((index_type, buffer)) = f.index else {
                 return Err(cx.invariant("an indexed stage-input fetch without its index buffer"));
             };
@@ -173,6 +171,7 @@ fn select(
             };
             Step::Indexed {
                 axis,
+                rate,
                 index: IndexRead { buffer, bytes },
             }
         }

@@ -815,6 +815,12 @@ pub struct LoweringInputs {
     /// any other function.
     #[cfg_attr(feature = "serde", serde(default))]
     pub uniform_varyings: BTreeSet<VaryingKey>,
+    /// The user varyings a vertex function whose module states
+    /// `agx.allow_mismatched_component_counts` as 1 (`StageIo::mismatched_component_counts`)
+    /// writes at fewer components than its render pipeline's fragment function reads them, each
+    /// with the count the fragment function reads, of the same scalar type.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub widened_varyings: BTreeMap<VaryingKey, u8>,
     /// The attributes, by Metal attribute index, that the vertex function fetches in fixed
     /// function from layouts its vertex descriptor steps per instance, which every vertex of one
     /// instance (so of one primitive) reads alike; set only where one of them makes a varying the

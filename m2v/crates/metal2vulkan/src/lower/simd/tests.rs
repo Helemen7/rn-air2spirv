@@ -39,6 +39,7 @@ fn plan(scope: GroupScope, op: GroupOp, form: Form, konst: Option<u32>) -> Group
         arith: combine(op, form, Some(Sign::Signed)).expect("combine"),
         konst,
         quad_instructions: true,
+        helpers: false,
     }
 }
 

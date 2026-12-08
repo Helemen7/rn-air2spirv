@@ -181,6 +181,7 @@ pub use status::StatusUse;
 
 use crate::lower::access::handle::HandleTarget;
 use crate::memory::handles::{Candidate, HeapGroups};
+use crate::memory::leaf::Coherence;
 use crate::pipeline::lower_inputs::StorageImageClass;
 use crate::pipeline::sym::{ImageAccess, ImageHandleClass};
 pub(crate) use slot::image_class;
@@ -377,6 +378,10 @@ pub struct Read {
     /// read per other class, the read itself for every other member. A `half` read's arms merge
     /// the texel's `half` bits, widened once after the merge (`emit::read_crossed`).
     pub heap_cross: Vec<Read>,
+    /// A read of a texture of MSL's `memory_coherence_device` (`Texture::device_coherent`): its
+    /// coherence, as a buffer's `*_coherent` access takes it ([`device_coherent`]), in place of
+    /// the function's.
+    pub coherent: Option<Coherence>,
 }
 
 /// The estimated words of read `r`: coordinate assembly, the access, the texel conversion, and the
@@ -551,6 +556,10 @@ pub struct Write {
     pub cross: Option<CrossWrite>,
     /// How an integer texel's lanes are saturated to the bound format's channels ([`int_range`]).
     pub saturate: IntRange,
+    /// A write to a texture of MSL's `memory_coherence_device` (`Texture::device_coherent`): its
+    /// coherence, as a buffer's `*_coherent` access takes it ([`device_coherent`]), in place of
+    /// the function's.
+    pub coherent: Option<Coherence>,
 }
 
 /// A write's declared texel and the bound format of a texture of another numeric class
@@ -1030,16 +1039,6 @@ pub struct TexturePlan {
 }
 
 impl TexturePlan {
-    /// Some heap group is declared as a storage-image class, once [`finish`] has run: its reads,
-    /// writes, and atomics are storage-image accesses, as a storage slot's are, which the Vulkan
-    /// memory model orders only with `NonPrivateTexel` (`sync::memory_model`).
-    pub fn heap_storage_images(&self) -> bool {
-        self.heap.values().any(|h| {
-            h.decl
-                .is_some_and(|d| d.usage == crate::spirv::ir::ImageUsage::Storage)
-        })
-    }
-
     /// Whether `image` is volatile, once [`finish`] has run: its slot's, or its heap group's
     /// class's.
     fn volatile(&self, image: &ImageRef) -> bool {
@@ -3130,11 +3129,13 @@ fn select_image(
         TexOp::Read => {
             let (form, _) = texel.ok_or_else(refuse)?;
             let class = texel.map(|(_, c)| c);
-            select_read(cx, (at, inst), ops, (image, shape, form), class, m)
+            let s = select_read(cx, (at, inst), ops, (image, shape, form), class, m)?;
+            device_coherent(cx, t, s)
         }
         TexOp::Write => {
             let (form, _) = texel.ok_or_else(refuse)?;
-            select_write(cx, ops, (image, shape, form), m)
+            let s = select_write(cx, ops, (image, shape, form), m)?;
+            device_coherent(cx, t, s)
         }
         TexOp::Atomic(op) => {
             let texel = texel.ok_or_else(refuse)?;
@@ -3495,7 +3496,36 @@ fn select_read_as(
         declared,
         heap_class: as_class,
         heap_cross: Vec::new(),
+        coherent: None,
     })
+}
+
+/// `s`, the strategy of `t`, with the coherence of a read or write of a texture of MSL's
+/// `memory_coherence_device` (`Texture::device_coherent`): coherent at device scope, as a buffer's
+/// `*_coherent` access is (`sync::memory_model::coherent_access`).
+fn device_coherent(
+    cx: &mut SelectCx<'_>,
+    t: &crate::air::intrinsics::Texture,
+    s: TextureStrategy,
+) -> Result<TextureStrategy, Error> {
+    if !t.device_coherent {
+        return Ok(s);
+    }
+    let coherence = crate::lower::sync::memory_model::coherent_access(cx);
+    match s {
+        TextureStrategy::Read(mut r) => {
+            r.coherent = Some(coherence);
+            for sibling in &mut r.heap_cross {
+                sibling.coherent = Some(coherence);
+            }
+            Ok(TextureStrategy::Read(r))
+        }
+        TextureStrategy::Write(mut w) => {
+            w.coherent = Some(coherence);
+            Ok(TextureStrategy::Write(w))
+        }
+        _ => Err(cx.invariant("a device-coherent texture access that is no read or write")),
+    }
 }
 
 /// The addressing of read `ops`. Metal's sampler-less `read` passes the front end's read sampler
@@ -3764,6 +3794,7 @@ fn select_write(
         swizzle,
         cross,
         saturate,
+        coherent: None,
     }))
 }
 

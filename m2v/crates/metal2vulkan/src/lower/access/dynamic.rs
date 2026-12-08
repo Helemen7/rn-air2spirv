@@ -130,6 +130,9 @@ pub struct DynamicPlan {
     /// Accesses through root 0 are counted in the `ExecutionStatus` buffer
     /// (`GuestIsolation::On`).
     pub misses: bool,
+    /// Some load through a wide pointer is speculative (`InstKind::Load`'s `speculative`):
+    /// `emit_entry` reads the sink address even under `Containment::UnsafeOff`.
+    pub has_speculative: bool,
 }
 
 /// A leaf access through a wide pointer.
@@ -143,6 +146,9 @@ pub struct WideAccess {
     pub coherence: Option<Coherence>,
     /// A volatile access: every word it loads or stores carries `Volatile`.
     pub volatile: bool,
+    /// A speculative load (`InstKind::Load`'s `speculative`): always bounds-checked even under
+    /// `Containment::UnsafeOff`.
+    pub speculative: bool,
 }
 
 /// Where a loaded pointer's guest address is read from, or a stored one's is written to (its
@@ -511,7 +517,7 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
         return Ok(());
     }
     let params: Vec<u32> = dynamic.params.iter().copied().collect();
-    if cx.plan.families.access.psb_contained {
+    if cx.plan.families.access.psb_contained || dynamic.has_speculative {
         cx.sink_host(fb)?;
     }
     for p in params {
@@ -595,6 +601,7 @@ fn static_access(
         coherence: None,
         volatile: false,
         blob: None,
+        speculative: false,
     })
 }
 
@@ -696,6 +703,7 @@ pub fn select(
             align,
             volatile: false,
             atomic: None,
+            speculative,
             ..
         } if result_wide => {
             require_addresses(cx)?;
@@ -704,15 +712,21 @@ pub fn select(
             cx.families.access.dynamic.resolves += 1;
             let source = match cx.memory.repr(*ptr) {
                 Some(Repr::BufPtr { wide: false, .. }) => {
-                    Source::Static(static_access(cx, *ptr, leaf, false, m)?)
+                    let mut a = static_access(cx, *ptr, leaf, false, m)?;
+                    a.speculative = *speculative;
+                    Source::Static(a)
                 }
-                Some(Repr::BufPtr { wide: true, .. }) => Source::Wide(WideAccess {
-                    ptr: plan_deref(cx, *ptr)?,
-                    value: None,
-                    leaf,
-                    coherence: None,
-                    volatile: false,
-                }),
+                Some(Repr::BufPtr { wide: true, .. }) => {
+                    cx.families.access.dynamic.has_speculative |= *speculative;
+                    Source::Wide(WideAccess {
+                        ptr: plan_deref(cx, *ptr)?,
+                        value: None,
+                        leaf,
+                        coherence: None,
+                        volatile: false,
+                        speculative: *speculative,
+                    })
+                }
                 // A pointer cell in threadgroup or private memory.
                 _ => Source::Arena(cell(cx, *ptr, leaf, false)?),
             };
@@ -740,6 +754,7 @@ pub fn select(
                     leaf,
                     coherence: None,
                     volatile: false,
+                    speculative: false,
                 }),
                 _ => Source::Arena(cell(cx, *ptr, leaf, true)?),
             };
@@ -763,6 +778,7 @@ pub fn select(
             align,
             volatile: false,
             atomic: None,
+            speculative,
             ..
         } if wide(cx, *ptr).is_some() && !is_ptr_ty(cx, inst.ty) => {
             let leaf = leaf::leaf_of(
@@ -773,12 +789,14 @@ pub fn select(
                 align_of(*align),
                 cx.memory.proven_align(cx.entry, *ptr),
             )?;
+            cx.families.access.dynamic.has_speculative |= *speculative;
             DynStrategy::Load(WideAccess {
                 ptr: plan_deref(cx, *ptr)?,
                 value: None,
                 leaf,
                 coherence: None,
                 volatile: false,
+                speculative: *speculative,
             })
         }
         InstKind::Store {
@@ -809,6 +827,7 @@ pub fn select(
                 leaf,
                 coherence: None,
                 volatile: false,
+                speculative: false,
             })
         }
         InstKind::ICmp { pred, a, b } if wide(cx, *a).is_some() || wide(cx, *b).is_some() => {
@@ -873,6 +892,7 @@ fn coherent(
         leaf,
         coherence: Some(Coherence::Device),
         volatile: c.volatile,
+        speculative: false,
     };
     crate::lower::sync::memory_model::require_vulkan(cx);
     Ok(Some(match c.kind {
@@ -907,6 +927,7 @@ pub(super) fn memory_endpoint(
         },
         coherence: None,
         volatile: false,
+        speculative: false,
     }))
 }
 
@@ -1093,22 +1114,22 @@ pub(super) fn wide_base(
     a: &WideAccess,
     live: Option<SValue>,
 ) -> BResult<WideBase> {
-    base_with(cx, fb, p, (a.coherence, a.volatile), live)
+    base_with(cx, fb, p, (a.coherence, a.volatile, a.speculative), live)
 }
 
-/// [`wide_base`] with the coherence (`None`: the function's own) and volatility `ops`.
+/// [`wide_base`] with the coherence (`None`: the function's own), volatility, and speculation `ops`.
 fn base_with(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     p: SValue,
-    ops: (Option<Coherence>, bool),
+    ops: (Option<Coherence>, bool, bool),
     live: Option<SValue>,
 ) -> BResult<WideBase> {
     let [root, at, host, size] = fields(fb, p)?;
     if cx.plan.families.access.dynamic.misses {
         count_miss(cx, fb, root, live)?;
     }
-    let bounds = if cx.plan.families.access.psb_contained {
+    let bounds = if cx.plan.families.access.psb_contained || ops.2 {
         Some((size, cx.sink_host(fb)?))
     } else {
         None
@@ -1142,15 +1163,8 @@ pub(super) fn wide_at(
         Some(d) => fb.binary(BinOp::IAdd, b.at, d)?,
         None => b.at,
     };
-    let three = k64(fb, 3)?;
-    let low = fb.binary(BinOp::BitwiseAnd, at, three)?;
-    let aligned = fb.binary(BinOp::ISub, at, low)?;
+    let (aligned, low) = super::psb::split_word(fb, at)?;
     let base = fb.binary(BinOp::IAdd, b.host, aligned)?;
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let low = fb.convert(ConvOp::UConvert, low, u32_)?;
     let (base, low, inb) = match b.bounds {
         Some((size, sink)) => {
             let inb = contain::in_bounds(fb, at, size, u64::from(leaf.bytes))?;
@@ -1166,10 +1180,7 @@ pub(super) fn wide_at(
         None => {
             let v = leaf::load(fb, &mut mem, leaf, low)?;
             Ok(Some(match inb {
-                Some(inb) => {
-                    let z = leaf::zero(fb, leaf)?;
-                    fb.select(inb, v, z)?
-                }
+                Some(inb) => leaf::contained(fb, leaf, inb, v)?,
                 None => v,
             }))
         }
@@ -1530,6 +1541,7 @@ pub(super) fn plan_word(
             leaf,
             coherence: None,
             volatile: false,
+            speculative: false,
         }),
         _ => return Err(refuse()),
     })
@@ -1598,7 +1610,7 @@ pub(super) fn plain_base(
     fb: &mut FunctionBuilder<'_>,
     p: SValue,
 ) -> BResult<WideBase> {
-    base_with(cx, fb, p, (None, false), None)
+    base_with(cx, fb, p, (None, false, false), None)
 }
 
 /// A `PhysicalStorageBuffer` pointer to the `u32` at `d` bytes (a `u64`, 4-aligned past a

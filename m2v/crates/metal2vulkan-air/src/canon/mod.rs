@@ -51,15 +51,20 @@
 //!    decoded (`Callee::Unbound`: an internal function's parameter passed on to the intrinsic) is
 //!    bound where they now are, each inlined copy with its own call site's constants. A value use of an unsupplied
 //!    constant that survives is `Error::NeedsInput(FunctionConstant)`. **Unrolling**: a loop whose
-//!    trip count SCCP made constant, and whose counter decides a branch of its body, is unrolled
-//!    within fixed ceilings, and SCCP runs again over the copies; the result is kept where it is
+//!    trip count SCCP made constant, and whose counter decides a texel offset of its body, is
+//!    unrolled where it runs at most 25 times with the loops nested in it, and kept, so the
+//!    offset is a constant; then one whose counter decides a branch of its body is unrolled
+//!    within fixed ceilings, and SCCP runs again over the copies; that result is kept where it is
 //!    no larger than the loops it replaces (`unroll`). **Private reach**: then each private array
 //!    of nested arrays whose every index the constants bound (constants, and the counters of loops
 //!    whose trip count they decide), and whose address reaches only element accesses, is allocated
 //!    as far as those indices reach; one index with no bound keeps its declared type (`reach`).
 //!    Before SCCP, each OpenCL C vector data load
 //!    or store becomes its element accesses (`vector_data`), and in OpenCL mode each operation of
-//!    a 1D image becomes the 2D texture's that Apple's OpenCL binds for it (`opencl_1d`).
+//!    a 1D image becomes the 2D texture's that Apple's OpenCL binds for it (`opencl_1d`). After
+//!    the last SCCP, in OpenCL mode, each `air.wg.barrier`'s flags, bound to its call site's
+//!    constants where the barrier is out of line, are read as OpenCL C's `cl_mem_fence_flags`
+//!    ([`opencl`]).
 //! 8. **Post-check**: no unknown or unbound intrinsic, indirect call, or call to an undefined
 //!    non-intrinsic function survives, and no reachable branch tests `undef`. A table call's refused candidate,
 //!    a table call no linked function answers, and a function pointer used as a value are refused
@@ -79,9 +84,15 @@
 //!    through the call's map pointer and Apple's arithmetic. **AIR 2.7 simdgroup-matrix block loads and
 //!    stores** take their AIR 2.8 form, their extent, stride and origin built from the elements per
 //!    row, the origin and the constant transpose flag (`legacy_matrix`). **Aggregate accesses**: a
-//!    load or store of a whole array or struct in buffer or threadgroup memory becomes its scalar
-//!    and vector members' accesses, joined by `insertvalue` or split by `extractvalue`
-//!    (`aggregates`). **Global built-in
+//!    load or store of a whole array or struct in buffer, threadgroup or stack memory becomes its
+//!    scalar and vector members' accesses, joined by `insertvalue` or split by `extractvalue`
+//!    (`aggregates`). **Constant references**: in a kernel, each plain load of a scalar or vector
+//!    from a `constant T&` parameter's object, at an offset fixed at translation time, is made in
+//!    the entry block where nothing on any path before it may write device memory and no other
+//!    root shares the parameter's pointer, marked speculative, as a speculated arm's load is
+//!    (`const_hoist`). **Program-scope buffer bindings**: each load of the pointer a bound buffer's
+//!    global holds becomes a read of the entry's parameter of that buffer, its own or one appended
+//!    (`global_binding`). **Global built-in
 //!    variables**: each `air.get_*` read of a program-scope built-in becomes a read of a built-in
 //!    parameter appended to the entry (`global_builtin`); in OpenCL mode, first, the entry takes
 //!    the three hidden buffers, each OpenCL C work-item read becomes a read of its built-in or of
@@ -102,6 +113,7 @@ mod async_copy;
 mod block_read;
 mod byval;
 mod command_writes;
+mod const_hoist;
 mod const_loads;
 mod const_tables;
 mod devirt;
@@ -118,6 +130,7 @@ mod fold;
 mod forward;
 pub mod function_table;
 mod generic;
+mod global_binding;
 mod global_builtin;
 mod inline;
 mod interface;
@@ -279,8 +292,8 @@ pub struct Entry {
     /// words: `ep` states each as a read-only device `Buffer`, and the interface says the slot
     /// holds a table.
     pub function_tables: BTreeSet<u32>,
-    /// The barriers that make the order of a simdgroup's lockstep explicit: empty from
-    /// canonicalization; `lower::simd::lockstep` fills it when it inserts them.
+    /// Whether the body holds a pair only a simdgroup's lockstep orders: unset from
+    /// canonicalization; `lower::simd::lockstep` sets it.
     pub lockstep: Lockstep,
     /// The call stack of the entry's recursion through visible functions: `None` when the entry has
     /// none.
@@ -301,45 +314,29 @@ pub struct CallStack {
     pub depth: u32,
 }
 
-/// The threadgroup and simdgroup barriers `lower::simd::lockstep` inserted into an entry's body.
+/// What `lower::simd::lockstep` found or inserted in an entry's body.
 ///
-/// Apple GPUs run a simdgroup's 32 threads in lockstep, so two conflicting threadgroup accesses
-/// of different threads of one simdgroup between two barriers run in program order there; Vulkan
-/// orders nothing between barriers. Each inserted barrier orders such a pair where the program
-/// left it to lockstep.
+/// Apple GPUs run a simdgroup's 32 threads in lockstep, so two conflicting threadgroup or device
+/// accesses of different threads of one simdgroup between two barriers run in program order
+/// there; Vulkan orders nothing between barriers. Each inserted barrier orders such a pair where
+/// the program left it to lockstep.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lockstep {
     /// The inserted barrier calls, sorted.
     pub barriers: Vec<crate::ir::InstId>,
     /// Some inserted simdgroup barrier stands where the lanes of a subgroup are not known to
-    /// reach it together, so it orders its pair only on emulated simdgroups, whose predicated
-    /// walk takes every thread of the workgroup through it: the kernel takes the `Emulated` tier.
-    /// Never set for a device whose lockstep orders those pairs (`device`), nor where a subgroup
-    /// barrier in divergent flow orders the threads that run it together (maximal reconvergence on
-    /// 32-lane subgroups).
+    /// reach it together, so it orders its pair only on emulated simdgroups.
     pub emulated: bool,
-    /// On a device that runs a simdgroup's 32 threads in lockstep
-    /// (`VkProperty::SimdgroupLockstep`): the barrier positions that only emulated simdgroups would
-    /// make exact, left out because the device's lockstep orders their pairs as Apple's does. The
-    /// module then requires the property. 0 elsewhere.
+    /// On a device that runs a simdgroup's 32 threads in lockstep (`VkProperty::SimdgroupLockstep`):
+    /// the barrier positions that only emulated simdgroups would make exact.
     pub device: u32,
     /// Every inserted simdgroup barrier orders only pairs whose threads meet where a simdgroup
-    /// spans two rows of its threadgroup (two of its threads then share their position's `x`, or
-    /// hold different `y`s or `z`s): in a threadgroup whose simdgroups each lie within one row (a
-    /// single row, or rows of a multiple of 32 threads) no pair a simdgroup barrier orders
-    /// conflicts. The inserted threadgroup barriers may order pairs that meet there too; a
-    /// threadgroup barrier stands where the whole threadgroup runs together, orders every pair a
-    /// simdgroup barrier at its place would, and needs no subgroup size, so a pipeline for such
-    /// threadgroups keeps them and leaves out only the simdgroup barriers, and with them the
-    /// subgroup size they pinned: an exact removal. Decided where a subgroup barrier keeps a
-    /// 32-lane tier (maximal reconvergence on 32-lane subgroups, without the device's own
-    /// lockstep); `false` elsewhere and where no barrier is inserted.
+    /// spans two rows of its threadgroup.
     pub rows: bool,
-    /// The inserted threadgroup barriers that order only pairs whose threads meet where a
-    /// simdgroup spans two rows of its threadgroup, sorted: each runs only in a threadgroup whose
-    /// simdgroups may span two rows (more than one row, of a width not a multiple of 32), and in
-    /// any other no pair it orders meets.
+    /// The inserted threadgroup barriers that order only pairs whose threads meet across rows.
     pub across_rows: Vec<crate::ir::InstId>,
+    /// The kernel holds an unordered lockstep pair (upstream identity-domains flag).
+    pub unordered: bool,
 }
 
 impl Lockstep {
@@ -653,9 +650,10 @@ pub fn specialize_dynamic(
     let body = block_read::expand(body, &mut parts, ep.func, m)?;
     // OpenCL C's vector data loads and stores are their element accesses.
     let body = vector_data::expand(body, &mut parts, ep.func, m)?;
-    // OpenCL mode: a 1D image's operations are the 2D texture's that Apple's OpenCL binds for it.
+    // OpenCL mode: a 1D image's operations are the 2D texture's that Apple's OpenCL binds for it,
+    // but those of an image a 1D texture is bound for.
     let body = if req.open_cl_mode && matches!(ep.stage, Stage::Kernel { .. }) {
-        opencl_1d::expand(body, &mut parts, ep.func, m)?
+        opencl_1d::expand(body, &mut parts, ep, m)?
     } else {
         body
     };
@@ -711,14 +709,29 @@ pub fn specialize_dynamic(
     } else {
         resolved
     };
+    // Loops whose trip count the constants decided, unrolled where their counters decide a texel
+    // offset of their body, in nests of at most `unroll::OFFSET_TRIPS` runs, and kept: every
+    // offset is then a constant. SCCP after each round folds the copies' offsets.
+    let mut grown = 0;
+    for _ in 0..unroll::ROUNDS {
+        let offsets = (&mut grown, unroll::Decides::Offset);
+        let Some(unrolled) = unroll::round(&body, &mut parts, offsets, m)? else {
+            break;
+        };
+        let solved = solve(&unrolled, &mut parts, &fcs, &name, m)?;
+        unrolled.release(m);
+        body.release(m);
+        body = solved.body;
+        undefined_reads.extend(solved.reads);
+    }
     // Loops whose trip count the constants decided, unrolled where their counters decide a branch
     // of their body; SCCP after each round folds what the copies decide. The unrolled body is
     // kept only where it comes out no larger than the loops it replaces (`unroll::live_size`).
-    let mut grown = 0;
     let mut trial: Option<(Body, BTreeSet<u32>)> = None;
     for _ in 0..unroll::ROUNDS {
         let current = trial.as_ref().map_or(&body, |(b, _)| b);
-        let Some(unrolled) = unroll::round(current, &mut parts, &mut grown, m)? else {
+        let branches = (&mut grown, unroll::Decides::Branch);
+        let Some(unrolled) = unroll::round(current, &mut parts, branches, m)? else {
             break;
         };
         let solved = solve(&unrolled, &mut parts, &fcs, &name, m)?;
@@ -745,6 +758,14 @@ pub fn specialize_dynamic(
     // Each private array of nested arrays allocated as far as its accesses reach, where the
     // constants bound every index of it.
     let body = reach::narrow(body, &mut parts, func, m)?;
+    // OpenCL mode: each threadgroup barrier's flags, its call site's now where it is out of line,
+    // are OpenCL's `cl_mem_fence_flags`, read again as such; the post-check refuses one with a
+    // flag OpenCL does not name.
+    let body = if req.open_cl_mode && matches!(ep.stage, Stage::Kernel { .. }) {
+        opencl::barriers(body, &parts, m)?
+    } else {
+        body
+    };
     matmul2d::refuse_left(&body, &parts, &ep.stage, &name, m)?;
     post_check(&body, &parts, &stubs, &name, &control_points(ep), m)?;
     // A branch's short arms that Metal's backend speculates, where a group operation in them
@@ -765,10 +786,19 @@ pub fn specialize_dynamic(
     // The AIR 2.7 simdgroup-matrix block loads and stores in their AIR 2.8 form.
     let body = legacy_matrix::expand(body, &mut parts, m)?;
     // Metal runtime routines: each `frexp` and `ilogb` call becomes the routine's measured answer
-    // in plain AIR.
+    // in plain AIR, each OpenCL C `mad` call its multiply and addition, and each `mul24` and
+    // `mad24` call the 32-bit product of its operands' low 24 bits (and the addition).
     let body = routine::expand(body, &mut parts, m)?;
-    // Aggregate loads and stores of buffer and threadgroup memory as their members' accesses.
+    // Aggregate loads and stores of buffer, threadgroup and stack memory as their members'
+    // accesses.
     let body = aggregates::expand(body, &mut parts, func, m)?;
+    // A kernel's plain loads of its constant references, made in its entry block where nothing
+    // before them may write device memory.
+    let body = if matches!(ep.stage, Stage::Kernel { .. }) {
+        const_hoist::expand(body, &parts, func, &ep.params, m)?
+    } else {
+        body
+    };
     // A simdgroup reduction before a discard that Metal's compiler moves past it is placed after
     // the discard, where the fragment lowering gives Metal's lanes.
     let body = if matches!(ep.stage, Stage::Fragment { .. }) {
@@ -786,6 +816,9 @@ pub fn specialize_dynamic(
     } else {
         (body, None)
     };
+    // Program-scope buffer bindings: each load of a bound buffer's pointer becomes a read of the
+    // entry's own parameter of that buffer, or of one added to it.
+    let (body, bound) = global_binding::expand(body, &mut parts, ep, &abi.global_bindings, m)?;
     // Global built-in variables: each read becomes a read of a built-in parameter added to the
     // entry, but one Metal refuses in the entry's stage.
     let (body, global_builtins) = global_builtin::expand(body, &mut parts, func, &ep.stage, m)?;
@@ -802,6 +835,7 @@ pub fn specialize_dynamic(
 
     // ABI resolution, the absent arguments' values, then pruning.
     let values = interface::Values {
+        types: &parts.types,
         globals: &parts.globals,
         consts: &parts.consts,
         fcs: &fcs,
@@ -815,6 +849,10 @@ pub fn specialize_dynamic(
     if let Some(first) = hidden {
         ep = opencl::entry(ep, first)?;
     }
+    // The buffer parameters the program-scope bindings' reads became, each at a slot no other
+    // parameter binds.
+    global_binding::shared_slot(&ep.name, &ep.params, &bound)?;
+    ep.params.extend(bound);
     // The built-in parameters the global built-ins' reads became.
     ep.params.extend(global_builtins);
     // A table whose every use devirtualization rewrote is read as a buffer of words.
@@ -843,6 +881,11 @@ pub fn specialize_dynamic(
     // What nothing observes goes before pruning, so nothing it alone reaches is kept.
     interface::unobserved_code(&mut parts, func, &ep, m)?;
     let pruned = prune::prune(parts, func, m)?;
+    // A program-scope binding whose global the entry still reaches was read other than as a
+    // buffer parameter.
+    global_binding::left(&ep.name, &abi.global_bindings, |g| {
+        pruned.gmap.get(g.index()).copied().flatten().is_some()
+    })?;
     ep.func = pruned.func;
     remap_control_points(&mut ep, &pruned.fmap);
     // The module's constexpr samplers and those of the linked functions it imported.
@@ -1232,9 +1275,13 @@ fn recursion(body: &Body, parts: &ModuleParts, name: &DiagName) -> Error {
 /// undeclared index or a value of another type is `InvalidRequest`). With no `globals` the
 /// static initializers are not run: only the constants are checked.
 ///
+/// A `half` or `float` global, the predicate of a function constant of that type, answers its
+/// truth as the predicate gates: 1 where its bits are not all zero (`-0.0` and a NaN included), 0
+/// where they are or the constant is unsupplied.
+///
 /// Each entry of the result answers the global at the same position: `NeedsInput
 /// (FunctionConstant)` when it is computed from an unsupplied constant, and
-/// `Unsupported{StaticInitializer}` when it does not hold an integer or is computed through a
+/// `Unsupported{StaticInitializer}` when it holds neither an integer nor such a predicate or is computed through a
 /// pure operation the interpreter does not evaluate (float arithmetic outside the operations it
 /// models). Such an operation taints only the globals it reaches: a global computed without it
 /// still resolves. A branch on its result, an address computed from it, or any other construct the
@@ -1271,6 +1318,7 @@ pub fn static_values(
         );
     }
     let values = interface::Values {
+        types: &parts.types,
         globals: &parts.globals,
         consts: &parts.consts,
         fcs: &fcs,
@@ -1279,7 +1327,7 @@ pub fn static_values(
         .iter()
         .map(|&g| match evaluated.opaque.contains(&g) {
             true => Err(interface::not_evaluable()),
-            false => values.int(g),
+            false => values.static_value(g),
         })
         .collect())
 }
@@ -1427,6 +1475,10 @@ fn post_check(
                     .and_then(|f| parts.symbols.get(f.name))
                     .unwrap_or(b"?")
             };
+            let section = |f: FuncId| match parts.funcs.get(f).and_then(|f| f.section) {
+                Some(crate::ir::Section::Other(s)) => parts.symbols.get(s),
+                _ => None,
+            };
             let diag = |bytes: &[u8]| DiagName::new(String::from_utf8_lossy(bytes));
             // A call to the declaration `f` this module does not define.
             let undefined =
@@ -1442,9 +1494,22 @@ fn post_check(
                         Some(Stub::Resolved { .. }) => {
                             Err(invariant("a call to a resolved stub survived linking"))
                         }
-                        // A dynamic-library import, or a declaration no library can define.
+                        // A dynamic-library import, or a declaration no library can define: an
+                        // unknown member of a family of Metal's runtime-library routines, which
+                        // Metal supplies, is refused as its family, and any other needs linking.
                         None => match stubs.import_refusal(Item::Func(f), symbol(f)) {
                             Some(e) => Err(e),
+                            None if intrinsics::is_routine_family(symbol(f)) => {
+                                let kind =
+                                    InputErrorKind::Intrinsic(IntrinsicError::UnknownIntrinsic {
+                                        name: diag(symbol(f)),
+                                    });
+                                Err(InputError::new(kind, at.clone()).into())
+                            }
+                            None if crate::tensor_ops::in_family(symbol(f), section(f)) => {
+                                Ok(Unsupported::not_implemented(Feature::Tensors)
+                                    .naming(diag(symbol(f))))
+                            }
                             None => Ok(Unsupported::not_implemented(Feature::Linking)
                                 .naming(diag(symbol(f)))),
                         },

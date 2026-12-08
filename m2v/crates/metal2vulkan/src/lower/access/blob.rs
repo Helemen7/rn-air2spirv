@@ -23,7 +23,7 @@ use crate::memory::blob::BlobUse;
 use crate::memory::contain::{self, Check};
 use crate::memory::leaf::{self, k32, Leaf, WordOps};
 use crate::memory::plan::{ConstGlobalForm, MemoryPlan};
-use crate::memory::provenance::{Repr, RootSetId};
+use crate::memory::provenance::{OffsetRange, Repr, RootSetId};
 use crate::memory::views;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
@@ -57,11 +57,12 @@ pub enum BlobStrategy {
     Copy {
         of: LocalPtr,
     },
-    /// `select c, t, f` of two blob pointers.
+    /// `select c, t, f` of two blob pointers, each a value or a constant's blob offset
+    /// ([`blob_ptr`]).
     Select {
         c: ValueId,
-        t: ValueId,
-        f: ValueId,
+        t: LocalPtr,
+        f: LocalPtr,
     },
     Load(BlobLoad),
 }
@@ -164,18 +165,27 @@ pub fn use_blob(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// The operand form of blob pointer `v`: a value, or a global's address as its blob offset.
+/// The operand form of blob pointer `v`: a value, or a constant's blob offset: a blob global's
+/// address is the global's offset, and a constant `getelementptr` or same-space cast of one adds
+/// its exact displacement, modulo 2³² as a `getelementptr`'s constant (a load is contained
+/// wherever it lands).
 pub fn blob_ptr(cx: &SelectCx<'_>, v: Value) -> Result<LocalPtr, Error> {
     let Value::Const(c) = v else {
         return Ok(LocalPtr::Value(operand(cx, v)?));
     };
-    match cx.entry.module.consts().get(c).map(|k| &k.value) {
-        Some(Const::GlobalAddr(g)) => {
-            let off = global_offset(cx.memory, *g).ok_or_else(refuse)?;
-            Ok(LocalPtr::Offset(u32::try_from(off).map_err(|_| refuse())?))
-        }
-        _ => Err(refuse()),
-    }
+    let g = super::local::addressed_global(cx, c).ok_or_else(refuse)?;
+    let off = global_offset(cx.memory, g).ok_or_else(refuse)?;
+    let off = u32::try_from(off).map_err(|_| refuse())?;
+    let displacement = match cx.entry.module.consts().get(c).map(|k| &k.value) {
+        Some(Const::GlobalAddr(_)) => 0,
+        _ => cx
+            .memory
+            .offset(v)
+            .and_then(OffsetRange::exact)
+            .ok_or_else(refuse)?,
+    };
+    // The truncation is the wrap.
+    Ok(LocalPtr::Offset(off.wrapping_add(displacement as u32)))
 }
 
 /// A leaf load of AIR type `ty` with alignment `align` through blob pointer `ptr`.
@@ -251,8 +261,8 @@ pub fn select(
             use_blob(cx)?;
             BlobStrategy::Select {
                 c: operand(cx, *c)?,
-                t: operand(cx, *t)?,
-                f: operand(cx, *f)?,
+                t: blob_ptr(cx, *t)?,
+                f: blob_ptr(cx, *f)?,
             }
         }
         InstKind::Load {
@@ -326,8 +336,7 @@ pub fn load_view(
     let zero = k32(fb, 0)?;
     let at = fb.select(inb, off, zero)?;
     let v = leaf::load(fb, &mut mem, leaf, at)?;
-    let z = leaf::zero(fb, leaf)?;
-    fb.select(inb, v, z)
+    leaf::contained(fb, leaf, inb, v)
 }
 
 /// Emit blob strategy `s`, defining value `vid`.
@@ -358,8 +367,8 @@ pub fn emit(
         BlobStrategy::Copy { of } => ptr_value(cx, fb, *of)?,
         BlobStrategy::Select { c, t, f } => {
             let c = cx.operand(fb, *c)?;
-            let t = cx.operand(fb, *t)?;
-            let f = cx.operand(fb, *f)?;
+            let t = ptr_value(cx, fb, *t)?;
+            let f = ptr_value(cx, fb, *f)?;
             fb.select(c, t, f)?
         }
         BlobStrategy::Load(l) => {

@@ -160,4 +160,23 @@ impl FunctionBuilder<'_> {
         let dir_id = self.u32_const(dir.bits())?;
         self.group(GroupInst::QuadSwap { value, dir, dir_id }, v.ty)
     }
+
+    /// `OpGroupNonUniformQuadAllKHR` (`all`) or `…AnyKHR` of a `bool` scalar. Result: `bool`.
+    pub fn group_quad_vote(&mut self, all: bool, pred: Value) -> BResult<Value> {
+        let op = if all {
+            crate::spv::Op::GroupNonUniformQuadAllKHR
+        } else {
+            crate::spv::Op::GroupNonUniformQuadAnyKHR
+        };
+        self.want(op, 0, pred, |n| n.is_bool() && n.is_scalar())?;
+        let ty = self.bool_ty(1)?;
+        self.group(
+            if all {
+                GroupInst::QuadAll(pred)
+            } else {
+                GroupInst::QuadAny(pred)
+            },
+            ty,
+        )
+    }
 }

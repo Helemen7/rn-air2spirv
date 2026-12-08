@@ -32,6 +32,7 @@ fn abi() -> AirAbi {
         entries: Vec::new(),
         function_constants: Vec::new(),
         static_samplers: Vec::new(),
+        global_bindings: Vec::new(),
         visible_function_refs: Vec::new(),
         visible_functions: Vec::new(),
         core_image_kernels: Vec::new(),
@@ -143,6 +144,7 @@ fn caller(dead: bool) -> (Module, AirAbi) {
         outputs: Vec::new(),
         name: DiagName::new("k"),
         user_annotation: None,
+        mismatched_component_counts: false,
     }];
     abi.visible_function_refs = vec![reference(stub, "f")];
     (module, abi)
@@ -169,6 +171,7 @@ fn callee(name: &str, calls: &[&str]) -> LinkedModule {
         constant: true,
         init: Some(init),
         externally_initialized: false,
+        thread_local: false,
         visibility: Default::default(),
         unnamed_addr: Default::default(),
         linkage: Linkage::Internal,
@@ -214,6 +217,7 @@ fn callee(name: &str, calls: &[&str]) -> LinkedModule {
             volatile: false,
             atomic: None,
             range: None,
+            speculative: false,
         },
     );
     let mut v = f.bin(BinOp::Add, x3, word);
@@ -476,6 +480,36 @@ fn a_linked_module_s_signature_is_read_as_the_entry_s() {
     assert!(t.contains("add i32 %a1, i32 5"), "{t}");
 }
 
+/// A linked module carrying program-scope bindings is refused at the call of its function, naming
+/// it: what the bindings read is the calling stage's argument table, which the import does not
+/// reach.
+#[test]
+fn a_linked_module_with_program_scope_bindings_is_refused() {
+    let mut l = callee("f", &[]);
+    code(&mut l).abi.global_bindings = vec![crate::abi::GlobalBinding {
+        global: GlobalId::new(0),
+        role: ParamRole::Buffer(BufferArg {
+            location: Slot {
+                index: AbiInt::Const(5),
+                count: AbiInt::Const(1),
+            },
+            access: Access::Read,
+            space: AddrSpace::Constant,
+            buffer_size: None,
+            layout: None,
+            raster_order_group: None,
+        }),
+        ty: ArgTypeInfo::default(),
+        name: None,
+    }];
+    let u = match link(&[l]) {
+        Err(Error::Unsupported(u)) => u,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(u.feature, Feature::ProgramScopeLinked, "{u}");
+    assert_eq!(u.symbol, Some(DiagName::new("f")), "{u}");
+}
+
 /// The visible functions of a linked module that declares the `i32` function constant `c`
 /// (index 0), each `i32 (i32 x)`, as Apple's compiler writes such a module: its static
 /// initializer copies `c` into the internal global `c.copy`, which the functions read.
@@ -497,6 +531,7 @@ fn constant_callee() -> LinkedCode {
         constant: false,
         init: Some(undef),
         externally_initialized: false,
+        thread_local: false,
         visibility: Default::default(),
         unnamed_addr: Default::default(),
         linkage: Linkage::Internal,
@@ -516,6 +551,7 @@ fn constant_callee() -> LinkedCode {
                 volatile: false,
                 atomic: None,
                 range: None,
+                speculative: false,
             },
         )
     };
@@ -1277,6 +1313,7 @@ fn a_difference_no_adapter_passes_is_not_implemented() {
                             volatile: false,
                             atomic: None,
                             range: None,
+                            speculative: false,
                         },
                     ))
                 },

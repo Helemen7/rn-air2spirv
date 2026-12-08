@@ -61,6 +61,7 @@ pub const RN_PUSH_AMPLIFICATION_VIEWPORT: u32 = 20;
 pub const RN_PUSH_STAGE_IN_STRIDE: u32 = 21;
 pub const RN_PUSH_SHADOW_STENCIL_STATE: u32 = 22;
 pub const RN_PUSH_SHADER_TESTS_STATE: u32 = 23;
+pub const RN_PUSH_DISPATCH_REGION: u32 = 24;
 
 /// Number of canonical bindings in RedNaviMTL's Set 2 bindless descriptor heap.
 ///
@@ -276,6 +277,7 @@ pub fn reflect_push_fields(
         };
         let (sub_kind, aux) = match placed.field {
             PushField::DispatchRegion if stage_is_kernel && offset == 0 => continue,
+            PushField::DispatchRegion => (RN_PUSH_DISPATCH_REGION, 0),
             PushField::TextureLevels(_) if skip_texture_levels => continue,
             PushField::RootTableAddress => (RN_PUSH_ROOT_TABLE_ADDR, 0),
             PushField::ExecutionStatusAddress => (RN_PUSH_EXEC_STATUS_ADDR, 0),

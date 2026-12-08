@@ -1,7 +1,7 @@
 //! Devirtualization tests over IR built with the typed test builder: calls through visible-function
 //! tables and through constant function addresses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::abi::{
@@ -29,6 +29,7 @@ fn abi() -> AirAbi {
         entries: Vec::new(),
         function_constants: Vec::new(),
         static_samplers: Vec::new(),
+        global_bindings: Vec::new(),
         visible_function_refs: Vec::new(),
         visible_functions: Vec::new(),
         core_image_kernels: Vec::new(),
@@ -95,6 +96,7 @@ fn kernel(func: FuncId, params: Vec<ParamBinding>) -> EntryPoint {
         outputs: Vec::new(),
         name: DiagName::new("k"),
         user_annotation: None,
+        mismatched_component_counts: false,
     }
 }
 
@@ -619,6 +621,7 @@ fn phi_kernel(dead: bool) -> (Module, AirAbi) {
             volatile: false,
             atomic: None,
             range: None,
+            speculative: false,
         },
     );
     k.br(join);
@@ -1080,6 +1083,7 @@ fn a_function_pointer_kept_in_a_thread_s_memory_is_its_word() {
                 volatile: false,
                 atomic: None,
                 range: None,
+                speculative: false,
             },
         );
         call_through(k, fp, arg(1))
@@ -1206,6 +1210,7 @@ fn a_loaded_pointer_no_function_can_answer_is_a_dynamic_call() {
                 volatile: false,
                 atomic: None,
                 range: None,
+                speculative: false,
             },
         );
         call_through(k, fp, arg(1))
@@ -1239,6 +1244,7 @@ fn constant_chosen_kernel() -> (Module, AirAbi, GlobalId) {
             volatile: false,
             atomic: None,
             range: None,
+            speculative: false,
         },
     );
     let is = k.push(
@@ -1499,6 +1505,7 @@ fn argument_buffer_kernel(how: TableUse) -> (Module, AirAbi) {
                 volatile: false,
                 atomic: None,
                 range: None,
+                speculative: false,
             },
         )
     };

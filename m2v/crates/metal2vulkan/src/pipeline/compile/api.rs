@@ -42,8 +42,9 @@ use crate::pipeline::compile::key::{
 };
 use crate::pipeline::compile::{
     color_group, compile_stage, compile_stage_from, dynamic_order, guarded, linked_keys,
-    primitive_id_carried_on, reads_primitive_id_varying, stage_inputs, FragmentPass, InputsFrom,
-    RawIndices, StageEntries, NO_PRIMITIVE_VARYINGS,
+    primitive_id_carried_on, reads_primitive_id_varying, stage_inputs, widened_varyings,
+    FragmentPass, InputsFrom, RawIndices, StageEntries, NO_PRIMITIVE_VARYINGS,
+    NO_WIDENED_VARYINGS,
 };
 use crate::pipeline::descriptor::{
     ComputePipelineDescriptor, FunctionDescriptor, MeshPipelineDescriptor,
@@ -370,9 +371,9 @@ impl Device {
             let zeroed = with_zeroed_colors(grouped.as_ref().unwrap_or(d), v)?;
             let d = zeroed.as_ref();
             // The vertex function writes the primitive ID a fragment function reads from its
-            // varying, on a device without a fragment `PrimitiveId` or behind an emulated
-            // post-tessellation vertex function.
-            let primitive_id = match primitive_id_carried_on(p) {
+            // varying, on a device without a fragment `PrimitiveId` or behind a post-tessellation
+            // vertex function.
+            let primitive_id = match primitive_id_carried_on(p) || post_tessellation(&d.vertex) {
                 true => reads_primitive_id_varying(
                     d.fragment.as_ref(),
                     d.max_fragment_call_stack_depth,
@@ -381,6 +382,7 @@ impl Device {
                 )?,
                 false => false,
             };
+            let widened = widened_for(d, entries, &mut Meter::new(b))?;
             let (vertex, vertex_inputs, written, varyings, uniform) = match &d.vertex {
                 StageSource::Function(f) => {
                     let s = stage_inputs(
@@ -392,6 +394,7 @@ impl Device {
                             d.max_vertex_call_stack_depth,
                             primitive_id,
                             d.tessellation.as_ref(),
+                            &widened,
                         ),
                         entries,
                         &mut Meter::new(b),
@@ -907,10 +910,11 @@ impl Device {
             pass.logic_operation = crate::pipeline::private_state::LogicDraw::shader(logic);
             pass
         };
-        // On a device without a fragment `PrimitiveId` or without `tessellationShader`, whether
-        // the vertex function writes the primitive ID's varying: the fragment entry specialized
-        // for that is the one its compile reads.
-        let entries = primitive_id_carried_on(p).then(StageEntries::new);
+        // On a device without a fragment `PrimitiveId`, or behind a post-tessellation vertex
+        // function, whether the vertex function writes the primitive ID's varying: the fragment
+        // entry specialized for that is the one its compile reads.
+        let entries =
+            (primitive_id_carried_on(p) || post_tessellation(&d.vertex)).then(StageEntries::new);
         let primitive_id = match &entries {
             Some(e) => reads_primitive_id_varying(
                 d.fragment.as_ref(),
@@ -920,7 +924,7 @@ impl Device {
             )?,
             None => false,
         };
-        let vertex = self.stage(
+        let mut vertex = self.stage(
             &d.vertex,
             InputsFrom::Vertex(
                 d.vertex_descriptor.as_ref(),
@@ -928,9 +932,32 @@ impl Device {
                 d.max_vertex_call_stack_depth,
                 primitive_id,
                 d.tessellation.as_ref(),
+                &NO_WIDENED_VARYINGS,
             ),
             m,
         )?;
+        if vertex.artifact().interface.io.mismatched_component_counts {
+            let own;
+            let e = match &entries {
+                Some(e) => e,
+                None => {
+                    own = StageEntries::new();
+                    &own
+                }
+            };
+            let widened = widened_for(d, e, m)?;
+            if !widened.is_empty() {
+                let inputs = InputsFrom::Vertex(
+                    d.vertex_descriptor.as_ref(),
+                    v,
+                    d.max_vertex_call_stack_depth,
+                    primitive_id,
+                    d.tessellation.as_ref(),
+                    &widened,
+                );
+                vertex = self.stage(&d.vertex, inputs, m)?;
+            }
+        }
         check_call_stack(vertex.artifact(), d.max_vertex_call_stack_depth)?;
         let written = raw_indices_written(vertex.artifact());
         let varyings = varyings_written(vertex.artifact());
@@ -1853,6 +1880,25 @@ fn stage_module(c: &CompiledFunction, linked: &Linked, i: usize) -> Result<Stage
     })
 }
 
+/// The `LoweringInputs::widened_varyings` of render pipeline `d`'s vertex stage.
+fn widened_for(
+    d: &RenderPipelineDescriptor,
+    entries: &StageEntries,
+    m: &mut Meter,
+) -> Result<std::collections::BTreeMap<VaryingKey, u8>, Error> {
+    let (StageSource::Function(vertex), Some(StageSource::Function(fragment))) =
+        (&d.vertex, &d.fragment)
+    else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    let vertex = entries.specialized(vertex, d.max_vertex_call_stack_depth, false, m)?;
+    if !vertex.spec.ep.mismatched_component_counts {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let fragment = entries.specialized(fragment, d.max_fragment_call_stack_depth, false, m)?;
+    Ok(widened_varyings(&vertex.spec, &fragment.spec))
+}
+
 /// The user varyings `a` writes when it is a vertex function, or a mesh function's per-vertex
 /// and per-primitive ones (`LoweringInputs::absent_varyings`).
 fn varyings_written(a: &FunctionArtifact) -> std::collections::BTreeSet<VaryingKey> {
@@ -1998,4 +2044,15 @@ fn dependencies(stages: &[&FunctionArtifact], dev: &Device) -> Vec<RuntimeDepend
         }
     }
     out
+}
+
+/// Whether a render pipeline's vertex stage `src` is a post-tessellation vertex function, from
+/// what its library says without decoding it (`Function::post_tessellation`) or its compiled
+/// interface: its fragment function's `[[primitive_id]]` is then the varying it writes
+/// (`LoweringInputs::primitive_id_varying`).
+fn post_tessellation(src: &StageSource) -> bool {
+    match src {
+        StageSource::Function(f) => f.function.post_tessellation(),
+        StageSource::Compiled(c) => c.artifact().interface.tessellation.is_some(),
+    }
 }

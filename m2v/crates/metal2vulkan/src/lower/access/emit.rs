@@ -245,6 +245,41 @@ impl WordMem for Mem {
             Mem::Psb(m) => m.write_unit(fb, bytes, index, value),
         }
     }
+
+    fn whole(&self) -> bool {
+        match self {
+            Mem::View(m) => m.whole(),
+            Mem::Psb(m) => m.whole(),
+        }
+    }
+
+    fn read_whole(
+        &mut self,
+        fb: &mut FunctionBuilder<'_>,
+        off: SValue,
+        at: u32,
+        ty: TypeId,
+        align: u32,
+    ) -> BResult<SValue> {
+        match self {
+            Mem::View(m) => m.read_whole(fb, off, at, ty, align),
+            Mem::Psb(m) => m.read_whole(fb, off, at, ty, align),
+        }
+    }
+
+    fn write_whole(
+        &mut self,
+        fb: &mut FunctionBuilder<'_>,
+        off: SValue,
+        at: u32,
+        value: SValue,
+        align: u32,
+    ) -> BResult<()> {
+        match self {
+            Mem::View(m) => m.write_whole(fb, off, at, value, align),
+            Mem::Psb(m) => m.write_whole(fb, off, at, value, align),
+        }
+    }
 }
 
 /// One candidate slot, ready to access: its word memory, the byte offset in it, and the
@@ -266,6 +301,7 @@ pub(super) fn prepare(
     t: &Target,
     m: SValue,
     n: u32,
+    speculative: bool,
 ) -> BResult<Prepared> {
     let Some(choice) = cx.plan.slots.get(t.slot).copied().flatten() else {
         return Err(cx.fail("an access names an unplanned slot"));
@@ -274,7 +310,7 @@ pub(super) fn prepare(
     let ops = WordOps::of(crate::lower::sync::memory_model::coherence(cx.plan));
     if let Some(SlotLowering::Psb { start }) = lowering {
         let table = cx.push_field(fb, PushField::RootTableAddress)?;
-        let contained = cx.plan.families.access.psb_contained;
+        let contained = cx.plan.families.access.psb_contained || speculative;
         let a = psb::prepare(fb, table, t.root, m, start, n, contained)?;
         let units = cx.plan.families.access.psb_units;
         return Ok(Prepared {
@@ -349,10 +385,7 @@ fn load_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared) -> BResult<S
     let v = leaf::load(fb, &mut mem, leaf, p.off)?;
     match p.inb {
         None => Ok(v),
-        Some(inb) => {
-            let z = leaf::zero(fb, leaf)?;
-            fb.select(inb, v, z)
-        }
+        Some(inb) => leaf::contained(fb, leaf, inb, v),
     }
 }
 
@@ -438,7 +471,7 @@ pub(super) fn access_at(
     };
     let mut prepared = Vec::with_capacity(a.targets.len());
     for t in &a.targets {
-        let mut p = prepare(cx, fb, t, m, a.leaf.bytes)?;
+        let mut p = prepare(cx, fb, t, m, a.leaf.bytes, a.speculative)?;
         p.mem = p.mem.with(ops);
         prepared.push((t.root, t.slot, p));
     }
@@ -458,20 +491,21 @@ pub(super) fn access_at(
         let root = fat_part(fb, p, 0)?;
         let mut cases: Vec<(Vec<u32>, ArmFn<'_, ()>)> = Vec::with_capacity(prepared.len() + 1);
         for (r, _, prep) in prepared.iter().copied() {
-            let arm: ArmFn<'_, ()> =
-                Box::new(move |fb, _| Ok(ArmEnd::FallThrough(vec![load_one(fb, &leaf, prep)?])));
+            let arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
+                let v = load_one(fb, &leaf, prep)?;
+                Ok(ArmEnd::FallThrough(leaf::carried(fb, &leaf, Some(v))?))
+            });
             cases.push((vec![r], arm));
         }
         let arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
-            Ok(ArmEnd::FallThrough(vec![super::blob::load_view(
-                fb, view, &leaf, m, checked,
-            )?]))
+            let v = super::blob::load_view(fb, view, &leaf, m, checked)?;
+            Ok(ArmEnd::FallThrough(leaf::carried(fb, &leaf, Some(v))?))
         });
         cases.push((vec![BLOB_ROOT], arm));
         let default: ArmFn<'_, ()> =
-            Box::new(move |fb, _| Ok(ArmEnd::FallThrough(vec![leaf::zero(fb, &leaf)?])));
+            Box::new(move |fb, _| Ok(ArmEnd::FallThrough(leaf::carried(fb, &leaf, None)?)));
         let merged = fb.switch_at_use(&mut (), root, cases, default)?;
-        return Ok(merged.0.first().copied());
+        return leaf::merged(fb, &leaf, &merged.0).map(Some);
     }
     match (prepared.as_slice(), stored) {
         // No candidate slot: only null, whose dereference Metal leaves undefined.
@@ -493,7 +527,10 @@ pub(super) fn access_at(
             let mut cases: Vec<(Vec<u32>, ArmFn<'_, Slots>)> = Vec::with_capacity(many.len());
             for (r, slot, prep) in many.iter().copied() {
                 let arm: ArmFn<'_, Slots> = Box::new(move |fb, merged| match stored {
-                    None => Ok(ArmEnd::FallThrough(vec![load_one(fb, &leaf, prep)?])),
+                    None => {
+                        let v = load_one(fb, &leaf, prep)?;
+                        Ok(ArmEnd::FallThrough(leaf::carried(fb, &leaf, Some(v))?))
+                    }
                     Some(v) => {
                         if store_one(fb, &leaf, prep, v)? {
                             merged.insert(slot);
@@ -504,13 +541,16 @@ pub(super) fn access_at(
                 cases.push((vec![r], arm));
             }
             let default: ArmFn<'_, Slots> = Box::new(move |fb, _| match stored {
-                None => Ok(ArmEnd::FallThrough(vec![leaf::zero(fb, &leaf)?])),
+                None => Ok(ArmEnd::FallThrough(leaf::carried(fb, &leaf, None)?)),
                 Some(_) => Ok(ArmEnd::FallThrough(Vec::new())),
             });
             let mut merged = Slots::new();
             let out = fb.switch_at_use(&mut merged, root, cases, default)?;
             cx.merged.extend(merged);
-            Ok(out.0.first().copied())
+            match stored {
+                None => leaf::merged(fb, &leaf, &out.0).map(Some),
+                Some(_) => Ok(None),
+            }
         }
     }
 }

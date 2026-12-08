@@ -7,15 +7,15 @@ use super::md::{
 use super::sampler::decode_global;
 use super::structs::Structs;
 use super::{
-    AirAbi, Builtin, CompileOptions, EntryPoint, FunctionConstantDecl, LanguageVersion,
-    LinkageSignature, LinkageSignatureKind, ModuleLimits, ParamRole, PatchInfo, PatchKind, Stage,
-    StaticSampler, Version, VisibleFunctionRef, VisibleSymbol, VisibleTarget,
+    AirAbi, Builtin, CompileOptions, EntryPoint, FunctionConstantDecl, GlobalBinding,
+    LanguageVersion, LinkageSignature, LinkageSignatureKind, ModuleLimits, ParamRole, PatchInfo,
+    PatchKind, Stage, StaticSampler, Version, VisibleFunctionRef, VisibleSymbol, VisibleTarget,
 };
 use crate::bitcode::PointeeTable;
 use crate::budget::Meter;
 use crate::error::Error;
-use crate::error::{AbiError, DiagName, Feature, InputError, InputErrorKind, Location};
-use crate::ir::{Md, MdId, Module, Type, TypeId, TypeLayouts};
+use crate::error::{AbiError, DiagName, Location};
+use crate::ir::{AddrSpace, Const, Md, MdId, Module, Type, TypeId, TypeLayouts};
 
 /// The closed set of named metadata lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +30,7 @@ enum Named {
     Mesh,
     FunctionConstants,
     SamplerStates,
+    GlobalBindings,
     VisibleFunctionReferences,
     Visible,
     CoreImage,
@@ -54,6 +55,7 @@ const NAMED: &[(&str, Named)] = &[
     ("air.mesh", Named::Mesh),
     ("air.function_constants", Named::FunctionConstants),
     ("air.sampler_states", Named::SamplerStates),
+    ("air.global_bindings", Named::GlobalBindings),
     (
         "air.visible_function_references",
         Named::VisibleFunctionReferences,
@@ -70,10 +72,6 @@ const NAMED: &[(&str, Named)] = &[
     ("llvm.dbg.cu", Named::DebugCompileUnits),
 ];
 
-/// Apple's named list of a module's program-scope buffer bindings (MSL 3.2): each entry
-/// `!{!"air.global_binding", <global>, <binding>}` binds a buffer to a program-scope pointer.
-const GLOBAL_BINDINGS: &str = "air.global_bindings";
-
 /// Decode every named list of `m`. Entries are decoded kernel, vertex, fragment, object, mesh,
 /// each in list order.
 pub(super) fn decode(
@@ -86,14 +84,6 @@ pub(super) fn decode(
     for named in m.named_md() {
         meter.tick(1)?;
         let name = m.symbols().get(named.name).unwrap_or_default();
-        // MSL 3.2's program-scope buffer bindings: valid AIR, not implemented yet, so refused as
-        // unsupported rather than as a key outside the input's contract.
-        if name == GLOBAL_BINDINGS.as_bytes() {
-            return Err(Error::from(InputError::new(
-                InputErrorKind::Unsupported(Feature::ProgramScopeBinding),
-                Location::metadata(Some(diag(name)), None, None),
-            )));
-        }
         let kind = NAMED
             .iter()
             .find(|(s, _)| s.as_bytes() == name)
@@ -115,6 +105,7 @@ pub(super) fn decode(
         entries: Vec::new(),
         function_constants: Vec::new(),
         static_samplers: Vec::new(),
+        global_bindings: Vec::new(),
         visible_function_refs: Vec::new(),
         visible_functions: Vec::new(),
         core_image_kernels: Vec::new(),
@@ -129,6 +120,9 @@ pub(super) fn decode(
         pointees,
         layouts,
     };
+    // `agx.allow_mismatched_component_counts` stated as 1: the module's, so its producing
+    // functions' (`EntryPoint::mismatched_component_counts`).
+    let mut mismatched = false;
     for &(kind, ops) in &lists {
         let site = Site::module();
         match kind {
@@ -146,7 +140,9 @@ pub(super) fn decode(
                 n.finish()?;
             }
             Named::CompileOptions => abi.compile = compile_options(m, ops, &site, cx.meter)?,
-            Named::ModuleFlags => abi.limits = module_flags(m, ops, &site, cx.meter)?,
+            Named::ModuleFlags => {
+                (abi.limits, mismatched) = module_flags(m, ops, &site, cx.meter)?;
+            }
             Named::Ident => {
                 // Only the first producer is kept, so only it is allocated and charged.
                 for &id in ops {
@@ -218,6 +214,14 @@ pub(super) fn decode(
                     abi.static_samplers.push(StaticSampler { global, state });
                 }
             }
+            Named::GlobalBindings => {
+                cx.meter.reserve(&mut abi.global_bindings, ops.len())?;
+                for &id in ops {
+                    cx.meter.tick(1)?;
+                    abi.global_bindings
+                        .push(global_binding(&mut cx, id, &site)?);
+                }
+            }
             Named::VisibleFunctionReferences => {
                 cx.meter
                     .reserve(&mut abi.visible_function_refs, ops.len())?;
@@ -272,7 +276,7 @@ pub(super) fn decode(
             }
             cx.meter.reserve(&mut abi.entries, ops.len())?;
             for &id in ops {
-                abi.entries.push(entry(&mut cx, stage, id)?);
+                abi.entries.push(entry(&mut cx, stage, id, mismatched)?);
             }
         }
     }
@@ -388,23 +392,50 @@ fn plain_signature(n: &mut Ops<'_>, site: &Site) -> Result<LinkageSignature, Err
 }
 
 /// `!llvm.module.flags`: `!{i32 <behavior>, !"<key>", <value>}`. The `air.max_*` limits are
-/// decoded; `wchar_size`, `frame-pointer`, `SDK Version`, and debug info's `Dwarf Version` and
-/// `Debug Info Version` are LLVM's and carry nothing the translation reads; `air.workaround.sampler_state_variable_length_encoding` (an `i1`) names the
-/// form of the module's constexpr sampler words, which each `air.sampler_state` global's own type
-/// states; any other flag is unknown.
+/// decoded, and returned with whether `agx.allow_mismatched_component_counts` (an integer, 0 or
+/// 1, stated at most once) is 1, which the module's vertex and mesh functions carry
+/// (`EntryPoint::mismatched_component_counts`, which says what it changes). `wchar_size`,
+/// `frame-pointer`, `SDK Version`, and debug info's `Dwarf Version` and `Debug Info Version` are
+/// LLVM's and carry nothing the translation reads, and neither do `irc.version_major`,
+/// `irc.version_minor` and `irc.version_patch` (integers), each stated once: their shapes are
+/// checked and nothing is kept (a measured render pipeline linked the same whatever they state).
+/// `air.workaround.sampler_state_variable_length_encoding` (an `i1`) names the form of the
+/// module's constexpr sampler words, which each `air.sampler_state` global's own type states. Any
+/// other flag is unknown.
 fn module_flags(
     m: &Module,
     ops: &[MdId],
     site: &Site,
     meter: &mut Meter,
-) -> Result<ModuleLimits, Error> {
+) -> Result<(ModuleLimits, bool), Error> {
     let key = Some("llvm.module.flags");
     let mut l = ModuleLimits::default();
+    let (mut mismatch, mut major, mut minor, mut patch) = (false, false, false, false);
+    let mut mismatched = false;
     for &id in ops {
         meter.tick(1)?;
         let mut n = Ops::node(m, id, site.clone())?;
         n.u32(key)?;
         let flag = n.string(key)?;
+        // The converter's flags: an integer each, stated once; the agx flag 0 or 1.
+        let agx = flag == b"agx.allow_mismatched_component_counts";
+        let shape = match flag {
+            _ if agx => Some((&mut mismatch, 1)),
+            b"irc.version_major" => Some((&mut major, u32::MAX)),
+            b"irc.version_minor" => Some((&mut minor, u32::MAX)),
+            b"irc.version_patch" => Some((&mut patch, u32::MAX)),
+            _ => None,
+        };
+        if let Some((seen, limit)) = shape {
+            let repeated = std::mem::replace(seen, true);
+            let value = n.u32(key)?;
+            if value > limit || repeated {
+                return Err(site.err(AbiError::BadValue, key));
+            }
+            mismatched |= agx && value == 1;
+            n.finish()?;
+            continue;
+        }
         let slot = match flag {
             b"air.max_device_buffers" => &mut l.max_device_buffers,
             b"air.max_constant_buffers" => &mut l.max_constant_buffers,
@@ -436,7 +467,7 @@ fn module_flags(
         }
         n.finish()?;
     }
-    Ok(l)
+    Ok((l, mismatched))
 }
 
 /// `!{ptr @init, !"<type>", !"<name>", i32 <index>[, i1 <flag>]}`.
@@ -474,8 +505,43 @@ fn function_constant(
     })
 }
 
-/// An entry node: `!{ptr @fn, !outputs, !inputs, <stage attribute>...}`.
-fn entry(cx: &mut Cx<'_, '_>, stage: Named, id: MdId) -> Result<EntryPoint, Error> {
+/// `!{!"air.global_binding", ptr @g, !<parameter node>}`: a program-scope binding. The global is
+/// one Apple's compiler writes for it: a constant of the constant space, externally initialized and
+/// `undef`. The node is decoded as a parameter's ([`Cx::global_binding`]).
+fn global_binding(cx: &mut Cx<'_, '_>, id: MdId, site: &Site) -> Result<GlobalBinding, Error> {
+    let m = cx.m;
+    let key = Some("air.global_binding");
+    let mut n = Ops::node(m, id, site.clone())?;
+    let tag = n.string(key)?;
+    if tag != b"air.global_binding" {
+        return Err(site.unknown(key, saw_str(tag)));
+    }
+    let global = n.global(key)?;
+    let node = n.child(key)?;
+    n.finish()?;
+    let bound = m.global(global).is_some_and(|g| {
+        g.space == AddrSpace::Constant
+            && g.constant
+            && g.externally_initialized
+            && g.init
+                .and_then(|c| m.consts().get(c))
+                .is_some_and(|c| c.value == Const::Undef)
+    });
+    if !bound {
+        return Err(site.err(AbiError::BadValue, key));
+    }
+    cx.global_binding(node, global)
+}
+
+/// An entry node: `!{ptr @fn, !outputs, !inputs, <stage attribute>...}`, of a module whose
+/// `agx.allow_mismatched_component_counts` is 1 where `mismatched`, which a vertex or mesh
+/// function carries.
+fn entry(
+    cx: &mut Cx<'_, '_>,
+    stage: Named,
+    id: MdId,
+    mismatched: bool,
+) -> Result<EntryPoint, Error> {
     cx.meter.tick(1)?;
     let m = cx.m;
     let module_site = Site::module();
@@ -569,6 +635,8 @@ fn entry(cx: &mut Cx<'_, '_>, stage: Named, id: MdId) -> Result<EntryPoint, Erro
         outputs,
         name,
         user_annotation,
+        mismatched_component_counts: mismatched
+            && matches!(stage, Stage::Vertex { .. } | Stage::Mesh { .. }),
     })
 }
 

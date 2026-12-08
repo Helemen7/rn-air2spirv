@@ -92,6 +92,21 @@ fn entry_field(
     )
 }
 
+/// `x` (a `u64`) rounded down to a multiple of 4, and its remainder (0 to 3) as a `u32`: the word
+/// below a byte and the byte's offset in it. A leaf of whole words reads only the word, and the
+/// remainder's instructions are then removed as dead.
+pub fn split_word(fb: &mut FunctionBuilder<'_>, x: Value) -> BResult<(Value, Value)> {
+    let mask = k64(fb, !3)?;
+    let word = fb.binary(BinOp::BitwiseAnd, x, mask)?;
+    let three = k64(fb, 3)?;
+    let low = fb.binary(BinOp::BitwiseAnd, x, three)?;
+    let u32_ = fb.module().ty(Type::Int {
+        width: 32,
+        signed: false,
+    })?;
+    Ok((word, fb.convert(ConvOp::UConvert, low, u32_)?))
+}
+
 /// The 64-bit displacement from the bind offset (a `u64`) that the `u32` offset `m` of a
 /// static-root fat pointer stands for, in a slot whose window starts at `start` (module doc:
 /// `start + zext((m − start) mod 2³²)`, wrapping).
@@ -135,15 +150,8 @@ pub fn prepare(
     let bind = entry_field(fb, table, root, BIND_OFFSET)?;
     let disp = displacement(fb, m, start)?;
     let off = fb.binary(BinOp::IAdd, bind, disp)?;
-    let three = k64(fb, 3)?;
-    let low = fb.binary(BinOp::BitwiseAnd, off, three)?;
-    let aligned = fb.binary(BinOp::ISub, off, low)?;
+    let (aligned, low) = split_word(fb, off)?;
     let base = fb.binary(BinOp::IAdd, host, aligned)?;
-    let u32_ = fb.module().ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let low = fb.convert(ConvOp::UConvert, low, u32_)?;
     if !contained {
         return Ok(PsbAccess {
             mem: PsbMem::at(base),
@@ -239,6 +247,24 @@ impl PsbMem {
         Ok((fb.device_place(addr, ty)?, ty))
     }
 
+    /// The `PhysicalStorageBuffer` place of a `pointee` (at most 16 bytes) at byte `at` past the
+    /// word holding the access (`self.base` is already the 4-aligned word below the access).
+    fn whole_place(
+        &self,
+        fb: &mut FunctionBuilder<'_>,
+        at: u32,
+        pointee: TypeId,
+    ) -> BResult<Value> {
+        let addr = match at {
+            0 => self.base,
+            at => {
+                let d = k64(fb, u64::from(at))?;
+                fb.binary(BinOp::IAdd, self.base, d)?
+            }
+        };
+        fb.device_place(addr, pointee)
+    }
+
     /// A `PhysicalStorageBuffer` place of word `word` (a `u32` index) of the memory.
     pub fn word_ptr(&self, fb: &mut FunctionBuilder<'_>, word: Value) -> BResult<Value> {
         let u32_ = fb.module().ty(Type::Int {
@@ -310,6 +336,37 @@ impl WordMem for PsbMem {
 
     fn units(&self) -> Units {
         self.units
+    }
+
+    fn whole(&self) -> bool {
+        true
+    }
+
+    fn read_whole(
+        &mut self,
+        fb: &mut FunctionBuilder<'_>,
+        _off: Value,
+        at: u32,
+        ty: TypeId,
+        _align: u32,
+    ) -> BResult<Value> {
+        let p = self.whole_place(fb, at, ty)?;
+        let access = self.ops.access(fb, WORD, false)?;
+        fb.load(p, access)
+    }
+
+    fn write_whole(
+        &mut self,
+        fb: &mut FunctionBuilder<'_>,
+        _off: Value,
+        at: u32,
+        value: Value,
+        _align: u32,
+    ) -> BResult<()> {
+        let ty = fb.value_ty(value)?;
+        let p = self.whole_place(fb, at, ty)?;
+        let access = self.ops.access(fb, WORD, true)?;
+        fb.store(p, value, access)
     }
 
     fn read_unit(

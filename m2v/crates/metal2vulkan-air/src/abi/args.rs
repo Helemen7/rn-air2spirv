@@ -5,20 +5,20 @@
 //! set of attributes and requires some of them.
 
 use super::keys::{Key, BUFFER_ACCESS, TEXTURE_ACCESS};
-use super::md::{kept_bytes, saw_str, Ops, Site, Tok};
+use super::md::{diag, kept_bytes, saw_str, Ops, Site, Tok};
 use super::structs::Structs;
 use super::{
     AbiInt, AccelerationStructureKind, Access, ArgTypeInfo, BufferArg, Builtin, ControlPointField,
-    DepthQualifier, ImageblockArg, ImageblockKind, IndirectArg, Interpolation, MeshField,
-    MeshFieldRole, MeshOutputs, MeshTopology, ObjectArg, OutputBinding, OutputRole, ParamBinding,
-    ParamRole, PatchInput, Predicate, Sampling, Slot, Stage, StructRef, TextureArg, UserKey,
-    Varying,
+    DepthQualifier, GlobalBinding, ImageblockArg, ImageblockKind, IndirectArg, Interpolation,
+    MeshField, MeshFieldRole, MeshOutputs, MeshTopology, ObjectArg, OutputBinding, OutputRole,
+    ParamBinding, ParamRole, PatchInput, Predicate, Sampling, Slot, Stage, StructRef, TextureArg,
+    UserKey, Varying,
 };
 use crate::bitcode::PointeeTable;
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::error::{AbiError, DiagName};
-use crate::ir::{AddrSpace, FuncId, MdId, Module, Type, TypeId, TypeLayouts};
+use crate::ir::{AddrSpace, FuncId, GlobalId, MdId, Module, Type, TypeId, TypeLayouts};
 
 /// The decoder state shared by every node: the module, the meter, the layout arena, and the two
 /// tables that reach the IR type holding an argument buffer (see [`MemberSpace`]).
@@ -343,6 +343,47 @@ impl<'m> Cx<'m, '_> {
         })
     }
 
+    /// Decode the node of `global`'s program-scope binding: a parameter node whose index is -1 (it
+    /// binds no parameter), with no predicate and no `air.arg_unused`. A buffer node that states no
+    /// address space takes that of the pointer the global holds.
+    pub(super) fn global_binding(
+        &mut self,
+        id: MdId,
+        global: GlobalId,
+    ) -> Result<GlobalBinding, Error> {
+        let m = self.m;
+        let name = m
+            .global(global)
+            .and_then(|g| m.symbols().get(g.name))
+            .unwrap_or_default();
+        let node = self.node(id, Context::Input, &diag(name))?;
+        if node.index != Some(u32::MAX) || node.predicate.is_some() || node.attrs.unused {
+            return Err(node
+                .site
+                .err(AbiError::BadValue, Some("air.global_binding")));
+        }
+        let pointer = m
+            .global(global)
+            .and_then(|g| match m.types().get(g.value_ty) {
+                Some(Type::Ptr { space }) => Some(*space),
+                _ => None,
+            });
+        let layouts = node.layouts(|id, site| Structs::get(self, id, site, None))?;
+        let role = self.role(
+            &node,
+            layouts,
+            Context::Input,
+            pointer,
+            MemberSpace::Unstated,
+        )?;
+        Ok(GlobalBinding {
+            global,
+            role,
+            ty: node.attrs.ty(),
+            name: node.attrs.name.clone(),
+        })
+    }
+
     /// Decode one output node of an entry of `stage`, the returned value's field `field`.
     pub(super) fn output(
         &mut self,
@@ -473,7 +514,10 @@ impl<'m> Cx<'m, '_> {
         }
         let attribute = matches!(
             (role, cx),
-            (Key::VertexInput | Key::StageIn, Context::Input)
+            (
+                Key::VertexInput | Key::StageIn | Key::PatchInput,
+                Context::Input
+            )
         );
         self.attrs(&mut ops, &mut node.attrs, attribute)?;
         ops.finish()?;
@@ -494,10 +538,12 @@ impl<'m> Cx<'m, '_> {
         Ok(Predicate { global, name })
     }
 
-    /// Read attributes until the node ends. A `vertex_input` or `stage_in` node's location may be
-    /// followed by its attribute's user key, which AIR 2.2 (macOS 13's compiler) writes there as
-    /// `generated(..)` for a vertex input, and Apple's OpenGL front end as the attribute's name
-    /// (`attrib_0`) for a vertex input and a kernel's stage-in attribute alike: an attribute binds
+    /// Read attributes until the node ends. A `vertex_input`, `stage_in` or `patch_input` node's
+    /// location, and a patch control-point field's, may be followed by its attribute's user key:
+    /// `generated(..)` where a Metal compiler writes one (AIR 2.2 from macOS 13's compiler for a
+    /// vertex input; metalfe-32023.35 for a patch input and a control-point field, with
+    /// `generated(__air_placeholder__)`), and Apple's OpenGL front end writes the attribute's name
+    /// (`attrib_0`) for a vertex input and a kernel's stage-in attribute alike. An attribute binds
     /// by its location alone, so the key is read and not kept. Any other node's non-key string is
     /// `UnknownKey`.
     fn attrs(&mut self, ops: &mut Ops<'m>, a: &mut Attrs, attribute: bool) -> Result<(), Error> {
@@ -934,7 +980,7 @@ impl<'m> Cx<'m, '_> {
                 _ => None,
             };
             let mut a = Attrs::default();
-            self.attrs(&mut ops, &mut a, false)?;
+            self.attrs(&mut ops, &mut a, true)?;
             a.allow(self.meter, &n.site, &[&[Key::LocationIndex]])?;
             fields.push(ControlPointField {
                 location: a.location(&n.site)?,

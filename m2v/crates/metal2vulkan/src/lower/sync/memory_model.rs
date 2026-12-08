@@ -232,19 +232,6 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     {
         note_device_scope(cx);
     }
-    // Outside an interlocked body, storage-image accesses under the Vulkan model are not
-    // implemented (module docs), nor beside coherent accesses in their `GLSL450` form, so that a
-    // function's outcome does not hang on which form the profile takes. A heap storage class is
-    // no per-stage descriptor, so it is asked of the texture family.
-    let storage_images =
-        cx.descriptors.storage_images > 0 || cx.families.texture.heap_storage_images();
-    let model = &cx.families.memory_model;
-    if (model.model == BarrierModel::Vulkan || model.coherent_resources)
-        && storage_images
-        && !interlocked(&cx.families)
-    {
-        return Err(not_implemented());
-    }
     check(&cx.families.memory_model, cx.profile)
 }
 
@@ -263,10 +250,6 @@ pub fn finish_interlock(cx: &mut SelectCx<'_>, slots: &[Option<SlotChoice>]) -> 
     }
     require_vulkan(cx);
     check(&cx.families.memory_model, cx.profile)
-}
-
-fn not_implemented() -> Error {
-    Unsupported::not_implemented(Feature::Lowering(LowerFamily::MemoryModel)).into()
 }
 
 /// The memory-model family's module-scope objects (none: the serializer derives the

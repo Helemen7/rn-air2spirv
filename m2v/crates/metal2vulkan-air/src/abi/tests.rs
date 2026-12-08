@@ -7,7 +7,7 @@ use super::*;
 use crate::bitcode::PointeeTable;
 use crate::budget::{Budget, Meter};
 use crate::container::{ContainerConstant, FunctionPublicMetadata, FunctionStage, LibraryFunction};
-use crate::error::{AbiError, DiagName, ErrorClass, InputErrorKind, Location};
+use crate::error::{AbiError, DiagName, InputErrorKind, Location};
 use crate::error::{Error, Feature, Limit};
 use crate::ir::build::ModuleBuilder;
 use crate::ir::{
@@ -430,18 +430,84 @@ fn an_unknown_key_names_what_it_read() {
     );
 }
 
-/// MSL 3.2's program-scope buffer bindings (`!air.global_bindings`) are valid AIR this version
-/// does not implement: refused as unsupported, not as malformed input.
-#[test]
-fn program_scope_bindings_are_unsupported_not_malformed() {
+/// The global Apple's compiler writes for a program-scope binding: a constant of the constant
+/// space holding a pointer, externally initialized (`external`) and `undef`.
+fn bound_global(b: &mut ModuleBuilder, external: bool) -> GlobalId {
+    let ptr = b.ptr(AddrSpace::Constant);
+    let undef = b.constant(ptr, Const::Undef);
+    let name = b.sym("g");
+    b.global(Global {
+        name,
+        value_ty: ptr,
+        space: AddrSpace::Constant,
+        constant: true,
+        init: Some(undef),
+        externally_initialized: external,
+        thread_local: false,
+        visibility: Default::default(),
+        unnamed_addr: Default::default(),
+        linkage: Linkage::Internal,
+        align: None,
+        section: None,
+    })
+}
+
+/// The standard kernel with one `!air.global_bindings` entry binding a global (externally
+/// initialized: `external`) through the parameter node `binding`.
+fn bound(external: bool, binding: &[O<'_>]) -> Result<AirAbi, Error> {
     let mut k = Kernel::standard();
-    let binding = node(&mut k.b, &[S("air.global_binding")]);
-    k.b.named_md("air.global_bindings", &[binding]);
-    let err = k.decode().unwrap_err();
-    let Error::Unsupported(u) = err else {
-        panic!("not unsupported: {err:?}")
+    let g = bound_global(&mut k.b, external);
+    let n = node(&mut k.b, binding);
+    let entry = node(&mut k.b, &[S("air.global_binding"), G(g), N(n)]);
+    k.b.named_md("air.global_bindings", &[entry]);
+    k.decode()
+}
+
+/// MSL 3.2's program-scope bindings (`!air.global_bindings`) decode: each entry names its global
+/// and a parameter node whose index is -1, read as a parameter's role (`constant float *
+/// constant g [[buffer(5)]]`, as `xcrun metal` 32023.922 writes it). A node with a parameter's
+/// index, or a global other than the externally initialized `undef` constant, is malformed.
+#[test]
+fn program_scope_bindings_decode_as_parameter_roles() {
+    let binding = |index: u64| {
+        vec![
+            I(index),
+            S("air.buffer"),
+            S("air.location_index"),
+            I(5),
+            I(1),
+            S("air.read"),
+            S("air.address_space"),
+            I(2),
+            S("air.arg_type_size"),
+            I(4),
+            S("air.arg_type_align_size"),
+            I(4),
+            S("air.arg_type_name"),
+            S("float"),
+            S("air.arg_name"),
+            S("g"),
+        ]
     };
-    assert_eq!(u.feature, Feature::ProgramScopeBinding);
+    let abi = bound(true, &binding(0xffff_ffff)).unwrap();
+    let [b] = abi.global_bindings.as_slice() else {
+        panic!("{:?}", abi.global_bindings)
+    };
+    let ParamRole::Buffer(arg) = &b.role else {
+        panic!("{:?}", b.role)
+    };
+    let slot = Slot {
+        index: AbiInt::Const(5),
+        count: AbiInt::Const(1),
+    };
+    assert_eq!(
+        (arg.location, arg.access, arg.space),
+        (slot, Access::Read, AddrSpace::Constant)
+    );
+    assert_eq!(b.ty.size, Some(4));
+    assert_eq!(b.name, Some(DiagName::new("g")));
+    expect_abi(bound(true, &binding(0)), AbiError::BadValue);
+    expect_abi(bound(false, &binding(0xffff_ffff)), AbiError::BadValue);
     // Any other named list outside the closed set is still a key outside the contract.
     let mut k = Kernel::standard();
     let other = node(&mut k.b, &[S("air.no_such_entry")]);
@@ -974,7 +1040,7 @@ fn kernel_with_predicate(
 }
 
 #[test]
-fn predicates_name_a_static_initializer_integer_global() {
+fn predicates_name_a_static_initializer_integer_or_float_global() {
     // As the frontend writes them: `internal addrspace(2) global i8 0`, and a few `i16`/`i32`
     // predicates.
     for bits in [8, 16, 32] {
@@ -985,6 +1051,14 @@ fn predicates_name_a_static_initializer_integer_global() {
         });
         assert!(abi.is_ok(), "i{bits}: {abi:?}");
     }
+    // A function constant that is a `float` (Apple's OpenGL front end's point size) gates an
+    // argument through a floating-point predicate global.
+    let abi = kernel_with_predicate(|b| {
+        let t = b.float();
+        let zero = b.constant(t, Const::Float(0));
+        b.simple_global("pred", t, AddrSpace::Constant, Some(zero))
+    });
+    assert!(abi.is_ok(), "float: {abi:?}");
     let refused = |abi: Result<AirAbi, Error>| {
         let site = Site {
             entry: Some(DiagName::new("k")),
@@ -999,11 +1073,17 @@ fn predicates_name_a_static_initializer_integer_global() {
     refused(kernel_with_predicate(|b| {
         fc_global(b, "fc0", Some(Section::FcInitializer))
     }));
-    // Not an integer.
+    // A `double`: the predicate's normalization takes `half` and `float` only.
     refused(kernel_with_predicate(|b| {
-        let t = b.float();
-        let zero = b.constant(t, Const::Undef);
+        let t = b.ty(Type::Double);
+        let zero = b.constant(t, Const::Float(0));
         b.simple_global("pred", t, AddrSpace::Constant, Some(zero))
+    }));
+    // Not a number.
+    refused(kernel_with_predicate(|b| {
+        let t = b.ptr(AddrSpace::Device);
+        let null = b.constant(t, Const::Null);
+        b.simple_global("pred", t, AddrSpace::Constant, Some(null))
     }));
     // A declaration: the static initializer has nothing to store into.
     refused(kernel_with_predicate(|b| {
@@ -2740,6 +2820,7 @@ fn pointee_size_and_layout_checks() {
         entries: vec![],
         function_constants: vec![],
         static_samplers: vec![],
+        global_bindings: vec![],
         visible_function_refs: vec![],
         visible_functions: vec![],
         core_image_kernels: vec![],
@@ -3157,6 +3238,7 @@ fn fc_global_as(
         constant,
         init,
         externally_initialized,
+        thread_local: false,
         visibility: Default::default(),
         unnamed_addr: Default::default(),
         linkage: Linkage::External,
@@ -3272,6 +3354,7 @@ fn sampler_global(b: &mut ModuleBuilder, words: &[u64]) -> GlobalId {
         constant: true,
         init: Some(init),
         externally_initialized: false,
+        thread_local: false,
         visibility: Default::default(),
         unnamed_addr: Default::default(),
         linkage: Linkage::Internal,
@@ -3351,6 +3434,95 @@ fn static_samplers_decode_from_their_globals() {
         }),
         AbiError::UnknownKey,
     );
+}
+
+/// The converter's module flags (`agx.allow_mismatched_component_counts`, `irc.version_*`) are
+/// checked for their shapes, and a module with no entry decodes as without them: `irc.version_*`
+/// is kept nowhere, and the agx flag only on producing entries (the next test).
+#[test]
+fn converter_module_flags_are_checked_and_dropped() {
+    let flags = |nodes: &[(u64, &'static str, u64)]| {
+        let nodes = nodes.to_vec();
+        module_with(move |b| {
+            let ids: Vec<MdId> = nodes
+                .iter()
+                .map(|&(behavior, key, value)| node(b, &[I(behavior), S(key), I(value)]))
+                .collect();
+            b.named_md("llvm.module.flags", &ids);
+        })
+    };
+    let plain = flags(&[(7, "air.max_textures", 128)]).unwrap();
+    let with = flags(&[
+        (7, "air.max_textures", 128),
+        (7, "agx.allow_mismatched_component_counts", 1),
+        (1, "irc.version_major", 3),
+        (1, "irc.version_minor", 1),
+        (1, "irc.version_patch", 4),
+    ])
+    .unwrap();
+    assert_eq!(with.limits, plain.limits);
+    assert_eq!(with.compile, plain.compile);
+    flags(&[(7, "agx.allow_mismatched_component_counts", 0)]).unwrap();
+    flags(&[(1, "irc.version_major", 3)]).unwrap();
+    for refused in [
+        &[(1, "irc.version_major", 3), (1, "irc.version_major", 3)][..],
+        &[
+            (7, "agx.allow_mismatched_component_counts", 1),
+            (7, "agx.allow_mismatched_component_counts", 1),
+        ][..],
+        &[(7, "agx.allow_mismatched_component_counts", 2)][..],
+    ] {
+        expect_abi(flags(refused), AbiError::BadValue);
+    }
+    expect_abi(flags(&[(7, "agx.something_else", 1)]), AbiError::UnknownKey);
+}
+
+/// `agx.allow_mismatched_component_counts` stated as 1 is the module's, kept on each vertex and
+/// mesh function it defines (`EntryPoint::mismatched_component_counts`); its fragment, kernel and
+/// object functions never carry it, and a module stating 0 or nothing keeps it off everywhere.
+#[test]
+fn the_agx_flag_is_kept_on_the_module_s_producing_functions() {
+    let lists: [(&str, &[&str]); 5] = [
+        ("air.vertex", &["v", "v2"]),
+        ("air.fragment", &["f"]),
+        ("air.kernel", &["k"]),
+        ("air.object", &["o"]),
+        ("air.mesh", &["m"]),
+    ];
+    let decoded = |flag: Option<u64>| {
+        module_with(move |b| {
+            if let Some(v) = flag {
+                let n = node(b, &[I(7), S("agx.allow_mismatched_component_counts"), I(v)]);
+                b.named_md("llvm.module.flags", &[n]);
+            }
+            let void = b.void();
+            for (list, names) in lists {
+                let entries: Vec<MdId> = (names.iter())
+                    .map(|name| {
+                        let f = entry_fn(b, name, void, &[]);
+                        let (outputs, inputs) = (node(b, &[]), node(b, &[]));
+                        node(b, &[F(f), N(outputs), N(inputs)])
+                    })
+                    .collect();
+                b.named_md(list, &entries);
+            }
+        })
+        .unwrap()
+    };
+    let flagged = |abi: &AirAbi| {
+        let mut on: Vec<String> = (abi.entries.iter())
+            .filter(|e| e.mismatched_component_counts)
+            .map(|e| e.name.to_string())
+            .collect();
+        on.sort_unstable();
+        on
+    };
+    let abi = decoded(Some(1));
+    assert_eq!(abi.entries.len(), 6);
+    assert_eq!(flagged(&abi), ["m", "v", "v2"]);
+    for off in [Some(0), None] {
+        assert!(flagged(&decoded(off)).is_empty(), "{off:?}");
+    }
 }
 
 #[test]
@@ -4496,6 +4668,118 @@ fn control_point_fetches_are_exposed() {
     );
 }
 
+/// A post-tessellation vertex function whose `air.patch_input` location, and each control-point
+/// field's, is followed by the attribute's user key (`generated(__air_placeholder__)`), as
+/// metalfe-32023.35 writes it, as a vertex input's is. The attribute binds by its location, so the
+/// key is read and not kept: the keyed function decodes to the unkeyed one's ABI. A second string
+/// after the location, and the string after the attribute's name, stay unknown keys.
+#[test]
+fn a_patch_input_s_and_a_control_point_field_s_location_may_carry_its_user_key() {
+    // `patch` and `field` are what follows each location (the key, or more); `patch_tail` and
+    // `field_tail` follow the argument's name.
+    let post = |patch: &[O<'static>],
+                patch_tail: &[O<'static>],
+                field: &[O<'static>],
+                field_tail: &[O<'static>]| {
+        let (patch, patch_tail, field, field_tail) = (
+            patch.to_vec(),
+            patch_tail.to_vec(),
+            field.to_vec(),
+            field_tail.to_vec(),
+        );
+        module_with(move |b| {
+            let ptr = b.ptr(AddrSpace::Thread);
+            let void = b.void();
+            let i32t = b.int(32);
+            let f32t = b.float();
+            let float4 = b.vector(f32t, 4);
+            let point = b.struct_ty(&[float4]);
+            let fetch_ty = b.fn_ty(point, &[i32t, ptr]);
+            let fetch = b.declare("fetch", fetch_ty);
+            let f = entry_fn(b, "post", void, &[float4, ptr]);
+            let function = node(b, &[S("air.patch_control_point_function"), F(fetch)]);
+            let mut field_ops = vec![S("air.location_index"), I(0), I(1)];
+            field_ops.extend(field.iter().copied());
+            field_ops.extend([
+                S("air.arg_type_name"),
+                S("float4"),
+                S("air.arg_name"),
+                S("p"),
+            ]);
+            field_ops.extend(field_tail.iter().copied());
+            let field = node(b, &field_ops);
+            let mut patch_ops = vec![
+                I(0),
+                S("air.patch_input"),
+                S("air.location_index"),
+                I(6),
+                I(1),
+            ];
+            patch_ops.extend(patch.iter().copied());
+            patch_ops.extend([
+                S("air.arg_type_name"),
+                S("float4"),
+                S("air.arg_name"),
+                S("q"),
+            ]);
+            patch_ops.extend(patch_tail.iter().copied());
+            let patch_input = node(b, &patch_ops);
+            let input = node(
+                b,
+                &[
+                    I(1),
+                    S("air.patch_control_point_input"),
+                    N(function),
+                    N(field),
+                ],
+            );
+            let inputs = node(b, &[N(patch_input), N(input)]);
+            let outputs = node(b, &[]);
+            let patch = node(
+                b,
+                &[
+                    S("air.patch"),
+                    S("triangle"),
+                    S("air.patch_control_point"),
+                    I(3),
+                ],
+            );
+            let e = node(b, &[F(f), N(outputs), N(inputs), N(patch)]);
+            b.named_md("air.vertex", &[e]);
+        })
+    };
+    let key = S("generated(__air_placeholder__)");
+    let unkeyed = post(&[], &[], &[], &[]).unwrap();
+    for keyed in [
+        post(&[key], &[], &[key], &[]).unwrap(),
+        post(&[key], &[], &[], &[]).unwrap(),
+        post(&[], &[], &[key], &[]).unwrap(),
+    ] {
+        assert_eq!(keyed, unkeyed);
+    }
+    assert!(matches!(
+        unkeyed.entries[0].params[1].role,
+        ParamRole::PatchInput(PatchInput::ControlPoints { .. })
+    ));
+    assert_eq!(
+        unkeyed.entries[0].params[0].role,
+        ParamRole::PatchInput(PatchInput::Patch {
+            location: Slot {
+                index: AbiInt::Const(6),
+                count: AbiInt::Const(1),
+            }
+        })
+    );
+    for refused in [
+        post(&[key, key], &[], &[], &[]),
+        post(&[], &[], &[key, key], &[]),
+        post(&[], &[key], &[], &[]),
+        post(&[], &[], &[], &[key]),
+    ] {
+        expect_abi(refused, AbiError::UnknownKey);
+    }
+}
+
 /// A patch control-point input belongs to a post-tessellation vertex function alone. Metal's
 /// compiler writes `air.patch_control_point_input` for no kernel, and Metal makes no compute
 /// pipeline of a kernel that takes one: an M3 Max under macOS 27.0.1 makes the library and the
@@ -4682,6 +4966,7 @@ fn kernel_with_constants(
             constant: true,
             init: Some(undef),
             externally_initialized: true,
+            thread_local: false,
             visibility: Default::default(),
             unnamed_addr: Default::default(),
             linkage: Linkage::Internal,
@@ -4731,17 +5016,17 @@ fn container_metadata_is_cross_checked() {
         let err = check(&mut abi, &m, &library_function(stage, vec![])).unwrap_err();
         assert_eq!(abi_kind(err), AbiError::ContainerMismatch);
     }
-    // Unmodeled stages are unsupported, not a mismatch.
+    // Unmodeled stages are unsupported, not a mismatch, and refused as every other construct the
+    // front end does not implement is: `Error::Unsupported`, not an input error.
     for (stage, tag) in [
         (FunctionStage::Intersection, 6),
         (FunctionStage::Other(9), 9),
     ] {
         let err = check(&mut abi, &m, &library_function(stage, vec![])).unwrap_err();
-        let Error::InvalidInput(i) = err else {
-            panic!("not an input error: {err:?}")
+        let Error::Unsupported(refusal) = err else {
+            panic!("not a refusal: {err:?}")
         };
-        assert_eq!(i.kind, InputErrorKind::Unsupported(Feature::Stage(tag)));
-        assert_eq!(i.class(), ErrorClass::Unsupported);
+        assert_eq!(refusal.feature, Feature::Stage(tag));
     }
     // A `CNST` index no constant declares.
     let err = check(&mut abi, &m, &kernel(vec![cnst_raw(0, 37)])).unwrap_err();
@@ -5256,6 +5541,7 @@ fn reach_entry(roles: Vec<ParamRole>) -> EntryPoint {
         outputs: Vec::new(),
         name: DiagName::new("k"),
         user_annotation: None,
+        mismatched_component_counts: false,
     }
 }
 

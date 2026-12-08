@@ -67,7 +67,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::device::requirements::VkLimit;
+use crate::device::requirements::{VkFeature, VkLimit};
 use crate::device::DeviceProfile;
 use crate::error::{
     Capability, Error, Feature, InternalError, InternalKind, RuntimeInput, Unsupported,
@@ -84,6 +84,32 @@ fn invariant(detail: &str) -> Error {
         InternalKind::Invariant,
         format!("stage interface: {detail}"),
     ))
+}
+
+/// The refusal of a fragment input of type `read` whose producer writes its key as `written`:
+/// Metal's link error, except a component-count mismatch behind `agx.allow_mismatched_component_counts`.
+fn unmatched(producer: &StageIo, written: Option<IoType>, read: IoType) -> Error {
+    if written.is_some_and(|w| counts_alone(w, read)) && producer.mismatched_component_counts {
+        Unsupported::not_implemented(Feature::UnmatchedVarying).into()
+    } else {
+        Unsupported::not_representable(Feature::UnmatchedVarying).into()
+    }
+}
+
+/// Types `written` and `read` differ in component count alone.
+fn counts_alone(written: IoType, read: IoType) -> bool {
+    written.numeric == read.numeric
+        && written.source_bits == read.source_bits
+        && written.components != read.components
+}
+
+/// Fragment input type `read` reads the first lanes of vertex output type `written` under
+/// `agx.allow_mismatched_component_counts` and Vulkan `maintenance4`.
+fn reads_first_lanes(v: &StageIo, written: IoType, read: IoType, p: &DeviceProfile) -> bool {
+    counts_alone(written, read)
+        && read.components < written.components
+        && v.mismatched_component_counts
+        && p.fields().enabled.features.contains(&VkFeature::Maintenance4)
 }
 
 fn limit_error(limit: VkLimit, locations: u64, max_components: u32) -> Error {
@@ -317,7 +343,7 @@ fn mesh_fragment(
                 .get(&x.key)
                 .copied()
                 .ok_or_else(|| invariant("a mesh output without its location"))?,
-            _ => return Err(Unsupported::not_representable(Feature::UnmatchedVarying).into()),
+            o => return Err(unmatched(m, o.map(|o| o.ty), x.ty)),
         };
         end = end.max(u64::from(at.0) + 1);
     }
@@ -429,20 +455,21 @@ pub fn assign(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Result<Locatio
             }
         }
     }
-    let varyings = varyings(vertex, fragment)?;
+    let varyings = varyings(vertex, fragment, p)?;
+    let output = output_limit(stages, p);
     let dense: Vec<(u32, u32)> = (0..varyings.len()).map(|i| (i as u32, 0)).collect();
-    let placed = match check_limits(&varyings, &dense, vertex.is_some(), p) {
+    let placed = match check_limits(&varyings, &dense, output, p) {
         Ok(()) => dense,
         Err(e) => {
             let unread = varyings.iter().filter(|v| v.read.is_none());
             let outputs_only = pack(&varyings, Pack::UnreadOnly);
             if packable(stages, unread.map(|v| v.key))
-                && check_limits(&varyings, &outputs_only, vertex.is_some(), p).is_ok()
+                && check_limits(&varyings, &outputs_only, output, p).is_ok()
             {
                 outputs_only
             } else if packable(stages, varyings.iter().map(|v| v.key)) {
                 let packed = pack(&varyings, Pack::Everything);
-                check_limits(&varyings, &packed, vertex.is_some(), p)?;
+                check_limits(&varyings, &packed, output, p)?;
                 packed
             } else {
                 return Err(e);
@@ -482,6 +509,7 @@ pub fn assign(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Result<Locatio
 fn varyings<'a>(
     vertex: Option<&'a StageIo>,
     fragment: Option<&'a StageIo>,
+    p: &DeviceProfile,
 ) -> Result<Vec<Varying<'a>>, Error> {
     let interpolation = |x: &crate::pipeline::stage_io::IoVariable| match &x.role {
         IoRole::Varying { interpolation, .. } => *interpolation,
@@ -533,11 +561,11 @@ fn varyings<'a>(
     let mut matched = BTreeSet::new();
     for x in &v.outputs {
         let read = match reads.get(&x.key) {
-            Some((ty, interp)) if *ty == x.ty => {
+            Some((ty, interp)) if *ty == x.ty || reads_first_lanes(v, x.ty, *ty, p) => {
                 matched.insert(&x.key);
                 *interp
             }
-            Some(_) => return Err(Unsupported::not_representable(Feature::UnmatchedVarying).into()),
+            Some((ty, _)) => return Err(unmatched(v, Some(x.ty), *ty)),
             None => None,
         };
         out.push(Varying {
@@ -579,12 +607,33 @@ fn packable<'k>(stages: &[&FunctionArtifact], keys: impl Iterator<Item = &'k Var
     })
 }
 
-/// The vertex output and fragment input location limits for `placed` (one `(location,
-/// component)` per varying).
+/// The output location limit of `stages`' vertex stage and its components: a vertex function's
+/// outputs fit `maxVertexOutputComponents / 4` locations, and a post-tessellation vertex
+/// function's, whose module is a tessellation evaluation entry
+/// ([`StageInterface::tessellation`](crate::pipeline::interface::StageInterface::tessellation)),
+/// `maxTessellationEvaluationOutputComponents / 4`. `None` without a vertex stage.
+fn output_limit(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Option<(VkLimit, u32)> {
+    let l = &p.fields().limits;
+    let vertex = stages.iter().find(|a| a.interface.stage == Stage::Vertex)?;
+    Some(match vertex.interface.tessellation {
+        Some(t) if t.emulated.is_none() => (
+            VkLimit::MaxTessellationEvaluationOutputComponents,
+            l.max_tessellation_evaluation_output_components,
+        ),
+        _ => (
+            VkLimit::MaxVertexOutputComponents,
+            l.max_vertex_output_components,
+        ),
+    })
+}
+
+/// The output location limit of the stage before the fragment stage, `output` (a vertex
+/// function's limit and its components, or an evaluation stage's: [`output_limit`]), and the
+/// fragment input location limit, for `placed` (one `(location, component)` per varying).
 fn check_limits(
     varyings: &[Varying<'_>],
     placed: &[(u32, u32)],
-    has_vertex: bool,
+    output: Option<(VkLimit, u32)>,
     p: &DeviceProfile,
 ) -> Result<(), Error> {
     let l = &p.fields().limits;
@@ -597,14 +646,10 @@ fn check_limits(
             .max()
             .unwrap_or(0)
     };
-    if has_vertex {
+    if let Some((limit, components)) = output {
         let need = end(false);
-        if need.saturating_mul(4) > u64::from(l.max_vertex_output_components) {
-            return Err(limit_error(
-                VkLimit::MaxVertexOutputComponents,
-                need,
-                l.max_vertex_output_components,
-            ));
+        if need.saturating_mul(4) > u64::from(components) {
+            return Err(limit_error(limit, need, components));
         }
     }
     let need = end(true);

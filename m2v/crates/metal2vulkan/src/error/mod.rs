@@ -270,7 +270,10 @@ impl From<crate::air::error::Feature> for Feature {
             Air::Tensors => Feature::Tensors,
             Air::GpuEncodedIndirectCommands => Feature::GpuEncodedIndirectCommands,
             Air::Imageblocks => Feature::Imageblocks,
-            Air::ProgramScopeBinding => Feature::ProgramScopeBinding,
+            Air::ProgramScopeResource => Feature::ProgramScopeResource,
+            Air::ProgramScopeSharedSlot => Feature::ProgramScopeSharedSlot,
+            Air::ProgramScopeLinked => Feature::ProgramScopeLinked,
+            Air::ProgramScopeRead => Feature::ProgramScopeRead,
             Air::GenericPointer(how) => Feature::GenericPointer(how),
         }
     }
@@ -1359,10 +1362,16 @@ pub enum Feature {
     /// lowered: an interpolant read other than as the interpolant of one of its functions (chosen
     /// at run time, stored or passed on), or one a mesh function writes per primitive. On a device
     /// without `sampleRateShading` (which the `InterpolationFunction` capability needs), refused as
-    /// needing it; on a driver whose interpolation needs the whole quad
-    /// (`DriverWorkaround::InterpolationNeedsTheWholeQuad`), a sample or offset read in control flow
-    /// some of the quad may have left is the driver's defect.
+    /// needing it. A read at a sample or an offset where some of the quad may have left is
+    /// [`Feature::DivergentInterpolation`].
     PullModelInterpolation,
+    /// Metal's pull-model interpolation at a sample or an offset (`interpolate_at_sample`,
+    /// `interpolate_at_offset`) outside the fragment function's first block, or after a
+    /// `discard_fragment` in it, where some of the quad's invocations may have left the control
+    /// flow, in a form not lowered, on any device: at a run-time offset, in a function that loops
+    /// over its covered samples, or at a run-time sample index of an interpolant that is not a
+    /// whole variable.
+    DivergentInterpolation,
     /// A render pass's custom sample positions (`setSamplePositions:count:`) on a device that
     /// takes no custom sample locations at the pass's sample count, which is the count the grid
     /// is programmed at (`VkProperty::SampleLocationSampleCount`, named by the refusal). Only the
@@ -1628,10 +1637,19 @@ pub enum Feature {
     /// float attachment in the interlocked storage form, of the part it names
     /// ([`ExtendedRangeBlend`]).
     ExtendedRangeBlend(ExtendedRangeBlend),
-    /// A program-scope buffer binding of MSL 3.2 (macOS 15 and later), `constant T* constant p
-    /// [[buffer(n)]];` in Apple's `!air.global_bindings` list, valid AIR this version does not
-    /// implement yet.
-    ProgramScopeBinding,
+    /// A texture, a sampler or threadgroup memory bound at program scope (MSL 3.2's
+    /// `!air.global_bindings`), one or an array, that the entry reads: only a bound buffer becomes
+    /// a parameter.
+    ProgramScopeResource,
+    /// A buffer bound at program scope at a slot that a parameter of the entry, or another binding
+    /// it reads, binds with another role or type.
+    ProgramScopeSharedSlot,
+    /// A program-scope binding in the module of a function a pipeline links (a visible function,
+    /// or a dynamic library's).
+    ProgramScopeLinked,
+    /// A read of a buffer bound at program scope other than a load of the pointer its global
+    /// holds.
+    ProgramScopeRead,
     /// A generic pointer (MSL 4.1's `addrspace(8)`) that canonicalization cannot make a pointer of
     /// one address space, by how it comes to hold a space only the run knows
     /// ([`GenericPointer`]). Vulkan's logical addressing has no pointer that may point into either

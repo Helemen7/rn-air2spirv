@@ -37,10 +37,12 @@ use crate::memory::union_find::UnionFind;
 
 mod cells;
 mod objects;
+mod words;
 
 pub use cells::CellFacts;
 use cells::{Cells, Slot, SlotGroups};
 use objects::{is_object, ObjectBuffer, ObjectLayouts};
+pub use words::{Member as WordMember, Source as WordSource, WordWebs};
 
 // ---- Roots and root sets ----
 
@@ -593,6 +595,10 @@ pub struct Provenance {
     pub cells: CellFacts,
     /// The entry's bindings and layouts, indexed once.
     pub abi: AbiIndex,
+    /// The GEPs into array fields, sorted, each with its extent ([`array_geps`]).
+    pub array_geps: Vec<(InstId, i64)>,
+    /// The handle words merged at a join ([`WordWebs`]).
+    pub words: WordWebs,
 }
 
 fn invariant(detail: &str) -> Error {
@@ -767,6 +773,111 @@ pub(crate) fn gep_displacement(
     Ok((konst.and_then(|c| i64::try_from(c).ok()), strides))
 }
 
+/// The bytes past its array's first element that the run-time indices of `getelementptr src_ty,
+/// idx..` may add, `Σ (len − 1) · stride`, when its first (pointer) index is a constant and every
+/// run-time index steps over the elements of an array its own type path names. `None` for any
+/// other GEP: one with no run-time index, a run-time pointer index (a flattened or byte offset),
+/// a run-time index over a vector's lanes, or a sum outside `i64`.
+fn array_extent(e: &Entry, layouts: &TypeLayouts, src_ty: TypeId, idx: &[Value]) -> Option<i64> {
+    let mut cur = src_ty;
+    let mut extent: Option<i64> = None;
+    for (n, &i) in idx.iter().enumerate() {
+        let k = const_index(e, i);
+        if n == 0 {
+            k?;
+            continue;
+        }
+        match e.module.types().get(cur)? {
+            Type::Struct { fields, .. } => cur = *fields.get(usize::try_from(k?).ok()?)?,
+            Type::Array { elem, len } => {
+                cur = *elem;
+                if k.is_none() {
+                    let past = i64::try_from(len.checked_sub(1)?).ok()?;
+                    let stride = i64::try_from(layouts.alloc_size(*elem)?).ok()?;
+                    let add = past.checked_mul(stride)?;
+                    extent = Some(extent.unwrap_or(0).checked_add(add)?);
+                }
+            }
+            Type::Vector { elem, .. } => {
+                k?;
+                cur = *elem;
+            }
+            _ => return None,
+        }
+    }
+    extent
+}
+
+/// The GEPs into array fields, sorted, each with its extent ([`array_extent`]): a thread-space
+/// `getelementptr` whose run-time indices each step over an array its own type path names, and
+/// whose every use is the address of a load or store (no further address arithmetic, merge or
+/// escape of the element's address). MSL leaves an index past an array undefined, so such an
+/// access stays inside its array; provenance bounds its offsets there ([`Cx::array_bound`]).
+fn array_geps(
+    e: &Entry,
+    layouts: &TypeLayouts,
+    body: &Body,
+    m: &mut Meter,
+) -> Result<Vec<(InstId, i64)>, Error> {
+    let thread = |t: TypeId| {
+        matches!(
+            e.module.types().get(t),
+            Some(Type::Ptr {
+                space: AddrSpace::Thread
+            })
+        )
+    };
+    let mut out: Vec<(InstId, i64)> = Vec::new();
+    for (id, inst) in body.insts.iter() {
+        m.tick(1)?;
+        let InstKind::Gep {
+            src_ty, indices, ..
+        } = &inst.kind
+        else {
+            continue;
+        };
+        if !thread(inst.ty) {
+            continue;
+        }
+        if let Some(x) = array_extent(e, layouts, *src_ty, indices) {
+            grow(&mut out, 1, m)?;
+            out.push((id, x));
+        }
+    }
+    if out.is_empty() {
+        return Ok(out);
+    }
+    // `insts` iterates by ascending id: `out` is sorted.
+    let mut dropped: Vec<InstId> = Vec::new();
+    for (_, inst) in body.insts.iter() {
+        m.tick(1)?;
+        let (ptr, val) = match &inst.kind {
+            InstKind::Load { ptr, .. } => (Some(*ptr), None),
+            InstKind::Store { ptr, val, .. } => (Some(*ptr), Some(*val)),
+            _ => (None, None),
+        };
+        // A use of a GEP into an array field other than the address of a load or store.
+        let other = |v: Value| match v {
+            Value::Inst(g) if out.binary_search_by_key(&g, |(x, _)| *x).is_ok() => {
+                (Some(v) != ptr || Some(v) == val).then_some(g)
+            }
+            _ => None,
+        };
+        let mut n = 0usize;
+        inst.kind
+            .for_each_value(|v| n += usize::from(other(v).is_some()));
+        if n > 0 {
+            grow(&mut dropped, n, m)?;
+            inst.kind.for_each_value(|v| dropped.extend(other(v)));
+        }
+    }
+    if !dropped.is_empty() {
+        dropped.sort_unstable();
+        out.retain(|(g, _)| dropped.binary_search(g).is_err());
+    }
+    Ok(out)
+}
+
 /// The base-2 logarithm of the alignment (at most [`ALIGN_LOG_CAP`]) that the displacement of
 /// `getelementptr src_ty, _, idx..` is known to have: the least over its terms, a constant index's
 /// displacement and a dynamic index's stride times the factor of two its index carries
@@ -898,6 +1009,10 @@ struct Cx<'a> {
     cells: Cells,
     /// The entry's bindings and layouts, indexed once.
     abi: AbiIndex,
+    /// The GEPs into array fields ([`array_geps`]), with each one's extent, sorted.
+    array_geps: Vec<(InstId, i64)>,
+    /// The handle words merged at a join ([`WordWebs`]).
+    words: WordWebs,
 }
 
 impl Cx<'_> {
@@ -1385,6 +1500,100 @@ impl<'a> Cx<'a> {
         })
     }
 
+    /// The fact of GEP `id` into an array field ([`array_geps`]) over `base` whose roots are
+    /// stack allocations only: its offsets are its constant displacement plus at most the array
+    /// field's bytes past its first element; `f`, the unbounded fact, for any other GEP.
+    fn array_bound(
+        &self,
+        id: InstId,
+        base: PtrFact,
+        f: PtrFact,
+        src_ty: TypeId,
+        idx: &[Value],
+    ) -> Result<PtrFact, Error> {
+        let Ok(k) = self.array_geps.binary_search_by_key(&id, |(g, _)| *g) else {
+            return Ok(f);
+        };
+        let extent = self.array_geps.get(k).map_or(0, |(_, x)| *x);
+        let roots = self.sets.get(base.roots);
+        if roots.is_empty() || !roots.iter().all(|r| matches!(r, Root::Alloca(_))) {
+            return Ok(f);
+        }
+        let OffsetRange::Span { lo, hi } = base.range else {
+            return Ok(f);
+        };
+        let (Some(d), _) = gep_displacement(self.e, self.layouts, src_ty, idx)? else {
+            return Ok(f);
+        };
+        let range = match (
+            lo.checked_add(d),
+            hi.checked_add(d).and_then(|h| h.checked_add(extent)),
+        ) {
+            (Some(lo), Some(hi)) => OffsetRange::Span { lo, hi },
+            _ => OffsetRange::Top,
+        };
+        Ok(PtrFact { range, ..f })
+    }
+
+    /// Whether a handle of `fact` is one a word web may hold the bits of, read from `source`.
+    fn web_handle(&self, source: WordSource, fact: PtrFact) -> bool {
+        let roots = self.sets.get(fact.roots);
+        match source {
+            WordSource::Element(_) => {
+                matches!(roots, [Root::Param(p)] if self.abi.handle_array(*p).is_some())
+            }
+            WordSource::Bits { .. } => roots.iter().all(|r| match r {
+                Root::Null => true,
+                Root::Param(p) => {
+                    self.abi.handle_array(*p).is_none()
+                        && (self.abi.absent(*p).is_some()
+                            || self
+                                .abi
+                                .binding(self.e, *p)
+                                .is_some_and(|b| b.role.handle().is_some()))
+                }
+                Root::Global(g) => self.e.static_samplers.iter().any(|(s, _)| s == g),
+                _ => false,
+            }),
+        }
+    }
+
+    /// The fact of a sink of word web `w` ([`WordWebs`]): the join of its sources' pointers'
+    /// facts while each is a handle ([`Cx::web_handle`]), else a pointer made from an integer.
+    fn web_fact(&mut self, w: u32, m: &mut Meter) -> Result<PtrFact, Error> {
+        let mut f = PtrFact::BOTTOM;
+        let mut k = 0;
+        while let Some(&(_, s)) = self.words.sources(w).get(k) {
+            k += 1;
+            m.tick(1)?;
+            let o = self.get(s.ptr(), m)?;
+            if o == PtrFact::BOTTOM {
+                continue;
+            }
+            if !self.web_handle(s, o) {
+                let d = self.sets.single(Root::Dynamic, m)?;
+                return Ok(PtrFact::unknown(d));
+            }
+            f = self.join(f, o, m)?;
+        }
+        Ok(f)
+    }
+
+    /// Whether word web `w` holds handles once the facts are final: each of its sources is a
+    /// handle ([`Cx::web_handle`]).
+    fn web_holds_handles(&mut self, w: u32, m: &mut Meter) -> Result<bool, Error> {
+        let mut k = 0;
+        while let Some(&(_, s)) = self.words.sources(w).get(k) {
+            k += 1;
+            m.tick(1)?;
+            let o = self.get(s.ptr(), m)?;
+            if o != PtrFact::BOTTOM && !self.web_handle(s, o) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The transfer function of pointer-typed instruction `id`.
     fn transfer(&mut self, id: InstId, inst: &Inst, m: &mut Meter) -> Result<PtrFact, Error> {
         // An element of a handle-array parameter is one of that parameter's handles: the
@@ -1441,6 +1650,9 @@ impl<'a> Cx<'a> {
                         return Ok(x);
                     }
                 }
+            } else if let Some((w, WordMember::Sink)) = self.words.member(id) {
+                // A sink of a word web is one of the handles its sources hold.
+                return self.web_fact(w, m);
             }
         }
         Ok(match &inst.kind {
@@ -1455,7 +1667,8 @@ impl<'a> Cx<'a> {
                 ..
             } => {
                 let b = self.get(*base, m)?;
-                self.gep(b, *src_ty, indices)?
+                let f = self.gep(b, *src_ty, indices)?;
+                self.array_bound(id, b, f, *src_ty, indices)?
             }
             InstKind::Phi { incoming, .. } => {
                 let mut f = PtrFact::BOTTOM;
@@ -2023,6 +2236,8 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
         extracts: Vec::new(),
         cells: Cells::default(),
         abi: AbiIndex::of(e, m)?,
+        array_geps: array_geps(e, layouts, body, m)?,
+        words: words::webs(e, layouts, body, m)?,
     };
     for &t in &param_tys {
         cx.check_ty(t)?;
@@ -2060,7 +2275,7 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
     })();
     chains.release(m);
     resolved?;
-    let extracts = &cx.extracts;
+    let (extracts, webs) = (&cx.extracts, &cx.words);
     let flow = |id: InstId, inst: &Inst, f: &mut dyn FnMut(Value)| match &inst.kind {
         InstKind::ExtractValue { .. } => {
             if let Some(x) = find_extract(extracts, id) {
@@ -2077,6 +2292,8 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
         } => {
             if let Some(ptr) = round_trip(e, layouts, body, *v, inst.ty) {
                 f(ptr)
+            } else if let Some((w, WordMember::Sink)) = webs.member(id) {
+                webs.sources(w).iter().for_each(|(_, s)| f(s.ptr()));
             }
         }
         InstKind::Phi { incoming, .. } => incoming.iter().for_each(|(v, _)| f(*v)),
@@ -2301,6 +2518,13 @@ fn classify(
         }
     }
 
+    // Which word webs hold handles, read once from the final facts.
+    let webs = cx.words.count();
+    let mut handle_webs: Vec<bool> = Vec::new();
+    m.reserve(&mut handle_webs, webs as usize)?;
+    for web in 0..webs {
+        handle_webs.push(cx.web_holds_handles(web, m)?);
+    }
     let mut w = Walk {
         cx: &mut cx,
         classes,
@@ -2312,6 +2536,7 @@ fn classify(
         layouts,
         object_address: false,
         marked: HashMap::new(),
+        handle_webs,
     };
     let mut operands = Vec::new();
     for (b, block) in body.blocks.iter() {
@@ -2328,6 +2553,7 @@ fn classify(
     // A cell slot's loads are the pointers stored there: one class.
     w.join_slot_classes(m)?;
     m.release(w.marked.len().saturating_mul(MARKED_ENTRY_BYTES));
+    m.release(w.handle_webs.len() * std::mem::size_of::<bool>());
     // An object's bytes reached through a run-time address, which the rule at each access cannot
     // see: once an object-holding argument buffer's address escapes, or a read may load the address
     // of an object's memory, every run-time dereference is refused.
@@ -2402,6 +2628,8 @@ fn classify(
         dynamic_deref,
         cells: cx.cells.facts,
         abi: cx.abi,
+        array_geps: cx.array_geps,
+        words: cx.words,
     })
 }
 
@@ -2587,9 +2815,21 @@ struct Walk<'c, 'a> {
     object_address: bool,
     /// The marks each root set has been given ([`Walk::mark`]), charged per entry.
     marked: HashMap<RootSetId, u8>,
+    /// By word web, whether it holds handles ([`Cx::web_holds_handles`]).
+    handle_webs: Vec<bool>,
 }
 
 impl Walk<'_, '_> {
+    /// The word web instruction `id` is a member of, and what it is there, when the web holds
+    /// handles.
+    fn handle_web(&self, id: InstId) -> Option<(u32, WordMember)> {
+        let (w, k) = self.cx.words.member(id)?;
+        self.handle_webs
+            .get(w as usize)
+            .copied()
+            .unwrap_or(false)
+            .then_some((w, k))
+    }
     fn is_ptr(&self, v: Value) -> bool {
         self.cx
             .value_ty(v)
@@ -3104,14 +3344,41 @@ impl Walk<'_, '_> {
             // structure through an integer). The conversion is lowered, or refused, by the family
             // of the operand's representation. Pointer bits stored only into forwarding cells are
             // the pointer's stores, which the stores mark.
+            // The bits of a handle a word web carries back to a handle are never observed.
             InstKind::Cast {
                 op: CastOp::PtrToInt,
                 ..
-            } if self.cx.cells.facts.bits.contains_key(&id) => {}
+            } if self.cx.cells.facts.bits.contains_key(&id) || self.handle_web(id).is_some() => {}
             InstKind::Cast {
                 op: CastOp::PtrToInt,
                 v,
             } => self.escape(*v, m)?,
+            // A sink of a word web that holds handles is one of them: the class of every
+            // handle-array element it may be, and of every handle whose bits it may be.
+            InstKind::Cast {
+                op: CastOp::IntToPtr,
+                ..
+            } if matches!(self.handle_web(id), Some((_, WordMember::Sink))) => {
+                let Some((web, _)) = self.handle_web(id) else {
+                    return Ok(());
+                };
+                let mut k = 0;
+                while let Some(&(_, s)) = self.cx.words.sources(web).get(k) {
+                    k += 1;
+                    m.tick(1)?;
+                    match s {
+                        WordSource::Element(p) => {
+                            let fact = self.cx.get(p, m)?;
+                            if let [Root::Param(q)] = self.cx.sets.get(fact.roots) {
+                                if let Some(class) = self.cx.abi.handle_array(*q) {
+                                    self.seed(this, Class::Handle(class), m)?;
+                                }
+                            }
+                        }
+                        WordSource::Bits { ptr, .. } => self.merge(this, ptr, m)?,
+                    }
+                }
+            }
             // An integer round trip of a handle-array element is its handle.
             InstKind::Cast {
                 op: CastOp::IntToPtr,
@@ -3223,6 +3490,15 @@ impl Walk<'_, '_> {
         };
         let Some(sig) = sig else {
             if call.args.iter().any(|a| self.is_ptr(*a)) || self.is_ptr(Value::Inst(id)) {
+                // An AGX operation has no signature only where its contract is not modeled: the
+                // refusal names that, not the access it cannot follow.
+                if let Callee::Llvm {
+                    op: crate::air::intrinsics::LlvmIntrinsic::Agx(_),
+                    ..
+                } = call.callee
+                {
+                    return Err(crate::lower::simd::agx::unmodeled());
+                }
                 return Err(not_lowered());
             }
             return Ok(());

@@ -204,13 +204,39 @@ static TRANSLATION_SLOT: Condvar = Condvar::new();
 /// The translation device, built once from the RADV ICD's own answers (vkdesc.rs): a device
 /// description that is the GPU's, not a guess. `None` where no ICD is reachable — every
 /// translation then fails with that reason rather than a wrong module.
+fn process_requires_containment() -> bool {
+    if std::env::var("RN_AIR_FORCE_CONTAINMENT").as_deref() == Ok("1")
+        || std::env::var("RN_AIR_UNSAFE_NO_CONTAINMENT").as_deref() == Ok("0")
+    {
+        return true;
+    }
+    if std::env::var("RN_AIR_UNSAFE_NO_CONTAINMENT").as_deref() == Ok("1") {
+        return false;
+    }
+    // Keep shader bounds containment enabled for untrusted browser/web renderer processes
+    // while letting trusted native macOS apps and games emit uncontained RDNA 3 code.
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return true,
+    };
+    let name = exe
+        .file_name()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    name.contains("WebContent")
+        || name.contains("Helper (Renderer)")
+        || name.contains("Helper (GPU)")
+        || name.contains("Chromium")
+        || name.contains("Electron")
+}
+
 fn device() -> Option<&'static Device> {
     static DEVICE: OnceLock<Option<Device>> = OnceLock::new();
     DEVICE
         .get_or_init(|| {
             let description = vkdesc::describe()?;
             let mut policy = DevicePolicy::default();
-            if std::env::var("RN_AIR_UNSAFE_NO_CONTAINMENT").as_deref() == Ok("1") {
+            if !process_requires_containment() {
                 policy.containment = ContainmentPolicy::UnsafeOff;
                 policy.isolation = GuestIsolation::Off;
             }
@@ -1232,14 +1258,18 @@ fn storage_mip_arrays(
     }
     let fields = &function.push_placement().fields;
     let grid = fields.iter().any(|f| {
-        f.field == PushField::DispatchRegion && matches!(f.loc, PushLoc::Push { offset: 0 }) && f.size == 32
+        f.field == PushField::DispatchRegion
+            && matches!(f.loc, PushLoc::Push { offset } if offset % 4 == 0 && offset + 32 <= push_bytes)
+            && f.size == 32
     });
     if !grid {
-        return Err("a mip-chain module reads no DispatchRegion at offset 0".to_string());
+        return Err("a mip-chain module reads no DispatchRegion in the push block".to_string());
     }
     for field in fields {
         match &field.field {
-            PushField::DispatchRegion if matches!(field.loc, PushLoc::Push { offset: 0 }) && field.size == 32 => {}
+            PushField::DispatchRegion
+                if matches!(field.loc, PushLoc::Push { offset } if offset % 4 == 0 && offset + 32 <= push_bytes)
+                    && field.size == 32 => {}
             PushField::TextureLevels(slot) if arrays.iter().any(|a| a.slot == *slot) => {}
             PushField::RootTableAddress
             | PushField::ExecutionStatusAddress

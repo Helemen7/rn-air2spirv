@@ -21,18 +21,21 @@ use crate::ir::{
 mod aggregates;
 mod command_buffers;
 mod constant_fields;
+mod constant_hoist;
 mod constant_sets;
 mod conversions;
 mod float_compares;
 mod float_folds;
 mod forwarding;
 mod generic_pointers;
+mod global_bindings;
 mod global_builtins;
 mod opencl;
 mod private_memory;
 mod private_reach;
 mod sampler_tables;
 mod static_divisions;
+mod static_vectors;
 mod table_copies;
 mod texture_writes;
 mod unbound_immediates;
@@ -53,6 +56,7 @@ fn abi(entries: Vec<EntryPoint>, fcs: Vec<FunctionConstantDecl>) -> AirAbi {
         entries,
         function_constants: fcs,
         static_samplers: Vec::new(),
+        global_bindings: Vec::new(),
         visible_function_refs: Vec::new(),
         visible_functions: Vec::new(),
         core_image_kernels: Vec::new(),
@@ -94,6 +98,7 @@ fn kernel(func: FuncId, params: Vec<ParamBinding>) -> EntryPoint {
         outputs: Vec::new(),
         name: DiagName::new("k"),
         user_annotation: None,
+        mismatched_component_counts: false,
     }
 }
 
@@ -108,6 +113,7 @@ pub(super) fn fc_global(m: &mut ModuleBuilder, name: &str, ty: TypeId) -> Global
         constant: true,
         init: Some(undef),
         externally_initialized: true,
+        thread_local: false,
         visibility: Default::default(),
         unnamed_addr: Default::default(),
         linkage: Linkage::LinkOnceOdr,
@@ -161,6 +167,7 @@ fn load(f: &mut FunctionBuilder<'_>, ty: TypeId, ptr: Value) -> Value {
             volatile: false,
             atomic: None,
             range: None,
+            speculative: false,
         },
     )
 }
@@ -1374,6 +1381,149 @@ fn copied_flag() -> (Module, AirAbi) {
     (module, abi)
 }
 
+/// `air.normalize_function_constant_predicate.<f16|f32>(v)`, of `half` where `half`.
+fn normalize_float(f: &mut FunctionBuilder<'_>, ty: TypeId, half: bool, v: Value) -> Value {
+    use crate::intrinsics::Elem;
+    let (name, elem) = match half {
+        true => ("air.normalize_function_constant_predicate.f16", Elem::F16),
+        false => ("air.normalize_function_constant_predicate.f32", Elem::F32),
+    };
+    let decl_ty = f.module().fn_ty(ty, &[ty]);
+    let decl = f.module().declare(name, decl_ty);
+    call(
+        f,
+        ty,
+        Callee::Air {
+            decl,
+            op: AirIntrinsic::FunctionConstant(FunctionConstant::NormalizePredicate(elem)),
+        },
+        &[v],
+    )
+}
+
+fn float_constant(v: f32) -> ConstValue {
+    ConstValue {
+        ty: DataType::Float,
+        bytes: Box::new(v.to_le_bytes()),
+    }
+}
+
+fn half_constant(bits: u16) -> ConstValue {
+    ConstValue {
+        ty: DataType::Half,
+        bytes: Box::new(bits.to_le_bytes()),
+    }
+}
+
+/// Apple's OpenGL front end's shape for a function constant that is a `float` (a point size), as
+/// the shading language compiler also writes it for a `float` or `half` constant named by an
+/// argument's `function_constant` attribute: the static initializer stores the constant's
+/// normalized predicate, of the constant's type, into `pred`, which gates parameter 1. Of `half`
+/// where `half`. With `normalized` false it stores the constant itself, so `pred` holds the value
+/// as supplied.
+fn float_predicate(half: bool, normalized: bool) -> (Module, AirAbi) {
+    let mut m = ModuleBuilder::new();
+    let void = m.void();
+    let ft = match half {
+        true => m.ty(Type::Half),
+        false => m.float(),
+    };
+    let dev = m.ptr(AddrSpace::Device);
+    let size = fc_global(&mut m, "size", ft);
+    let zero = m.constant(ft, Const::Float(0));
+    let pred = m.simple_global("pred", ft, AddrSpace::Constant, Some(zero));
+    let (size_addr, pred_addr) = (m.global_addr(size), m.global_addr(pred));
+    static_init(&mut m, "init", |f| {
+        let v = load(f, ft, size_addr);
+        let p = match normalized {
+            true => normalize_float(f, ft, half, v),
+            false => v,
+        };
+        store(f, p, pred_addr);
+    });
+    let fty = m.fn_ty(void, &[dev, dev]);
+    let mut f = m.define("k", fty);
+    f.ret(None);
+    let k = f.finish();
+    let module = m.finish().unwrap();
+    let gated = ParamBinding {
+        predicate: Some(Predicate {
+            global: pred,
+            name: DiagName::new("pred"),
+        }),
+        ..buffer(1, 1)
+    };
+    let abi = abi(
+        vec![kernel(k, vec![buffer(0, 0), gated])],
+        vec![fc_decl(0, size, ft)],
+    );
+    (module, abi)
+}
+
+#[test]
+fn a_float_function_constant_gates_a_parameter_where_it_is_supplied_and_non_zero() {
+    for normalized in [true, false] {
+        let kept = |constants: &[(u32, ConstValue)]| -> Vec<u32> {
+            let (module, abi) = float_predicate(false, normalized);
+            let e = specialize(module, &abi, &request(constants), &mut meter()).unwrap();
+            e.ep.params.iter().map(|p| p.param).collect()
+        };
+        let at = format!("normalized {normalized}");
+        assert_eq!(
+            kept(&[(0, float_constant(1.5))]),
+            [0, 1],
+            "non-zero is on, {at}"
+        );
+        assert_eq!(kept(&[(0, float_constant(0.0))]), [0], "zero is off, {at}");
+        // By its bits, as Metal reads it (an authored case's gated sample mask on the Apple M3
+        // Max, job m3-max-75714): -0.0 keeps the argument.
+        assert_eq!(
+            kept(&[(0, float_constant(-0.0))]),
+            [0, 1],
+            "-0.0 is on, {at}"
+        );
+        assert_eq!(
+            kept(&[(0, float_constant(f32::NAN))]),
+            [0, 1],
+            "NaN is on, {at}"
+        );
+        assert_eq!(kept(&[]), [0], "unsupplied is off, {at}");
+    }
+}
+
+#[test]
+fn a_half_function_constant_gates_a_parameter_where_it_is_supplied_and_non_zero() {
+    for normalized in [true, false] {
+        let kept = |constants: &[(u32, ConstValue)]| -> Vec<u32> {
+            let (module, abi) = float_predicate(true, normalized);
+            let e = specialize(module, &abi, &request(constants), &mut meter()).unwrap();
+            e.ep.params.iter().map(|p| p.param).collect()
+        };
+        let at = format!("normalized {normalized}");
+        assert_eq!(
+            kept(&[(0, half_constant(0x3e00))]),
+            [0, 1],
+            "1.5 is on, {at}"
+        );
+        assert_eq!(
+            kept(&[(0, half_constant(0x0000))]),
+            [0],
+            "zero is off, {at}"
+        );
+        assert_eq!(
+            kept(&[(0, half_constant(0x8000))]),
+            [0, 1],
+            "-0.0 is on, {at}"
+        );
+        assert_eq!(
+            kept(&[(0, half_constant(0x7e00))]),
+            [0, 1],
+            "NaN is on, {at}"
+        );
+        assert_eq!(kept(&[]), [0], "unsupplied is off, {at}");
+    }
+}
+
 #[test]
 fn a_static_initializer_bakes_its_stores_into_constant_globals() {
     let (module, abi) = copied_flag();
@@ -1458,6 +1608,42 @@ fn static_values_resolve_abi_globals_without_canonicalizing_a_body() {
             index: 1
         }))
     );
+}
+
+#[test]
+fn static_values_answer_a_float_predicate_by_its_bits() {
+    for half in [false, true] {
+        let (module, abi) = float_predicate(half, true);
+        let pred = abi.entries[0].params[1].predicate.as_ref().unwrap().global;
+        let value = |constants: BTreeMap<u32, ConstValue>| {
+            static_values(module.clone(), &abi, &constants, &[pred], &mut meter()).unwrap()
+        };
+        let c = |f: f32, h: u16| match half {
+            true => half_constant(h),
+            false => float_constant(f),
+        };
+        assert_eq!(
+            value([(0, c(1.5, 0x3e00))].into()),
+            [Ok(1)],
+            "1.5, half {half}"
+        );
+        assert_eq!(
+            value([(0, c(0.0, 0x0000))].into()),
+            [Ok(0)],
+            "0.0, half {half}"
+        );
+        assert_eq!(
+            value([(0, c(-0.0, 0x8000))].into()),
+            [Ok(1)],
+            "-0.0, half {half}"
+        );
+        assert_eq!(
+            value([(0, c(f32::NAN, 0x7e00))].into()),
+            [Ok(1)],
+            "NaN, half {half}"
+        );
+        assert_eq!(value(BTreeMap::new()), [Ok(0)], "unsupplied, half {half}");
+    }
 }
 
 /// A module whose static initializer computes `pred` from function constant 0 and `bits` through
@@ -1672,6 +1858,7 @@ fn static_initializers_run_in_global_ctors_order() {
             constant: false,
             init: Some(list),
             externally_initialized: false,
+            thread_local: false,
             visibility: Default::default(),
             unnamed_addr: Default::default(),
             linkage: Linkage::Appending,
@@ -1867,6 +2054,7 @@ fn a_deeply_nested_written_global_is_rebuilt_on_a_small_stack() {
                 volatile: true,
                 atomic: None,
                 range: None,
+                speculative: false,
             },
         );
         store(&mut f, v, arg(0));
@@ -2445,6 +2633,7 @@ fn constant_global(
         constant: true,
         init: Some(init),
         externally_initialized: false,
+        thread_local: false,
         visibility: Default::default(),
         unnamed_addr: Default::default(),
         linkage: Linkage::Internal,
@@ -3292,7 +3481,8 @@ fn surviving_calls_are_refused_by_family_naming_the_callee() {
     assert_eq!(u.location, Some(at.clone()));
     assert_eq!(u.symbol, Some(DiagName::new("air.some_future_op")));
 
-    // An undefined external function (the shape of the tensor-ops library calls) needs linking.
+    // An undefined external function needs linking, one named as the tensor-ops library's included
+    // where it is not in that library's section, `air.externally_defined`.
     let u = refusal(specialize_call(|m, fty| {
         Callee::Direct(m.declare("__tensorops_impl_matmul2d_op_cooperative_tensor_init", fty))
     }));
@@ -3316,6 +3506,73 @@ fn surviving_calls_are_refused_by_family_naming_the_callee() {
     assert_eq!(u.feature, Feature::DynamicCall);
     assert_eq!(u.location, Some(at));
     assert_eq!(u.symbol, None);
+}
+
+/// Marks `d` as declared in `air.externally_defined`, the tensor-ops library's section.
+fn externally_defined(m: &mut ModuleBuilder, d: FuncId) {
+    let s = m.sym("air.externally_defined");
+    m.func_mut(d).unwrap().section = Some(Section::Other(s));
+}
+
+/// A body-less declaration of a family of Metal's runtime-library routines that nothing models is
+/// refused at its call as its family, naming it: a `___metal_*` routine the math family does not
+/// model is an unknown intrinsic, and a `__tensorops_impl_*` function in `air.externally_defined`
+/// outside the `matmul2d` ABI is tensors, as an unmodeled function of that ABI is (the `matmul2d`
+/// lowering's refusal). Outside the section a `__tensorops_impl_*` name is no member, and needs
+/// linking like any other undefined function.
+#[test]
+fn an_unknown_runtime_library_routine_is_refused_as_its_family() {
+    let at = Location::function(DiagName::new("k"), Some(0), Some(0));
+    let declared = |name: &'static str, external: bool| {
+        refusal(specialize_call(move |m, fty| {
+            let d = m.declare(name, fty);
+            if external {
+                externally_defined(m, d);
+            }
+            Callee::Direct(d)
+        }))
+    };
+    for (name, external, feature) in [
+        ("___metal_ldexp_float", false, Feature::UnknownIntrinsic),
+        (
+            "___metal_frexp_float_pthreadv2int32",
+            false,
+            Feature::UnknownIntrinsic,
+        ),
+        ("__tensorops_impl_conv2d_op_run", true, Feature::Tensors),
+        ("__tensorops_impl_conv2d_op_run", false, Feature::Linking),
+    ] {
+        let u = declared(name, external);
+        assert_eq!(u.feature, feature, "{name} external {external}");
+        assert_eq!(u.location, Some(at.clone()), "{name}");
+        assert_eq!(u.symbol, Some(DiagName::new(name)), "{name}");
+    }
+    let u = declared("__tensorops_impl_matmul2d_op_cooperative_tensor_copy", true);
+    assert_eq!(u.feature, Feature::Tensors);
+    assert_eq!(u.location, Some(at));
+}
+
+/// A function of the tensor-ops library is taken by its symbol only where the module declares it
+/// without a body: one the module defines under the same name, in the same section, is the
+/// module's own and is inlined like any other, where the body-less declaration is the `matmul2d`
+/// ABI's (here refused as tensors, called without its operands).
+#[test]
+fn a_defined_function_named_as_a_tensor_op_is_the_modules_own() {
+    let name = "__tensorops_impl_matmul2d_op_cooperative_tensor_init";
+    let u = refusal(specialize_call(|m, fty| {
+        let d = m.declare(name, fty);
+        externally_defined(m, d);
+        Callee::Direct(d)
+    }));
+    assert_eq!(u.feature, Feature::Tensors);
+    let defined = specialize_call(|m, fty| {
+        let mut f = m.define(name, fty);
+        f.ret(None);
+        let d = f.finish();
+        externally_defined(m, d);
+        Callee::Direct(d)
+    });
+    assert!(defined.is_ok(), "{:?}", defined.err());
 }
 
 /// The decoder keeps a call through a function's own constant address indirect when the call's

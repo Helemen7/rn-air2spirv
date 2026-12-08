@@ -213,9 +213,12 @@ pub enum Source {
     PatchIndex { form: Form },
     /// The instance patch input, into an integer of `form`.
     Instance { form: Form },
-    /// `[[base_instance]]`, the draw's base instance, lane 1 of `PushField::BaseVertexInstance`,
-    /// into an integer of `form`: an evaluation shader has no `BaseInstance`.
+    /// `[[base_instance]]`, the draw's base instance: the base-instance patch input (a profile
+    /// with `shaderDrawParameters`), or an emulated entry's `Private` variable.
     BaseInstance { form: Form },
+    /// `[[base_instance]]` on a profile without `shaderDrawParameters`: lane 1 of
+    /// `PushField::BaseVertexInstance`, into an integer of `form`.
+    PushedBaseInstance { form: Form },
     /// `ViewIndex`, Metal's `[[amplification_id]]`, into an integer of `form`.
     ViewIndex { form: Form },
     /// `[[amplification_count]]`, the `SpecKey::AmplificationCount` constant.
@@ -512,6 +515,13 @@ pub fn plan_entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+/// Declare the patch-index input, which the function's primitive ID varying is
+/// (`stage_io::PrimitiveIdStore::Patch`).
+pub fn read_patch_index(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+    eval(cx)?.patch = true;
+    Ok(())
+}
+
 /// Whether profile `p` runs post-tessellation vertex functions as plain vertex functions behind
 /// the tessellator's emulation (the module docs): it does not enable `tessellationShader`.
 pub fn emulates(p: &DeviceProfile) -> bool {
@@ -708,9 +718,14 @@ pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error
         ParamRole::Builtin(Builtin::BaseInstance) => {
             refuse_int64_interface(cx.entry, ty)?;
             let form = int_scalar(form_on(cx.entry, cx.profile, ty)?)?;
-            cx.push.insert(PushField::BaseVertexInstance);
-            cx.facts.insert(RuntimeFact::BaseVertexInstance);
-            Source::BaseInstance { form }
+            if cx.profile.fields().draw_parameters {
+                eval(cx)?.base_instance = true;
+                Source::BaseInstance { form }
+            } else {
+                cx.push.insert(PushField::BaseVertexInstance);
+                cx.facts.insert(RuntimeFact::BaseVertexInstance);
+                Source::PushedBaseInstance { form }
+            }
         }
         // A tessellation pipeline is drawn amplified as views only: the binder does not draw its
         // patches one amplification at a time.
@@ -861,6 +876,7 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             | Source::PatchIndex { .. }
             | Source::Instance { .. }
             | Source::BaseInstance { .. }
+            | Source::PushedBaseInstance { .. }
             | Source::ViewIndex { .. }
             | Source::AmplificationCount { .. } => loaded.push(p.param),
             Source::ControlPoints => {}
@@ -946,6 +962,10 @@ pub fn declare(
     if e.instance {
         let at = TessellationStage::INSTANCE_LOCATION;
         d.instance = Some(mb.fixed_io(at, IoDir::Input, u32_, true)?);
+    }
+    if e.base_instance {
+        let at = TessellationStage::BASE_INSTANCE_LOCATION;
+        d.base_instance = Some(mb.fixed_io(at, IoDir::Input, u32_, true)?);
     }
     if e.view {
         d.view = Some(mb.builtin(crate::spv::BuiltIn::ViewIndex, IoDir::Input, u32_)?);
@@ -1041,6 +1061,12 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
     Ok(())
 }
 
+/// Metal's patch index, the patch-index input ([`read_patch_index`]), loaded here.
+pub fn patch_index(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+    let patch = cx.decl.families.tessellation.patch;
+    load(cx, fb, patch)
+}
+
 /// The value of builtin `b` of the evaluation entry in its lowered representation, loaded at
 /// each use. A patch input's value is the one [`emit_entry`] holds, so it never reaches here.
 pub fn param_value(
@@ -1077,13 +1103,12 @@ pub fn param_value(
             ops::mask(fb, form, x)
         }
         Some(Source::BaseInstance { form }) => {
-            let x = match cx.decl.families.tessellation.base_instance {
-                Some(g) => load(cx, fb, Some(g))?,
-                None => {
-                    let v = cx.push_field(fb, PushField::BaseVertexInstance)?;
-                    fb.composite_extract(v, &[stage_io::DrawBase::Instance.lane()])?
-                }
-            };
+            let x = load(cx, fb, cx.decl.families.tessellation.base_instance)?;
+            ops::mask(fb, form, x)
+        }
+        Some(Source::PushedBaseInstance { form }) => {
+            let v = cx.push_field(fb, PushField::BaseVertexInstance)?;
+            let x = fb.composite_extract(v, &[stage_io::DrawBase::Instance.lane()])?;
             ops::mask(fb, form, x)
         }
         Some(Source::ViewIndex { form }) => {

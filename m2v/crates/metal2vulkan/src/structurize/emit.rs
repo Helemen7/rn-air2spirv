@@ -248,6 +248,15 @@ pub fn emit(
 ) -> Result<StructVars, Error> {
     check_tree(s, meter)?;
     let vars = allocate(s, fb, c)?;
+    // A walk that is not predicated runs each invocation's trips of a loop as the source does, so
+    // no trip reads a value an earlier one left in a demoted value's or a phi's variable where
+    // the loop holds all of its stores (`spirv::carry`). The predicated walk runs a trip for an
+    // invocation that has left the loop, which reads such a value after it.
+    if !c.predicated() {
+        for (_, v) in vars.demoted.iter().chain(&vars.phis) {
+            fb.mark_trip_local(*v)?;
+        }
+    }
     c.bind(&vars)?;
     let u32_ty = u32_type(fb.module())?;
     // The builder's growth during this walk is charged after each block's code and returned when

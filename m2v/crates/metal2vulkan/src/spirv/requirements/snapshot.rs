@@ -317,8 +317,7 @@ fn reach(m: &TypedModule, own: &[u32], n: usize, bad: &mut Refused) -> Result<()
                     }
                     // A divisor, and a signed dividend beside a divisor that may be `-1`.
                     Inst::Binary {
-                        op:
-                            op @ (BinOp::UDiv | BinOp::SDiv | BinOp::UMod | BinOp::SRem | BinOp::SMod),
+                        op: op @ (BinOp::UDiv | BinOp::SDiv | BinOp::UMod),
                         a,
                         b,
                         ..

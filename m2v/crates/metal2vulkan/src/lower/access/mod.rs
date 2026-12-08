@@ -298,6 +298,9 @@ pub struct Access {
     /// The pointer may point into the constant blob (a load only): the blob's containment check,
     /// read under [`BLOB_ROOT`] in the switch-at-use.
     pub blob: Option<Check>,
+    /// A speculative load (`InstKind::Load`'s `speculative`), hoisted by canon: always checked on
+    /// a device-address (`Psb`) slot even under `Containment::UnsafeOff`.
+    pub speculative: bool,
 }
 
 impl Access {
@@ -705,9 +708,16 @@ pub struct AccessPlan {
     /// The function's index words ([`index`]): planned with the index extensions.
     pub index_words: BTreeSet<InstId>,
     /// The function's handle words ([`handle`]): integer loads of a handle-array element or of an
-    /// argument-buffer member's resource id that only `inttoptr`s back to the handle read, held as
-    /// the handle index.
+    /// argument-buffer member's resource id that only `inttoptr`s back to the handle read, and the
+    /// members of the word webs that hold one class's handles (`memory::provenance::WordWebs`),
+    /// held as the handle index.
     pub handle_words: BTreeMap<InstId, handle::HandleWord>,
+    /// The constant handles ([`handle`]): each `ptrtoint` constant a planned word web merges, and
+    /// each non-null pointer constant a handle phi takes in, with its handle index.
+    pub handle_constants: BTreeMap<crate::air::ir::ConstId, u32>,
+    /// The handle phis whose every constant incoming value is a handle: null, or one of
+    /// `handle_constants` ([`handle`]).
+    pub constant_phis: BTreeSet<InstId>,
     /// The encodings the loads of each pointer-cell slot group read ([`cell`]), by group: planned
     /// before any store is selected ([`cell::plan_reads`]).
     pub cell_reads: BTreeMap<InstId, cell::Reads>,
@@ -1060,23 +1070,24 @@ fn uniform_range_fits(window: Window, limits: &Limits) -> bool {
     uniform_bytes(window, limits).is_some()
 }
 
-/// The uniform range of a `Bounded` window that provably fits `maxUniformBufferRange`.
+/// The uniform view's capacity for a `Bounded` window that fits `maxUniformBufferRange`.
+/// A shared descriptor range may start before the bind offset, so the declared array covers
+/// every byte the descriptor can expose, including the slot's residual.
 fn uniform_bytes(window: Window, limits: &Limits) -> Option<u32> {
     match window {
         Window::Bounded { len, .. } => {
             let align = views::base_alignment(limits.min_uniform_buffer_offset_alignment);
+            let capacity = limits.max_uniform_buffer_range & !15;
             views::uniform_range(len, align)
-                .filter(|r| *r <= u64::from(limits.max_uniform_buffer_range))
-                .and_then(|r| u32::try_from(r).ok())
+                .filter(|needed| *needed <= u64::from(capacity))
+                .map(|_| capacity)
         }
         _ => None,
     }
 }
 
-/// The uniform view the per-stage storage-buffer fallback gives a read-only slot with `window`:
-/// sized to the window's range where that provably fits `maxUniformBufferRange`, else the largest
-/// whole number of 16-byte vectors within it, which covers every range instantiation accepts
-/// (`BindError::DescriptorRangeExceeded` above the limit).
+/// The per-stage storage-buffer fallback's uniform view spans the aligned uniform range limit,
+/// covering every residual accepted by instantiation.
 fn fallback_view(p: &DeviceProfile, window: Window) -> ViewKind {
     let limits = &p.fields().limits;
     let bytes = uniform_bytes(window, limits).unwrap_or(limits.max_uniform_buffer_range & !15);
@@ -2225,6 +2236,7 @@ fn access_with_leaf(
         coherence: None,
         volatile: false,
         blob: blob_check,
+        speculative: false,
     })
 }
 
@@ -2353,10 +2365,13 @@ pub fn select(
             align,
             volatile: false,
             atomic: None,
+            speculative,
             ..
-        } if !is_ptr_ty(cx, inst.ty) => Ok(AccessStrategy::Load(select_access(
-            cx, *ptr, None, inst.ty, *align, m,
-        )?)),
+        } if !is_ptr_ty(cx, inst.ty) => {
+            let mut a = select_access(cx, *ptr, None, inst.ty, *align, m)?;
+            a.speculative = *speculative;
+            Ok(AccessStrategy::Load(a))
+        }
         InstKind::Store {
             val,
             ptr,

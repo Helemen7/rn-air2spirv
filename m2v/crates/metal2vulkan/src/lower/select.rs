@@ -968,6 +968,12 @@ fn route(cx: &SelectCx<'_>, id: InstId, inst: &Inst) -> Route {
         }
         InstKind::ICmp { a, .. } if is_ptr(cx, *a) => Route::Family(LowerFamily::Access),
         InstKind::Select { t, .. } if is_ptr(cx, *t) => Route::Family(LowerFamily::Access),
+        // A merge of handle words is a handle's (`access::handle`'s word webs).
+        InstKind::Select { .. } | InstKind::Freeze(_)
+            if access::handle::is_word(&cx.families.access, Value::Inst(id)) =>
+        {
+            Route::Family(LowerFamily::Access)
+        }
         // A field of an intersect result is the ray tracing family's, and so is its primitive-data
         // pointer carried through an aggregate.
         InstKind::ExtractValue { agg, .. }
@@ -1258,15 +1264,18 @@ fn select_entry(
     widest_pin: simd::WidestPin,
     m: &mut Meter,
 ) -> Result<Plan, Error> {
-    // The varyings a vertex function writes the same at every vertex of a primitive, which a
-    // fragment function of its pipeline reads flat where it interpolates them, and which decide
-    // where it stores the slice and viewport indices it writes.
+    // The user varyings a vertex function writes the same at every vertex of a primitive, which
+    // a fragment function of its pipeline reads flat where it interpolates them.
     if cx.stage == Stage::Vertex {
         cx.families.stage_io.interface.uniform_outputs =
             stage_io::uniform_varyings(cx.entry, cx.inputs, m)?
                 .into_iter()
                 .collect();
     }
+    // A vertex or mesh function of a module stating `agx.allow_mismatched_component_counts` as 1,
+    // which link reads when a fragment input's component count differs from its output's.
+    cx.families.stage_io.interface.mismatched_component_counts =
+        cx.entry.ep.mismatched_component_counts;
     tessellation::plan_entry(&mut cx).map_err(|e| located_param(e, &cx, None))?;
     // The framebuffer-fetch forms first: an output to a storage-form attachment is no interface
     // variable.
@@ -1636,6 +1645,7 @@ fn finish(
     // control flow, every one of another stage), whose subgroup-tier form needs `Ballot`, before
     // the simd class selects the tier; the emulated tier reads a kernel's same analysis below.
     let uniformity = simd::partly_live(&mut cx, &sel.strategy, m)?;
+    simd::whole_quads(&mut cx, &sel.strategy, m)?;
     simd::finish(&mut cx)?;
     tessellation::finish(&mut cx)?;
     sync::barrier::finish(&mut cx)?;

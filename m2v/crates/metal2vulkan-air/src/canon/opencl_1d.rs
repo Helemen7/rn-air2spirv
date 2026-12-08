@@ -9,17 +9,21 @@
 //! with and without a sampler, a sample at integer, unnormalized and normalized coordinates (a
 //! linear filter at a border-clamped edge answers the texel, blending in no row of the border), a
 //! write, `get_image_width` and `get_image_array_size` answer the 1D image's values. With 1D
-//! textures bound, the M3 Max reads texel 0 at every coordinate.
+//! textures bound, which Apple's OpenCL never binds, the Macs disagree: the M3 Max reads texel 0
+//! at every coordinate, the Radeon Pro 5300M the 1D images' values, and an Intel UHD Graphics 630
+//! layer 0 of a 1D array.
 //!
 //! [`expand`] makes each such call of a 1D texture in a kernel of OpenCL mode a call of a function
 //! built here, and inlines it: the same operation of a 2D texture, or a 2D array texture for a 1D
 //! array, its coordinate `(x, 0)`, a sampled coordinate `(x, 0.5)` (the row's centre in
 //! normalized and unnormalized coordinates alike), its offset `(o, 0)` or, where the 1D form has
 //! none, `(0, 0)`. Lowering then declares the slot, and the binder binds it, as the 2D texture
-//! Metal's OpenCL binds. Not rewritten: `get_num_mip_levels`, whose 1D answer (0) a 2D texture's is
+//! Metal's OpenCL binds; a 1D texture bound there, which Apple's OpenCL never binds, is the
+//! consumer's to refuse. Not rewritten: `get_num_mip_levels`, whose 1D answer (0) a 2D texture's is
 //! not, and the image format queries, which read a hidden buffer whatever the shape
 //! (`canon::opencl`); neither is OpenCL C's.
 
+use crate::abi::EntryPoint;
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::intrinsics::{AirIntrinsic, ImageDim, ImageShape, Query, TexOp, TexRole, Texture};
@@ -87,17 +91,18 @@ fn declares_sites(parts: &ModuleParts, m: &mut Meter) -> Result<bool, Error> {
     Ok(false)
 }
 
-/// Make each 1D texture operation of the entry `func`'s inlined `body` that the module doc lists
-/// a call of a function built for it, and inline the result.
+/// Make each 1D texture operation of the entry `ep`'s inlined `body` that the module doc lists a
+/// call of a function built for it, and inline the result.
 pub(super) fn expand(
     body: Body,
     parts: &mut ModuleParts,
-    func: FuncId,
+    ep: &EntryPoint,
     m: &mut Meter,
 ) -> Result<Body, Error> {
     if !declares_sites(parts, m)? {
         return Ok(body);
     }
+    let func = ep.func;
     // One function per operation and declaration, and each call's.
     let mut made: Vec<((Texture, FuncId), FuncId)> = Vec::new();
     let mut calls: Vec<(InstId, FuncId)> = Vec::new();

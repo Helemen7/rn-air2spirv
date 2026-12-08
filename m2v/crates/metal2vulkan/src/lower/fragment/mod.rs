@@ -99,6 +99,7 @@ use crate::spirv::ir::{
 };
 
 pub use color::ColorInput;
+pub(crate) use coverage::per_sample;
 pub use coverage::CoveragePlan;
 pub use depth_test::DepthTest;
 pub(crate) use depth_test::{
@@ -150,6 +151,14 @@ pub enum FragmentStrategy {
     IsHelperThread,
     /// An interpolation function of an `interpolant` (`stage_io::interpolate`).
     Interpolate(crate::lower::stage_io::InterpolantRead),
+    /// A read at a constant sample or offset where some of the quad may have left: made at the
+    /// function's entry, where every invocation of the quad runs, and held there
+    /// (`FragmentPlan::hoisted`); the site emits nothing.
+    Hoisted,
+    /// A read at a run-time sample index where some of the quad may have left: the element
+    /// `index & (n - 1)` of the interpolant's array, which the entry fills at every sample of
+    /// the pipeline (`stage_io::interpolate_at_every_sample`).
+    AtEverySample(crate::lower::stage_io::InterpolantRead),
 }
 
 impl FamilyStrategy for FragmentStrategy {
@@ -162,6 +171,8 @@ impl FamilyStrategy for FragmentStrategy {
             FragmentStrategy::NumSamples(_) => "fragment.num_samples",
             FragmentStrategy::IsHelperThread => "fragment.is_helper_thread",
             FragmentStrategy::Interpolate(_) => "fragment.interpolate",
+            FragmentStrategy::Hoisted => "fragment.interpolate_hoisted",
+            FragmentStrategy::AtEverySample(_) => "fragment.interpolate_at_every_sample",
         })
     }
 
@@ -177,6 +188,11 @@ impl FamilyStrategy for FragmentStrategy {
             // An offset's move and clamp, and their constants, or a sample's mask; the read is
             // the parameter's use (`stage_io`).
             FragmentStrategy::Interpolate(_) => 32,
+            // The read at entry: an offset's move and clamp, or the read itself.
+            FragmentStrategy::Hoisted => 32,
+            // The index's mask, the element's chain and load; the entry's reads at every sample,
+            // charged once a site.
+            FragmentStrategy::AtEverySample(_) => 96,
         }
     }
 }
@@ -201,6 +217,10 @@ pub struct FragmentPlan {
     pub terminate_invocation: bool,
     /// The function asks whether its thread is a helper (`IsHelperThread`).
     pub helper_queries: bool,
+    /// The interpolation reads at a constant sample or offset where some of the quad may have
+    /// left (`FragmentStrategy::Hoisted`), by instruction: [`emit_entry`] makes each in the
+    /// function's first block, where every invocation of the quad runs, and holds its value.
+    pub hoisted: BTreeMap<InstId, crate::lower::stage_io::InterpolantRead>,
     /// Every used color input (framebuffer fetch), in parameter order.
     pub colors: Vec<ColorInput>,
     /// The function is in a raster order group: its body runs inside this interlock mode's
@@ -778,7 +798,37 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
         let texel = fetch::texel(cx, fb, color)?;
         cx.fetched.push((color, texel));
     }
-    Ok(())
+    // The reads where some of the quad may have left, made here, where every invocation of the
+    // quad runs, before any instruction of the body.
+    let hoisted: Vec<_> = cx
+        .plan
+        .families
+        .fragment
+        .hoisted
+        .iter()
+        .map(|(&at, &read)| (at, read))
+        .collect();
+    for (at, read) in hoisted {
+        let Some(result) = cx.plan.values.inst(at) else {
+            return Err(cx.fail(format!("{at:?} is out of range")));
+        };
+        let x = crate::lower::stage_io::interpolate(cx, fb, &read)?;
+        cx.hold(result, x);
+    }
+    crate::lower::stage_io::read_interpolants_at_every_sample(cx, fb)
+}
+
+/// After the entry hooks, where [`emit_entry`] made a read where some of the quad may have left:
+/// end the open block, which holds the reads, in an `OpBranch` to a new block, where the body
+/// starts. No block of the body then follows the reads' block alone.
+pub fn end_entry(cx: &EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+    let reads = !cx.plan.families.fragment.hoisted.is_empty()
+        || !cx.plan.families.stage_io.every_sample.is_empty();
+    if reads {
+        fb.branch_to_new_block()
+    } else {
+        Ok(())
+    }
 }
 
 /// The value of parameter `b` in its lowered representation, read by an instruction or a
@@ -1002,7 +1052,7 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<Fragment
         Callee::Air {
             op: AirIntrinsic::Interpolate(i),
             ..
-        } => return interpolate::select(cx, i, &call.args),
+        } => return interpolate::select(cx, at, i, &call.args),
         _ => return Err(cx.invariant("a call routed to the fragment family is no fragment op")),
     };
     match op {
@@ -1069,6 +1119,16 @@ pub fn emit(
                 return Err(cx.fail(format!("{at:?} is out of range")));
             };
             let x = crate::lower::stage_io::interpolate(cx, fb, read)?;
+            cx.define(result, x);
+            Ok(())
+        }
+        // `emit_entry` made the read and holds its value.
+        FragmentStrategy::Hoisted => Ok(()),
+        FragmentStrategy::AtEverySample(read) => {
+            let Some(result) = cx.plan.values.inst(at) else {
+                return Err(cx.fail(format!("{at:?} is out of range")));
+            };
+            let x = crate::lower::stage_io::interpolate_at_every_sample(cx, fb, read)?;
             cx.define(result, x);
             Ok(())
         }

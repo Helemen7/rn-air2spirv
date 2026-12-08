@@ -365,6 +365,13 @@ pub struct MemoryPlan {
     pub needs: MemNeeds,
     /// Which allocas forward the pointers stored into them (pointer cells).
     pub cells: CellFacts,
+    /// The GEPs into array fields, sorted, each with its extent (`provenance::array_geps`):
+    /// provenance bounds their offsets to their arrays, so lowering keeps each run-time index of
+    /// one into the private arena inside its array ([`MemoryPlan::is_array_gep`]).
+    pub array_geps: Vec<(InstId, i64)>,
+    /// The handle words merged at a join (`provenance::WordWebs`): each sink of a web that holds
+    /// handles has its sources' facts, and lowering holds the web's integers as handle indices.
+    pub words: crate::memory::provenance::WordWebs,
     /// The entry's bindings by parameter and layouts' members by offset, indexed once.
     pub abi: AbiIndex,
     /// The `<64 x T>` instructions that are simdgroup matrices' fragments, sorted
@@ -552,6 +559,16 @@ impl MemoryPlan {
             + self.layouts.retained_bytes()
             + self.cells.retained_bytes()
             + self.abi.retained_bytes()
+            + self.array_geps.capacity() * std::mem::size_of::<(InstId, i64)>()
+            + self.words.retained_bytes()
+    }
+
+    /// Whether `getelementptr` `id` is a GEP into an array field (`provenance::array_geps`),
+    /// whose offsets provenance bounds to its array.
+    pub fn is_array_gep(&self, id: InstId) -> bool {
+        self.array_geps
+            .binary_search_by_key(&id, |(g, _)| *g)
+            .is_ok()
     }
 
     /// `(slot index, exact byte offset)` when `v` is a buffer pointer whose only root is one
@@ -810,6 +827,8 @@ impl Planner<'_> {
             },
             cells: prov.cells,
             abi: prov.abi,
+            array_geps: prov.array_geps,
+            words: prov.words,
             fragment_values,
         })
     }
@@ -1134,21 +1153,31 @@ impl Planner<'_> {
                     AddrSpace::Threadgroup => continue,
                     AddrSpace::Constant if self.is_static_sampler(g) => continue,
                     AddrSpace::Constant => {}
-                    // No corpus row has device or thread-space globals; memory has no model.
+                    // A thread-local global is each thread's own object (the reader reads one only
+                    // in the thread space).
+                    AddrSpace::Thread if global.thread_local => {}
+                    // No corpus row has device or other thread-space globals; memory has no model.
                     _ => return Err(not_lowered()),
                 }
                 let Some(init) = global.init else {
                     return Err(not_lowered());
                 };
                 // A pointer stored into a pointer cell is read back without its definitions,
-                // which the typed form's access chains are read from.
-                let closed = !u.merged && !u.escapes && !u.stored && !u.cross_compare && !u.write;
+                // which the typed form's access chains are read from. A thread-local global's
+                // writes are its thread's own, which its `Private` variable holds.
+                let shared = !global.thread_local && u.write;
+                let closed = !u.merged && !u.escapes && !u.stored && !u.cross_compare && !shared;
                 // A type no typed object holds stays `Private`: selection refuses it, as before,
                 // which only sends a typed object past the room to the blob.
-                let form =
-                    if closed && u.typed && self.fit(global.value_ty, room, m)? != Fit::OverRoom {
-                        ConstGlobalForm::Private
-                    } else {
+                let private =
+                    closed && u.typed && self.fit(global.value_ty, room, m)? != Fit::OverRoom;
+                let form = if private {
+                    ConstGlobalForm::Private
+                } else if global.thread_local {
+                    // The blob is read-only and shared by every thread: no form for a thread's own
+                    // object.
+                    return Err(not_lowered());
+                } else {
                         let align = self.global_align(g, global.value_ty)?;
                         let size = self
                             .layouts
@@ -2205,6 +2234,12 @@ impl Planner<'_> {
                 (_, AddrSpace::Thread) => match roots {
                     [Root::Alloca(a)] => match typed.get(a) {
                         Some(&i) => Repr::PrivPtr(PrivForm::Typed(i)),
+                        None => Repr::PrivPtr(PrivForm::Arena),
+                    },
+                    // A thread-local global, the one thread-space global placed: its `Private`
+                    // variable (`ConstGlobalForm::Private`).
+                    [Root::Global(g)] => match private.get(g) {
+                        Some(&i) => Repr::ConstPtr(ConstForm::Private(i)),
                         None => Repr::PrivPtr(PrivForm::Arena),
                     },
                     _ => Repr::PrivPtr(PrivForm::Arena),

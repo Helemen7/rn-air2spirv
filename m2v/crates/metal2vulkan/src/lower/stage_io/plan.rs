@@ -7,7 +7,7 @@ use crate::air::abi::{
     AbiInt, Builtin, DepthQualifier, Interpolation as AirInterp, OutputBinding, OutputRole,
     ParamBinding, ParamRole, PatchInput, Sampling as AirSampling, Stage as AirStage, Varying,
 };
-use crate::air::intrinsics::{AirIntrinsic, Fragment as AirFragment, InterpolateAt};
+use crate::air::intrinsics::{AirIntrinsic, InterpolateAt};
 use crate::air::ir::{ArgIdx, Callee, InstKind, Type, TypeId as AirTypeId, Value};
 use crate::device::profile::DriverWorkaround;
 use crate::device::requirements::{VkExtension, VkFeature, VkLimit, VkProperty};
@@ -487,10 +487,9 @@ fn interpolant(cx: &mut SelectCx<'_>, b: &ParamBinding, v: &Varying) -> Result<(
 /// return, the interpolant's: every use of the parameter must be the interpolant operand of an
 /// `air.interpolate_*` call, all of one result type. Any other use (a `select` or `phi` choosing
 /// the interpolant at run time, a store, a call, another operand) is not lowered
-/// (`Feature::PullModelInterpolation`), and neither is a sample or offset read on a driver whose
-/// interpolation reads garbage where some of the quad's invocations have left the control flow
-/// (`DriverWorkaround::InterpolationNeedsTheWholeQuad`) outside the function's first block or
-/// after a discard there, where some may have.
+/// (`Feature::PullModelInterpolation`). Where a read at a sample or an offset lies, and so whether
+/// it is made at the entry or refused (`Feature::DivergentInterpolation`), is the fragment
+/// family's (`lower::fragment`'s `interpolate`).
 pub(super) fn interpolant_reads(
     cx: &SelectCx<'_>,
     param: u32,
@@ -498,29 +497,15 @@ pub(super) fn interpolant_reads(
     let arg = Value::Arg(ArgIdx::new(param));
     let refused =
         || -> Error { Unsupported::not_implemented(Feature::PullModelInterpolation).into() };
-    let whole_quad = cx
-        .profile
-        .fields()
-        .workarounds
-        .contains(&DriverWorkaround::InterpolationNeedsTheWholeQuad);
-    let first_block_end = cx.body.blocks.values().next().map(|b| b.end);
-    let mut discarded = false;
     let mut reads = BTreeSet::new();
     let mut ty = None;
-    for (id, inst) in cx.body.insts.iter() {
+    for inst in cx.body.insts.values() {
         let read = match &inst.kind {
             InstKind::Call(call) => match &call.callee {
                 Callee::Air {
                     op: AirIntrinsic::Interpolate(i),
                     ..
                 } => Some((i, call.args.first() == Some(&arg))),
-                Callee::Air {
-                    op: AirIntrinsic::Fragment(AirFragment::Discard),
-                    ..
-                } => {
-                    discarded |= first_block_end.is_some_and(|end| id < end);
-                    None
-                }
                 _ => None,
             },
             _ => None,
@@ -535,16 +520,6 @@ pub(super) fn interpolant_reads(
         };
         if uses != 1 {
             return Err(refused());
-        }
-        if whole_quad
-            && matches!(i.at, InterpolateAt::Sample | InterpolateAt::Offset)
-            && (discarded || first_block_end.is_none_or(|end| id >= end))
-        {
-            return Err(Unsupported::driver_defect(
-                Feature::PullModelInterpolation,
-                DriverWorkaround::InterpolationNeedsTheWholeQuad,
-            )
-            .into());
         }
         if ty.is_some_and(|t| t != inst.ty) {
             return Err(refused());
@@ -1203,7 +1178,7 @@ fn amplified_output(cx: &mut SelectCx<'_>, index: AmplifiedIndex) -> Result<(), 
             PushField::ViewportCount,
         ),
     };
-    let store = index_store(cx, raw, true, true)?;
+    let store = index_store(cx, raw, true)?;
     if store == IndexStore::Nowhere {
         return Ok(());
     }
@@ -1536,36 +1511,30 @@ enum IndexStore {
     Nowhere,
 }
 
-/// Where a vertex function on `cx`'s profile stores index `index`, which it writes the same at
-/// every vertex of a primitive where `uniform` ([`uniform_index`]): to its selected index where
+/// Where a vertex function on `cx`'s profile stores index `index`: to its selected index where
 /// the function stores another there ([`StageIoPlan::indices_selected`]), and otherwise where
 /// [`own_index_store`] puts it.
 fn index_store(
     cx: &SelectCx<'_>,
     index: RawIndex,
-    uniform: bool,
     amplification: bool,
 ) -> Result<IndexStore, Error> {
-    match own_index_store(cx, index, uniform, amplification)? {
+    match own_index_store(cx, index, amplification)? {
         IndexStore::Builtin if cx.families.stage_io.indices_selected => Ok(IndexStore::Selected),
         store => Ok(store),
     }
 }
 
-/// Where a vertex function on `cx`'s profile stores index `index` taken alone. Vulkan takes a
-/// primitive's `Layer` and `ViewportIndex` only where every vertex of it stores the same, Metal
-/// the primitive's first vertex's whatever the others store. So: to its builtin where the profile
-/// enables `shaderOutputLayer` (`shaderOutputViewportIndex` for a viewport index) and the function
-/// writes the index the same at every vertex of a primitive (`uniform`), or the profile takes
-/// `DriverDeviation::MetalFirstVertexIndices`; nowhere, a viewport index on a profile without
-/// `multiViewport`; else to its selected index where the profile enables `geometryShader`.
-/// Otherwise refused, as `VertexAmplification` for an index the function stores from the
-/// amplification's offset alone (`amplification`), else as `LayeredRendering`: one written alike
-/// needing the output feature or `geometryShader`, one not needing `geometryShader`.
+/// Where a vertex function on `cx`'s profile stores index `index` taken alone: to its builtin, as
+/// the function writes it, where the profile enables `shaderOutputLayer`
+/// (`shaderOutputViewportIndex` for a viewport index); nowhere, a viewport index on a profile
+/// without `multiViewport`; else to its selected index where the profile enables `geometryShader`.
+/// Otherwise refused as needing the output feature or `geometryShader`, as `VertexAmplification`
+/// for an index the function stores from the amplification's offset alone (`amplification`), else
+/// as `LayeredRendering`.
 fn own_index_store(
     cx: &SelectCx<'_>,
     index: RawIndex,
-    uniform: bool,
     amplification: bool,
 ) -> Result<IndexStore, Error> {
     let f = cx.profile.fields();
@@ -1576,10 +1545,7 @@ fn own_index_store(
             VkFeature::ShaderOutputViewportIndex,
         ),
     };
-    let first_vertex = cx
-        .profile
-        .takes_driver_deviation(DriverDeviation::MetalFirstVertexIndices);
-    if native && (uniform || first_vertex) {
+    if native {
         return Ok(IndexStore::Builtin);
     }
     if matches!(index, RawIndex::Viewport)
@@ -1591,10 +1557,7 @@ fn own_index_store(
         return Ok(IndexStore::Selected);
     }
     let geometry = vec![Capability::Feature(VkFeature::GeometryShader)];
-    let needs = match uniform {
-        true => vec![vec![Capability::Feature(output)], geometry],
-        false => vec![geometry],
-    };
+    let needs = vec![vec![Capability::Feature(output)], geometry];
     Err(match amplification {
         true => Unsupported::needs_any_of(Feature::VertexAmplification, needs),
         false => Unsupported::needs_any_of(Feature::LayeredRendering, needs),
@@ -1602,25 +1565,12 @@ fn own_index_store(
     .into())
 }
 
-/// Whether vertex function `cx` writes index `index` the same at every vertex of a primitive
-/// (its raw varying is among `StageIo::uniform_outputs`).
-fn uniform_index(cx: &SelectCx<'_>, index: RawIndex) -> bool {
-    let key = match index {
-        RawIndex::Layer => VaryingKey::render_target_array_index(),
-        RawIndex::Viewport => VaryingKey::viewport_index(),
-    };
-    (cx.families.stage_io.interface.uniform_outputs)
-        .binary_search(&key)
-        .is_ok()
-}
-
 /// Whether vertex function `cx`, with outputs `outputs`, drawn under `amplified` (`None` where it
 /// returns nothing), stores one of the slice and viewport indices it stores to its selected index
 /// ([`own_index_store`]). The pipeline's geometry stage then stores both builtins, and a vertex
 /// function's own would not reach the rasterizer past it, so it stores every one there
-/// ([`StageIoPlan::indices_selected`]). An index it writes and stores is uniform as written; one
-/// it stores from the amplification's offset alone is uniform; a slice it writes in a pass of one
-/// layer is stored nowhere. A refusal is left to the output that stores the index.
+/// ([`StageIoPlan::indices_selected`]). A slice it writes in a pass of one layer is stored
+/// nowhere. A refusal is left to the output that stores the index.
 fn indices_selected(
     cx: &SelectCx<'_>,
     outputs: &[OutputBinding],
@@ -1638,20 +1588,14 @@ fn indices_selected(
             } else {
                 amplified.is_some_and(|d| d.layered)
             },
-            !layer || uniform_index(cx, RawIndex::Layer),
         ),
         (
             RawIndex::Viewport,
             viewport || amplified.is_some_and(|d| d.viewports),
-            !viewport || uniform_index(cx, RawIndex::Viewport),
         ),
     ];
-    stored.into_iter().any(|(index, stored, uniform)| {
-        stored
-            && matches!(
-                own_index_store(cx, index, uniform, false),
-                Ok(IndexStore::Selected)
-            )
+    stored.into_iter().any(|(index, stored)| {
+        stored && matches!(own_index_store(cx, index, false), Ok(IndexStore::Selected))
     })
 }
 
@@ -1788,10 +1732,13 @@ fn first_vertex(cx: &mut SelectCx<'_>) -> super::FirstVertex {
 /// as a draw without indices does.
 fn primitive_id_output(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     if matches!(cx.entry.ep.stage, AirStage::Vertex { patch: Some(_) }) {
-        return match crate::lower::tessellation::emulates(cx.profile) {
-            true => Ok(()),
-            false => Err(Unsupported::not_implemented(Feature::Tessellation).into()),
-        };
+        if crate::lower::tessellation::emulates(cx.profile) {
+            return Ok(());
+        }
+        crate::lower::tessellation::read_patch_index(cx)?;
+        let object = primitive_id(&mut cx.families.stage_io, IoDir::Output)?;
+        cx.families.stage_io.primitive_id = Some(super::PrimitiveIdStore::Patch { object });
+        return Ok(());
     }
     cx.push.insert(PushField::VerticesPerPrimitive);
     let first = match captured_index_type(cx).is_some() && !listed(cx) {
@@ -1807,7 +1754,7 @@ fn primitive_id_output(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         StageBuiltin::VertexIndex,
     );
     let object = primitive_id(sp, IoDir::Output)?;
-    sp.primitive_id = Some(super::PrimitiveIdStore {
+    sp.primitive_id = Some(super::PrimitiveIdStore::Vertex {
         vertex,
         first,
         object,
@@ -2349,6 +2296,14 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         if matches!(o.role, OutputRole::PointSize) {
             point_size = true;
         }
+        // A viewport or slice index the vertex function never writes is stored as 0 wherever it
+        // is stored.
+        let unwritten = cx.stage == Stage::Vertex
+            && matches!(
+                o.role,
+                OutputRole::RenderTargetArrayIndex | OutputRole::ViewportArrayIndex
+            )
+            && super::returns_undefined(cx.entry, o.field);
         // The private alpha test reads color 0's alpha as the function returns it, whatever the
         // pipeline stores of it.
         if let (Stage::Fragment, Some(function)) = (cx.stage, cx.inputs.alpha_test) {
@@ -2427,6 +2382,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
                     alpha_red: false,
                     premultiplied: false,
                     offset: offset(PushField::AmplificationLayerOffset),
+                    unwritten,
                 });
                 continue;
             }
@@ -2557,12 +2513,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         // time, it holds the index plus the amplification's offset.
         if matches!(o.role, OutputRole::ViewportArrayIndex)
             && cx.stage == Stage::Vertex
-            && index_store(
-                cx,
-                RawIndex::Viewport,
-                uniform_index(cx, RawIndex::Viewport),
-                false,
-            )? == IndexStore::Nowhere
+            && index_store(cx, RawIndex::Viewport, false)? == IndexStore::Nowhere
         {
             let f = io_form(cx, ty)?;
             int_scalar(f)?;
@@ -2584,6 +2535,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
                 alpha_red: false,
                 premultiplied: false,
                 offset: offset(PushField::AmplificationViewportOffset),
+                unwritten,
             });
             continue;
         }
@@ -2677,6 +2629,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             alpha_red,
             premultiplied,
             offset: added,
+            unwritten,
         });
         if let Some((index, count, _)) = raw {
             cx.push.insert(count);
@@ -2694,6 +2647,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
                 alpha_red: false,
                 premultiplied: false,
                 offset: added,
+                unwritten,
             });
         }
     }
@@ -3254,12 +3208,25 @@ fn output(cx: &mut SelectCx<'_>, o: &OutputBinding, ty: AirTypeId) -> Result<Lin
         OutputRole::VertexOutput(k) if vertex => {
             let f = varying_form(cx, ty)?;
             let key = VaryingKey::user(&k.0);
+            // Widened to the count the pipeline's fragment function reads
+            // (`LoweringInputs::widened_varyings`): `store` writes 0 past the value's lanes.
+            let declared = match cx.inputs.widened_varyings.get(&key) {
+                Some(&n) if n > f.lanes && n <= 4 => IoType {
+                    components: n,
+                    ..io_type(f)
+                },
+                Some(_) => return Err(cx.invariant("a varying widened to no more lanes")),
+                None => io_type(f),
+            };
             let sp = &mut cx.families.stage_io;
             let deco = IoDecor {
                 packed: true,
                 ..IoDecor::default()
             };
-            let object = user(sp, key.clone(), IoDir::Output, io_type(f), deco)?;
+            let object = user(sp, key.clone(), IoDir::Output, declared, deco)?;
+            if declared.components > f.lanes {
+                sp.widened.insert(object);
+            }
             push_var(
                 &mut sp.interface.outputs,
                 IoVariable {
@@ -3268,7 +3235,7 @@ fn output(cx: &mut SelectCx<'_>, o: &OutputBinding, ty: AirTypeId) -> Result<Lin
                         user: AirUserKey(k.0.clone()),
                         interpolation: None,
                     },
-                    ty: io_type(f),
+                    ty: declared,
                 },
             );
             Link {
@@ -3343,17 +3310,11 @@ fn output(cx: &mut SelectCx<'_>, o: &OutputBinding, ty: AirTypeId) -> Result<Lin
                     StageBuiltin::ViewportIndex,
                 ),
             };
-            let uniform = uniform_index(cx, index);
-            let store = index_store(cx, index, uniform, false)?;
+            let store = index_store(cx, index, false)?;
             let f = io_form(cx, ty)?;
             int_scalar(f)?;
             match store {
-                IndexStore::Builtin => {
-                    // Differing among a primitive's vertices, stored to the builtin only on a
-                    // device that takes the first vertex's as Metal does.
-                    cx.families.stage_io.first_vertex_indices_by_device |= !uniform;
-                    out(cx, spirv, Shape::U32, Place::Whole, f, contract)
-                }
+                IndexStore::Builtin => out(cx, spirv, Shape::U32, Place::Whole, f, contract),
                 IndexStore::Selected => Link {
                     object: selected_index(&mut cx.families.stage_io, index)?,
                     place: Place::Whole,

@@ -519,6 +519,10 @@ pub fn function_key(
         h.bytes(b"uniform-varyings")
             .bytes(format!("{:?}", inputs.uniform_varyings).as_bytes());
     }
+    if !inputs.widened_varyings.is_empty() {
+        h.bytes(b"widened-varyings")
+            .bytes(format!("{:?}", inputs.widened_varyings).as_bytes());
+    }
     // Appended only when set, as `uniform_varyings` (an ordered set of attribute indices): a
     // vertex function no per-instance attribute makes write a varying alike keeps its key.
     if !inputs.instanced_attributes.is_empty() {

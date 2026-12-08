@@ -154,6 +154,9 @@ pub fn vertex_input_state(
 pub struct ControlPlan {
     pub desc: TessellationDescriptor,
     pub stage: TessellationStage,
+    /// Whether the synthesized stages hand the evaluation stage the draw's base instance (a
+    /// profile with `shaderDrawParameters`, whose evaluation stage reads `[[base_instance]]` there).
+    pub base_instance: bool,
 }
 
 impl ControlPlan {
@@ -169,6 +172,7 @@ impl ControlPlan {
             push_offset,
             control_points: self.stage.control_points,
             index_type: self.desc.control_point_index_type,
+            base_instance: self.base_instance,
         }
     }
 
@@ -231,7 +235,11 @@ pub fn control_plan(
         )
         .into());
     }
-    Ok(ControlPlan { desc, stage })
+    Ok(ControlPlan {
+        desc,
+        stage,
+        base_instance: f.draw_parameters,
+    })
 }
 
 /// The descriptor's tessellation state `desc` (`None`: Metal's defaults), held to Metal's rules: a
@@ -278,18 +286,12 @@ pub fn emulated_state(
     })
 }
 
-/// A fragment stage `fs` behind an evaluation stage: one that reads `[[primitive_id]]`, from the
-/// builtin or from its varying (`IoRole::PrimitiveId`), is not implemented (the module docs).
+/// A fragment stage `fs` behind an evaluation stage reads `[[primitive_id]]` from its varying
+/// (`IoRole::PrimitiveId`), which the evaluation stage writes: one that reads Vulkan's
+/// `PrimitiveId`, compiled for another pipeline, is `NeedsInput(PrimitiveId)`.
 pub fn check_fragment(fs: Option<&StageInterface>) -> Result<(), Error> {
-    let reads = |f: &StageInterface| {
-        f.io.builtins.contains(&StageBuiltin::PrimitiveId)
-            || f.io
-                .inputs
-                .iter()
-                .any(|v| v.role == crate::pipeline::stage_io::IoRole::PrimitiveId)
-    };
-    if fs.is_some_and(reads) {
-        return Err(Unsupported::not_implemented(Feature::Tessellation).into());
+    if fs.is_some_and(|f| f.io.builtins.contains(&StageBuiltin::PrimitiveId)) {
+        return Err(Error::NeedsInput(RuntimeInput::PrimitiveId));
     }
     Ok(())
 }
@@ -366,7 +368,7 @@ pub fn synthesized_stages(
     m: &mut Meter,
 ) -> Result<Vec<(StageModule, Requirements)>, Error> {
     let modules = [
-        (control::vertex_module()?, vk::ShaderStage::VERTEX),
+        (control::vertex_module(c)?, vk::ShaderStage::VERTEX),
         (
             control::control_module(c)?,
             vk::ShaderStage::TESSELLATION_CONTROL,

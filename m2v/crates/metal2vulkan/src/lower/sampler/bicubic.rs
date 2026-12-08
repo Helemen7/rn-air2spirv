@@ -90,6 +90,7 @@ use crate::metal::bicubic::BicubicTexels;
 use crate::metal::sampler::SamplerWord;
 use crate::metal::{SamplerAddressMode, SamplerBorderColor};
 use crate::pipeline::sym::SamplerRef;
+use crate::spirv::builder::ops::arith::RemainderSign;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, OperandRule};
 use crate::spirv::ids::{ConstId, TypeId, Value as SValue};
@@ -656,11 +657,14 @@ fn tap(
             address: TapAddress::Edge,
             ..
         } => (fb.glsl(GlslOp::SClamp, &[i, zero, last])?, None),
-        // The extent is positive, so `SMod` lands in `[0, extent)`.
+        // The extent is positive, so the remainder with its sign lands in `[0, extent)`.
         AxisAddress::Mode {
             address: TapAddress::Repeat,
             ..
-        } => (fb.binary(BinOp::SMod, i, axis.extent)?, None),
+        } => (
+            fb.signed_remainder(i, axis.extent, RemainderSign::Divisor)?,
+            None,
+        ),
         AxisAddress::Mode {
             address: TapAddress::Border,
             ..
@@ -681,7 +685,7 @@ fn tap(
         // addresses each tap of a pixel or normalized sampler.
         AxisAddress::Word { mode, .. } => {
             let edge = fb.glsl(GlslOp::SClamp, &[i, zero, last])?;
-            let wrapped = fb.binary(BinOp::SMod, i, axis.extent)?;
+            let wrapped = fb.signed_remainder(i, axis.extent, RemainderSign::Divisor)?;
             let m = reflected_once(fb, t, i)?;
             let reflected = mirrored(fb, t, m, axis.extent)?;
             let once = fb.glsl(GlslOp::SMin, &[m, last])?;
@@ -731,7 +735,7 @@ fn reflected_once(fb: &mut FunctionBuilder<'_>, t: &Tys, i: SValue) -> BResult<S
 fn mirrored(fb: &mut FunctionBuilder<'_>, t: &Tys, m: SValue, extent: SValue) -> BResult<SValue> {
     let one = i32_value(fb, t, 1)?;
     let two_n = fb.binary(BinOp::IAdd, extent, extent)?;
-    let r = fb.binary(BinOp::SMod, m, two_n)?;
+    let r = fb.signed_remainder(m, two_n, RemainderSign::Divisor)?;
     let low = fb.binary(BinOp::SLessThan, r, extent)?;
     let top = fb.binary(BinOp::ISub, two_n, one)?;
     let back = fb.binary(BinOp::ISub, top, r)?;

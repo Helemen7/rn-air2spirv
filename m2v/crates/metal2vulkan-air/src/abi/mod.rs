@@ -117,6 +117,8 @@ pub struct AirAbi {
     pub function_constants: Vec<FunctionConstantDecl>,
     /// `!air.sampler_states`: constexpr samplers.
     pub static_samplers: Vec<StaticSampler>,
+    /// `!air.global_bindings`: the program-scope bindings, in list order.
+    pub global_bindings: Vec<GlobalBinding>,
     /// `!air.visible_function_references`.
     pub visible_function_refs: Vec<VisibleFunctionRef>,
     /// `!air.visible`: the functions this module exports to the Metal linker, in list order.
@@ -290,6 +292,22 @@ pub struct EntryPoint {
     /// as the function's `MTLFunctionReflection.userAnnotation`; it changes nothing the function
     /// computes.
     pub user_annotation: Option<DiagName>,
+    /// A vertex function (post-tessellation ones included) or a mesh function, the stages that
+    /// write varyings, of a module whose `llvm.module.flags` states
+    /// `agx.allow_mismatched_component_counts` as 1; false for every other function. The flag is
+    /// the module's, so it holds for each producing function the module defines. What it changes is
+    /// measured, not read from its name (Apple M3 Max, macOS 27.0.1): Metal makes a render pipeline
+    /// whose fragment function reads a user varying at another component count than its vertex
+    /// function writes (1 to 4 lanes of `float`, `uint` or `int`, either way) when the vertex
+    /// function's module states the flag as 1, and refuses the same pipeline when the vertex
+    /// function's module states 0 or no such flag, whether or not the fragment function's states 1
+    /// ("Fragment input(s) `user(locn0)` mismatching vertex shader output type(s) or not written by
+    /// vertex shader"); `irc.version_*` changed nothing there. In such a pipeline a narrower input
+    /// reads the output's first lanes, under perspective, `center_no_perspective` and flat
+    /// interpolation, and a wider input reads the output's lanes and, past them, values that are no
+    /// constant (150 such lanes read 147 distinct values, none written by the function): Metal
+    /// defines none. A mesh function's has not been measured.
+    pub mismatched_component_counts: bool,
 }
 
 impl EntryPoint {
@@ -1173,6 +1191,22 @@ pub struct StaticSampler {
     pub global: GlobalId,
     /// The state those words decode to.
     pub state: SamplerState,
+}
+
+/// A program-scope binding of MSL 3.2 (`constant T * constant p [[buffer(n)]];` at program scope),
+/// one entry of `!air.global_bindings`: a constant-space global, externally initialized and
+/// `undef`, whose value the executing stage's argument table holds at the slot its node states.
+/// The node is a parameter node whose index is -1, decoded as a parameter's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalBinding {
+    /// The global each read of the binding loads.
+    pub global: GlobalId,
+    /// What the node binds: its role key and role attributes.
+    pub role: ParamRole,
+    /// `air.arg_type_size`, `air.arg_type_align_size`, and `air.arg_type_name`, as stated.
+    pub ty: ArgTypeInfo,
+    /// `air.arg_name`, for diagnostics.
+    pub name: Option<DiagName>,
 }
 
 /// What an `air.visible_function_reference` names.

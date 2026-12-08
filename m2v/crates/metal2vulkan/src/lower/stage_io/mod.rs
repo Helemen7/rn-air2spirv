@@ -358,6 +358,11 @@ pub struct PlannedOutput {
     /// function's viewport and render target slice indices, in their builtins and raw varyings
     /// alike.
     pub offset: Option<PushField>,
+    /// A vertex function's viewport or render target slice index it never writes
+    /// ([`returns_undefined`]): the part is 0, the index Metal gives no value, so `Layer` and
+    /// `ViewportIndex` hold the same value at every vertex of a primitive, as Vulkan asks
+    /// (VUID-VkPipelineShaderStageCreateInfo-stage-02596 and -02597).
+    pub unwritten: bool,
 }
 
 /// An output a vertex function compiled under `LoweringInputs::amplification_draws` stores
@@ -427,6 +432,10 @@ pub struct StageIoPlan {
     /// The color outputs a fragment function compiled under `LoweringInputs::zeroed_colors`
     /// stores zero to at every return, one per such color.
     pub zeroed: Vec<Link>,
+    /// The varying objects a vertex function compiled under `LoweringInputs::widened_varyings`
+    /// declares wider than it writes them: [`store`] writes the value's lanes and 0 in every lane
+    /// past them.
+    pub widened: BTreeSet<usize>,
     /// The shape of the returned value.
     pub returned: Returned,
     /// A vertex function stores every slice and viewport index it stores to its selected index
@@ -503,6 +512,12 @@ pub struct StageIoPlan {
     /// (`ModuleBuilder::offsets_from_seven_sixteenths`) and requires that property in place of
     /// `VkProperty::InterpolateAtOffsetCentered`.
     pub offsets_from_seven_sixteenths: bool,
+    /// By object, the interpolants a fragment function reads at a run-time sample index where
+    /// some of the quad may have left, and the most samples a pipeline of the device may have:
+    /// the entry reads each at every sample into its `Private` array
+    /// ([`read_interpolants_at_every_sample`]), and each such read takes its element
+    /// ([`interpolate_at_every_sample`]).
+    pub every_sample: BTreeMap<usize, u32>,
     /// A fragment function reads a varying the device interpolates and records no
     /// `PrecisionNote::DeviceInterpolation`, because its device interpolates as Metal does
     /// (`VkProperty::MetalInterpolation`): the module requires that property.
@@ -568,17 +583,23 @@ pub(super) const MERGED_WORDS: u64 = 900;
 pub(super) const MERGED_FRAGMENT_WORDS: u64 = 150;
 
 /// How a vertex function compiled under `LoweringInputs::primitive_id_varying` writes the
-/// primitive ID a fragment function reads from its varying on a device without a fragment
-/// `PrimitiveId`: at each return, `(VertexIndex - first) / n` (`vertex` is the input builtin's
-/// object), in wrapping `u32` arithmetic, `first` the draw's first vertex ([`FirstVertex`]) and
-/// `n` `PushField::VerticesPerPrimitive`, to its `IoRole::PrimitiveId` varying (`object`). A
-/// primitive's flat inputs read its provoking vertex, its first in a pipeline of Vulkan's default
-/// provoking vertex, so each of its fragments reads the index of the primitive in its instance.
+/// primitive ID a fragment function reads from its varying, at each return, to its
+/// `IoRole::PrimitiveId` varying (`object`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PrimitiveIdStore {
-    pub vertex: usize,
-    pub first: FirstVertex,
-    pub object: usize,
+pub enum PrimitiveIdStore {
+    /// A plain vertex function, on a device without a fragment `PrimitiveId`:
+    /// `(VertexIndex - first) / n` (`vertex` is the input builtin's object), in wrapping `u32`
+    /// arithmetic, `first` the draw's first vertex ([`FirstVertex`]) and `n`
+    /// `PushField::VerticesPerPrimitive`.
+    Vertex {
+        vertex: usize,
+        first: FirstVertex,
+        object: usize,
+    },
+    /// A post-tessellation vertex function, on every device: Metal's patch index, the patch input
+    /// the control stage writes (`lower::tessellation`), the same at every vertex the tessellator
+    /// makes of the patch, so each fragment of each of its triangles reads it.
+    Patch { object: usize },
 }
 
 /// Where a vertex function's primitive ID reads its draw's first vertex, Vulkan's base vertex of
@@ -794,8 +815,39 @@ pub fn select_return(cx: &mut SelectCx<'_>, _at: InstId, v: Option<Value>) -> Re
 /// constant struct. The output then stores no NaN, so no device's encoding of one can show. Any
 /// other value may hold one, and so may an entry that returns none.
 pub(crate) fn returns_no_nan(cx: &SelectCx<'_>, field: u32) -> bool {
-    use crate::air::ir::{Const, InstKind, Type};
-    let e = cx.entry;
+    returns_every(
+        cx.entry,
+        field,
+        |m| matches!(m, Some(Member::Held(v)) if crate::lower::texture::holds_no_nan(cx, v)),
+    )
+}
+
+/// Whether entry `e` writes no value to output field `field` (the whole value where it returns no
+/// struct) at any return: every value it returns holds the field as `undef` or `poison`
+/// ([`Member::Undefined`]). Metal gives such an output no value.
+pub(crate) fn returns_undefined(e: &crate::air::Entry, field: u32) -> bool {
+    returns_every(e, field, |m| matches!(m, Some(Member::Undefined)))
+}
+
+/// What a value an entry returns holds as one output field ([`returned_member`]).
+enum Member {
+    /// A value: the one an insertion into the returned struct writes there, or a member of a
+    /// constant struct.
+    Held(Value),
+    /// No value: an `undef` or `poison` constant inserted there, a member of one, or a member of
+    /// one no insertion writes.
+    Undefined,
+}
+
+/// Whether entry `e` returns at least one value and every value it returns holds output field
+/// `field` as `holds` accepts ([`returned_member`]; `None` where its insertions or its constant
+/// do not state it).
+fn returns_every(
+    e: &crate::air::Entry,
+    field: u32,
+    holds: impl Fn(Option<Member>) -> bool,
+) -> bool {
+    use crate::air::ir::{InstKind, Type};
     let Some(func) = e.module.func(e.func) else {
         return false;
     };
@@ -808,43 +860,13 @@ pub(crate) fn returns_no_nan(cx: &SelectCx<'_>, field: u32) -> bool {
         }
         _ => false,
     };
-    let consts = e.module.consts();
-    // The value field `field` of the returned value `v` holds, where its insertions or its
-    // constant state it.
-    let member = |mut v: Value| -> Option<Value> {
-        if !returns_struct {
-            return Some(v);
-        }
-        for _ in 0..=body.insts.len() {
-            match v {
-                Value::Inst(i) => match body.insts.get(i).map(|x| &x.kind) {
-                    Some(InstKind::InsertValue { agg, val, indices }) => match indices[..] {
-                        [f] if f == field => return Some(*val),
-                        [f, ..] if f == field => return None,
-                        _ => v = *agg,
-                    },
-                    _ => return None,
-                },
-                Value::Const(c) => {
-                    return match consts.get(c).map(|k| &k.value) {
-                        Some(Const::Aggregate(elems)) => {
-                            elems.get(field as usize).map(|&k| Value::Const(k))
-                        }
-                        _ => None,
-                    };
-                }
-                Value::Arg(_) => return None,
-            }
-        }
-        None
-    };
     let mut returns = 0;
     for inst in body.insts.values() {
         let InstKind::Ret(returned) = &inst.kind else {
             continue;
         };
-        let held = (*returned).and_then(member);
-        if !held.is_some_and(|v| crate::lower::texture::holds_no_nan(cx, v)) {
+        let member = (*returned).and_then(|v| returned_member(e, body, returns_struct, v, field));
+        if !holds(member) {
             return false;
         }
         returns += 1;
@@ -852,12 +874,59 @@ pub(crate) fn returns_no_nan(cx: &SelectCx<'_>, field: u32) -> bool {
     returns > 0
 }
 
-/// The varyings vertex function `e`, compiled under `inputs`, writes the same value at every
-/// vertex of a primitive (`StageIo::uniform_outputs`), sorted: its user varyings, and the raw
-/// varyings of the slice and viewport indices it writes (`VaryingKey::render_target_array_index`,
-/// `VaryingKey::viewport_index`), which decide where it stores those indices. At each return, in
-/// a block every vertex of a primitive reaches alike, the varying's field of the returned value is
-/// uniform
+/// What field `field` of value `v` that entry `e` (whose body is `body`, returning a struct where
+/// `returns_struct`) returns holds, where its insertions or its constant state it: `None` for a
+/// field written in part, or computed by any other instruction.
+fn returned_member(
+    e: &crate::air::Entry,
+    body: &crate::air::ir::Body,
+    returns_struct: bool,
+    mut v: Value,
+    field: u32,
+) -> Option<Member> {
+    use crate::air::ir::{Const, InstKind};
+    let consts = e.module.consts();
+    let undefined = |c| {
+        matches!(
+            consts.get(c).map(|k| &k.value),
+            Some(Const::Undef | Const::Poison)
+        )
+    };
+    let held = |v: Value| match v {
+        Value::Const(c) if undefined(c) => Member::Undefined,
+        v => Member::Held(v),
+    };
+    if !returns_struct {
+        return Some(held(v));
+    }
+    for _ in 0..=body.insts.len() {
+        match v {
+            Value::Inst(i) => match body.insts.get(i).map(|x| &x.kind) {
+                Some(InstKind::InsertValue { agg, val, indices }) => match indices[..] {
+                    [f] if f == field => return Some(held(*val)),
+                    [f, ..] if f == field => return None,
+                    _ => v = *agg,
+                },
+                _ => return None,
+            },
+            Value::Const(c) if undefined(c) => return Some(Member::Undefined),
+            Value::Const(c) => {
+                return match consts.get(c).map(|k| &k.value) {
+                    Some(Const::Aggregate(elems)) => {
+                        elems.get(field as usize).map(|&k| held(Value::Const(k)))
+                    }
+                    _ => None,
+                };
+            }
+            Value::Arg(_) => return None,
+        }
+    }
+    None
+}
+
+/// The user varyings vertex function `e`, compiled under `inputs`, writes the same value at every
+/// vertex of a primitive (`StageIo::uniform_outputs`), sorted. At each return, in a block every
+/// vertex of a primitive reaches alike, the varying's field of the returned value is uniform
 /// among those vertices (`simd::uniform::Among::Primitive`), computed only from constants,
 /// `constant` memory read through uniform pointers, the draw's instance, base vertex, base
 /// instance, amplification and patch, and the vertex attributes `inputs` fetches per instance or
@@ -883,10 +952,6 @@ pub(crate) fn uniform_varyings(
             .iter()
             .filter_map(|o| match &o.role {
                 OutputRole::VertexOutput(key) => Some((o.field, VaryingKey::user(&key.0))),
-                OutputRole::RenderTargetArrayIndex => {
-                    Some((o.field, VaryingKey::render_target_array_index()))
-                }
-                OutputRole::ViewportArrayIndex => Some((o.field, VaryingKey::viewport_index())),
                 _ => None,
             })
             .collect();
@@ -1755,6 +1820,108 @@ pub fn read_at_every_sample(
     Ok(())
 }
 
+/// Read each interpolant a fragment function reads at a run-time sample index where some of the
+/// quad may have left ([`StageIoPlan::every_sample`]) into its array ([`Declared::at_samples`])
+/// at every sample, in the function's first block before any instruction of the body, where every
+/// invocation of the quad runs. Sample 0's read ends its block in an `OpBranch` to the block of
+/// the first test, so no read shares a block with a conditional branch
+/// ([`crate::lower::fragment::end_entry`]).
+pub fn read_interpolants_at_every_sample(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+) -> BResult<()> {
+    use crate::spirv::builder::constructs::ArmEnd;
+    use crate::spirv::ir::GlslOp;
+    let every: Vec<(usize, u32)> = (cx.plan.families.stage_io.every_sample.iter())
+        .map(|(&object, &n)| (object, n))
+        .collect();
+    if every.is_empty() {
+        return Ok(());
+    }
+    let u32_ = fb.module().ty(SType::Int {
+        width: 32,
+        signed: false,
+    })?;
+    let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
+    let count = fb.module().const_value(count)?;
+    for (object, n) in every {
+        let Some(array) = cx.decl.families.stage_io.at_samples.get(&object).copied() else {
+            return Err(cx.fail(format!("interpolant {object} has no array of its samples")));
+        };
+        let var = global(cx, object)?;
+        let var = fb.module().global_value(var)?;
+        let array = fb.module().global_value(array)?;
+        for k in 0..n {
+            let at = fb.u32_const(k)?;
+            let at = fb.module().const_value(at)?;
+            let read = move |fb: &mut FunctionBuilder<'_>| -> BResult<()> {
+                let x = fb.glsl(GlslOp::InterpolateAtSample, &[var, at])?;
+                let element = fb.access_chain(array, &[at])?;
+                fb.store(element, x, MemAccess::default())
+            };
+            if k == 0 {
+                read(fb)?;
+                if n > 1 {
+                    fb.branch_to_new_block()?;
+                }
+                continue;
+            }
+            let has = fb.binary(BinOp::UGreaterThan, count, at)?;
+            fb.if_(
+                &mut (),
+                has,
+                Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                    read(fb)?;
+                    Ok(ArmEnd::FallThrough(Vec::new()))
+                }),
+                None,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The value interpolation function `read`, at a run-time sample index where some of the quad may
+/// have left, returns, in its lowered representation: element `index & (n - 1)` of the
+/// interpolant's array, `n` the pipeline's sample count, which the entry filled at every sample
+/// ([`read_interpolants_at_every_sample`]).
+pub fn interpolate_at_every_sample(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    read: &InterpolantRead,
+) -> BResult<SValue> {
+    let planned = (cx.plan.families.stage_io.params.iter())
+        .find(|p| p.param == read.param)
+        .map(|p| p.source);
+    let (Some(Source::Interpolant { link, .. }), InterpolantAt::Sample(index)) = (planned, read.at)
+    else {
+        return Err(cx.fail(format!(
+            "parameter {} is read at every sample but no interpolant read at a sample",
+            read.param
+        )));
+    };
+    let Some(array) = cx.decl.families.stage_io.at_samples.get(&link.object).copied() else {
+        return Err(cx.fail(format!(
+            "interpolant {} has no array of its samples",
+            link.object
+        )));
+    };
+    let i = cx.operand(fb, index)?;
+    let u32_ = fb.module().ty(SType::Int {
+        width: 32,
+        signed: false,
+    })?;
+    let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
+    let count = fb.module().const_value(count)?;
+    let one = crate::memory::leaf::k32(fb, 1)?;
+    let mask = fb.binary(BinOp::ISub, count, one)?;
+    let s = fb.binary(BinOp::BitwiseAnd, i, mask)?;
+    let array = fb.module().global_value(array)?;
+    let element = fb.access_chain(array, &[s])?;
+    let x = fb.load(element, MemAccess::default())?;
+    to_lowered(cx, fb, &link, x)
+}
+
 /// `[[amplification_count]]` into an integer of `form`: the `SpecKey::AmplificationCount`
 /// specialization constant, default 1 (Metal's count without amplification), which the binder sets
 /// to the encoder's count. The count is at most 8 (Metal's largest), so a `ushort` holds it; the
@@ -2047,22 +2214,32 @@ fn point_size_object(objects: &[IoObject], object: usize) -> bool {
 
 /// The point size `size` (an `f32`) a vertex or mesh function stores to `PointSize`, as Metal
 /// draws it: [`METAL_POINT_SIZE_LIMIT`] where `size` is past it (an infinity too), `size` itself
-/// otherwise. A NaN fails the ordered comparison and is stored as written: Metal's answer for a
-/// NaN, a negative or a denormal size is not measured.
+/// where it is greater than 0 and at most the limit, and 1.0 where it is not greater than 0: a
+/// zero, a negative or a NaN, which fails the ordered comparison. Vulkan's points take a
+/// `PointSize` greater than zero alone ("The value written to PointSize must be greater than
+/// zero"), and 1.0 is the size every device draws, the one a function without `[[point_size]]`
+/// writes. Metal's answer for a zero, a negative or a NaN size is undocumented and unmeasured.
 pub(crate) fn metal_point_size(fb: &mut FunctionBuilder<'_>, size: SValue) -> BResult<SValue> {
     let f32_ = fb.module().ty(SType::Float { width: 32 })?;
-    let limit = fb.module().constant(Constant::Scalar {
-        ty: f32_,
-        bits: ConstBits(u64::from(METAL_POINT_SIZE_LIMIT.to_bits())),
-    })?;
-    let limit = fb.module().const_value(limit)?;
+    let mut float = |value: f32| -> BResult<SValue> {
+        let constant = fb.module().constant(Constant::Scalar {
+            ty: f32_,
+            bits: ConstBits(u64::from(value.to_bits())),
+        })?;
+        fb.module().const_value(constant)
+    };
+    let limit = float(METAL_POINT_SIZE_LIMIT)?;
+    let zero = float(0.0)?;
+    let one = float(1.0)?;
     let past = fb.binary(BinOp::FOrdGreaterThan, size, limit)?;
-    fb.select(past, limit, size)
+    let held = fb.select(past, limit, size)?;
+    let positive = fb.binary(BinOp::FOrdGreaterThan, size, zero)?;
+    fb.select(positive, held, one)
 }
 
-/// The words [`metal_point_size`] adds to a store: the comparison, the select and the limit's
-/// constant.
-pub(crate) const POINT_SIZE_WORDS: u64 = 3;
+/// The words [`metal_point_size`] adds to a store: the two comparisons, the two selects and the
+/// three constants.
+pub(crate) const POINT_SIZE_WORDS: u64 = 7;
 
 /// Store the window depth `z / w` of position `position`, as the vertex function stores it, to
 /// its varying ([`WindowDepth`]): the division of the measured form, unfused.
@@ -2088,29 +2265,14 @@ fn store_window_depth(
 
 /// Store the primitive ID of the primitive the vertex provokes to its varying
 /// ([`PrimitiveIdStore`]): `(VertexIndex - first) / n`, `n` from
-/// `PushField::VerticesPerPrimitive`.
+/// `PushField::VerticesPerPrimitive`, or a post-tessellation function's patch index.
 fn store_primitive_id(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     p: PrimitiveIdStore,
 ) -> BResult<()> {
-    let first = match p.first {
-        FirstVertex::Builtin { index } => Some(fetch::load_builtin(cx, fb, index)?),
-        FirstVertex::Push => {
-            let bases = cx.push_field(fb, PushField::BaseVertexInstance)?;
-            Some(fb.composite_extract(bases, &[0])?)
-        }
-        FirstVertex::Zero => None,
-    };
-    let per_primitive = cx.push_field(fb, PushField::VerticesPerPrimitive)?;
-    let vertex = fetch::load_builtin(cx, fb, p.vertex)?;
-    let position = match first {
-        Some(first) => fb.binary(BinOp::ISub, vertex, first)?,
-        None => vertex,
-    };
-    let id = fb.binary(BinOp::UDiv, position, per_primitive)?;
-    let link = Link {
-        object: p.object,
+    let link = |object| Link {
+        object,
         place: Place::Whole,
         form: Form {
             held: Held::Int {
@@ -2120,7 +2282,33 @@ fn store_primitive_id(
             lanes: 1,
         },
     };
-    store(cx, fb, &link, id)
+    let (vertex, first, object) = match p {
+        PrimitiveIdStore::Vertex {
+            vertex,
+            first,
+            object,
+        } => (vertex, first, object),
+        PrimitiveIdStore::Patch { object } => {
+            let id = crate::lower::tessellation::patch_index(cx, fb)?;
+            return store(cx, fb, &link(object), id);
+        }
+    };
+    let first = match first {
+        FirstVertex::Builtin { index } => Some(fetch::load_builtin(cx, fb, index)?),
+        FirstVertex::Push => {
+            let bases = cx.push_field(fb, PushField::BaseVertexInstance)?;
+            Some(fb.composite_extract(bases, &[0])?)
+        }
+        FirstVertex::Zero => None,
+    };
+    let per_primitive = cx.push_field(fb, PushField::VerticesPerPrimitive)?;
+    let vertex = fetch::load_builtin(cx, fb, vertex)?;
+    let position = match first {
+        Some(first) => fb.binary(BinOp::ISub, vertex, first)?,
+        None => vertex,
+    };
+    let id = fb.binary(BinOp::UDiv, position, per_primitive)?;
+    store(cx, fb, &link(object), id)
 }
 
 /// The raw index a de-indexed or private list form's vertex reads ([`CapturedIndex`]), loaded in
@@ -2296,6 +2484,7 @@ fn output_part(
     o: &PlannedOutput,
 ) -> BResult<SValue> {
     let part = match returned {
+        _ if o.unwritten => ops::splat(fb, o.link.form, 0)?,
         // A `bool` vector field is held as `u32` lanes of 0 and 1.
         Returned::Struct if o.link.form.is_bool() && o.link.form.lanes > 1 => {
             let x = fb.composite_extract(x, &[o.field])?;
@@ -2974,6 +3163,37 @@ fn store(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, link: &Link, x: SVal
     } else {
         x
     };
+    // A varying declared wider than the value (`LoweringInputs::widened_varyings`): its lanes
+    // first, 0 in every lane past them.
+    let sp = &cx.plan.families.stage_io;
+    let widened = match sp.objects.get(link.object) {
+        Some(&IoObject::User {
+            numeric,
+            components,
+            half,
+            ..
+        }) if sp.widened.contains(&link.object) => Some((numeric, components, half)),
+        _ => None,
+    };
+    let x = match widened {
+        Some((numeric, components, half)) if components > link.form.lanes => {
+            let elem = io_elem(fb.module(), numeric, half)?;
+            let zero = fb.module().constant(Constant::Scalar {
+                ty: elem,
+                bits: ConstBits(0),
+            })?;
+            let zero = fb.module().const_value(zero)?;
+            let ty = fb.module().ty(SType::Vector {
+                elem,
+                len: components,
+            })?;
+            let mut parts = vec![x];
+            parts.resize(usize::from(components - link.form.lanes) + 1, zero);
+            fb.composite_construct(ty, &parts)?
+        }
+        Some(_) => return Err(cx.fail("a varying widened to no more lanes than it holds")),
+        None => x,
+    };
     match link.place {
         Place::Weights { .. } => Err(cx.fail("an output stored through the barycentric weights")),
         Place::Whole | Place::Element0 => {
@@ -3040,7 +3260,11 @@ pub fn declare(
                         len: *components,
                     })?
                 };
-                if let (Some(n), true) = (before_loop, read_before_loop.contains(&i)) {
+                let at_every_sample = match (before_loop, read_before_loop.contains(&i)) {
+                    (Some(n), true) => Some(n),
+                    _ => sp.every_sample.get(&i).copied(),
+                };
+                if let Some(n) = at_every_sample {
                     let u32_ = mb.ty(SType::Int {
                         width: 32,
                         signed: false,

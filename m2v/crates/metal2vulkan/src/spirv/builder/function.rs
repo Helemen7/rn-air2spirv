@@ -175,6 +175,22 @@ impl<'m> FunctionBuilder<'m> {
         self.m.inserts.get(&y).copied()
     }
 
+    /// Record that vector `y`, of `f32` lanes, is the construct of `parts`
+    /// ([`FunctionBuilder::vector_parts`]).
+    pub(super) fn note_vector_parts(&mut self, y: Value, parts: &[Value]) {
+        self.m.vector_part_bytes = self
+            .m
+            .vector_part_bytes
+            .saturating_add(std::mem::size_of_val(parts));
+        self.m.vector_parts.insert(y, parts.into());
+    }
+
+    /// The parts, scalars or vectors, of `f32` vector `y` where the builder made it by
+    /// `OpCompositeConstruct`, in lane order: each dominates `y`.
+    pub fn vector_parts(&self, y: Value) -> Option<Vec<Value>> {
+        self.m.vector_parts.get(&y).map(|parts| parts.to_vec())
+    }
+
     /// Record how struct `y` holds its members, or which member of a struct it reads
     /// ([`FunctionBuilder::member_source`]).
     pub(super) fn note_struct(&mut self, y: Value, op: StructOp) {
@@ -317,9 +333,22 @@ impl<'m> FunctionBuilder<'m> {
             ptr_ty,
             value,
             init,
+            trip_local: false,
         });
         self.draft_mut()?.vars.push(id);
         Ok(id)
+    }
+
+    /// Mark `Function` variable `var` of this function [`LocalVar::trip_local`]: no trip of a
+    /// loop whose body holds all of its whole stores reads the value an earlier trip left in it.
+    pub fn mark_trip_local(&mut self, var: VarId) -> BResult<()> {
+        match self.m.vars.get_mut(var.index()) {
+            Some(v) if v.func == self.func => {
+                v.trip_local = true;
+                Ok(())
+            }
+            Some(_) | None => Err(BuildError::Dangling(Dangling::Var(var))),
+        }
     }
 
     /// The pointer value of a `Function` variable of this function.
@@ -383,6 +412,14 @@ impl<'m> FunctionBuilder<'m> {
     /// `OpUnreachable`.
     pub fn unreachable(&mut self) -> BResult<()> {
         self.terminate(None, Terminator::Unreachable)
+    }
+
+    /// `OpBranch` to a fresh block, which becomes the open block, next in layout order: a block
+    /// boundary inside the open construct, with no merge of its own.
+    pub fn branch_to_new_block(&mut self) -> BResult<()> {
+        let next = self.m.new_block(self.func)?;
+        self.terminate(None, Terminator::Branch(next))?;
+        self.enter(next)
     }
 
     /// Finish the function: every block must be terminated.

@@ -191,6 +191,9 @@ pub struct Control {
     pub control_points: u32,
     /// `tessellationControlPointIndexType`.
     pub index_type: IndexType,
+    /// Whether the vertex stage reads `BaseInstance` and the stage hands it on (a profile with
+    /// `shaderDrawParameters`).
+    pub base_instance: bool,
 }
 
 impl Control {
@@ -582,8 +585,10 @@ fn float_array(mb: &mut ModuleBuilder, n: u32) -> BResult<TypeId> {
 }
 
 /// The synthesized vertex stage: `VertexIndex` (the patch's position) and `InstanceIndex` to the
-/// fixed locations the control stage reads (the module docs).
-pub fn vertex_module() -> BResult<TypedModule> {
+/// The synthesized vertex stage of `c`: `VertexIndex` (the patch's position), `InstanceIndex`
+/// and, where `c` carries it, `BaseInstance` to the fixed locations the control stage reads (the
+/// module docs).
+pub fn vertex_module(c: &Control) -> BResult<TypedModule> {
     let mut mb = ModuleBuilder::new();
     let u32_ = mb.ty(Type::Int {
         width: 32,
@@ -599,9 +604,14 @@ pub fn vertex_module() -> BResult<TypedModule> {
             crate::spv::BuiltIn::InstanceIndex,
             TessellationStage::INSTANCE_LOCATION,
         ),
+        (
+            crate::spv::BuiltIn::BaseInstance,
+            TessellationStage::BASE_INSTANCE_LOCATION,
+        ),
     ];
-    let mut io = Vec::with_capacity(pairs.len());
-    for (builtin, location) in pairs {
+    let carried = if c.base_instance { 3 } else { 2 };
+    let mut io = Vec::with_capacity(carried);
+    for (builtin, location) in pairs.into_iter().take(carried) {
         let from = mb.builtin(builtin, IoDir::Input, u32_)?;
         let to = mb.fixed_io(location, IoDir::Output, u32_, false)?;
         io.push((from, to));
@@ -644,6 +654,10 @@ pub fn control_module(c: &Control) -> BResult<TypedModule> {
     };
     let patch_io = io(TessellationStage::PATCH_INDEX_LOCATION)?;
     let instance_io = io(TessellationStage::INSTANCE_LOCATION)?;
+    let base_io = match c.base_instance {
+        true => Some(io(TessellationStage::BASE_INSTANCE_LOCATION)?),
+        false => None,
+    };
     let elements_out = match c.control_points {
         0 => None,
         n => {
@@ -666,8 +680,15 @@ pub fn control_module(c: &Control) -> BResult<TypedModule> {
     };
     let position = read(patch_io.0)?;
     let instance = read(instance_io.0)?;
+    let base = match base_io {
+        Some((from, to)) => Some((to, read(from)?)),
+        None => None,
+    };
     let patch = patch_index(&mut fb, &src, position)?;
-    for (to, v) in [(patch_io.1, patch), (instance_io.1, instance)] {
+    for (to, v) in [(patch_io.1, patch), (instance_io.1, instance)]
+        .into_iter()
+        .chain(base)
+    {
         let dst = fb.module().global_value(to)?;
         fb.store(dst, v, MemAccess::default())?;
     }

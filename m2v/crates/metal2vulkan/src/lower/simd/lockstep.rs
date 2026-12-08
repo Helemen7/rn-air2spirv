@@ -681,6 +681,7 @@ pub fn order(
         device: d.device,
         rows,
         across_rows,
+        unordered: false,
     };
     Ok(e)
 }

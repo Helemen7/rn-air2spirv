@@ -159,7 +159,7 @@ fn table_copy(
     else {
         return None;
     };
-    let [dst, src, len, .., volatile] = *call.args else {
+    let [dst, src, len, volatile] = *call.args else {
         return None;
     };
     if int(parts, volatile)? != 0 {

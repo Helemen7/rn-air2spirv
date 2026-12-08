@@ -33,6 +33,7 @@
 //! without a strategy, an operand without a value) is recorded as an internal invariant error in
 //! the emitter and surfaced by [`emit_module`] in place of the builder error that aborted the walk.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -223,6 +224,9 @@ pub struct EmitCx<'a> {
     /// before the body: defined in the function's straight-line entry, inside the interlock, so
     /// every use of the color in a later block takes the one texel (`fragment::fetch::value`).
     pub(crate) fetched: Vec<(u32, SValue)>,
+    /// The quad votes and lanes the open SPIR-V block's fragment quad operations made, which its
+    /// later ones share (`simd::QuadSeen`).
+    pub(crate) quad: Rc<RefCell<crate::lower::simd::QuadSeen>>,
 }
 
 /// A value that is the same wherever an invocation computes it, so a block computes it once, and
@@ -276,6 +280,7 @@ impl<'a> EmitCx<'a> {
             merged_draw: None,
             merged_fragment_table: None,
             fetched: Vec::new(),
+            quad: Default::default(),
         }
     }
 
@@ -706,6 +711,7 @@ impl<'a> Emitter<'a> {
                 merged_draw: None,
                 merged_fragment_table: None,
                 fetched: Vec::new(),
+                quad: Default::default(),
             },
             vars: None,
             phis,
@@ -1368,6 +1374,9 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
                 .and_then(|()| stage_io::emit_entry(&mut em.cx, &mut fb))
                 .and_then(|()| tessellation::emit_entry(&mut em.cx, &mut fb))
                 .and_then(|()| fragment::emit_entry(&mut em.cx, &mut fb))
+                // The reads where some of the quad may have left end their block: the body
+                // starts in a block of its own (`fragment::end_entry`).
+                .and_then(|()| fragment::end_entry(&em.cx, &mut fb))
                 .map_err(Error::from)
                 .and_then(|()| crate::structurize::emit::emit(&structured, &mut fb, &mut em, m));
             match r {

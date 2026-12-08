@@ -564,6 +564,26 @@ pub(crate) const DEVIATIONS: &[Measured<DriverDeviation>] = &[
     ),
     mesa_on(
         DriverDeviation::MetalFloatDenormals,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
+    ),
+    mesa_on(
+        DriverDeviation::SimdgroupLockstep,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
+    ),
+    mesa_on(
+        DriverDeviation::MetalHalfArithmetic,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
+    ),
+    mesa_on(
+        DriverDeviation::MetalHalfFma,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
+    ),
+    mesa_on(
+        DriverDeviation::MetalFloatDenormals,
         DriverId::INTEL_OPEN_SOURCE_MESA,
         (INTEL_VENDOR_ID, INTEL_UHD_770_RPL_S),
     ),
@@ -585,6 +605,11 @@ pub(crate) const DEVIATIONS: &[Measured<DriverDeviation>] = &[
     ),
     mesa_on(
         DriverDeviation::MetalSmallFloatColorWrites,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
+    ),
+    mesa_on(
+        DriverDeviation::MetalSmallFloatColorWrites,
         DriverId::INTEL_OPEN_SOURCE_MESA,
         (INTEL_VENDOR_ID, INTEL_UHD_770_RPL_S),
     ),
@@ -598,6 +623,11 @@ pub(crate) const DEVIATIONS: &[Measured<DriverDeviation>] = &[
         DriverDeviation::MetalNorm16ColorWrites,
         DriverId::MESA_RADV,
         (AMD_VENDOR_ID, AMD_RADEON_780M),
+    ),
+    mesa_on(
+        DriverDeviation::MetalNorm16ColorWrites,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
     ),
     Measured {
         device: Some(APPLE9),
@@ -660,9 +690,19 @@ pub(crate) const DEVIATIONS: &[Measured<DriverDeviation>] = &[
         (AMD_VENDOR_ID, AMD_RADEON_780M),
     ),
     mesa_on(
+        DriverDeviation::SampleFragCoordDepth,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
+    ),
+    mesa_on(
         DriverDeviation::MetalHalfTexelWrites,
         DriverId::MESA_RADV,
         (AMD_VENDOR_ID, AMD_RADEON_780M),
+    ),
+    mesa_on(
+        DriverDeviation::MetalHalfTexelWrites,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
     ),
     nvidia_on(DriverDeviation::MetalHalfTexelWrites, NVIDIA_RTX_3090),
     nvidia_on(
@@ -679,9 +719,19 @@ pub(crate) const DEVIATIONS: &[Measured<DriverDeviation>] = &[
         (AMD_VENDOR_ID, AMD_RADEON_780M),
     ),
     mesa_on(
+        DriverDeviation::MetalNormStorageWrites,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
+    ),
+    mesa_on(
         DriverDeviation::MetalDepth16Stores,
         DriverId::MESA_RADV,
         (AMD_VENDOR_ID, AMD_RADEON_780M),
+    ),
+    mesa_on(
+        DriverDeviation::MetalDepth16Stores,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
     ),
     mesa_on(
         DriverDeviation::MetalDepth16Stores,
@@ -767,6 +817,9 @@ pub(crate) const AMD_RADEON_780M: u32 = 0x15bf;
 
 /// The `deviceID` of the Radeon RX 7900 XTX (Navi 31) its rows were measured on, under RADV.
 pub(crate) const AMD_RX_7900_XTX: u32 = 0x744c;
+
+/// The `deviceID` of the Radeon RX 7600 (Navi 33, RDNA 3 / GFX11.0.2), under RADV.
+pub(crate) const AMD_RADEON_RX_7600: u32 = 0x7480;
 
 /// The `deviceID` of the Radeon RX 550 (Polaris 12) its rows were measured on, under RADV.
 pub(crate) const AMD_RX_550: u32 = 0x699f;
@@ -2254,6 +2307,11 @@ pub(crate) const MEASURED: &[Measured<DriverFact>] = &[
     ),
     mesa_on(
         DriverFact::SampledFetchRecoversCodes,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
+    ),
+    mesa_on(
+        DriverFact::SampledFetchRecoversCodes,
         DriverId::INTEL_OPEN_SOURCE_MESA,
         (INTEL_VENDOR_ID, INTEL_IRIS_XE_RPL_P),
     ),
@@ -2285,6 +2343,11 @@ pub(crate) const MEASURED: &[Measured<DriverFact>] = &[
         DriverId::MESA_RADV,
         (AMD_VENDOR_ID, AMD_RADEON_780M),
     ),
+    mesa_on(
+        DriverFact::InterlockedPassSplitNoSlower,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
+    ),
     nvidia_on(
         DriverFact::InterlockedPassSplitNoSlower,
         NVIDIA_RTX_5080_LAPTOP,
@@ -2304,6 +2367,11 @@ pub(crate) const MEASURED: &[Measured<DriverFact>] = &[
         DriverFact::UnstoredClearNoSlower,
         DriverId::MESA_RADV,
         (AMD_VENDOR_ID, AMD_RADEON_780M),
+    ),
+    mesa_on(
+        DriverFact::UnstoredClearNoSlower,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
     ),
     Measured {
         device: Some(APPLE9),
@@ -2348,6 +2416,11 @@ pub(crate) const MEASURED: &[Measured<DriverFact>] = &[
     ),
     mesa_on(
         DriverFact::DontCareStoreIsOneOfMetals,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
+    ),
+    mesa_on(
+        DriverFact::DontCareStoreIsOneOfMetals,
         DriverId::INTEL_OPEN_SOURCE_MESA,
         (INTEL_VENDOR_ID, INTEL_UHD_770_RPL_S),
     ),
@@ -2366,6 +2439,11 @@ pub(crate) const MEASURED: &[Measured<DriverFact>] = &[
         DriverId::MESA_RADV,
         (AMD_VENDOR_ID, AMD_RX_7900_XTX),
     ),
+    mesa_on(
+        DriverFact::ColorBlockDecodeIsMetals,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
+    ),
     moltenvk_on_apple(DriverFact::ColorBlockDecodeIsMetals),
     moltenvk_on_apple(DriverFact::ChannelBlockDecodeIsMetals),
     Measured {
@@ -2380,6 +2458,11 @@ pub(crate) const MEASURED: &[Measured<DriverFact>] = &[
         DriverFact::Bc6hBlockDecodeIsMetals,
         DriverId::MESA_RADV,
         (AMD_VENDOR_ID, AMD_RADEON_780M),
+    ),
+    mesa_on(
+        DriverFact::Bc6hBlockDecodeIsMetals,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
     ),
     mesa_on(
         DriverFact::Bc6hBlockDecodeIsMetals,
@@ -2399,6 +2482,11 @@ pub(crate) const MEASURED: &[Measured<DriverFact>] = &[
         DriverFact::Bc7BlockDecodeIsMetals,
         DriverId::MESA_RADV,
         (AMD_VENDOR_ID, AMD_RADEON_780M),
+    ),
+    mesa_on(
+        DriverFact::Bc7BlockDecodeIsMetals,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
     ),
     mesa_on(
         DriverFact::Bc7BlockDecodeIsMetals,
@@ -2470,6 +2558,11 @@ pub(crate) const MEASURED: &[Measured<DriverFact>] = &[
         DriverFact::PlainAllocationsHoldSubmissions,
         DriverId::MESA_RADV,
         (AMD_VENDOR_ID, AMD_RADEON_780M),
+    ),
+    mesa_on(
+        DriverFact::PlainAllocationsHoldSubmissions,
+        DriverId::MESA_RADV,
+        (AMD_VENDOR_ID, AMD_RADEON_RX_7600),
     ),
 ];
 

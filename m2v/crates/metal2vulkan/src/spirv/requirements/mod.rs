@@ -1486,6 +1486,12 @@ impl Deriver<'_> {
                 }
                 (Cap::GroupNonUniformQuad, SubgroupOp::Quad)
             }
+            // `SPV_KHR_quad_control`'s quad votes, a fragment's (`lower::simd`).
+            GroupInst::QuadAll(_) | GroupInst::QuadAny(_) => {
+                self.ext(SpirvExtension::KhrQuadControl);
+                self.feat(VkFeature::ShaderQuadControl);
+                (Cap::QuadControlKHR, SubgroupOp::Quad)
+            }
         };
         self.cap(Cap::GroupNonUniform);
         self.cap(c);

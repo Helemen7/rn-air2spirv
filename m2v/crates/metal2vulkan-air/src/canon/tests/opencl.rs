@@ -506,6 +506,47 @@ fn opencl_1d_images_are_read_written_and_queried_as_2d_textures() {
     );
 }
 
+/// In OpenCL mode each 1D image takes the type of the 2D texture Apple's OpenCL binds for it
+/// (`texture1d` as `texture2d`, `texture1d_array` as `texture2d_array`); without the mode each
+/// keeps its own.
+#[test]
+fn opencl_1d_images_take_their_2d_textures_types() {
+    let test = "opencl_1d_images_take_their_2d_textures_types";
+    let (Some(plain), Some(cl)) = (images(test, false), images(test, true)) else {
+        return;
+    };
+    let names = |e: &Entry| -> Vec<(u32, String)> {
+        e.ep.params
+            .iter()
+            .filter_map(|p| match &p.role {
+                ParamRole::Texture(t) => match t.location.index {
+                    AbiInt::Const(index) => Some((index, p.ty.name.as_ref()?.to_string())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        names(&cl),
+        [
+            (0, "texture2d<unknown, read>".to_owned()),
+            (1, "texture2d<unknown, read>".to_owned()),
+            (2, "texture2d_array<unknown, read>".to_owned()),
+            (3, "texture2d<unknown, write>".to_owned()),
+        ]
+    );
+    assert_eq!(
+        names(&plain),
+        [
+            (0, "texture2d<unknown, read>".to_owned()),
+            (1, "texture1d<unknown, read>".to_owned()),
+            (2, "texture1d_array<unknown, read>".to_owned()),
+            (3, "texture1d<unknown, write>".to_owned()),
+        ]
+    );
+}
+
 #[test]
 fn opencl_image_formats_of_buffer_and_depth_images_stay_undecoded() {
     // Metal makes no pipeline of OpenCL mode that queries their formats (M3 Max, macOS 27.0.1;

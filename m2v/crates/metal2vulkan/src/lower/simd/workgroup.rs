@@ -98,8 +98,7 @@ use crate::spirv::ir::{
 use super::agx::AgxStrategy;
 use super::divergent;
 use super::group::{
-    bin_k, fill_source, k, minus_zero_unless, nth, post, pre, quad_tree, zero_cell, Exchange, Lane,
-    SIMD_WIDTH,
+    bin_k, fill_source, k, minus_zero_unless, nth, post, pre, quad_tree, Exchange, Lane, SIMD_WIDTH,
 };
 use super::matrix::MatrixStrategy;
 use super::uniform::Uniformity;
@@ -776,48 +775,6 @@ impl Emu {
         self.read_on(fb, lin, p, i, src).map(|(x, _)| x)
     }
 
-    /// Value `i` of `p` as a shuffle reads it from lane `src`. A lane past the thread count does
-    /// not exist, and reads all-zero bits ([`zero_cell`]): Metal's answer, deterministic across
-    /// runs, inputs, and threadgroup shapes, where it leaves the value undefined. That amends the
-    /// calling-lane rule; it is measured for every move. A lane below the thread count that is not
-    /// active in a divergent block reads all-zero bits too: Metal's answer for every move, whether
-    /// the value was computed before the branch or inside it (amending the calling-lane
-    /// refinement).
-    pub fn read_lane(
-        &self,
-        fb: &mut FunctionBuilder<'_>,
-        lin: SValue,
-        p: &Published,
-        i: usize,
-        src: SValue,
-    ) -> BResult<SValue> {
-        let (first, ty) = p.layout.get(i).copied().ok_or_else(dangling)?;
-        let (at, on) = self.source(fb, lin, p, src)?;
-        let x = self.load_value(fb, at, first, ty)?;
-        let zero = zero_cell(fb, x)?;
-        fb.select(on, x, zero)
-    }
-
-    /// A multiply-add's cell `i` of `p` as lane `src` published it (`matrix::tile_mad`). A lane
-    /// that is not active takes part with a zero cell: one outside the threadgroup, and, in a
-    /// divergent block, one that is not live. Metal leaves a partial or partly live simdgroup's
-    /// product undefined; its answer, deterministic across runs, inputs, and dispatch shapes, is
-    /// the product with those lanes' cells zero, whatever they hold (measured for the matrix form;
-    /// the AGX form shares the rule unmeasured). The zero is `+0`, Metal's sign. That amends the
-    /// calling-lane rule, which [`Emu::read`] keeps, for the multiply-adds.
-    pub fn read_cell(
-        &self,
-        fb: &mut FunctionBuilder<'_>,
-        lin: SValue,
-        p: &Published,
-        i: usize,
-        src: SValue,
-    ) -> BResult<SValue> {
-        let (x, on) = self.read_on(fb, lin, p, i, src)?;
-        let zero = zero_cell(fb, x)?;
-        fb.select(on, x, zero)
-    }
-
     /// Value `i` of `p` as lane `src` published it (the calling lane's where `src` is outside the
     /// threadgroup or inactive), and whether `src` is an active lane of the threadgroup.
     fn read_on(
@@ -988,28 +945,12 @@ fn one(fb: &mut FunctionBuilder<'_>, ln: &Lane, v: SValue, src: SValue) -> BResu
     Ok(x)
 }
 
-/// `v` published, read by a shuffle from lane `src` ([`Emu::read_lane`]: a lane past the thread
-/// count reads all-zero bits), and the exchange closed.
-fn shuffled(
-    fb: &mut FunctionBuilder<'_>,
-    ln: &Lane,
-    e: &Emu,
-    v: SValue,
-    src: SValue,
-) -> BResult<SValue> {
-    let ex = ln.exchange(fb, &[v])?;
-    let x = e.read_lane(fb, ln.l, published(&ex)?, 0, src)?;
-    ln.close(fb, ex)?;
-    Ok(x)
-}
-
 /// A shuffle-and-fill of `g`'s scope (`group::fill_source`): the data and the fill published, each
-/// read from the source lane (one past the thread count reads all-zero bits), and the data taken
-/// where the source is inside the segment.
+/// read from the source lane ([`Emu::read`]), and the data taken where the source is inside the
+/// segment.
 fn shift_and_fill(
     fb: &mut FunctionBuilder<'_>,
     ln: &Lane,
-    e: &Emu,
     g: &GroupPlan,
     a: &[SValue],
 ) -> BResult<SValue> {
@@ -1017,9 +958,8 @@ fn shift_and_fill(
     let up = g.op == GroupOp::ShuffleAndFillUp;
     let (src, inside) = fill_source(fb, ln, g, up, d, modulo)?;
     let ex = ln.exchange(fb, &[data, fill])?;
-    let p = published(&ex)?;
-    let x = e.read_lane(fb, ln.l, p, 0, src)?;
-    let y = e.read_lane(fb, ln.l, p, 1, src)?;
+    let x = ln.read(fb, &ex, 0, src)?;
+    let y = ln.read(fb, &ex, 1, src)?;
     ln.close(fb, ex)?;
     fb.select(inside, x, y)
 }
@@ -1439,12 +1379,12 @@ pub(super) fn simd_op(
         G::Broadcast | G::Shuffle => {
             let i = bin_k(fb, BinOp::BitwiseAnd, nth(a, 1)?, last)?;
             let src = fb.binary(BinOp::BitwiseOr, base, i)?;
-            shuffled(fb, ln, e, v()?, src)
+            one(fb, ln, v()?, src)
         }
         G::ShuffleXor => {
             let mask = bin_k(fb, BinOp::BitwiseAnd, nth(a, 1)?, last)?;
             let src = fb.binary(BinOp::BitwiseXor, lin, mask)?;
-            shuffled(fb, ln, e, v()?, src)
+            one(fb, ln, v()?, src)
         }
         // The source is at or below the calling lane, which exists: never past the thread
         // count.
@@ -1462,21 +1402,21 @@ pub(super) fn simd_op(
             let ok = fb.binary(BinOp::ULessThan, t, w)?;
             let from = fb.binary(BinOp::IAdd, lin, d)?;
             let src = fb.select(ok, from, lin)?;
-            shuffled(fb, ln, e, v()?, src)
+            one(fb, ln, v()?, src)
         }
         G::ShuffleRotateDown => {
             let t = fb.binary(BinOp::IAdd, m, nth(a, 1)?)?;
             let t = bin_k(fb, BinOp::BitwiseAnd, t, last)?;
             let src = fb.binary(BinOp::BitwiseOr, base, t)?;
-            shuffled(fb, ln, e, v()?, src)
+            one(fb, ln, v()?, src)
         }
         G::ShuffleRotateUp => {
             let t = fb.binary(BinOp::ISub, m, nth(a, 1)?)?;
             let t = bin_k(fb, BinOp::BitwiseAnd, t, last)?;
             let src = fb.binary(BinOp::BitwiseOr, base, t)?;
-            shuffled(fb, ln, e, v()?, src)
+            one(fb, ln, v()?, src)
         }
-        G::ShuffleAndFillUp | G::ShuffleAndFillDown => shift_and_fill(fb, ln, e, g, a),
+        G::ShuffleAndFillUp | G::ShuffleAndFillDown => shift_and_fill(fb, ln, g, a),
         // In a divergent block the first active lane (none: the calling lane, which is not
         // live); else every lane of the simdgroup below the thread count is active and lane 0 is
         // the first.
@@ -1571,12 +1511,12 @@ pub(super) fn quad_op(
         G::Broadcast | G::Shuffle => {
             let i = operand(fb)?;
             let src = fb.binary(BinOp::BitwiseOr, qbase, i)?;
-            shuffled(fb, ln, e, v()?, src)
+            one(fb, ln, v()?, src)
         }
         G::ShuffleXor => {
             let mask = operand(fb)?;
             let src = fb.binary(BinOp::BitwiseXor, lin, mask)?;
-            shuffled(fb, ln, e, v()?, src)
+            one(fb, ln, v()?, src)
         }
         // At or below the calling lane: never past the thread count.
         G::ShuffleUp => {
@@ -1593,21 +1533,21 @@ pub(super) fn quad_op(
             let ok = fb.binary(BinOp::ULessThan, t, four)?;
             let from = fb.binary(BinOp::IAdd, lin, d)?;
             let src = fb.select(ok, from, lin)?;
-            shuffled(fb, ln, e, v()?, src)
+            one(fb, ln, v()?, src)
         }
         G::ShuffleRotateDown => {
             let t = fb.binary(BinOp::IAdd, q, nth(a, 1)?)?;
             let t = bin_k(fb, BinOp::BitwiseAnd, t, 3)?;
             let src = fb.binary(BinOp::BitwiseOr, qbase, t)?;
-            shuffled(fb, ln, e, v()?, src)
+            one(fb, ln, v()?, src)
         }
         G::ShuffleRotateUp => {
             let t = fb.binary(BinOp::ISub, q, nth(a, 1)?)?;
             let t = bin_k(fb, BinOp::BitwiseAnd, t, 3)?;
             let src = fb.binary(BinOp::BitwiseOr, qbase, t)?;
-            shuffled(fb, ln, e, v()?, src)
+            one(fb, ln, v()?, src)
         }
-        G::ShuffleAndFillUp | G::ShuffleAndFillDown => shift_and_fill(fb, ln, e, g, a),
+        G::ShuffleAndFillUp | G::ShuffleAndFillDown => shift_and_fill(fb, ln, g, a),
         // In a divergent block the quad's first active lane by the published flags (none: the
         // calling lane, which is then not live, reads its own); else the quad's first lane, which
         // is below the thread count, as the calling lane is.
@@ -1697,6 +1637,7 @@ mod tests {
             arith: None,
             konst: None,
             quad_instructions: true,
+            helpers: false,
         };
         let half4 = Held::Float(FloatFmt::Half);
         let u32_ = Held::Int {

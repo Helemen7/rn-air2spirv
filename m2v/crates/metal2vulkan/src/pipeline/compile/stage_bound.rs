@@ -47,12 +47,14 @@
 //! is taken below it, as no weight above it is measured to compile; it rises when a larger compile
 //! is measured within host-sized memory.
 
-use super::{analyze_one, Planned, Request};
+use super::{analyze_one, Analyzed, Planned, Request};
 use crate::budget::Meter;
 use crate::device::profile::DriverWorkaround;
 use crate::device::DeviceProfile;
 use crate::error::{DiagName, Error, Feature, Unsupported};
+use crate::library::KernelFacts;
 use crate::lower::emit::Emitted;
+use crate::lower::select::Plan;
 use crate::lower::simd::WidestPin;
 
 /// The heaviest entry ([`crate::spirv::roll::entry_weight`]) a profile with
@@ -115,40 +117,91 @@ pub(super) fn emit(
 ) -> Result<(Planned, Emitted), Error> {
     let bounded = bounds.of(p);
     let analyzed = analyze_one(r, p, m)?;
-    let mut widest = WidestPin::Weighed;
-    loop {
-        let before = m.ledger();
-        let (plan, kernel) = analyzed.select(p, widest, m)?;
-        plan.estimate.check(word_cap)?;
-        let mut emitted = crate::lower::emit::emit_module(&analyzed.spec, &plan, m)?;
-        // Every driver compiles each repeated region of the entry again; above the measured size,
-        // repeated regions are written once, as a loop.
-        crate::spirv::roll::roll_entry(&mut emitted.module, m)?;
-        // A load of a uniform view that every trip of its loop reads alike leaves the loop.
-        crate::spirv::hoist::hoist_uniform_loads(&mut emitted.module, p.containment(), m)?;
-        let past = match bounded.is_empty() {
-            true => None,
-            false => {
-                let weight = crate::spirv::roll::entry_weight(&emitted.module, m)?;
-                bounded
-                    .iter()
-                    .find(|&&(_, cap)| weight > cap)
-                    .map(|&(defect, cap)| (defect, weight, cap))
-            }
-        };
-        let Some((defect, weight, bound)) = past else {
-            return Ok((analyzed.planned(plan, kernel), emitted));
-        };
-        if widest == WidestPin::Kept || !plan.families.simd.widest_pin {
-            let refused = Unsupported::driver_defect(Feature::StageSize, defect);
-            return Err(refused.naming(past_bound(weight, bound)).into());
-        }
-        // The emulated plan and module go, and with them what they hold of the ledger.
-        drop((plan, emitted));
-        let held = m.ledger().saturating_sub(before);
-        m.release(usize::try_from(held).unwrap_or(usize::MAX));
-        widest = WidestPin::Kept;
+    let weighed = made(&analyzed, p, word_cap, WidestPin::Weighed, !bounded.is_empty(), m)?;
+    let past = |weight: u64| {
+        bounded
+            .iter()
+            .find(|&&(_, cap)| weight > cap)
+            .map(|&(defect, cap)| (defect, weight, cap))
+    };
+    let Some((defect, weight, bound)) = past(weighed.weight) else {
+        return Ok(weighed.planned(analyzed));
+    };
+    if !weighed.plan.families.simd.widest_pin {
+        let refused = Unsupported::driver_defect(Feature::StageSize, defect);
+        return Err(refused.naming(past_bound(weight, bound)).into());
     }
+    // Past the bound only as the pin's emulation: the plan keeping the pin, both held, taking
+    // the lighter of the two modules by bound weight.
+    let emulated = weighed;
+    let pinned = made(&analyzed, p, word_cap, WidestPin::Kept, true, m)?;
+    let (on, off) = if pinned.weight < emulated.weight {
+        (pinned, emulated)
+    } else {
+        (emulated, pinned)
+    };
+    // The other plan and module go, and with them what they hold of the ledger.
+    let held = off.held;
+    drop(off);
+    m.release(usize::try_from(held).unwrap_or(usize::MAX));
+    if let Some((defect, weight, bound)) = past(on.weight) {
+        let refused = Unsupported::driver_defect(Feature::StageSize, defect);
+        return Err(refused.naming(past_bound(weight, bound)).into());
+    }
+    Ok(on.planned(analyzed))
+}
+
+/// One plan of an analyzed kernel, its module, the module's bound weight (0 when not weighed),
+/// and what the plan and module hold of the ledger.
+struct Made {
+    plan: Plan,
+    kernel: KernelFacts,
+    emitted: Emitted,
+    weight: u64,
+    held: u64,
+}
+
+impl Made {
+    fn planned(self, analyzed: Analyzed) -> (Planned, Emitted) {
+        (analyzed.planned(self.plan, self.kernel), self.emitted)
+    }
+}
+
+/// `analyzed` planned keeping the widest mode's pin or weighing it as `widest` says, emitted with
+/// its repeated regions rolled, uniform loads hoisted, dead loop carries ended, and weighed when
+/// `weigh` is true.
+fn made(
+    analyzed: &Analyzed,
+    p: &DeviceProfile,
+    word_cap: u64,
+    widest: WidestPin,
+    weigh: bool,
+    m: &mut Meter,
+) -> Result<Made, Error> {
+    let before = m.ledger();
+    let (plan, kernel) = analyzed.select(p, widest, m)?;
+    plan.estimate.check(word_cap)?;
+    let mut emitted = crate::lower::emit::emit_module(&analyzed.spec, &plan, m)?;
+    // Every driver compiles each repeated region of the entry again; above the measured size,
+    // repeated regions are written once, as a loop.
+    crate::spirv::roll::roll_entry(&mut emitted.module, m)?;
+    // A load of a uniform view that every trip of its loop reads alike leaves the loop.
+    crate::spirv::hoist::hoist_uniform_loads(&mut emitted.module, p.containment(), m)?;
+    // A structurizer variable whose value no later trip of a loop reads is ended at each
+    // trip's top, so the driver carries none of it around the loop.
+    crate::spirv::carry::end_dead_carries(&mut emitted.module, m)?;
+    let weight = if weigh {
+        crate::spirv::roll::bound_weight(&emitted.module, m)?
+    } else {
+        0
+    };
+    Ok(Made {
+        plan,
+        kernel,
+        emitted,
+        weight,
+        held: m.ledger().saturating_sub(before),
+    })
 }
 
 /// What a stage's refusal names as its symbol: the module's entry weight and the bound it passed.

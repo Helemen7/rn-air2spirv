@@ -222,12 +222,15 @@ pub enum LocalStrategy {
         home: Home,
         offset: u32,
     },
-    /// `getelementptr` on an offset: `base + konst + Σ index · stride` (wrapping `u32`).
+    /// `getelementptr` on an offset: `base + konst + Σ index · stride` (wrapping `u32`). A GEP
+    /// into an array field in the private arena is the sink's offset, `2^32 − 1`, where an index
+    /// is above its `limit`, its array's last element (`limits`, one a term).
     Gep {
         home: Home,
         base: LocalPtr,
         konst: u32,
         terms: GepTerms,
+        limits: Option<Box<[u32]>>,
     },
     /// `bitcast`, `addrspacecast`, or `freeze` of a pointer.
     Copy {
@@ -322,6 +325,9 @@ impl LocalStrategy {
                     "access.payload.alloca",
                 ],
             ),
+            L::Gep {
+                limits: Some(_), ..
+            } => "access.private.gep.array",
             L::Gep { home, .. } => by_home(
                 *home,
                 [
@@ -409,8 +415,14 @@ impl LocalStrategy {
     pub fn words(&self) -> u32 {
         match self {
             LocalStrategy::Alloca { .. } | LocalStrategy::Copy { .. } => 4,
-            LocalStrategy::Gep { terms, .. } => {
-                12u32.saturating_add(16u32.saturating_mul(terms.len() as u32))
+            LocalStrategy::Gep { terms, limits, .. } => {
+                // A limit's compare and the conjunction per term, and the sink's select.
+                let (each, sink) = if limits.is_some() {
+                    (26u32, 6)
+                } else {
+                    (16, 0)
+                };
+                (12u32 + sink).saturating_add(each.saturating_mul(terms.len() as u32))
             }
             LocalStrategy::Select { .. } | LocalStrategy::Compare { .. } => 6,
             LocalStrategy::NullCompare { .. } => 2,
@@ -718,7 +730,7 @@ const CONST_WALK: usize = 64;
 
 /// The global constant pointer `c` addresses: a global's address, or a constant
 /// `getelementptr` or same-space cast of one (a bounded walk of their base operands).
-fn addressed_global(cx: &SelectCx<'_>, c: ConstId) -> Option<AirGlobalId> {
+pub(super) fn addressed_global(cx: &SelectCx<'_>, c: ConstId) -> Option<AirGlobalId> {
     match constant_base(cx, c)? {
         Const::GlobalAddr(g) => Some(*g),
         _ => None,
@@ -1327,6 +1339,23 @@ fn shape_of(cx: &mut SelectCx<'_>, v: Value, m: &mut Meter) -> Result<Sh, Error>
     }
 }
 
+/// The last element of the array each run-time index of a GEP into an array field steps over, in
+/// the order of its offset's terms (`access::gep_offset`), as a `u32` index.
+fn array_limits(
+    cx: &mut SelectCx<'_>,
+    src_ty: TypeId,
+    indices: &[Value],
+) -> Result<Box<[u32]>, Error> {
+    let (_, terms) = super::gep_offset_indexed(cx, src_ty, indices)?;
+    terms
+        .iter()
+        .map(|t| match t.over {
+            Indexed::Array(len) => Ok(u32::try_from(len.saturating_sub(1)).unwrap_or(u32::MAX)),
+            _ => Err(cx.invariant("a GEP into an array field steps over no array")),
+        })
+        .collect()
+}
+
 /// The dynamic indices of the `getelementptr` that defines typed access pointer `ptr`, one per
 /// dynamic level of `path` in order, where they line up one to one with those levels; `None` where
 /// they do not (or `ptr` is no `getelementptr`), and the access recovers each index from its
@@ -1615,11 +1644,22 @@ pub fn select(
             use_home(cx, home, m)?;
             let base = local_ptr(cx, *base, home)?;
             let (konst, terms) = super::gep_offset(cx, *src_ty, indices)?;
+            // Provenance bounds a GEP into an array field to its array (`memory::provenance`):
+            // in the private arena, whose objects lie side by side, an index past its array sends
+            // the access to the sink so no run reaches past the field. A typed object's access
+            // checks its levels itself (`memory::alloca`).
+            let limits = match home {
+                Home::Arena(Arena::Private) if cx.memory.is_array_gep(at) => {
+                    Some(array_limits(cx, *src_ty, indices)?)
+                }
+                _ => None,
+            };
             LocalStrategy::Gep {
                 home,
                 base,
                 konst,
                 terms,
+                limits,
             }
         }
         InstKind::Cast {
@@ -1698,16 +1738,12 @@ pub fn select(
                 Home::Arena(arena) => {
                     LocalStrategy::Store(access(cx, arena, *ptr, Some(*val), ty, *align)?)
                 }
-                // A constant global in `Private` form is never written.
-                Home::Constant(_) => return Err(refuse()),
-                Home::Alloca(_) | Home::Shared(_) => LocalStrategy::TypedStore(typed_access(
-                    cx,
-                    home,
-                    (*ptr, Some(at)),
-                    Some(*val),
-                    ty,
-                    m,
-                )?),
+                // A constant global in `Private` form is never written; a thread-local global's
+                // is its thread's own.
+                Home::Constant(i) if !const_global(cx, i)?.thread_local => return Err(refuse()),
+                Home::Alloca(_) | Home::Constant(_) | Home::Shared(_) => LocalStrategy::TypedStore(
+                    typed_access(cx, home, (*ptr, Some(at)), Some(*val), ty, m)?,
+                ),
             }
         }
         _ => return Ok(None),
@@ -1906,6 +1942,15 @@ pub(super) fn emit_access_at(
         kept,
     };
     if !a.contained {
+        // An unchecked access at a constant offset outside the arena lies outside every object in
+        // it, where Metal leaves the access undefined, and no access chain may index the arena's
+        // words with a constant past them: it is a zero load or no store, as a contained one is.
+        if outside_arena(fb, off, &decl, u64::from(leaf.bytes))? {
+            return match stored {
+                None => leaf::zero(fb, &leaf).map(Some),
+                Some(_) => Ok(None),
+            };
+        }
         return match stored {
             None => leaf::load(fb, &mut mem, &leaf, off).map(Some),
             Some(v) => leaf::store(fb, &mut mem, &leaf, off, v).map(|_| None),
@@ -1928,8 +1973,7 @@ pub(super) fn emit_access_at(
             let zero = k32(fb, 0)?;
             let at = fb.select(inb, off, zero)?;
             let v = leaf::load(fb, &mut mem, &leaf, at)?;
-            let z = leaf::zero(fb, &leaf)?;
-            fb.select(inb, v, z).map(Some)
+            leaf::contained(fb, &leaf, inb, v).map(Some)
         }
         Some(v) => {
             let then: ArmFn<'_, ()> = Box::new(move |fb, _| {
@@ -1944,6 +1988,24 @@ pub(super) fn emit_access_at(
             Ok(None)
         }
     }
+}
+
+/// Whether a `bytes`-byte access at `off` lies outside `decl`'s arena by the normative check
+/// (`contain::in_bounds`), decided at translation time: `off` and the arena's size are plain
+/// constants. `false` when either is not one.
+fn outside_arena(
+    fb: &mut FunctionBuilder<'_>,
+    off: SValue,
+    decl: &ArenaDecl,
+    bytes: u64,
+) -> BResult<bool> {
+    let Some(off) = fb.const_scalar(off)? else {
+        return Ok(false);
+    };
+    let Some(ConstBits(size)) = fb.module().consts().scalar_bits(decl.size) else {
+        return Ok(false);
+    };
+    Ok(size < bytes || off > size - bytes)
 }
 
 /// The access-chain indices of `a`'s path, and the check's condition where `a` is checked
@@ -2184,23 +2246,44 @@ pub fn emit(
     let r = match s {
         LocalStrategy::Alloca { offset, .. } => k32(fb, *offset)?,
         LocalStrategy::Gep {
-            base, konst, terms, ..
+            base,
+            konst,
+            terms,
+            limits,
+            ..
         } => {
             let mut off = ptr_value(cx, fb, *base)?;
             if *konst != 0 {
                 let c = k32(fb, *konst)?;
                 off = fb.binary(BinOp::IAdd, off, c)?;
             }
-            for (v, stride, form) in terms {
+            let mut inside = None;
+            for (k, (v, stride, form)) in terms.iter().enumerate() {
                 let x = cx.operand(fb, *v)?;
                 let mut x = index_u32(fb, x, *form)?;
+                if let Some(limit) = limits.as_ref().and_then(|l| l.get(k)) {
+                    let l = k32(fb, *limit)?;
+                    let fits = fb.binary(BinOp::ULessThanEqual, x, l)?;
+                    inside = Some(match inside {
+                        None => fits,
+                        Some(all) => fb.binary(BinOp::LogicalAnd, all, fits)?,
+                    });
+                }
                 if *stride != 1 {
                     let s = k32(fb, *stride)?;
                     x = fb.binary(BinOp::IMul, x, s)?;
                 }
                 off = fb.binary(BinOp::IAdd, off, x)?;
             }
-            off
+            // An index past its array: the sink's offset, which no arena holds, so the access's
+            // containment check makes it a zero load or no store.
+            match inside {
+                Some(inside) => {
+                    let sink = k32(fb, u32::MAX)?;
+                    fb.select(inside, off, sink)?
+                }
+                None => off,
+            }
         }
         LocalStrategy::Copy { of, .. } => ptr_value(cx, fb, *of)?,
         LocalStrategy::Select { c, t, f, .. } => {

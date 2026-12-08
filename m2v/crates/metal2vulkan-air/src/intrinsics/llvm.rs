@@ -93,11 +93,15 @@ impl AgxSpace {
 /// `agx_emask` and `matrix` lowerings): the `agx3` lane-masked accesses and their mask builder
 /// (lane `i` of an emask access is active exactly when bit `i` of the first `i16` mask is set; the
 /// second `i16` is a constant of the shape; the third, the element stride, has no effect), the
-/// `agx2` cluster number, and the `agx2` distributed-register matrix multiply-adds.
+/// `agx2` cluster number, the `agx2` distributed-register matrix multiply-adds, and the `agx2`
+/// bit interleave (measured on an M3 Max over every pair of operands).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AgxOp {
     /// `llvm.agx2.cluster.num`: `i32 ()`, the physical GPU cluster the threadgroup runs on.
     ClusterNum,
+    /// `llvm.agx2.shfl`: `i32 (i16 a, i16 b)`, the bit interleave: bit `2i` of the result is bit
+    /// `i` of `a`, and bit `2i + 1` is bit `i` of `b`.
+    Shfl,
     /// `llvm.agx2.{f16,f32}matmad{4x4,8x8}.v2{f16,f32}`: `<2 x T> (<2 x T> a, <2 x T> b,
     /// <2 x T> c)`, `c + a·b` over the 8x8 tile (or over each of its four 4x4 quadrants) whose
     /// cells are distributed two per lane over the 32 lanes of the simdgroup. `elem` is `F16`
@@ -140,11 +144,13 @@ impl AgxOp {
         }
     }
 
-    /// Parse an `agx2` name: the cluster number, and the matrix multiply-adds, whose overload
-    /// suffix must spell their element (`v2f16` or `v2f32`).
+    /// Parse an `agx2` name: the cluster number, the bit interleave, and the matrix
+    /// multiply-adds, whose overload suffix must spell their element (`v2f16` or `v2f32`).
     fn parse2(rest: &str) -> Option<AgxOp> {
-        if rest == "cluster.num" {
-            return Some(AgxOp::ClusterNum);
+        match rest {
+            "cluster.num" => return Some(AgxOp::ClusterNum),
+            "shfl" => return Some(AgxOp::Shfl),
+            _ => {}
         }
         let (op, suffix) = rest.split_once('.')?;
         let (elem, dim) = match op {
@@ -187,6 +193,7 @@ impl AgxOp {
         let i32s = Operand::Num(NumTy::scalar(Elem::I32));
         Some(match *self {
             AgxOp::ClusterNum => Signature::new(i32s, &[]),
+            AgxOp::Shfl => Signature::new(i32s, &[i16s, i16s]),
             AgxOp::MatMad { elem, .. } => {
                 let v2 = Operand::Num(NumTy { elem, lanes: 2 });
                 Signature::new(v2, &[v2, v2, v2])
@@ -268,7 +275,7 @@ pub enum LlvmIntrinsic {
         /// The `isvolatile` immediate.
         volatile: bool,
     },
-    /// `llvm.memcpy(dst, src, len, i1 volatile)`, or the legacy `(dst, src, len, i32 align, i1 volatile)`.
+    /// `llvm.memcpy(dst, src, len, i1 volatile)`.
     Memcpy {
         /// The destination pointer's address space.
         dst: AddrSpace,
@@ -276,9 +283,6 @@ pub enum LlvmIntrinsic {
         src: AddrSpace,
         /// The length operand's type: `I32` or `I64`.
         len: Elem,
-        /// The legacy fourth operand: a shared alignment in bytes (0 is unspecified).
-        /// Absent for the modern four-operand declaration.
-        legacy_align: Option<u32>,
         /// The `isvolatile` immediate.
         volatile: bool,
     },
@@ -577,7 +581,6 @@ pub(super) fn parse(
                     dst,
                     src,
                     len,
-                    legacy_align: (params.len() == 5).then_some(0),
                     volatile: false,
                 }
             } else {
@@ -674,26 +677,29 @@ impl LlvmIntrinsic {
                 Signature::new(Operand::Num(ty), &[Operand::Num(ty), flag])
             }
             LlvmIntrinsic::Memset { dst, len, .. } => mem(dst, None, len),
-            LlvmIntrinsic::Memcpy {
-                dst,
-                src,
-                len,
-                legacy_align: Some(_),
-                ..
-            } => Signature::new(
-                Operand::Void,
-                &[
-                    Operand::Ptr(dst),
-                    Operand::Ptr(src),
-                    Operand::Num(NumTy::scalar(len)),
-                    Operand::Imm(ImmKind::I32),
-                    flag,
-                ],
-            ),
             LlvmIntrinsic::Memcpy { dst, src, len, .. }
             | LlvmIntrinsic::Memmove { dst, src, len, .. } => mem(dst, Some(src), len),
             LlvmIntrinsic::Agx(op) => return op.signature(),
         })
+    }
+
+    /// The signature of the declaration an older LLVM wrote for a memory intrinsic, which has an
+    /// `i32` alignment before the volatile flag; `None` for any other operation.
+    pub(super) fn legacy_signature(&self) -> Option<Signature> {
+        let sig = self.signature()?;
+        let (ret, params) = (sig.ret, sig.params());
+        match self {
+            LlvmIntrinsic::Memset { .. }
+            | LlvmIntrinsic::Memcpy { .. }
+            | LlvmIntrinsic::Memmove { .. } => {
+                let (head, flag) = params.split_at(params.len().checked_sub(1)?);
+                let mut legacy = head.to_vec();
+                legacy.push(Operand::Imm(ImmKind::I32));
+                legacy.extend_from_slice(flag);
+                Some(Signature::new(ret, &legacy))
+            }
+            _ => None,
+        }
     }
 
     /// Read the call's immediates into the variant.
@@ -716,24 +722,12 @@ impl LlvmIntrinsic {
                 len,
                 volatile: imm.flag(3)?,
             },
-            LlvmIntrinsic::Memcpy { dst, src, len, legacy_align, .. } => {
-                let align = if legacy_align.is_some() {
-                    let n = u32::try_from(imm.get(3)?).map_err(|_| IntrinsicError::InvalidAlignment)?;
-                    if n != 0 && !n.is_power_of_two() {
-                        return Err(IntrinsicError::InvalidAlignment);
-                    }
-                    Some(n)
-                } else {
-                    None
-                };
-                LlvmIntrinsic::Memcpy {
-                    dst,
-                    src,
-                    len,
-                    legacy_align: align,
-                    volatile: imm.flag(if align.is_some() { 4 } else { 3 })?,
-                }
-            }
+            LlvmIntrinsic::Memcpy { dst, src, len, .. } => LlvmIntrinsic::Memcpy {
+                dst,
+                src,
+                len,
+                volatile: imm.flag(3)?,
+            },
             LlvmIntrinsic::Memmove { dst, src, len, .. } => LlvmIntrinsic::Memmove {
                 dst,
                 src,

@@ -30,12 +30,12 @@
 //!   `interpolate_at_offset(0.5, 0.5)` differs from it in the last bits: the center read is the
 //!   center varying's, never an offset.
 
-use crate::air::intrinsics::{Interpolate, InterpolateAt};
-use crate::air::ir::Value;
+use crate::air::intrinsics::{AirIntrinsic, Fragment as AirFragment, Interpolate, InterpolateAt};
+use crate::air::ir::{Callee, InstId, InstKind, Value};
 use crate::device::requirements::VkProperty;
 use crate::error::{Capability, Error, Feature, Unsupported};
 use crate::lower::select::SelectCx;
-use crate::lower::stage_io::{InterpolantAt, InterpolantRead, Source};
+use crate::lower::stage_io::{InterpolantAt, InterpolantRead, Place, Source};
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::sym::Stage;
@@ -54,6 +54,7 @@ const SEVEN_SIXTEENTHS_ORIGIN: f32 = 0.4375;
 /// interpolant's form (every call of one interpolant returns one type, which the plan checked).
 pub(super) fn select(
     cx: &mut SelectCx<'_>,
+    at_inst: InstId,
     i: &Interpolate,
     args: &[Value],
 ) -> Result<FragmentStrategy, Error> {
@@ -73,11 +74,23 @@ pub(super) fn select(
         .iter()
         .find(|p| p.param == param)
         .map(|p| p.source);
-    if !matches!(
-        planned,
-        Some(Source::Interpolant { .. } | Source::Absent(_))
-    ) {
-        return Err(cx.invariant("an interpolation function of no interpolant"));
+    let object = match planned {
+        Some(Source::Interpolant { link, .. }) => Some((link.object, link.place == Place::Whole)),
+        Some(Source::Absent(_)) => None,
+        _ => return Err(cx.invariant("an interpolation function of no interpolant")),
+    };
+    // A read at a sample or an offset where some of the quad may have left: its operand decides
+    // its form, or its refusal.
+    let divergent = matches!(i.at, InterpolateAt::Sample | InterpolateAt::Offset)
+        && object.is_some()
+        && quad_may_have_left(cx, at_inst);
+    let constant = matches!(args.get(1), Some(Value::Const(_)));
+    if divergent {
+        let looped = cx.families.fragment.coverage.is_some_and(|c| c.looped);
+        let whole = object.is_some_and(|(_, whole)| whole);
+        if looped || (!constant && (i.at == InterpolateAt::Offset || !whole)) {
+            return Err(Unsupported::not_implemented(Feature::DivergentInterpolation).into());
+        }
     }
     let operand = |cx: &mut SelectCx<'_>| {
         let v = *args
@@ -135,5 +148,31 @@ pub(super) fn select(
             }
         }
     };
-    Ok(FragmentStrategy::Interpolate(InterpolantRead { param, at }))
+    let read = InterpolantRead { param, at };
+    match (divergent, constant, object) {
+        (true, true, _) => {
+            cx.families.fragment.hoisted.insert(at_inst, read);
+            Ok(FragmentStrategy::Hoisted)
+        }
+        (true, false, Some((object, _))) => {
+            let n = super::coverage::most_samples(&cx.profile.fields().limits);
+            cx.families.stage_io.every_sample.insert(object, n);
+            Ok(FragmentStrategy::AtEverySample(read))
+        }
+        _ => Ok(FragmentStrategy::Interpolate(read)),
+    }
+}
+
+/// Whether some of the quad's invocations may have left the control flow at instruction `at`:
+/// it lies past the function's first block, or after a `discard_fragment` in it.
+fn quad_may_have_left(cx: &SelectCx<'_>, at: InstId) -> bool {
+    let Some(end) = cx.body.blocks.values().next().map(|b| b.end) else {
+        return true;
+    };
+    at >= end
+        || cx.body.insts.iter().any(|(id, inst)| {
+            id < at
+                && matches!(&inst.kind, InstKind::Call(call) if matches!(call.callee,
+                    Callee::Air { op: AirIntrinsic::Fragment(AirFragment::Discard), .. }))
+        })
 }

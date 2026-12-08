@@ -96,6 +96,7 @@ pub enum InputsFrom<'a> {
         u32,
         bool,
         Option<&'a TessellationDescriptor>,
+        &'a BTreeMap<VaryingKey, u8>,
     ),
     /// The fragment stage of this render pipeline under a variant key: the key's fragment-stage
     /// inputs, the attachments among the pipeline's color attachments that the specialized entry
@@ -138,6 +139,10 @@ pub enum InputsFrom<'a> {
 /// ([`InputsFrom::Fragment`]). Also no varying written the same at every vertex of a primitive:
 /// a mesh render pipeline's.
 pub(crate) static NO_PRIMITIVE_VARYINGS: BTreeSet<VaryingKey> = BTreeSet::new();
+
+/// No varying widened: a vertex stage's whose fragment function reads none wider
+/// ([`InputsFrom::Vertex`]).
+pub(crate) static NO_WIDENED_VARYINGS: BTreeMap<VaryingKey, u8> = BTreeMap::new();
 
 /// The pipeline state a fragment stage compiles under ([`InputsFrom::Fragment`]): its render
 /// pipeline's, or its mesh render pipeline's, which has no vertex amplification and no call stack
@@ -269,7 +274,7 @@ impl<'a> InputsFrom<'a> {
     fn call_stack_depth(&self) -> u32 {
         match self {
             InputsFrom::Given(i) => i.max_call_stack_depth.unwrap_or(1),
-            InputsFrom::Vertex(_, _, depth, _, _) => (*depth).max(1),
+            InputsFrom::Vertex(_, _, depth, _, _, _) => (*depth).max(1),
             InputsFrom::Fragment(pass, ..) => pass.max_call_stack_depth.max(1),
             InputsFrom::FragmentForVertex { .. } => 1,
         }
@@ -1557,6 +1562,89 @@ pub(crate) fn primitive_id_varying_on(p: &DeviceProfile) -> bool {
 /// (link refuses the second behind a vertex function that writes the varying). Called only on a
 /// device without a fragment `PrimitiveId` ([`primitive_id_varying_on`]) or without
 /// `tessellationShader` (`lower::tessellation::emulates`), so no other decodes anything.
+/// A user varying's AIR scalar type and lane count: a scalar's own, or a vector's element and
+/// length.
+type VaryingShape = (air::ir::Type, u32);
+
+/// The shape of type `ty` of `spec`'s module ([`VaryingShape`]); `None` for a type that is no
+/// scalar or vector.
+fn varying_shape(spec: &air::Entry, ty: air::ir::TypeId) -> Option<VaryingShape> {
+    let types = spec.module.types();
+    match types.get(ty)? {
+        air::ir::Type::Vector { elem, len } => Some((types.get(*elem)?.clone(), *len)),
+        t @ (air::ir::Type::Int(_)
+        | air::ir::Type::Half
+        | air::ir::Type::BFloat
+        | air::ir::Type::Float
+        | air::ir::Type::Double) => Some((t.clone(), 1)),
+        _ => None,
+    }
+}
+
+/// The user varyings vertex function `spec` writes, by key, with their shapes.
+fn written_shapes(spec: &air::Entry) -> BTreeMap<VaryingKey, VaryingShape> {
+    let types = spec.module.types();
+    let ret = match spec.module.func(spec.func).and_then(|f| types.get(f.ty)) {
+        Some(air::ir::Type::Function { ret, .. }) => *ret,
+        _ => return BTreeMap::new(),
+    };
+    let fields: &[air::ir::TypeId] = match types.get(ret) {
+        Some(air::ir::Type::Struct { fields, .. }) => fields,
+        _ => std::slice::from_ref(&ret),
+    };
+    (spec.ep.outputs.iter())
+        .filter_map(|o| match &o.role {
+            OutputRole::VertexOutput(k) => {
+                let ty = *fields.get(o.field as usize)?;
+                Some((VaryingKey::user(&k.0), varying_shape(spec, ty)?))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The user varyings fragment function `spec` reads, by key, with their shapes.
+fn read_shapes(spec: &air::Entry) -> BTreeMap<VaryingKey, VaryingShape> {
+    let types = spec.module.types();
+    let params: &[air::ir::TypeId] = match spec.module.func(spec.func).and_then(|f| types.get(f.ty))
+    {
+        Some(air::ir::Type::Function { params, .. }) => params,
+        _ => &[],
+    };
+    (spec.ep.params.iter())
+        .filter_map(|p| match &p.role {
+            ParamRole::FragmentInput(v) => {
+                let ty = *params.get(p.param as usize)?;
+                Some((VaryingKey::user(&v.key.0), varying_shape(spec, ty)?))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The varyings vertex function `vertex` writes at fewer lanes than fragment function `fragment`
+/// reads them, of the same scalar type, each with the lanes `fragment` reads
+/// (`LoweringInputs::widened_varyings`), only where `vertex`'s module states
+/// `agx.allow_mismatched_component_counts` as 1.
+pub(crate) fn widened_varyings(
+    vertex: &air::Entry,
+    fragment: &air::Entry,
+) -> BTreeMap<VaryingKey, u8> {
+    if !vertex.ep.mismatched_component_counts {
+        return BTreeMap::new();
+    }
+    let reads = read_shapes(fragment);
+    written_shapes(vertex)
+        .into_iter()
+        .filter_map(|(key, (elem, lanes))| match reads.get(&key) {
+            Some((read, n)) if *read == elem && *n > lanes => {
+                Some((key, u8::try_from(*n).ok().filter(|&n| n <= 4)?))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub(crate) fn reads_primitive_id_varying(
     fragment: Option<&crate::pipeline::descriptor::StageSource>,
     depth: u32,
@@ -2632,7 +2720,7 @@ fn lower_inputs(
             Ok(out)
         }
         // A post-tessellation vertex function pulls every attribute it reads.
-        InputsFrom::Vertex(desc, variant, depth, primitive_id, tessellation)
+        InputsFrom::Vertex(desc, variant, depth, primitive_id, tessellation, widened)
             if matches!(spec.ep.stage, AbiStage::Vertex { patch: Some(_) }) =>
         {
             let attributes = crate::lower::tessellation::attributes_read(spec);
@@ -2648,9 +2736,10 @@ fn lower_inputs(
                 out.tessellation = tessellation.copied();
             }
             out.primitive_id_varying = primitive_id;
+            out.widened_varyings = widened.clone();
             Ok(key::canonical_inputs(&out))
         }
-        InputsFrom::Vertex(desc, variant, depth, primitive_id, _) => {
+        InputsFrom::Vertex(desc, variant, depth, primitive_id, _, widened) => {
             let attributes = declared_attributes(spec);
             // The primitive ID's de-indexed form and the private list form pull every attribute,
             // whatever the caller's projection would fetch in fixed function.
@@ -2669,6 +2758,7 @@ fn lower_inputs(
             // vertex function's fragment function reads Vulkan's, Metal's there.
             out.primitive_id_varying = primitive_id && primitive_id_varying_on(p);
             out.instanced_attributes = instanced_attributes(spec, &out, desc, m)?;
+            out.widened_varyings = widened.clone();
             Ok(key::canonical_inputs(&out))
         }
         InputsFrom::Fragment(d, variant, written, primitive, varyings, uniform) => {

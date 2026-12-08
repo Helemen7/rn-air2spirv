@@ -47,7 +47,7 @@ struct Measured {
 const KIB: u64 = 1024;
 
 /// The devices measured, each with the build and the evidence it was measured on.
-const MEASURED: [Measured; 9] = [
+const MEASURED: [Measured; 10] = [
     // AMD Radeon 780M (RADV PHOENIX), RADV Mesa 26.2.4-arch3.1: 64 and 96 KiB correct over 262144
     // threads; 128 KiB wrong over 4096. RADV Mesa 26.0.8-1ubuntu0.3 (homelab-um780): 4 to 96 KiB
     // correct over 262144 threads. Hawk Point's 780M (0x1900) is the same GPU, read as 0x15bf.
@@ -64,6 +64,14 @@ const MEASURED: [Measured; 9] = [
         driver: vk::DriverId::MESA_RADV,
         vendor: 0x1002,
         device: 0x744c,
+        bytes: 96 * KIB,
+    },
+    // AMD Radeon RX 7600 (RADV NAVI33, RDNA 3 / GFX11.0.2): same RDNA 3 scratch architecture as
+    // Navi 31 and Phoenix.
+    Measured {
+        driver: vk::DriverId::MESA_RADV,
+        vendor: 0x1002,
+        device: 0x7480,
         bytes: 96 * KIB,
     },
     // Intel Iris Xe Graphics (RPL-P), ANV Mesa 26.2.4-arch3.1: 4 to 32 KiB correct over 262144

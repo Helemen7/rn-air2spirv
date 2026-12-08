@@ -776,9 +776,77 @@ fn known_bits(
         return Ok(Some(k));
     }
     if f.lanes > 1 {
+        if let Some(b) = constructed_bits(fb, fmt, f, x)? {
+            return Ok(Some(b));
+        }
         return inserted_bits(fb, fmt, f, x);
     }
     Ok(None)
+}
+
+/// Where one part of a vector construct gets its bits from, for [`constructed_bits`].
+enum PartBits {
+    /// Noted bits, and their dirty lanes.
+    Noted(Value, u32),
+    /// A constant's lanes' bits.
+    Const(Vec<u64>),
+    /// Lane `.2` of a vector's noted bits (dirty in the lanes `.1` has a bit for).
+    Of(Value, u32, u32),
+}
+
+/// The bits of vector `x` (form `f`) built by one `OpCompositeConstruct` of parts
+/// (`FunctionBuilder::vector_parts`) whose bits are each known (noted, a constant's, or a lane of
+/// a vector's noted bits): the construct of the parts' bits, so a vector the lowering joins from
+/// decoded lanes (a pulled attribute's fetch, a packed float's unpack, a chunked bitcast's lanes)
+/// keeps every lane's bits. Each lane then holds the bits of the lane `x` holds, so they are
+/// `x`'s bits. Checked before anything is emitted; `None` (nothing emitted) when a part's bits are
+/// unknown.
+fn constructed_bits(
+    fb: &mut FunctionBuilder<'_>,
+    fmt: NarrowFmt,
+    f: Form,
+    x: Value,
+) -> BResult<Option<Value>> {
+    let Some(parts) = fb.vector_parts(x) else {
+        return Ok(None);
+    };
+    let mut known = Vec::with_capacity(parts.len());
+    for mut p in parts {
+        while let Some(member) = fb.member_source(p) {
+            p = member;
+        }
+        let lanes = vector_lanes(fb, p)?.unwrap_or(1);
+        let part = Form { lanes, ..f };
+        let bits = if let Some((b, d)) = fb.bits_of(fmt, p) {
+            PartBits::Noted(b, d)
+        } else if let Some(k) = constant_lanes(fb, part, p)? {
+            PartBits::Const(k)
+        } else if let (1, Some((w, j))) = (lanes, fb.lane_of(p)) {
+            match fb.bits_of(fmt, w) {
+                Some((wb, wd)) => PartBits::Of(wb, wd, j),
+                None => return Ok(None),
+            }
+        } else {
+            return Ok(None);
+        };
+        known.push((bits, part));
+    }
+    let (mut part_bits, mut dirty, mut at) = (Vec::with_capacity(known.len()), 0u32, 0u32);
+    for (bits, part) in known {
+        let (b, d) = match bits {
+            PartBits::Noted(b, d) => (b, d),
+            PartBits::Const(k) => (materialize(fb, part, &k)?, 0),
+            PartBits::Of(wb, wd, j) => (fb.composite_extract(wb, &[j])?, wd >> j & 1),
+        };
+        let own = u32::MAX >> (32 - u32::from(part.lanes).clamp(1, 32));
+        dirty |= (d & own).checked_shl(at).unwrap_or(0);
+        at += u32::from(part.lanes);
+        part_bits.push(b);
+    }
+    let t = ty(fb, u32_form(f))?;
+    let rb = fb.composite_construct(t, &part_bits)?;
+    fb.note_bits(fmt, x, rb, dirty, false);
+    clean(fb, fmt, f, x, rb, dirty).map(Some)
 }
 
 /// `bits` (the noted bits of `x`, dirty in the lanes `dirty` has a bit for) cleared above each
@@ -1349,6 +1417,64 @@ pub fn from_bits(fb: &mut FunctionBuilder<'_>, f: Form, h: Value) -> BResult<Val
         fb.note_bits(fmt, x, h, all, true);
     }
     Ok(x)
+}
+
+/// `select(c, x, zero)` of narrow value `x` of form `f` and the zero of its type, a contained
+/// load's value. Where `x` was decoded from bits ([`from_bits`], through a struct member the
+/// module built), those bits are selected alike, zero's where `c` fails, and noted for the result
+/// as [`from_bits`] notes them: a later [`to_bits`] returns them, so a `half` loaded under the
+/// containment check and stored unchanged keeps its bits, a NaN's payload included, as one loaded
+/// unchecked does. Any other value is selected alone.
+pub fn select_zero(
+    fb: &mut FunctionBuilder<'_>,
+    f: Form,
+    c: Value,
+    x: Value,
+    zero: Value,
+) -> BResult<Value> {
+    let mut at = x;
+    while let Some(member) = fb.member_source(at) {
+        at = member;
+    }
+    let decoded = narrow_fmt(f).and_then(|fmt| Some((fmt, fb.decoded_from(fmt, at)?)));
+    let Some((fmt, (bits, dirty))) = decoded else {
+        return fb.select(c, x, zero);
+    };
+    let none = splat(fb, u32_form(f), 0)?;
+    let b = fb.select(c, bits, none)?;
+    let y = fb.select(c, x, zero)?;
+    fb.note_bits(fmt, y, b, dirty, true);
+    Ok(y)
+}
+
+/// The format bits narrow value `x` of form `f` carries into a phi the lowering makes
+/// ([`note_moved`]), in the open block: the bits noted for it where they hold there (the bits it
+/// was decoded from, through a struct member the module built, or computed with in the block), as
+/// noted, else its [`to_bits`]. A lane's bits above the format's may be set.
+pub fn moved_bits(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value> {
+    let Some(fmt) = narrow_fmt(f) else {
+        return to_bits(fb, f, x);
+    };
+    let mut at = x;
+    while let Some(member) = fb.member_source(at) {
+        at = member;
+    }
+    match fb.bits_of(fmt, at) {
+        Some((bits, _)) => Ok(bits),
+        None => to_bits(fb, f, x),
+    }
+}
+
+/// Note `bits` as the format bits of `x`, a narrow value of form `f`, wherever `x` is: `x` is a phi
+/// the lowering made of values each carrying its [`moved_bits`] beside it, and `bits` the phi of
+/// those bits in the same block. A later [`to_bits`] returns them, cleared above each lane's
+/// format bits, so a `half` moved through the phi and stored unchanged keeps the bits each arm
+/// carried, a NaN's payload included.
+pub fn note_moved(fb: &mut FunctionBuilder<'_>, f: Form, x: Value, bits: Value) {
+    if let Some(fmt) = narrow_fmt(f) {
+        let all = u32::MAX >> (32 - u32::from(f.lanes).clamp(1, 32));
+        fb.note_bits(fmt, x, bits, all, true);
+    }
 }
 
 /// [`from_bits`] of the `half` lanes of form `f` that `words` hold as memory holds them, from half

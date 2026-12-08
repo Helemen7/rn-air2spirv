@@ -217,6 +217,7 @@ impl Fixture {
                 constant: true,
                 init: Some(undef),
                 externally_initialized: true,
+                thread_local: false,
                 linkage: Linkage::LinkOnceOdr,
                 align: None,
                 section: Some(Section::FcInitializer),
@@ -242,6 +243,7 @@ impl Fixture {
             constant: true,
             init: Some(two),
             externally_initialized: false,
+            thread_local: false,
             linkage: Linkage::Internal,
             align: None,
             section: None,
@@ -296,6 +298,7 @@ fn load(ty: TypeId, ptr: Value) -> Inst {
             volatile: false,
             atomic: None,
             range: None,
+            speculative: false,
         },
     }
 }

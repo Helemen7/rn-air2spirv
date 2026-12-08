@@ -205,14 +205,6 @@ impl TypedModule {
         if types.windows(2).any(|w| w.first() == w.get(1)) || declared != types.len() {
             return Err(operand(crate::spv::Op::TypeVector));
         }
-        for t in &types {
-            if !matches!(
-                self.types.get(*t)?,
-                Type::Vector { .. } | Type::Function { .. }
-            ) {
-                return Err(operand(crate::spv::Op::TypeVector));
-            }
-        }
         let mut funcs = funcs.to_vec();
         funcs.sort_unstable();
         if funcs.windows(2).any(|w| w.first() == w.get(1))

@@ -161,6 +161,17 @@ fn sample_varying(cx: &SelectCx<'_>, param: u32, role: &ParamRole) -> bool {
         .is_some_and(|f| f.is_float())
 }
 
+/// Whether Metal runs `cx`'s fragment function once per covered sample of a multisampled
+/// pipeline: it reads `[[sample_id]]` or a sample-qualified varying (the module docs).
+pub(crate) fn per_sample(cx: &SelectCx<'_>) -> bool {
+    let (e, body) = (cx.entry, cx.body);
+    e.ep.params.iter().any(|b| {
+        arg_used(body, b.param)
+            && (matches!(b.role, ParamRole::Builtin(Builtin::SampleId))
+                || sample_varying(cx, b.param, &b.role))
+    })
+}
+
 /// Plan the loop over the covered samples before the stage interface (`fragment::plan_entry`):
 /// a fragment function that reads `[[sample_mask]]` and runs once per covered sample on Metal (it
 /// reads `[[sample_id]]` or a sample-qualified varying, or has a memory side effect) loops,
@@ -264,7 +275,7 @@ pub(super) fn plan(cx: &mut SelectCx<'_>) -> Result<(), Error> {
 
 /// The most samples a pipeline of a device with `limits` may rasterize: the largest of the
 /// framebuffer sample counts it supports, with attachments of any kind or none.
-fn most_samples(limits: &crate::device::Limits) -> u32 {
+pub(super) fn most_samples(limits: &crate::device::Limits) -> u32 {
     let counts = [
         limits.framebuffer_color_sample_counts,
         limits.framebuffer_integer_color_sample_counts,

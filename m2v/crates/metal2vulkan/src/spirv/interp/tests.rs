@@ -384,11 +384,16 @@ fn integer_float_and_conversion_ops() {
             f.module().const_value(c).expect("value")
         };
         let mut outs = Vec::new();
-        // -7 / 2 = -3, -7 srem 2 = -1, -7 smod 2 = 1.
+        // -7 / 2 = -3, -7 rem 2 = -1, -7 mod 2 = 1.
         let m7 = k(f, i32_, (-7i32) as u32 as u64);
         let two = k(f, i32_, 2);
-        for op in [BinOp::SDiv, BinOp::SRem, BinOp::SMod] {
-            let r = f.binary(op, m7, two)?;
+        let r = f.binary(BinOp::SDiv, m7, two)?;
+        outs.push(f.convert(ConvOp::Bitcast, r, u32_)?);
+        for sign in [
+            crate::spirv::builder::ops::arith::RemainderSign::Dividend,
+            crate::spirv::builder::ops::arith::RemainderSign::Divisor,
+        ] {
+            let r = f.signed_remainder(m7, two, sign)?;
             outs.push(f.convert(ConvOp::Bitcast, r, u32_)?);
         }
         // Arithmetic shift right of -8 by 1 = -4.

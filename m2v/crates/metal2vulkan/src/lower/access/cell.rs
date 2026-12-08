@@ -263,10 +263,12 @@ fn constant(cx: &SelectCx<'_>, v: Value) -> Result<(Encoding, CellValue), Error>
                 LocalPtr::Value(_) => Err(refuse()),
             }
         }
-        Some(Const::GlobalAddr(_)) if blob::is_blob(cx, v)? => match blob::blob_ptr(cx, v)? {
-            LocalPtr::Offset(o) => Ok((Encoding::Word, CellValue::Offset(o))),
-            LocalPtr::Value(_) => Err(refuse()),
-        },
+        Some(Const::GlobalAddr(_) | Const::Expr(_)) if blob::is_blob(cx, v)? => {
+            match blob::blob_ptr(cx, v)? {
+                LocalPtr::Offset(o) => Ok((Encoding::Word, CellValue::Offset(o))),
+                LocalPtr::Value(_) => Err(refuse()),
+            }
+        }
         _ => Err(refuse()),
     }
 }
