@@ -225,7 +225,12 @@ impl Attrs {
             _ => return Err(site.err(AbiError::BadValue, Some(Key::Sample.name()))),
         };
         match (self.flat, sampling, self.perspective) {
-            (true, None, None) => Ok(Some(Interpolation::Flat)),
+            (true, Some(Sampling::Interpolant), _) => {
+                Err(site.err(AbiError::BadValue, Some(Key::Flat.name())))
+            }
+            // OpenGL GLSL AIR (libGLVMPlugin) attaches air.center / air.perspective alongside
+            // air.flat on flat integer varyings; flat takes precedence over sampling/perspective.
+            (true, _, _) => Ok(Some(Interpolation::Flat)),
             (false, Some(sampling), Some(perspective)) => Ok(Some(Interpolation::Smooth {
                 sampling,
                 perspective,

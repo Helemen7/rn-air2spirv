@@ -1011,6 +1011,26 @@ impl FnDecoder {
                 // An `i1` or a vector of them: nothing contained to read back (`TypeIds`).
                 self.push(s, cx, code, (res, NO_TYPE_ID), kind, m)
             }
+            FUNC_SELECT => {
+                let (t, ty, tid) = self.pair_id(s, cx, &mut r, m)?;
+                let f = self.typed(s, cx, &mut r, ty, m)?;
+                let i1 = self.intern(cx, Type::Int(1), m)?;
+                let c = self.typed(s, cx, &mut r, i1, m)?;
+                r.end(s)?;
+                self.push(
+                    s,
+                    cx,
+                    code,
+                    (ty, tid),
+                    InstKind::Select {
+                        c,
+                        t,
+                        f,
+                        fmf: FastMath::NONE,
+                    },
+                    m,
+                )
+            }
             FUNC_VSELECT => {
                 let (t, ty, tid) = self.pair_id(s, cx, &mut r, m)?;
                 let f = self.typed(s, cx, &mut r, ty, m)?;
@@ -1121,9 +1141,7 @@ impl FnDecoder {
                 let opty = bc_ty(s, cx, r.next(s)?)?;
                 let count = self.absolute(s, cx, r.next(s)?, opty)?;
                 let rec = r.next(s)?;
-                if rec & (ALLOCA_INALLOCA | ALLOCA_SWIFTERROR) != 0
-                    || rec & ALLOCA_EXPLICIT_TYPE == 0
-                {
+                if rec & (ALLOCA_INALLOCA | ALLOCA_SWIFTERROR) != 0 {
                     return Err(s.unsupported(Feature::Instruction { code }));
                 }
                 let upper = rec >> ALLOCA_ALIGN_UPPER_SHIFT;
@@ -1131,15 +1149,38 @@ impl FnDecoder {
                     return Err(bad());
                 }
                 let align = align((rec & ALLOCA_ALIGN_LOWER) | (upper << 5)).ok_or_else(bad)?;
-                let ty = bc_ty(s, cx, ty_raw)?;
-                let raw_space = match r.opt() {
-                    Some(sp) => u32::try_from(sp).map_err(|_| bad())?,
-                    None => cx.alloca_space,
+                let (ty, ty_id, ptr) = if rec & ALLOCA_EXPLICIT_TYPE != 0 {
+                    let ty = bc_ty(s, cx, ty_raw)?;
+                    let raw_space = match r.opt() {
+                        Some(sp) => u32::try_from(sp).map_err(|_| bad())?,
+                        None => cx.alloca_space,
+                    };
+                    let space = AddrSpace::from_raw(raw_space).map_err(|u| s.unsupported(u.feature))?;
+                    let ptr = self.intern(cx, Type::Ptr { space }, m)?;
+                    let ty_id = u32::try_from(ty_raw).map_err(|_| bad())?;
+                    (ty, ty_id, ptr)
+                } else {
+                    // Pre-3.7 typed-pointer spelling (emitted by Apple libGLVMPlugin for OpenGL
+                    // shaders): `ty_raw` is the result pointer type `T*` whose pointee is the
+                    // allocated element type `T`.
+                    let ptr_ty = bc_ty(s, cx, ty_raw)?;
+                    let ptr_space = match cx.types.get(ptr_ty) {
+                        Some(Type::Ptr { space }) => *space,
+                        _ => return Err(bad()),
+                    };
+                    let space = match r.opt() {
+                        Some(sp) => {
+                            let raw_space = u32::try_from(sp).map_err(|_| bad())?;
+                            AddrSpace::from_raw(raw_space).map_err(|u| s.unsupported(u.feature))?
+                        }
+                        None => ptr_space,
+                    };
+                    let elem_id = cx.bc_types.pointee(ty_raw).ok_or_else(bad)?;
+                    let ty = bc_ty(s, cx, u64::from(elem_id))?;
+                    let ptr = self.intern(cx, Type::Ptr { space }, m)?;
+                    (ty, elem_id, ptr)
                 };
-                let space = AddrSpace::from_raw(raw_space).map_err(|u| s.unsupported(u.feature))?;
-                let ptr = self.intern(cx, Type::Ptr { space }, m)?;
                 // `getVirtualTypeID(AI->getType(), TyID)`.
-                let ty_id = u32::try_from(ty_raw).map_err(|_| bad())?;
                 let tid = cx.type_ids.id(cx.bc_types, ptr, &[ty_id], m)?;
                 let kind = InstKind::Alloca { ty, count, align };
                 self.push(s, cx, code, (ptr, tid), kind, m)
@@ -1149,7 +1190,7 @@ impl FnDecoder {
                 let fixed = if code == FUNC_LOAD { 2 } else { 4 };
                 let tid = if r.left() == fixed + 1 {
                     table_id(s, cx, r.next(s)?)?
-                } else if r.left() == fixed && code == FUNC_LOAD {
+                } else if r.left() == fixed {
                     // The typed-pointer spelling without an explicit type (pre-3.7 writers): the
                     // pointer operand's contained type, as LLVM's reader takes it
                     // (`BitcodeReader.cpp:6418-6436` at `llvmorg-23.1.2`).
@@ -1157,9 +1198,6 @@ impl FnDecoder {
                         return Err(bad());
                     }
                     Self::contained(cx, ptr_tid, 0)
-                } else if r.left() == fixed {
-                    // The same spelling of `load atomic`, which this file's writers never use.
-                    return Err(s.unsupported(Feature::Instruction { code }));
                 } else {
                     return Err(bad());
                 };
@@ -1184,16 +1222,32 @@ impl FnDecoder {
                 };
                 self.push(s, cx, code, (ty, tid), kind, m)
             }
-            FUNC_STORE | FUNC_STOREATOMIC => {
-                let (ptr, _) = self.pair(s, cx, &mut r, m)?;
-                let (val, _) = self.pair(s, cx, &mut r, m)?;
-                let fixed = if code == FUNC_STORE { 2 } else { 4 };
+            FUNC_STORE | FUNC_STOREATOMIC | FUNC_STORE_OLD | FUNC_STOREATOMIC_OLD => {
+                let (ptr, val) = if code == FUNC_STORE_OLD || code == FUNC_STOREATOMIC_OLD {
+                    let (ptr, ptr_ty, ptr_tid) = self.pair_id(s, cx, &mut r, m)?;
+                    if !matches!(cx.types.get(ptr_ty), Some(Type::Ptr { .. })) {
+                        return Err(bad());
+                    }
+                    let val_tid = Self::contained(cx, ptr_tid, 0);
+                    let val_ty = cx
+                        .type_ids
+                        .ty(cx.bc_types, val_tid)
+                        .ok_or_else(|| s.err(BitcodeError::BadType))?;
+                    let val = self.typed(s, cx, &mut r, val_ty, m)?;
+                    (ptr, val)
+                } else {
+                    let (ptr, _) = self.pair(s, cx, &mut r, m)?;
+                    let (val, _) = self.pair(s, cx, &mut r, m)?;
+                    (ptr, val)
+                };
+                let is_atomic = code == FUNC_STOREATOMIC || code == FUNC_STOREATOMIC_OLD;
+                let fixed = if is_atomic { 4 } else { 2 };
                 if r.left() != fixed {
                     return Err(bad());
                 }
                 let align = align(r.next(s)?).ok_or_else(bad)?;
                 let volatile = flag(s, code, r.next(s)?)?;
-                let atomic = if code == FUNC_STOREATOMIC {
+                let atomic = if is_atomic {
                     Some(self.atomic(s, cx, code, &mut r)?)
                 } else {
                     None
@@ -1283,11 +1337,11 @@ impl FnDecoder {
                     .id(cx.bc_types, res, &[cmp_tid, NO_TYPE_ID], m)?;
                 self.push(s, cx, code, (res, tid), kind, m)
             }
-            FUNC_GEP | FUNC_INBOUNDS_GEP_OLD => {
-                // `GEP: [flags, ty, base, indices...]`, and the typed-pointer spelling without
-                // the flags and the type (pre-3.7 writers): `INBOUNDS_GEP_OLD: [base,
-                // indices...]`, inbounds, its source element type the base pointer's contained
-                // type (`BitcodeReader.cpp:5383-5450` at `llvmorg-23.1.2`).
+            FUNC_GEP | FUNC_INBOUNDS_GEP_OLD | FUNC_GEP_OLD => {
+                // `GEP: [flags, ty, base, indices...]`, and the typed-pointer spellings without
+                // the flags and the type (pre-3.7 writers): `INBOUNDS_GEP_OLD` / `GEP_OLD: [base,
+                // indices...]`, source element type from the base pointer's contained type
+                // (`BitcodeReader.cpp:5383-5450` at `llvmorg-23.1.2`).
                 let explicit = if code == FUNC_GEP {
                     let flags = r.next(s)?;
                     // inbounds (bit 0); nusw and nuw (bits 1, 2) are dropped.
@@ -1302,7 +1356,10 @@ impl FnDecoder {
                 let (flags, src_tid) = match explicit {
                     Some(e) => e,
                     // A vector of pointers (a vector GEP) is refused below.
-                    None => (1, Self::contained(cx, base_tid, 0)),
+                    None => (
+                        u64::from(code == FUNC_INBOUNDS_GEP_OLD),
+                        Self::contained(cx, base_tid, 0),
+                    ),
                 };
                 let mut idx = Vec::new();
                 m.reserve(&mut idx, r.left())?;

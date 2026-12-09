@@ -129,13 +129,17 @@ pub(super) fn decode(
             Named::Version => abi.air_version = Some(version(m, single(ops, &site)?, &site)?),
             Named::LanguageVersion => {
                 let mut n = Ops::node(m, single(ops, &site)?, site.clone())?;
-                if n.string(Some("air.language_version"))? != b"Metal" {
+                let lang = n.string(Some("air.language_version"))?;
+                if lang != b"Metal" && lang != b"OpenGL GLSL" {
                     return Err(site.err(AbiError::BadValue, Some("air.language_version")));
                 }
+                let major = n.u32(None)?;
+                let minor = if n.is_done() { 0 } else { n.u32(None)? };
+                let patch = if n.is_done() { 0 } else { n.u32(None)? };
                 abi.language = Some(LanguageVersion(Version {
-                    major: n.u32(None)?,
-                    minor: n.u32(None)?,
-                    patch: n.u32(None)?,
+                    major,
+                    minor,
+                    patch,
                 }));
                 n.finish()?;
             }
@@ -345,6 +349,9 @@ fn compile_options(
             b"air.compile.framebuffer_fetch_disable" => (&mut c.framebuffer_fetch, false),
             b"air.compile.denorms_disable" => {
                 c.denorms_disable = true;
+                continue;
+            }
+            b"air.compile.native_double_disable" | b"air.compile.native_double_enable" => {
                 continue;
             }
             _ => return Err(site.unknown(key, saw_str(option))),
