@@ -474,6 +474,19 @@ unsafe fn stage_impl(
                 }
                 ResourceKind::Texture | ResourceKind::StorageImage | ResourceKind::Sampler | ResourceKind::StaticSampler | ResourceKind::SynthesizedNullTexture | ResourceKind::SynthesizedReadSampler => {
                     let d = b.descriptor.ok_or("a texture or sampler without a descriptor")?;
+                    // array<sampler, N>: the module declares one sampler per element at consecutive bindings, so each element is a sampler of its own here. ANGLE passes the samplers
+                    // of a WebGL shader's sampler array this way.
+                    if b.kind == ResourceKind::Sampler && d.set == out.set && d.count > 1 {
+                        for k in 0..d.count {
+                            let i = out.binding_count as usize;
+                            if i >= RN_AIR_MAX_BINDINGS {
+                                return Err("too many resources".into());
+                            }
+                            out.bindings[i] = RnAirBinding { metal_index: b.metal_index + k, binding: d.binding + k, kind: 3, ..Default::default() };
+                            out.binding_count += 1;
+                        }
+                        continue;
+                    }
                     if d.set != out.set || d.count != 1 {
                         return Err(format!("resource {} is in set {} with count {}: not supported", b.metal_index, d.set, d.count));
                     }

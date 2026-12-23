@@ -1461,6 +1461,17 @@ impl Ctx {
 
 mod access;
 mod air_calls;
+
+thread_local! {
+    static NULL_TEXTURE_RESULTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How many texture reads this thread's translations have answered with zero since the last call, because the texture
+/// operand resolved to no image.
+pub(crate) fn take_null_texture_results() -> u32 {
+    NULL_TEXTURE_RESULTS.with(|c| c.replace(0))
+}
+
 mod aliased_imageblock;
 mod emitted_inline;
 mod finalize;

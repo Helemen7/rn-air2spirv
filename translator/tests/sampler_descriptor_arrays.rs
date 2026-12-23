@@ -10,6 +10,7 @@
 //! Only a constant index is lowered: Metal never emits anything else for a sampler array (WebGL2
 //! rejects "array index for samplers must be constant integral expressions").
 use metal2vulkan::passes::Stage;
+use metal2vulkan::passes::TransformOptions;
 use metal2vulkan::{disassemble, inline_and_forward_object_fields, translate_native_no_retry, translate_sanitized_native};
 use std::path::PathBuf;
 
@@ -241,4 +242,29 @@ fn a_sampler_array_element_reached_through_angles_texture_env_samples_its_own_el
         .collect();
     assert!(images.len() == 2 && images[0] != images[1], "each light reads its own shadow map:\n{asm}");
     spirv_val(&spv);
+}
+
+#[test]
+fn an_external_texture_env_helper_does_not_leave_samples_answered_with_zero() {
+    // ANGLE's own output leaves the user main an external definition, which the inliner does not splice, and the module
+    // then translated without an error and without a sample: the glyphs of xterm.js's WebGL renderer were invisible.
+    let external = TEXTURE_ENV.replace("define internal fastcc float @shadow", "define float @shadow").replace("fastcc ", "");
+    assert_ne!(external, TEXTURE_ENV);
+    // ... and it stores the first field's pointer through a bitcast of the object itself when no field comes before it.
+    let first_field = external
+        .replace("%struct.ANGLE_TextureEnvs = type { %struct.ANGLE_TextureEnv, %\"struct.metal::array.4\" }", "%struct.ANGLE_TextureEnvs = type { %\"struct.metal::array.4\" }")
+        .lines()
+        .filter(|line| !["  %15 = ", "  store ptr %9, ptr %15", "  %16 = ", "  store ptr %10, ptr %16"].iter().any(|p| line.starts_with(p)))
+        .map(|line| line.replace("ptr %11, i64 0, i32 1", "ptr %11, i64 0, i32 0").replace("%18 = bitcast ptr %17 to ptr", "%18 = bitcast ptr %11 to ptr") + "\n")
+        .collect::<String>();
+    assert!(first_field.contains("%18 = bitcast ptr %11 to ptr"));
+    for text in [TEXTURE_ENV, external.as_str(), first_field.as_str()] {
+        let (spv, _) = metal2vulkan::translate_text_reflected_specialized(
+            text, Stage::Fragment, &std::env::temp_dir(), TransformOptions::default(), &[], &[],
+        )
+        .unwrap_or_else(|e| panic!("the module must translate: {e}"));
+        let asm = disassemble(&spv).expect("disassemble");
+        assert_eq!(asm.matches("OpImageSampleDref").count(), 2, "both shadow maps are sampled:\n{asm}");
+        spirv_val(&spv);
+    }
 }

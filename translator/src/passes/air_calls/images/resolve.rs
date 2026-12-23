@@ -342,6 +342,7 @@ pub(in crate::passes) fn lower_null_texture_result(
     rty: Word,
 ) -> Result<Vec<Instruction>, String> {
     absent_texture_operand_is_certain(ctx)?;
+    crate::passes::NULL_TEXTURE_RESULTS.with(|c| c.set(c.get() + 1));
     let rdef = type_def_of(ctx, rty);
     let is_struct = rdef
         .as_ref()

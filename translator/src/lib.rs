@@ -748,13 +748,31 @@ fn translate_sanitized_specialized(
         .as_deref()
         .map(layout::AirDataLayout::parse)
         .transpose()?;
-    let (spv, mut reflection) = translate_sanitized_native_reflected_with_layout(
-        specialized.as_ref(),
-        stage,
-        tmp,
-        options,
-        parsed_datalayout,
-    )?;
+    let translate = |ll: &str| {
+        passes::take_null_texture_results();
+        translate_sanitized_native_reflected_with_layout(ll, stage, tmp, options.clone(), parsed_datalayout.clone())
+            .map(|r| (r, passes::take_null_texture_results()))
+    };
+    let mut result = translate(specialized.as_ref());
+    // ANGLE hands a WebGL shader's sampler array to its user main as an object of pointers to the elements of
+    // array<texture2d, N> and array<sampler, N>. As written, a pointer read back from that object is no image or sampler:
+    // the module fails, or the sample is answered with zero without an error (xterm.js draws its glyphs this way: invisible
+    // text). Inlining the helper and forwarding the object's fields recovers the elements. Only for a module with such an
+    // array, and only kept when it leaves fewer reads answered with zero; every other module keeps its translation as written.
+    let has_resource_array = specialized.lines().any(|line| {
+        line.starts_with("define ") && line.contains(" x ptr addrspace(") && line.contains("ptr byval([")
+    });
+    let lost = result.as_ref().map_or(u32::MAX, |(_, zeroed)| *zeroed);
+    if lost > 0 && has_resource_array {
+        let internal = native::internalize_helpers(specialized.as_ref());
+        let ll = internal.as_deref().unwrap_or(specialized.as_ref());
+        if let Some(Ok(retry)) = inline_and_forward_object_fields(ll).map(|ll| translate(&ll)) {
+            if retry.1 < lost {
+                result = Ok(retry);
+            }
+        }
+    }
+    let ((spv, mut reflection), _) = result?;
     reflection.datalayout = datalayout;
     Ok((spv, reflection))
 }
