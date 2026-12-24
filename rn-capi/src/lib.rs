@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod argbuf;
 mod bufarray;
 mod llvmc;
+mod reduce;
 mod stitch;
 
 pub const RN_AIR_MAX_BINDINGS: usize = 64;
@@ -260,7 +261,7 @@ fn translate(bitcode: &[u8], entry: &str, stage: u32, samples: u32, tgs: &[RnAir
     if let Some(text) = text {
         let text = lower_pcie_atomics(text)?;
         // the directory is not made: with validation in this process the translator writes nothing there
-        return metal2vulkan::translate_text_reflected_specialized(&text, st, &dir, options, by_index, by_name);
+        return metal2vulkan::translate_text_reflected_specialized(&text, st, &dir, options, by_index, by_name, Some(&reduce::reduce));
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("scratch directory: {e}"))?;
     let path = dir.join("in.air");

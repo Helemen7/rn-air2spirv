@@ -260,7 +260,7 @@ fn an_external_texture_env_helper_does_not_leave_samples_answered_with_zero() {
     assert!(first_field.contains("%18 = bitcast ptr %11 to ptr"));
     for text in [TEXTURE_ENV, external.as_str(), first_field.as_str()] {
         let (spv, _) = metal2vulkan::translate_text_reflected_specialized(
-            text, Stage::Fragment, &std::env::temp_dir(), TransformOptions::default(), &[], &[],
+            text, Stage::Fragment, &std::env::temp_dir(), TransformOptions::default(), &[], &[], None,
         )
         .unwrap_or_else(|e| panic!("the module must translate: {e}"));
         let asm = disassemble(&spv).expect("disassemble");

@@ -698,11 +698,13 @@ pub fn translate_reflected_specialized(
     by_name: &[(String, Vec<u8>)],
 ) -> Result<(Vec<u8>, reflect::ShaderReflection), String> {
     let (san_ll, datalayout) = tools::air_to_sanitized_ll_with_datalayout(src, tmp)?;
-    translate_sanitized_specialized(san_ll, datalayout, stage, tmp, options, by_index, by_name)
+    translate_sanitized_specialized(san_ll, datalayout, stage, tmp, options, by_index, by_name, None)
 }
 
 /// The same for a function whose LLVM text is already in memory (a caller that disassembled the bitcode itself, or built the module): no tool is run and no file is read.
 /// `tmp` is passed on as for the other entry points; with validation off (`METAL2VULKAN_NO_VALIDATE`) nothing is written there.
+/// `reduce` may answer with a smaller text of the same function once the constants have their values (the caller has LLVM at hand, this crate does not); its translation is
+/// used only when it succeeds with no texture read answered with zero, otherwise the specialized text is translated as written.
 pub fn translate_text_reflected_specialized(
     ll_text: &str,
     stage: passes::Stage,
@@ -710,11 +712,16 @@ pub fn translate_text_reflected_specialized(
     options: passes::TransformOptions,
     by_index: &[(u32, Vec<u8>)],
     by_name: &[(String, Vec<u8>)],
+    reduce: Option<Reducer<'_>>,
 ) -> Result<(Vec<u8>, reflect::ShaderReflection), String> {
     let (san_ll, datalayout) = tools::sanitize_ll_text_with_datalayout(ll_text);
-    translate_sanitized_specialized(san_ll, datalayout, stage, tmp, options, by_index, by_name)
+    translate_sanitized_specialized(san_ll, datalayout, stage, tmp, options, by_index, by_name, reduce)
 }
 
+/// Gives a smaller text of a specialized function, or None when there is nothing to gain or it cannot be done.
+pub type Reducer<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+#[allow(clippy::too_many_arguments)]
 fn translate_sanitized_specialized(
     san_ll: String,
     datalayout: Option<String>,
@@ -723,6 +730,7 @@ fn translate_sanitized_specialized(
     options: passes::TransformOptions,
     by_index: &[(u32, Vec<u8>)],
     by_name: &[(String, Vec<u8>)],
+    reduce: Option<Reducer<'_>>,
 ) -> Result<(Vec<u8>, reflect::ShaderReflection), String> {
     let declared = meta::parse_function_constants(&san_ll);
     if std::env::var_os("RN_AIR_DEBUG").is_some() {
@@ -753,6 +761,19 @@ fn translate_sanitized_specialized(
         translate_sanitized_native_reflected_with_layout(ll, stage, tmp, options.clone(), parsed_datalayout.clone())
             .map(|r| (r, passes::take_null_texture_results()))
     };
+    if let Some(reduced) = reduce.and_then(|r| r(specialized.as_ref())) {
+        let why = match translate(&reduced) {
+            Ok(((spv, mut reflection), 0)) => {
+                reflection.datalayout = datalayout;
+                return Ok((spv, reflection));
+            }
+            Ok((_, zeroed)) => format!("{zeroed} texture reads answered with zero"),
+            Err(e) => e,
+        };
+        if std::env::var_os("RN_AIR_DEBUG").is_some() {
+            eprintln!("the reduced text is not used: {why}");
+        }
+    }
     let mut result = translate(specialized.as_ref());
     // ANGLE hands a WebGL shader's sampler array to its user main as an object of pointers to the elements of
     // array<texture2d, N> and array<sampler, N>. As written, a pointer read back from that object is no image or sampler:
