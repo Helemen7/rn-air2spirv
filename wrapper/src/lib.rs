@@ -624,10 +624,10 @@ mod gl_translation_tests {
     use spirv_tools::val::Validator;
 
     #[test]
-    fn minecraft_uniform_and_sampler_shaders_validate_through_address_lowering() {
+    fn gl_uniform_and_sampler_shaders_validate_through_address_lowering() {
         for ll in [
-            include_str!("../../translator/tests/fixtures/gl/ivec3_uniform_through_float_gep.ll"),
-            include_str!("../../translator/tests/fixtures/gl/sampler2d_param_chosen_by_constant.ll"),
+            include_str!("../../translator/tests/fixtures/own/gl_int3_member.ll"),
+            include_str!("../../translator/tests/fixtures/own/gl_sampler_unit.ll"),
         ] {
             let spv = translate_one(ll, Stage::Vertex).expect("GL vertex shader translates");
             let lowered = buffer_addresses::lower(&spv).expect("buffer-address lowering");

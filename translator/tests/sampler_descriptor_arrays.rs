@@ -185,7 +185,10 @@ fn a_sampler_array_past_the_sampler_indices_of_a_stage_fallbacks() {
     }
 }
 
-const TEXTURE_ENV: &str = include_str!("fixtures/gl/sampler_array_through_texture_env.ll");
+/// The env object starts with the element pointers, so the first one is stored through the object's own address ...
+const TEXTURE_ENV: &str = include_str!("fixtures/own/lights_env.ll");
+/// ... and here a field comes before them.
+const TEXTURE_ENV_AFTER_FIELD: &str = include_str!("fixtures/own/lights_env_after_field.ll");
 
 /// The binding of the sampler variable an `OpSampledImage` combines, through its `OpLoad`.
 fn sampler_binding_of(asm: &str, ops: &[(&str, &str)], sampled_image: &str) -> Option<u32> {
@@ -204,61 +207,50 @@ fn a_sampler_array_element_reached_through_angles_texture_env_samples_its_own_el
     // #449: the shadow map of light 1 is element 1 of both arrays. As written the helper's sampler is a pointer read out
     // of the env object, which has no sampler state; the inline retry must forward it, and must also see the element
     // through the `metal::sampler`/`metal::depth2d` wrappers, or element 1's samples silently fold to zero.
-    if let Ok(spv) = translate_native_no_retry(TEXTURE_ENV, Stage::Fragment) {
+    for text in [TEXTURE_ENV, TEXTURE_ENV_AFTER_FIELD] {
+        // (Translated as written such a module fails or loses its samples; the test below goes through the entry point
+        // that notices it.)
+        let retry = inline_and_forward_object_fields(text).expect("the helper is inlined");
+        let spv = translate_native_no_retry(&retry, Stage::Fragment)
+            .unwrap_or_else(|e| panic!("the inline retry must translate: {e}\n{retry}"));
         let asm = disassemble(&spv).expect("disassemble");
+        if std::env::var_os("M2V_SHOW_ASM").is_some() {
+            eprintln!("{asm}");
+        }
+        let ops = operations(&asm);
+        let dref: Vec<&str> = ops
+            .iter()
+            .filter_map(|(_, body)| {
+                body.strip_prefix("OpImageSampleDref")?.split_whitespace().nth(2).map(bare)
+            })
+            .collect();
+        assert_eq!(dref.len(), 2, "one depth compare per light, none folded away:\n{asm}");
+        let first = metal2vulkan::reflect::sampler_resource_binding(0).expect("sampler band");
+        let mut bindings: Vec<Option<u32>> =
+            dref.iter().map(|si| sampler_binding_of(&asm, &ops, si)).collect();
+        bindings.sort();
         assert_eq!(
-            asm.matches("OpImageSampleDref").count(),
-            2,
-            "a module that translates as written must still sample both shadow maps:\n{asm}"
+            bindings,
+            vec![Some(first), Some(first + 1)],
+            "light 0 samples with element 0 and light 1 with element 1:\n{asm}"
         );
+        let images: Vec<&str> = dref
+            .iter()
+            .filter_map(|si| operands_of(&ops, si, "OpSampledImage ")?.split_whitespace().nth(1).map(bare))
+            .collect();
+        assert!(images.len() == 2 && images[0] != images[1], "each light reads its own shadow map:\n{asm}");
+        spirv_val(&spv);
     }
-    let retry = inline_and_forward_object_fields(TEXTURE_ENV).expect("the helper is inlined");
-    let spv = translate_native_no_retry(&retry, Stage::Fragment)
-        .unwrap_or_else(|e| panic!("the inline retry must translate: {e}\n{retry}"));
-    let asm = disassemble(&spv).expect("disassemble");
-    if std::env::var_os("M2V_SHOW_ASM").is_some() {
-        eprintln!("{asm}");
-    }
-    let ops = operations(&asm);
-    let dref: Vec<&str> = ops
-        .iter()
-        .filter_map(|(_, body)| {
-            body.strip_prefix("OpImageSampleDref")?.split_whitespace().nth(2).map(bare)
-        })
-        .collect();
-    assert_eq!(dref.len(), 2, "one depth compare per light, none folded away:\n{asm}");
-    let first = metal2vulkan::reflect::sampler_resource_binding(0).expect("sampler band");
-    let mut bindings: Vec<Option<u32>> =
-        dref.iter().map(|si| sampler_binding_of(&asm, &ops, si)).collect();
-    bindings.sort();
-    assert_eq!(
-        bindings,
-        vec![Some(first), Some(first + 1)],
-        "light 0 samples with element 0 and light 1 with element 1:\n{asm}"
-    );
-    let images: Vec<&str> = dref
-        .iter()
-        .filter_map(|si| operands_of(&ops, si, "OpSampledImage ")?.split_whitespace().nth(1).map(bare))
-        .collect();
-    assert!(images.len() == 2 && images[0] != images[1], "each light reads its own shadow map:\n{asm}");
-    spirv_val(&spv);
 }
 
 #[test]
 fn an_external_texture_env_helper_does_not_leave_samples_answered_with_zero() {
     // ANGLE's own output leaves the user main an external definition, which the inliner does not splice, and the module
     // then translated without an error and without a sample: the glyphs of xterm.js's WebGL renderer were invisible.
-    let external = TEXTURE_ENV.replace("define internal fastcc float @shadow", "define float @shadow").replace("fastcc ", "");
-    assert_ne!(external, TEXTURE_ENV);
-    // ... and it stores the first field's pointer through a bitcast of the object itself when no field comes before it.
-    let first_field = external
-        .replace("%struct.ANGLE_TextureEnvs = type { %struct.ANGLE_TextureEnv, %\"struct.metal::array.4\" }", "%struct.ANGLE_TextureEnvs = type { %\"struct.metal::array.4\" }")
-        .lines()
-        .filter(|line| !["  %15 = ", "  store ptr %9, ptr %15", "  %16 = ", "  store ptr %10, ptr %16"].iter().any(|p| line.starts_with(p)))
-        .map(|line| line.replace("ptr %11, i64 0, i32 1", "ptr %11, i64 0, i32 0").replace("%18 = bitcast ptr %17 to ptr", "%18 = bitcast ptr %11 to ptr") + "\n")
-        .collect::<String>();
-    assert!(first_field.contains("%18 = bitcast ptr %11 to ptr"));
-    for text in [TEXTURE_ENV, external.as_str(), first_field.as_str()] {
+    let external = |text: &str| text.replace("define internal fastcc float @", "define float @").replace("fastcc ", "");
+    let (first, after) = (external(TEXTURE_ENV), external(TEXTURE_ENV_AFTER_FIELD));
+    assert!(first != TEXTURE_ENV && after != TEXTURE_ENV_AFTER_FIELD);
+    for text in [TEXTURE_ENV, TEXTURE_ENV_AFTER_FIELD, first.as_str(), after.as_str()] {
         let (spv, _) = metal2vulkan::translate_text_reflected_specialized(
             text, Stage::Fragment, &std::env::temp_dir(), TransformOptions::default(), &[], &[], None,
         )
