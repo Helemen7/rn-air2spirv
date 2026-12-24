@@ -27,16 +27,16 @@ fn spirv_val(spv: &[u8]) {
 
 #[test]
 fn an_ivec3_uniform_at_offset_zero_of_a_float_gep_translates() {
-    let ll = include_str!("fixtures/gl/ivec3_uniform_through_float_gep.ll");
+    let ll = include_str!("fixtures/own/gl_int3_member.ll");
     let spv = translate_sanitized_native(ll, Stage::Vertex, &tmp()).expect("the ivec3 uniform load must translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("OpConvertSToF"), "the ivec3 difference is converted to float:\n{asm}");
+    assert!(asm.contains("OpConvertSToF"), "the integers are converted to float:\n{asm}");
     spirv_val(&spv);
 }
 
 #[test]
 fn a_sampler2d_parameter_chosen_by_a_constant_index_samples_that_pair() {
-    let ll = include_str!("fixtures/gl/sampler2d_param_chosen_by_constant.ll");
+    let ll = include_str!("fixtures/own/gl_sampler_unit.ll");
     let spv = translate_sanitized_native(ll, Stage::Vertex, &tmp()).expect("the lightmap lookup must translate");
     let asm = disassemble(&spv).expect("disassemble");
     if std::env::var_os("M2V_SHOW_ASM").is_some() { eprintln!("{asm}"); }
@@ -46,12 +46,12 @@ fn a_sampler2d_parameter_chosen_by_a_constant_index_samples_that_pair() {
 }
 
 
-// Dome Keeper (Godot's GL compatibility renderer): the helper is called twice, the caller stores the same unit before
+// The helper is called twice, the caller stores the same unit before
 // each call, and the emitter lowers the switch over units to a chain of compares (one header per case, the last cases
-// joined by an inner phi). The sample must use the pair for unit 3, the third (texture/sampler index 2).
+// joined by an inner phi). The sample must use the pair for unit 5, the third (texture/sampler index 2).
 #[test]
 fn a_sampler2d_parameter_stored_before_each_of_two_calls_samples_that_pair() {
-    let ll = include_str!("fixtures/gl/sampler2d_param_two_calls_switch_chain.ll");
+    let ll = include_str!("fixtures/own/gl_sampler_unit_twice.ll");
     let spv = translate_sanitized_native(ll, Stage::Fragment, &tmp()).expect("the outline lookups must translate");
     let asm = disassemble(&spv).expect("disassemble");
     if std::env::var_os("M2V_SHOW_ASM").is_some() { eprintln!("{asm}"); }

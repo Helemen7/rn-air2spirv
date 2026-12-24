@@ -5,7 +5,7 @@ use metal2vulkan::{disassemble, translate_native_no_retry_constructed_with_optio
 fn vertex_outputs_survive_a_buffer_layout_type_alias() {
     // The return aggregate has the same shape as a nested buffer record. Input
     // layout construction clones that shared type; outputs must use the clone.
-    let air = include_str!("fixtures/stage_output/buffer_return_alias.ll");
+    let air = include_str!("fixtures/own/record_return.ll");
     let bytes = translate_native_no_retry_constructed_with_options(
         air, Stage::Vertex, TransformOptions::default(),
     ).expect("translate vertex");
