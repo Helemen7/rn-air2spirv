@@ -201,85 +201,22 @@ impl Emitter {
         Ok(true)
     }
 
-    pub(in crate::native::emitter) fn emit_llvm_usub_sat_call(
-        &mut self,
-        call: &LlCall,
-        name: &str,
-        instructions: &mut Vec<Instruction>,
-    ) -> Result<bool, String> {
-        if !call.callee.starts_with("llvm.usub.sat.") {
-            return Ok(false);
-        }
-        if call.args.len() != 2 {
-            return Err(format!(
-                "native emitter: {} expects two operands",
-                call.callee
-            ));
-        }
-        let result_ty = self.resolve_type(&call.ret)?;
-        if !is_integer_type(&result_ty) {
-            return Err(format!(
-                "native emitter: {} expects integer result, got {result_ty:?}",
-                call.callee
-            ));
-        }
-        let lhs = &call.args[0];
-        let rhs = &call.args[1];
-        let lhs_ty = self.resolve_type(&lhs.ty)?;
-        let rhs_ty = self.resolve_type(&rhs.ty)?;
-        if lhs_ty != result_ty || rhs_ty != result_ty {
-            return Err(format!(
-                "native emitter: {} operand/result type mismatch {lhs_ty:?}, {rhs_ty:?}, {result_ty:?}",
-                call.callee
-            ));
-        }
-
-        let cmp_ty = int_compare_result_type(&result_ty)?;
-        let cmp_ty_id = self.type_id(&cmp_ty)?;
-        let result_ty_id = self.type_id(&result_ty)?;
-        let lhs_id = self.value_id_in(&lhs.value, &lhs.ty, instructions)?;
-        let rhs_id = self.value_id_in(&rhs.value, &rhs.ty, instructions)?;
-        let underflow = self.fresh();
-        instructions.push(Self::inst(
-            Op::ULessThan,
-            Some(cmp_ty_id),
-            Some(underflow),
-            vec![Operand::IdRef(lhs_id), Operand::IdRef(rhs_id)],
-        ));
-        let sub = self.fresh();
-        instructions.push(Self::inst(
-            Op::ISub,
-            Some(result_ty_id),
-            Some(sub),
-            vec![Operand::IdRef(lhs_id), Operand::IdRef(rhs_id)],
-        ));
-        let zero = self.const_null(&result_ty)?;
-        let result = self.result_id(name, &result_ty)?;
-        instructions.push(Self::inst(
-            Op::Select,
-            Some(result_ty_id),
-            Some(result),
-            vec![
-                Operand::IdRef(underflow),
-                Operand::IdRef(zero),
-                Operand::IdRef(sub),
-            ],
-        ));
-        self.record_int_alignment(name, &result_ty, 1);
-        Ok(true)
-    }
-
     pub(in crate::native::emitter) fn emit_air_saturating_add_sub_call(
         &mut self,
         call: &LlCall,
         name: &str,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
-        const MEMBERS: [(&str, bool, bool); 4] = [
+        // Metal's add_sat/sub_sat, and the LLVM intrinsics the Metal compiler folds clamped arithmetic into (ggml's topk shader has llvm.uadd.sat).
+        const MEMBERS: [(&str, bool, bool); 8] = [
             ("air.add_sat.u.", true, false),
             ("air.add_sat.s.", true, true),
             ("air.sub_sat.u.", false, false),
             ("air.sub_sat.s.", false, true),
+            ("llvm.uadd.sat.", true, false),
+            ("llvm.sadd.sat.", true, true),
+            ("llvm.usub.sat.", false, false),
+            ("llvm.ssub.sat.", false, true),
         ];
         let Some(&(_, is_add, signed)) = MEMBERS
             .iter()

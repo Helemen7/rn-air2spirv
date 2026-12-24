@@ -963,7 +963,25 @@ fn link_visible(kernel: &[u8], fns: &[(String, Vec<u8>)]) -> Result<String, Stri
     // (its function constants take their defaults).
     for (name, t) in fns {
         let m = if is_bc(t) {
-            dag_callee_module(&mut ctx, &DagFunction { name: name.clone(), symbol: name.clone(), bitcode: t.clone(), consts: Vec::new() })?
+            // The kernel refers to a function by its specialized name (`custom_fn`), the module defines it under its own symbol (`clampToEdges_v1`): when the module does not
+            // define `name` and defines one function, that function is the one, and it is renamed.
+            let symbol = {
+                let probe = ctx.parse_bitcode(t, name)?;
+                let text = ctx.print(probe);
+                let (plain, quoted) = (format!("@{name}("), format!("@\"{name}\"("));
+                let all_defs: Vec<&str> = text.lines().filter(|l| l.starts_with("define ")).collect();
+                // the visible function is the one with external linkage: its helpers are internal
+                let defs: Vec<&str> = all_defs.iter().copied().filter(|l| !l.starts_with("define internal ") && !l.starts_with("define private ")).collect();
+                if all_defs.iter().any(|l| l.contains(&plain) || l.contains(&quoted)) || defs.len() != 1 {
+                    name.clone()
+                } else {
+                    let l = defs[0];
+                    let at = l.find('@').unwrap_or(0) + 1;
+                    let rest = &l[at..];
+                    if let Some(q) = rest.strip_prefix('"') { q.split('"').next().unwrap_or(name).to_string() } else { rest.split('(').next().unwrap_or(name).to_string() }
+                }
+            };
+            dag_callee_module(&mut ctx, &DagFunction { name: name.clone(), symbol, bitcode: t.clone(), consts: Vec::new() })?
         } else {
             ctx.parse_text(&String::from_utf8_lossy(t), name)?
         };
@@ -1007,6 +1025,22 @@ fn link_visible(kernel: &[u8], fns: &[(String, Vec<u8>)]) -> Result<String, Stri
         }
         out.push_str(line);
         out.push('\n');
+    }
+    // The given functions become internal, so that the inliner takes them into their callers: the code that follows reads a pointer argument (a texture of the caller) only where it
+    // is the caller's own parameter, and a call that stays leaves those pointers to a function of its own.
+    {
+        let mut internalized = String::with_capacity(out.len());
+        for line in out.lines() {
+            let mut l = line.to_string();
+            if let Some(rest) = line.strip_prefix("define ") {
+                if fns.iter().any(|(n, _)| rest.contains(&format!("@{n}(")) || rest.contains(&format!("@\"{n}\"("))) && !rest.starts_with("internal ") && !rest.starts_with("private ") {
+                    l = format!("define internal {rest}");
+                }
+            }
+            internalized.push_str(&l);
+            internalized.push('\n');
+        }
+        out = internalized;
     }
     let dest = ctx.parse_text(&out, "kernel")?;
     ctx.run_passes(dest, "cgscc(inline)")?;

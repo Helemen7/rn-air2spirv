@@ -164,6 +164,78 @@ impl Emitter {
         Ok(true)
     }
 
+    /// A load narrower than the vector it reads, of another element type (`load <4 x i8>` through a pointer modeled
+    /// as `<2 x i32>`, ggml's iq2_xxs grid reads): the leading lanes that cover the result's width, reinterpreted.
+    /// Lane 0 holds the lowest bytes, as memory does on a little-endian target.
+    pub(in crate::native::emitter) fn emit_leading_lanes_reinterpret_load(
+        &mut self,
+        result: Word,
+        pointee: &LlType,
+        result_ty: &LlType,
+        ptr: Word,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let LlType::Vector(src_elem, src_lanes) = pointee else {
+            return Ok(false);
+        };
+        let (Some(elem_bits), Some(result_bits)) =
+            (bitcast_width(src_elem), bitcast_width(result_ty))
+        else {
+            return Ok(false);
+        };
+        if elem_bits == 0 || result_bits % elem_bits != 0 {
+            return Ok(false);
+        }
+        let taken = result_bits / elem_bits;
+        if taken == 0 || taken >= *src_lanes {
+            return Ok(false);
+        }
+        let pointee_type = self.type_id(pointee)?;
+        let loaded = self.fresh();
+        instructions.push(Self::inst(
+            Op::Load,
+            Some(pointee_type),
+            Some(loaded),
+            vec![Operand::IdRef(ptr)],
+        ));
+        let elem_type = self.type_id(src_elem)?;
+        let mut lanes = Vec::with_capacity(taken as usize);
+        for lane in 0..taken {
+            let extracted = self.fresh();
+            instructions.push(Self::inst(
+                Op::CompositeExtract,
+                Some(elem_type),
+                Some(extracted),
+                vec![Operand::IdRef(loaded), Operand::LiteralBit32(lane)],
+            ));
+            lanes.push(extracted);
+        }
+        let (leading, leading_ty) = if taken == 1 {
+            (lanes[0], (**src_elem).clone())
+        } else {
+            let leading_ty = LlType::Vector(src_elem.clone(), taken);
+            let leading_type = self.type_id(&leading_ty)?;
+            let leading = self.fresh();
+            instructions.push(Self::inst(
+                Op::CompositeConstruct,
+                Some(leading_type),
+                Some(leading),
+                lanes.into_iter().map(Operand::IdRef).collect(),
+            ));
+            (leading, leading_ty)
+        };
+        if !self.emit_i8_array_integer_bitcast(leading, &leading_ty, result_ty, result, instructions)? {
+            let result_type = self.type_id(result_ty)?;
+            instructions.push(Self::inst(
+                Op::Bitcast,
+                Some(result_type),
+                Some(result),
+                vec![Operand::IdRef(leading)],
+            ));
+        }
+        Ok(true)
+    }
+
     pub(in crate::native::emitter) fn emit_scalar_to_vector_load(
         &mut self,
         result: Word,

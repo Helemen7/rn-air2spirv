@@ -100,6 +100,9 @@ pub(super) struct Emitter {
     pointer_payload_values: HashSet<String>,
     pointer_phi_values: HashSet<String>,
     pointer_phi_incoming_values: HashSet<String>,
+    // Phis of the current function whose emission has finished. A pointer phi that finished without a provenance
+    // defines no index, so a later phi must not reserve one for it.
+    emitted_phi_values: HashSet<String>,
     tir_phi_incomings: HashMap<String, Vec<(LlValue, String)>>,
     function_param_pointees: HashMap<(String, usize), LlType>,
     function_param_nonnull: HashSet<(String, usize)>,
@@ -411,6 +414,7 @@ impl Emitter {
             pointer_payload_words: HashMap::default(),
             pointer_payload_values: HashSet::default(),
             pointer_phi_values: HashSet::default(),
+            emitted_phi_values: HashSet::default(),
             pointer_phi_incoming_values: HashSet::default(),
             tir_phi_incomings: HashMap::default(),
             function_param_pointees: HashMap::default(),

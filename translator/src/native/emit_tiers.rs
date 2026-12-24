@@ -502,6 +502,46 @@ pub(super) fn requires_device_address_model(parsed: &LlModule) -> bool {
         return true;
     }
 
+    // A device pointer phi or select whose arms come from different buffer parameters (ggml's concat loads
+    // `phi [gep %src0, i], [gep %src1, j]`) has no descriptor-indexed form: the raw pointer phi needs one root,
+    // so the phi fell to an unmodeled pointer and every load through it read a typed zero. As an address it is
+    // one 64-bit phi.
+    for function in &parsed.functions {
+        let params = function
+            .params
+            .iter()
+            .filter(|(_, ty)| matches!(ty, LlType::Ptr(1)))
+            .map(|(name, _)| name.as_str())
+            .collect::<HashSet<_>>();
+        // The arm's buffer parameter when the arm is a GEP taken directly off one. Phis of bare parameters and of
+        // selected pointers have constructions of their own (address phi, leafwise access trees).
+        let gep_root = |value: &LlValue| -> Option<String> {
+            let LlValue::Local(name) = value else { return None };
+            let gep = function
+                .carrier_insts()
+                .find(|inst| inst.result.as_deref() == Some(name.as_str()))?
+                .gep()
+                .clone()?;
+            match &gep.base.value {
+                LlValue::Local(base) if params.contains(base.as_str()) => Some(base.clone()),
+                _ => None,
+            }
+        };
+        let merges_buffers = function.carrier_insts().any(|inst| {
+            let Some((LlType::Ptr(1), incoming)) = inst.phi_incoming() else {
+                return false;
+            };
+            let roots = incoming
+                .iter()
+                .map(|(value, _)| gep_root(value))
+                .collect::<Option<HashSet<_>>>();
+            roots.is_some_and(|roots| roots.len() > 1)
+        });
+        if merges_buffers {
+            return true;
+        }
+    }
+
     for function in &parsed.functions {
         let generic_device_address_bases = function
             .carrier_insts()

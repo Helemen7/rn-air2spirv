@@ -353,6 +353,13 @@ impl Emitter {
                 let (Some(template), Some(index_ty)) = (template, index_ty) else {
                     if let Some(template) = template {
                         if self.tir_phi_incomings.contains_key(name) {
+                            // A phi emitted without a provenance (its arms have other roots) defines no index: a
+                            // reservation here would leave the index of this arm undefined ("owned Store references
+                            // undefined id"). Declining sends the outer phi to the construction that handles roots
+                            // that differ.
+                            if self.emitted_phi_values.contains(name) {
+                                return Ok(None);
+                            }
                             return self
                                 .reserve_pointer_provenance_from_template(name, template, false);
                         }

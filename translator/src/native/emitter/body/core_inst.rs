@@ -324,7 +324,16 @@ impl Emitter {
                 if let Some((phi_ty, parsed_incoming)) = &inst.phi_incoming() {
                     let (name, phi_ty, parsed_incoming) =
                         (name.clone(), phi_ty.clone(), parsed_incoming.clone());
-                    return self.emit_phi_resolved(name, &phi_ty, parsed_incoming, instructions);
+                    let emitted = self.emit_phi_resolved(
+                        name.clone(),
+                        &phi_ty,
+                        parsed_incoming,
+                        instructions,
+                    );
+                    if emitted.is_ok() {
+                        self.emitted_phi_values.insert(name);
+                    }
+                    return emitted;
                 }
             } else if inst.opcode == "bitcast" {
                 if let Some((src, dst_text)) = inst.bitcast() {
@@ -1763,9 +1772,6 @@ impl Emitter {
         if self.emit_llvm_abs_call(&call, &name, instructions)? {
             return Ok(());
         }
-        if self.emit_llvm_usub_sat_call(&call, &name, instructions)? {
-            return Ok(());
-        }
         if self.emit_air_saturating_add_sub_call(&call, &name, instructions)? {
             return Ok(());
         }
@@ -2615,6 +2621,15 @@ impl Emitter {
                         return Ok(());
                     }
                     if self.emit_scalar_narrowing_load(
+                        result,
+                        &pointee,
+                        &result_ty,
+                        ptr,
+                        instructions,
+                    )? {
+                        return Ok(());
+                    }
+                    if self.emit_leading_lanes_reinterpret_load(
                         result,
                         &pointee,
                         &result_ty,

@@ -37,7 +37,7 @@ declare i64 @llvm.umax.i64(i64, i64)
 }
 
 #[test]
-fn native_llvm_usub_sat_lowers_to_compare_select() {
+fn native_llvm_saturating_add_sub_lower_to_compare_select() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define i32 @sat32(i32 %a, i32 %b) {
@@ -52,15 +52,30 @@ entry:
   ret i64 %m
 }
 
+define i32 @addsat32(i32 %a, i32 %b) {
+entry:
+  %m = call i32 @llvm.uadd.sat.i32(i32 %a, i32 %b)
+  ret i32 %m
+}
+
+define i32 @saddsat32(i32 %a, i32 %b) {
+entry:
+  %m = call i32 @llvm.sadd.sat.i32(i32 %a, i32 %b)
+  ret i32 %m
+}
+
 declare i32 @llvm.usub.sat.i32(i32, i32)
 declare i64 @llvm.usub.sat.i64(i64, i64)
+declare i32 @llvm.uadd.sat.i32(i32, i32)
+declare i32 @llvm.sadd.sat.i32(i32, i32)
 "#;
     let asm = disassemble(&emit_vulkan_spirv(ll).expect("native emit")).expect("disassemble");
     assert!(asm.contains("OpULessThan"), "{asm}");
     assert!(asm.contains("OpISub"), "{asm}");
     assert!(asm.contains("OpSelect"), "{asm}");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
-    assert!(!asm.contains("llvm.usub.sat"), "{asm}");
+    assert!(asm.contains("OpIAdd"), "{asm}");
+    assert!(!asm.contains(".sat."), "{asm}");
 }
 
 #[test]

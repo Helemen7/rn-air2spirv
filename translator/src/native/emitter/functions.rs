@@ -428,6 +428,7 @@ impl Emitter {
         self.pointer_payload_values.clear();
         self.pointer_phi_values.clear();
         self.pointer_phi_incoming_values.clear();
+        self.emitted_phi_values.clear();
         self.tir_phi_incomings.clear();
         self.phi_edge_instructions.clear();
         self.phi_result_instructions.clear();

@@ -5,11 +5,13 @@ use crate::meta::{
 };
 use crate::spirv_module::Module;
 
+mod coherent;
 mod footprint;
 mod nonwritable;
 
 pub(crate) fn decorate_unwritten_descriptors(module: &mut Module) {
     nonwritable::decorate_unwritten_descriptors(module);
+    coherent::decorate_coherent_for_device_barriers(module);
 }
 
 pub const REFLECTION_VERSION: u32 = 56;
