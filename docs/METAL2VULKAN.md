@@ -106,7 +106,20 @@ B would replace pipeline creation, encoders, the heap, render passes and synchro
 device: IOSurface sharing, presentation to WindowServer, VCN video decode, memory budget and residency, MPS stitching, and the OpenGL
 path. None of these has an equivalent in the runtime.
 
-**Recommendation: A.** B is a rewrite of the plug-in, and the six items above stay our work. Look again when A is done and the runtime has been run on the card by itself.
+**State: open, to be decided with a prototype.** The first recommendation was A, partly because the runtime might not start on our driver.
+It does (2026-12-26, RX 7800 XT, upstream's conformance suite in processes of 12 cases, no GPU reset):
+
+| cases | same as Metal's recording | with a difference or a refusal | device lost |
+|---|---|---|---|
+| 2,924 | 2,553 | 352 (73 of them also on lavapipe) | 19 |
+
+- 18 of the 19 end with `The CS has been rejected (-22)`, all cases that use object or mesh functions. The likely reason is that RADV
+  submits an object function's work on the compute and graphics queues together and our bridge has no such submission; not confirmed.
+  In one process for the whole suite, the first of them makes every later case fail.
+- The 352 are not sorted yet. Among them are ASTC (42 refusals), extended-range and YCbCr sampling, NaN bits and small rounding steps.
+
+The suite does not test speed, WindowServer, presentation, IOSurface sharing or video. A prototype should run one application's compute
+work through the runtime, inside the plug-in and behind a switch, and compare time and results with the current path.
 
 ## Coverage of `rn-m2v`
 
