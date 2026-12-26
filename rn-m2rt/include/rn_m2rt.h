@@ -42,6 +42,9 @@ rn_rt_buffer *rn_rt_buffer_new(rn_rt_device *, uint64_t length, uint32_t storage
 // A shared buffer that is the caller's own pages: address and length at a multiple of the page size. They stay mapped until `release` is called, once, on any
 // thread, after the buffer is freed and the GPU is done with it. On failure they are the caller's again and `release` is not called.
 rn_rt_buffer *rn_rt_buffer_new_no_copy(rn_rt_device *, void *bytes, uint64_t length, void (*release)(void *context), void *context);
+// The same pages imported as a dma-buf (fd: what the Vulkan driver takes for them; the runtime closes it whatever the outcome). On a discrete GPU a texture over such a
+// buffer lies in place where the driver's linear image fits its pitch, and is a copy kept in step at each use otherwise. Not on Windows.
+rn_rt_buffer *rn_rt_buffer_new_dma_buf(rn_rt_device *, int fd, void *bytes, uint64_t length, void (*release)(void *context), void *context);
 void rn_rt_buffer_free(rn_rt_buffer *);
 void *rn_rt_buffer_contents(const rn_rt_buffer *);        // null for RN_RT_PRIVATE
 uint64_t rn_rt_buffer_gpu_address(const rn_rt_buffer *);
