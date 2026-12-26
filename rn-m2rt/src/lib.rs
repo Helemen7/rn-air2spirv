@@ -19,6 +19,12 @@ use metal2vulkan::metal::DataType;
 use metal2vulkan::pipeline::{ComputePipelineDescriptor, FunctionDescriptor, StageSource};
 use metal2vulkan_runtime as rt;
 
+mod blit;
+mod encode;
+mod heap;
+mod sampler;
+mod texture;
+
 thread_local!(static ERROR: RefCell<CString> = RefCell::default());
 
 fn fail(why: impl Display) {
@@ -63,12 +69,38 @@ unsafe fn text<'a>(p: *const c_char) -> Result<Option<&'a str>, String> {
     CStr::from_ptr(p).to_str().map(Some).map_err(|_| "a string that is not UTF-8".into())
 }
 
-/// Sampler indices a constexpr sampler can take, oldest freed first.
-struct Samplers(Mutex<VecDeque<u32>>);
+/// The indices of one class that are free, the longest free first. The runtime leaves it to its consumer that an index is not placed anew while work in flight may still read its
+/// last object: with tens of thousands of textures and thousands of samplers, the first index freed comes back only after all the others.
+pub(crate) struct Indices(Mutex<VecDeque<u32>>);
+
+impl Indices {
+    fn new(range: std::ops::Range<u32>) -> Arc<Indices> {
+        Arc::new(Indices(Mutex::new(range.collect())))
+    }
+
+    fn free(&self) -> std::sync::MutexGuard<'_, VecDeque<u32>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn take(self: &Arc<Self>) -> Result<Index, String> {
+        let n = self.free().pop_front().ok_or("every index of the class is taken")?;
+        Ok(Index(n, self.clone()))
+    }
+}
+
+/// One index, given back when its owner goes.
+pub(crate) struct Index(pub(crate) u32, Arc<Indices>);
+
+impl Drop for Index {
+    fn drop(&mut self) {
+        self.1.free().push_back(self.0);
+    }
+}
 
 pub struct Device {
-    device: rt::Device,
-    samplers: Arc<Samplers>,
+    pub(crate) device: rt::Device,
+    pub(crate) samplers: Arc<Indices>,
+    pub(crate) textures: Arc<Indices>,
     name: CString,
     // Dropped after the device.
     _instance: rt::Instance,
@@ -76,22 +108,28 @@ pub struct Device {
 
 pub struct Buffer {
     // The buffer goes before the blocks it is placed in.
-    buffer: rt::Buffer,
-    contents: *mut u8,
-    _bytes: rt::Block,
-    _copy: Option<rt::Block>,
+    pub(crate) buffer: rt::Buffer,
+    pub(crate) contents: *mut u8,
+    pub(crate) _bytes: Backing,
+    pub(crate) _copy: Option<rt::Block>,
+}
+
+/// What holds a buffer's memory.
+pub(crate) enum Backing {
+    Block(#[allow(dead_code)] rt::Block),
+    Heap(heap::Lease),
 }
 
 pub struct Pipeline {
     state: Option<rt::ComputePipelineState>,
     ids: Vec<u32>,
-    samplers: Arc<Samplers>,
+    samplers: Arc<Indices>,
 }
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
         self.state = None;
-        self.samplers.0.lock().unwrap_or_else(|e| e.into_inner()).extend(self.ids.drain(..));
+        self.samplers.free().extend(self.ids.drain(..));
     }
 }
 
@@ -130,12 +168,13 @@ pub unsafe extern "C" fn rn_rt_device_new(loader: *const c_char, driver: *const 
         for physical in instance.physical_devices().map_err(|e| e.to_string())? {
             match rt::Device::new(&physical, options.clone()) {
                 Ok(device) => {
-                    let range = rt::IndexClass::Sampler.range();
-                    device.grant_indices(rt::IndexClass::Sampler, range.start, range.len() as u32).map_err(|e| e.to_string())?;
+                    let [samplers, textures] = [rt::IndexClass::Sampler, rt::IndexClass::Texture].map(|class| {
+                        let range = class.range();
+                        device.grant_indices(class, range.start, range.len() as u32).map(|_| Indices::new(range)).map_err(|e| e.to_string())
+                    });
                     let properties = instance.raw().1.get_physical_device_properties(physical.raw());
                     let name = properties.device_name_as_c_str().map(CStr::to_owned).unwrap_or_default();
-                    let samplers = Arc::new(Samplers(Mutex::new(range.collect())));
-                    return Ok(give(Device { device, samplers, name, _instance: instance }));
+                    return Ok(give(Device { device, samplers: samplers?, textures: textures?, name, _instance: instance }));
                 }
                 Err(e) => why = e.to_string(),
             }
@@ -191,7 +230,7 @@ pub unsafe extern "C" fn rn_rt_buffer_new(d: *mut Device, length: u64, storage: 
             }
             let block = device.take_block(rt::MemoryClass::Private, length).map_err(e)?;
             let buffer = device.new_buffer(block.id, 0, length, Some(0)).map_err(e)?;
-            return Ok(give(Buffer { buffer, contents: null_mut(), _bytes: block, _copy: None }));
+            return Ok(give(Buffer { buffer, contents: null_mut(), _bytes: Backing::Block(block), _copy: None }));
         }
         let block = device.take_block(rt::MemoryClass::Shared, length).map_err(e)?;
         let contents = block.contents.ok_or("a shared block without a mapping")?.as_ptr();
@@ -210,7 +249,7 @@ pub unsafe extern "C" fn rn_rt_buffer_new(d: *mut Device, length: u64, storage: 
         } else {
             (device.new_buffer(block.id, 0, length, None).map_err(e)?, None)
         };
-        Ok(give(Buffer { buffer, contents, _bytes: block, _copy: copy }))
+        Ok(give(Buffer { buffer, contents, _bytes: Backing::Block(block), _copy: copy }))
     })
 }
 
@@ -236,7 +275,7 @@ pub unsafe extern "C" fn rn_rt_buffer_new_no_copy(
         let (block, _) = (*d).device.import_host_memory(pointer, length, Some(release)).map_err(|e| e.to_string())?;
         let buffer = (*d).device.new_buffer(block.id, 0, length, None).map_err(|e| e.to_string())?;
         made.store(true, Ordering::Release);
-        Ok(give(Buffer { buffer, contents: pointer.as_ptr(), _bytes: block, _copy: None }))
+        Ok(give(Buffer { buffer, contents: pointer.as_ptr(), _bytes: Backing::Block(block), _copy: None }))
     })
 }
 
@@ -376,7 +415,7 @@ pub unsafe extern "C" fn rn_rt_compute_pipeline_new(
         let mut made = Pipeline { state: None, ids: Vec::new(), samplers: samplers.clone() };
         let ids = &mut made.ids;
         let state = (*d).device.new_compute_pipeline_state(&descriptor, |wanted| {
-            let mut free = samplers.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut free = samplers.free();
             let n = wanted.len().min(free.len());
             // Fewer than asked is refused by the runtime, as a count that does not match.
             ids.extend(free.drain(..n));
