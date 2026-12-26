@@ -22,6 +22,8 @@ use metal2vulkan_runtime as rt;
 mod blit;
 mod encode;
 mod heap;
+mod reflect;
+mod render;
 mod sampler;
 mod texture;
 
@@ -373,6 +375,41 @@ pub struct ComputeOptions {
     multiple_of_execution_width: u32,
 }
 
+/// A library's function with the caller's constant values (rn_rt_constant).
+pub(crate) unsafe fn function_descriptor(
+    library: *const rt::Library,
+    name: *const c_char,
+    constants: *const Constant,
+    nconstants: u32,
+    specialized: bool,
+) -> Result<FunctionDescriptor, String> {
+    let library = library.as_ref().ok_or("no library")?;
+    let function = library.function(text(name)?.ok_or("no function name")?).map_err(|e| e.to_string())?;
+    let mut values = FunctionConstantValues::defaults();
+    {
+        let declared = function.info().constants;
+        for k in 0..nconstants as usize {
+            let c = &*constants.add(k);
+            let by = text(c.name)?;
+            let found = declared.iter().find(|f| if c.index >= 0 { f.index == Some(c.index as u32) } else { Some(&*f.name) == by });
+            // Metal ignores a value for a constant the function does not have.
+            let Some(found) = found else { continue };
+            let ty = match c.data_type {
+                0 => found.ty.ok_or_else(|| format!("function constant {:?}: no type stated", found.name))?,
+                t => DataType::try_from(t).map_err(|_| format!("function constant {:?}: unknown MTLDataType {t}", found.name))?,
+            };
+            let value = FunctionConstantValue::new(ty, std::slice::from_raw_parts(c.data.cast::<u8>(), c.size).to_vec());
+            values = match found.index {
+                Some(i) => values.with_index(i, value),
+                None => values.with_name(found.name.clone(), value),
+            };
+        }
+    }
+    let mut stage = FunctionDescriptor::new(function).with_specialized(specialized);
+    stage.constants = values;
+    Ok(stage)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rn_rt_compute_pipeline_new(
     d: *mut Device,
@@ -383,29 +420,7 @@ pub unsafe extern "C" fn rn_rt_compute_pipeline_new(
     options: *const ComputeOptions,
 ) -> *mut Pipeline {
     call(null_mut(), || {
-        let function = (*library).function(text(name)?.ok_or("no function name")?).map_err(|e| e.to_string())?;
-        let mut values = FunctionConstantValues::defaults();
-        {
-            let declared = function.info().constants;
-            for k in 0..nconstants as usize {
-                let c = &*constants.add(k);
-                let by = text(c.name)?;
-                let found = declared.iter().find(|f| if c.index >= 0 { f.index == Some(c.index as u32) } else { Some(&*f.name) == by });
-                // Metal ignores a value for a constant the function does not have.
-                let Some(found) = found else { continue };
-                let ty = match c.data_type {
-                    0 => found.ty.ok_or_else(|| format!("function constant {:?}: no type stated", found.name))?,
-                    t => DataType::try_from(t).map_err(|_| format!("function constant {:?}: unknown MTLDataType {t}", found.name))?,
-                };
-                let value = FunctionConstantValue::new(ty, std::slice::from_raw_parts(c.data.cast::<u8>(), c.size).to_vec());
-                values = match found.index {
-                    Some(i) => values.with_index(i, value),
-                    None => values.with_name(found.name.clone(), value),
-                };
-            }
-        }
-        let mut stage = FunctionDescriptor::new(function).with_specialized(nconstants != 0);
-        stage.constants = values;
+        let stage = function_descriptor(library, name, constants, nconstants, nconstants != 0)?;
         let mut descriptor = ComputePipelineDescriptor::new(StageSource::Function(stage));
         if let Some(o) = options.as_ref() {
             descriptor.max_total_threads_per_threadgroup = Some(o.max_total_threads_per_threadgroup).filter(|&n| n != 0);

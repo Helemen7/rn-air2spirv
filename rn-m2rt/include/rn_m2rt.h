@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// C interface of metal2vulkan-runtime (the Metal API on Vulkan) for the RedNavi plug-in: resources, compute, blits and events; no render encoder yet.
+// C interface of metal2vulkan-runtime (the Metal API on Vulkan) for the RedNavi plug-in: resources, compute, rendering, blits, events and reflection.
 // A call that can fail returns 0 (or null) on failure and leaves its reason in rn_rt_error(), per thread. Every object is freed once by its
 // own _free call, in any order: what the GPU still uses stays alive below. Any thread may call; one encoder belongs to one thread at a time.
 #pragma once
@@ -183,6 +183,114 @@ int rn_rt_blit_optimize_contents_level(rn_rt_blit_encoder *, const rn_rt_texture
 int rn_rt_blit_update_fence(rn_rt_blit_encoder *, const rn_rt_fence *);
 int rn_rt_blit_wait_fence(rn_rt_blit_encoder *, const rn_rt_fence *);
 void rn_rt_blit_end(rn_rt_blit_encoder *);           // ends and frees it
+
+// ---- render pipeline and depth-stencil states. Enums are Metal's, by value.
+typedef struct {       // a function of a descriptor; name null: none. specialized: made with constant values (none among them too)
+    const rn_rt_library *library;
+    const char *name;
+    const rn_rt_constant *constants;
+    uint32_t nconstants, specialized;
+} rn_rt_function;
+typedef struct {       // MTLRenderPipelineColorAttachmentDescriptor; pixel_format 0: none
+    uint32_t pixel_format, blending, source_rgb, destination_rgb, rgb_operation, source_alpha, destination_alpha, alpha_operation, write_mask;
+} rn_rt_color;
+typedef struct { uint32_t index, format, offset, buffer_index; } rn_rt_vertex_attribute;
+typedef struct { uint32_t index, stride, step_function, step_rate; } rn_rt_vertex_layout;     // stride UINT32_MAX: given at each bind
+typedef struct {       // MTLRenderPipelineDescriptor, and MTLMeshRenderPipelineDescriptor where `mesh` has a name (vertex is not read then)
+    rn_rt_function vertex, fragment, object, mesh;
+    const rn_rt_vertex_attribute *attributes;
+    uint32_t nattributes;
+    const rn_rt_vertex_layout *layouts;
+    uint32_t nlayouts;
+    rn_rt_color color[8];
+    uint32_t depth_format, stencil_format, sample_count, alpha_to_coverage, alpha_to_one, rasterization, topology, max_amplification;
+    uint32_t tess_max_factor, tess_partition, tess_factor_format, tess_step_function, tess_winding, tess_index_type, tess_factor_scale;
+    uint32_t payload_length, max_object_threads, max_mesh_threads, max_mesh_groups;      // 0: Metal's default
+} rn_rt_render_desc;
+typedef struct rn_rt_render_pipeline rn_rt_render_pipeline;
+rn_rt_render_pipeline *rn_rt_render_pipeline_new(rn_rt_device *, const rn_rt_render_desc *);
+void rn_rt_render_pipeline_free(rn_rt_render_pipeline *);
+typedef struct { uint32_t compare, stencil_fail, depth_fail, pass, read_mask, write_mask; } rn_rt_stencil;
+typedef struct { uint32_t depth_compare, depth_write; rn_rt_stencil front, back; } rn_rt_depth_stencil_desc;
+typedef struct rn_rt_depth_stencil rn_rt_depth_stencil;
+rn_rt_depth_stencil *rn_rt_depth_stencil_new(rn_rt_device *, const rn_rt_depth_stencil_desc *);
+void rn_rt_depth_stencil_free(rn_rt_depth_stencil *);
+
+// ---- reflection, as JSON: {"vertex": [binding...], "fragment": ..., "object": ..., "mesh": ...} or {"kernel": [...]}; null on failure. A binding has name, binding (MTLBindingType),
+// access, index, used, argument; a buffer's alignment, size, type (MTLDataType), struct (members: name, offset, type, index, struct, array, pointer, texture); a texture's textureType,
+// type, depth, length; threadgroup memory's alignment, size.
+char *rn_rt_render_reflection(const rn_rt_render_desc *);
+char *rn_rt_compute_reflection(const rn_rt_library *, const char *name, const rn_rt_constant *, uint32_t nconstants);
+void rn_rt_string_free(char *);
+
+// ---- the render encoder
+typedef struct {       // an attachment of MTLRenderPassDescriptor; texture null: none. clear: the color, or the depth or stencil value in [0]
+    const rn_rt_texture *texture, *resolve;
+    uint32_t level, slice, depth_plane, resolve_level, resolve_slice, resolve_depth_plane, load_action, store_action, resolve_filter;
+    double clear[4];
+} rn_rt_attachment;
+typedef struct {
+    rn_rt_attachment color[8], depth, stencil;
+    uint32_t width, height, sample_count, array_length;      // renderTargetWidth and the like, 0: the attachments'
+    const rn_rt_buffer *visibility;
+    uint32_t visibility_type;
+    const float (*sample_positions)[2];
+    uint32_t nsample_positions;
+} rn_rt_pass;
+typedef struct rn_rt_render_encoder rn_rt_render_encoder;
+rn_rt_render_encoder *rn_rt_render_begin(rn_rt_command_buffer *, const rn_rt_pass *);
+// A child of a parallel render encoder records its calls, and rn_rt_render_replay makes them on the parent's encoder and frees the child: 0 where one of them was refused.
+// A recorded call answers 1. The encoder's state goes on from one child to the next: the caller resets it.
+rn_rt_render_encoder *rn_rt_render_recorder(void);
+int rn_rt_render_replay(rn_rt_render_encoder *parent, rn_rt_render_encoder *child);
+void rn_rt_render_end(rn_rt_render_encoder *);       // ends and frees it
+enum { RN_RT_VERTEX = 0, RN_RT_FRAGMENT = 1, RN_RT_OBJECT = 2, RN_RT_MESH = 3 };
+int rn_rt_render_set_pipeline(rn_rt_render_encoder *e, const rn_rt_render_pipeline *p);
+// stage: RN_RT_VERTEX to RN_RT_MESH
+int rn_rt_render_set_buffer(rn_rt_render_encoder *e, uint32_t stage, const rn_rt_buffer *b, uint64_t offset, uint32_t index);
+int rn_rt_render_set_buffer_offset(rn_rt_render_encoder *e, uint32_t stage, uint64_t offset, uint32_t index);
+int rn_rt_render_set_bytes(rn_rt_render_encoder *e, uint32_t stage, const void *p, size_t length, uint32_t index);
+int rn_rt_render_set_vertex_buffer_stride(rn_rt_render_encoder *e, const rn_rt_buffer *b, uint64_t offset, uint64_t stride, uint32_t index);
+int rn_rt_render_set_vertex_buffer_offset_stride(rn_rt_render_encoder *e, uint64_t offset, uint64_t stride, uint32_t index);
+int rn_rt_render_set_vertex_bytes_stride(rn_rt_render_encoder *e, const void *p, size_t length, uint64_t stride, uint32_t index);
+int rn_rt_render_set_texture(rn_rt_render_encoder *e, uint32_t stage, const rn_rt_texture *t, uint32_t index);
+int rn_rt_render_set_sampler(rn_rt_render_encoder *e, uint32_t stage, const rn_rt_sampler *s, uint32_t index);
+int rn_rt_render_set_sampler_lod(rn_rt_render_encoder *e, uint32_t stage, const rn_rt_sampler *s, float min, float max, uint32_t index);
+int rn_rt_render_set_object_threadgroup_memory(rn_rt_render_encoder *e, uint32_t length, uint32_t index);
+int rn_rt_render_set_viewports(rn_rt_render_encoder *e, const double (*v)[6], uint32_t count);
+int rn_rt_render_set_scissors(rn_rt_render_encoder *e, const uint64_t (*v)[4], uint32_t count);
+int rn_rt_render_set_cull_mode(rn_rt_render_encoder *e, uint32_t mode);
+int rn_rt_render_set_winding(rn_rt_render_encoder *e, uint32_t winding);
+int rn_rt_render_set_fill_mode(rn_rt_render_encoder *e, uint32_t mode);
+int rn_rt_render_set_depth_clip(rn_rt_render_encoder *e, uint32_t mode);
+int rn_rt_render_set_depth_stencil(rn_rt_render_encoder *e, const rn_rt_depth_stencil *s);
+int rn_rt_render_set_depth_bias(rn_rt_render_encoder *e, float bias, float slope, float clamp);
+int rn_rt_render_set_stencil_reference(rn_rt_render_encoder *e, uint32_t front, uint32_t back);
+int rn_rt_render_set_blend_color(rn_rt_render_encoder *e, float red, float green, float blue, float alpha);
+int rn_rt_render_set_line_width(rn_rt_render_encoder *e, float width);
+int rn_rt_render_set_visibility(rn_rt_render_encoder *e, uint32_t mode, uint64_t offset);
+// attachment: 0 to 7 a color one, 8 depth, 9 stencil
+int rn_rt_render_set_store_action(rn_rt_render_encoder *e, uint32_t attachment, uint32_t action);
+int rn_rt_render_draw(rn_rt_render_encoder *e, uint32_t primitive, uint32_t start, uint32_t count, uint32_t instances, uint32_t base_instance);
+int rn_rt_render_draw_indirect(rn_rt_render_encoder *e, uint32_t primitive, const rn_rt_buffer *args, uint64_t offset);
+int rn_rt_render_draw_indexed(rn_rt_render_encoder *e, uint32_t primitive, uint32_t count, uint32_t index_type, const rn_rt_buffer *indices, uint64_t offset, uint32_t instances, int32_t base_vertex, uint32_t base_instance);
+int rn_rt_render_draw_indexed_indirect(rn_rt_render_encoder *e, uint32_t primitive, uint32_t index_type, const rn_rt_buffer *indices, uint64_t offset, const rn_rt_buffer *args, uint64_t args_offset);
+int rn_rt_render_draw_mesh_threadgroups(rn_rt_render_encoder *e, const uint32_t *groups, const uint32_t *object, const uint32_t *mesh);
+int rn_rt_render_draw_mesh_threads(rn_rt_render_encoder *e, const uint32_t *grid, const uint32_t *object, const uint32_t *mesh);
+int rn_rt_render_draw_mesh_indirect(rn_rt_render_encoder *e, const rn_rt_buffer *args, uint64_t offset, const uint32_t *object, const uint32_t *mesh);
+int rn_rt_render_set_tess_factor_buffer(rn_rt_render_encoder *e, const rn_rt_buffer *b, uint64_t offset, uint64_t instance_stride);
+int rn_rt_render_set_tess_factor_scale(rn_rt_render_encoder *e, float scale);
+// indices: the control points' index buffer (drawIndexedPatches), or null; patches: the patch index buffer, or null
+int rn_rt_render_draw_patches(rn_rt_render_encoder *e, uint32_t control_points, uint32_t start, uint32_t count, const rn_rt_buffer *patches, uint64_t patches_offset, const rn_rt_buffer *indices, uint64_t indices_offset, uint32_t instances, uint32_t base_instance);
+int rn_rt_render_draw_patches_indirect(rn_rt_render_encoder *e, uint32_t control_points, const rn_rt_buffer *patches, uint64_t patches_offset, const rn_rt_buffer *indices, uint64_t indices_offset, const rn_rt_buffer *args, uint64_t args_offset);
+int rn_rt_render_use_buffer(rn_rt_render_encoder *e, const rn_rt_buffer *b, uint32_t bits);
+int rn_rt_render_use_texture(rn_rt_render_encoder *e, const rn_rt_texture *t, uint32_t bits);
+int rn_rt_render_use_heap(rn_rt_render_encoder *e, const rn_rt_heap *h);
+int rn_rt_render_update_fence(rn_rt_render_encoder *e, const rn_rt_fence *f);
+int rn_rt_render_wait_fence(rn_rt_render_encoder *e, const rn_rt_fence *f);
+int rn_rt_render_barrier(rn_rt_render_encoder *e);
+int rn_rt_default_sample_positions(rn_rt_device *d, uint32_t count, float (*out)[2]);
+int rn_rt_programmable_sample_positions(const rn_rt_device *d);
 #ifdef __cplusplus
 }
 #endif
