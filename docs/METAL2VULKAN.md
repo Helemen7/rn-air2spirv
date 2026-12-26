@@ -106,8 +106,8 @@ B would replace pipeline creation, encoders, the heap, render passes and synchro
 device: IOSurface sharing, presentation to WindowServer, VCN video decode, memory budget and residency, MPS stitching, and the OpenGL
 path. None of these has an equivalent in the runtime.
 
-**State: open, to be decided with a prototype.** The first recommendation was A, partly because the runtime might not start on our driver.
-It does (2026-12-26, RX 7800 XT, upstream's conformance suite in processes of 12 cases, no GPU reset):
+**Decision (2026-12-26): B, the whole plug-in moves to upstream's runtime.** The first recommendation was A, partly because the runtime
+might not start on our driver. It does (2026-12-26, RX 7800 XT, upstream's conformance suite in processes of 12 cases, no GPU reset):
 
 | cases | same as Metal's recording | with a difference or a refusal | device lost |
 |---|---|---|---|
@@ -118,8 +118,7 @@ It does (2026-12-26, RX 7800 XT, upstream's conformance suite in processes of 12
   In one process for the whole suite, the first of them makes every later case fail.
 - The 352 are not sorted yet. Among them are ASTC (42 refusals), extended-range and YCbCr sampling, NaN bits and small rounding steps.
 
-The suite does not test speed, WindowServer, presentation, IOSurface sharing or video. A prototype should run one application's compute
-work through the runtime, inside the plug-in and behind a switch, and compare time and results with the current path.
+The suite does not test speed, WindowServer, presentation, IOSurface sharing or video.
 
 ## Coverage of `rn-m2v`
 
