@@ -27,6 +27,7 @@ mod heap;
 mod reflect;
 mod render;
 mod sampler;
+mod stitching;
 mod texture;
 
 thread_local!(static ERROR: RefCell<CString> = RefCell::default());

@@ -12,7 +12,7 @@ use metal2vulkan::Budget;
 use crate::render::{Described, PipelineDescriptor};
 use crate::{call, function_descriptor, Constant};
 
-fn string(out: &mut String, s: &str) {
+pub(crate) fn string(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -163,7 +163,7 @@ fn bindings(out: &mut String, stage: &str, list: &[Binding]) {
     out.push(']');
 }
 
-fn give(text: String) -> Result<*mut c_char, String> {
+pub(crate) fn give(text: String) -> Result<*mut c_char, String> {
     CString::new(text).map(CString::into_raw).map_err(|e| e.to_string())
 }
 
