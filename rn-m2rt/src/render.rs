@@ -126,6 +126,21 @@ pub struct PipelineDescriptor {
     max_object_threads: u32,
     max_mesh_threads: u32,
     max_mesh_groups: u32,
+    private: Private,
+}
+
+/// MTLRenderPipelineDescriptor's private properties, which OpenGL on Metal sets. `set` 0: Metal's defaults, the other fields unread.
+#[repr(C)]
+pub struct Private {
+    set: u32,
+    open_gl: u32,
+    alpha_test: u32,
+    alpha_function: u32,
+    logic_operation_enabled: u32,
+    logic_operation: u32,
+    point_smooth: u32,
+    sample_coverage: f32,
+    sample_mask: u64,
 }
 
 macro_rules! of {
@@ -210,6 +225,17 @@ impl PipelineDescriptor {
         d.rasterization_enabled = self.rasterization != 0;
         d.input_primitive_topology = of!(metal::PrimitiveTopologyClass, self.topology);
         d.max_vertex_amplification_count = self.max_amplification.max(1);
+        let p = &self.private;
+        if p.set != 0 {
+            d.private.open_gl_mode_enabled = p.open_gl != 0;
+            d.private.alpha_test_enabled = p.alpha_test != 0;
+            d.private.alpha_test_function = p.alpha_function.into();
+            d.private.logic_operation_enabled = p.logic_operation_enabled != 0;
+            d.private.logic_operation = p.logic_operation.into();
+            d.private.point_smooth_enabled = p.point_smooth != 0;
+            d.private.sample_coverage = p.sample_coverage;
+            d.private.sample_mask = p.sample_mask;
+        }
         // Read by the runtime for a post-tessellation vertex function alone, as Metal does.
         let mut t = TessellationDescriptor::default();
         t.max_tessellation_factor = self.tess_max_factor;
@@ -346,6 +372,7 @@ pub struct Pass {
     visibility_type: u32,
     sample_positions: *const [f32; 2],
     nsample_positions: u32,
+    open_gl: u32,
 }
 
 fn load(v: u32) -> Result<rt::LoadAction, String> {
@@ -377,6 +404,7 @@ unsafe fn texture(t: *const Texture) -> Option<rt::Texture> {
 impl Pass {
     unsafe fn to_rt(&self) -> Result<rt::RenderPassDescriptor, String> {
         let mut d = rt::RenderPassDescriptor::default();
+        d.open_gl_mode_enabled = self.open_gl != 0;
         for (to, a) in d.color_attachments.iter_mut().zip(&self.color) {
             if a.texture.is_null() {
                 continue;
@@ -670,6 +698,25 @@ pub unsafe extern "C" fn rn_rt_render_set_depth_clip(e: *mut Encoder, mode: u32)
 pub unsafe extern "C" fn rn_rt_render_set_depth_stencil(e: *mut Encoder, s: *const rt::DepthStencilState) -> i32 {
     let s = s.as_ref().cloned();
     on(e, move |r| r.set_depth_stencil_state(s.as_ref()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_rt_render_set_alpha_test_reference(e: *mut Encoder, value: f32) -> i32 {
+    on(e, move |r| {
+        r.set_alpha_test_reference_value(value);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_rt_render_set_provoking_vertex(e: *mut Encoder, last: u32) -> i32 {
+    on(e, move |r| r.set_provoking_vertex_mode(if last != 0 { rt::ProvokingVertexMode::LastVertex } else { rt::ProvokingVertexMode::FirstVertex }))
+}
+
+/// `index` u32::MAX: Metal's own (the all-ones index).
+#[no_mangle]
+pub unsafe extern "C" fn rn_rt_render_set_restart_index(e: *mut Encoder, index: u32) -> i32 {
+    on(e, move |r| r.set_primitive_restart(if index == u32::MAX { rt::PrimitiveRestart::AllOnes } else { rt::PrimitiveRestart::Index(index) }))
 }
 
 #[no_mangle]

@@ -199,6 +199,11 @@ typedef struct {       // MTLRenderPipelineColorAttachmentDescriptor; pixel_form
 } rn_rt_color;
 typedef struct { uint32_t index, format, offset, buffer_index; } rn_rt_vertex_attribute;
 typedef struct { uint32_t index, stride, step_function, step_rate; } rn_rt_vertex_layout;     // stride UINT32_MAX: given at each bind
+typedef struct {       // MTLRenderPipelineDescriptor's private properties, which OpenGL on Metal sets; set 0: Metal's defaults, the rest unread
+    uint32_t set, open_gl, alpha_test, alpha_function, logic_operation_enabled, logic_operation, point_smooth;
+    float sample_coverage;
+    uint64_t sample_mask;
+} rn_rt_private_state;
 typedef struct {       // MTLRenderPipelineDescriptor, and MTLMeshRenderPipelineDescriptor where `mesh` has a name (vertex is not read then)
     rn_rt_function vertex, fragment, object, mesh;
     const rn_rt_vertex_attribute *attributes;
@@ -209,6 +214,7 @@ typedef struct {       // MTLRenderPipelineDescriptor, and MTLMeshRenderPipeline
     uint32_t depth_format, stencil_format, sample_count, alpha_to_coverage, alpha_to_one, rasterization, topology, max_amplification;
     uint32_t tess_max_factor, tess_partition, tess_factor_format, tess_step_function, tess_winding, tess_index_type, tess_factor_scale;
     uint32_t payload_length, max_object_threads, max_mesh_threads, max_mesh_groups;      // 0: Metal's default
+    rn_rt_private_state private_state;
 } rn_rt_render_desc;
 typedef struct rn_rt_render_pipeline rn_rt_render_pipeline;
 rn_rt_render_pipeline *rn_rt_render_pipeline_new(rn_rt_device *, const rn_rt_render_desc *);
@@ -259,6 +265,7 @@ typedef struct {
     uint32_t visibility_type;
     const float (*sample_positions)[2];
     uint32_t nsample_positions;
+    uint32_t open_gl;       // MTLRenderPassDescriptor's private openGLModeEnabled: z is clipped to [-w, w]
 } rn_rt_pass;
 typedef struct rn_rt_render_encoder rn_rt_render_encoder;
 rn_rt_render_encoder *rn_rt_render_begin(rn_rt_command_buffer *, const rn_rt_pass *);
@@ -268,6 +275,9 @@ rn_rt_render_encoder *rn_rt_render_recorder(void);
 int rn_rt_render_replay(rn_rt_render_encoder *parent, rn_rt_render_encoder *child);
 void rn_rt_render_end(rn_rt_render_encoder *);       // ends and frees it
 enum { RN_RT_VERTEX = 0, RN_RT_FRAGMENT = 1, RN_RT_OBJECT = 2, RN_RT_MESH = 3 };
+int rn_rt_render_set_alpha_test_reference(rn_rt_render_encoder *e, float value);
+int rn_rt_render_set_provoking_vertex(rn_rt_render_encoder *e, uint32_t last);
+int rn_rt_render_set_restart_index(rn_rt_render_encoder *e, uint32_t index);          // UINT32_MAX: the all-ones index
 int rn_rt_render_set_pipeline(rn_rt_render_encoder *e, const rn_rt_render_pipeline *p);
 // stage: RN_RT_VERTEX to RN_RT_MESH
 int rn_rt_render_set_buffer(rn_rt_render_encoder *e, uint32_t stage, const rn_rt_buffer *b, uint64_t offset, uint32_t index);
