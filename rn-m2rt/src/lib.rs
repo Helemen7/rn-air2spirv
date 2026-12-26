@@ -281,38 +281,6 @@ pub unsafe extern "C" fn rn_rt_buffer_new_no_copy(
     })
 }
 
-/// As `rn_rt_buffer_new_no_copy`, over the same pages imported as a dma-buf instead of a host pointer: the runtime keeps a texture over such a buffer in place on a discrete
-/// GPU too, where over a host pointer it copies. `fd` is the caller's driver's handle for those pages and is the runtime's from the call on, whatever the outcome.
-#[cfg(unix)]
-#[no_mangle]
-pub unsafe extern "C" fn rn_rt_buffer_new_dma_buf(
-    d: *mut Device,
-    fd: std::ffi::c_int,
-    bytes: *mut c_void,
-    length: u64,
-    release: Handler,
-    context: *mut c_void,
-) -> *mut Buffer {
-    use std::os::fd::FromRawFd;
-    let fd = std::os::fd::OwnedFd::from_raw_fd(fd);
-    call(null_mut(), || {
-        let pointer = NonNull::new(bytes.cast::<u8>()).ok_or("no bytes")?;
-        // As above: the release is for a buffer that was made.
-        let made = Arc::new(AtomicBool::new(false));
-        let (context, kept) = (Context(context), made.clone());
-        let release = Box::new(move || {
-            let whole = context;
-            if kept.load(Ordering::Acquire) {
-                release(whole.0)
-            }
-        });
-        let (block, _) = (*d).device.import_dma_buf((fd, length), length, Some(release)).map_err(|e| e.to_string())?;
-        let buffer = (*d).device.new_buffer(block.id, 0, length, None).map_err(|e| e.to_string())?;
-        made.store(true, Ordering::Release);
-        Ok(give(Buffer { buffer, contents: pointer.as_ptr(), _bytes: Backing::Block(block), _copy: None }))
-    })
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn rn_rt_buffer_free(b: *mut Buffer) {
     take(b)
