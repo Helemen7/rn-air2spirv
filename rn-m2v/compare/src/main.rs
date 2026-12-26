@@ -24,6 +24,7 @@ pub struct Buf {
     pub index: u32,
     pub bytes: Vec<u8>,
     pub answer: Option<(usize, usize)>,
+    pub offset: u64,
 }
 
 pub struct Row {
@@ -161,7 +162,8 @@ pub fn parse_row(line: &str, fixtures: &Path, scratch: &Path) -> Result<Row, Str
             Some([at, n]) => (at.as_u64().unwrap_or(0) as usize, n.as_u64().unwrap_or(0) as usize),
             _ => (0, bytes.len()),
         });
-        buffers.push(Buf { index: b["binding"].as_u64().ok_or("a buffer without a binding")? as u32, bytes, answer });
+        let offset = b["offset"].as_u64().unwrap_or(0);
+        buffers.push(Buf { index: b["binding"].as_u64().ok_or("a buffer without a binding")? as u32, bytes, answer, offset });
     }
     let mut constants = Vec::new();
     let mut constant_types = Vec::new();

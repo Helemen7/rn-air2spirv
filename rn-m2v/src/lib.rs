@@ -81,6 +81,7 @@ pub struct Args {
     nsamplers: u32,
     zero_address: u64,
     storage_alignment: u32,
+    uniform_alignment: u32,
     region_base: [u32; 3],
     threadgroup: [u32; 3],
     grid: [u32; 3],
@@ -437,7 +438,10 @@ pub unsafe extern "C" fn rn_m2v_kernel_push(
                         }
                     }
                     PushField::SlotBindOffset(slot) => {
-                        let align = u64::from(args.storage_alignment.max(1));
+                        let uniform = kernel.pipeline.layout.sets.iter().flat_map(|s| &s.bindings).any(|b| {
+                            b.source == BindingSource::Buffer(slot) && ash::vk::DescriptorType::from(b.ty) == ash::vk::DescriptorType::UNIFORM_BUFFER
+                        });
+                        let align = u64::from(if uniform { args.uniform_alignment } else { args.storage_alignment }.max(1));
                         let residual = buffer(slot).map_or(0, |b| (b.offset % align) as u32);
                         bytes[..4].copy_from_slice(&residual.to_le_bytes());
                     }

@@ -56,6 +56,7 @@ struct Args {
     nsamplers: u32,
     zero_address: u64,
     storage_alignment: u32,
+    uniform_alignment: u32,
     region_base: [u32; 3],
     threadgroup: [u32; 3],
     grid: [u32; 3],
@@ -123,15 +124,15 @@ fn go(lib: &str, row: &mut Row, took: &mut Duration) -> Result<(), Stop> {
     let all = gpu::regions(row.grid, row.threads);
     for &(local, _, _) in &all {
         let multi = local != row.threads;
-        if shapes.contains(&multi) {
+        if shapes.contains(&local) {
             continue;
         }
         let (mut words, mut bytes) = (std::ptr::null_mut(), 0usize);
-        if unsafe { module(kernel, &row.threads, i32::from(multi), tgs.as_ptr(), tgs.len() as u32, &mut words, &mut bytes, err.as_mut_ptr(), err.len()) } != 0 {
+        if unsafe { module(kernel, &local, i32::from(multi), tgs.as_ptr(), tgs.len() as u32, &mut words, &mut bytes, err.as_mut_ptr(), err.len()) } != 0 {
             return Err(Stop::Refused(message(&err)));
         }
         modules.push(unsafe { std::slice::from_raw_parts(words, bytes / 4) }.to_vec());
-        shapes.push(multi);
+        shapes.push(local);
     }
     if let Some(why) = row.gpu_blocked {
         return Err(Stop::NotRun(why.into()));
@@ -152,9 +153,16 @@ fn go(lib: &str, row: &mut Row, took: &mut Duration) -> Result<(), Stop> {
         }
         sets = sets.max(b.set + 1);
         let buffer = buffers.iter().find(|(i, ..)| *i == b.metal_index).map(|&(_, b, _)| b).unwrap_or(zero);
-        set.push((b.binding, vk::DescriptorType::from_raw(b.descriptor_type as i32), buffer));
+        let ty = vk::DescriptorType::from_raw(b.descriptor_type as i32);
+        let align = u64::from(if ty == vk::DescriptorType::UNIFORM_BUFFER { gpu.uniform_alignment } else { gpu.storage_alignment }).max(1);
+        let offset = row.buffers.iter().find(|r| r.index == b.metal_index).map_or(0, |r| r.offset);
+        set.push((b.binding, ty, buffer, offset / align * align));
     }
-    let list: Vec<Buffer> = buffers.iter().map(|&(index, b, length)| Buffer { index, address: b.address, offset: 0, length }).collect();
+    let list: Vec<Buffer> = buffers
+        .iter()
+        .zip(&row.buffers)
+        .map(|(&(index, b, length), r)| Buffer { index, address: b.address, offset: r.offset, length })
+        .collect();
     let mut runs = Vec::new();
     for &(local, groups, base) in &all {
         let args = Args {
@@ -166,6 +174,7 @@ fn go(lib: &str, row: &mut Row, took: &mut Duration) -> Result<(), Stop> {
             nsamplers: 0,
             zero_address: zero.address,
             storage_alignment: gpu.storage_alignment,
+            uniform_alignment: gpu.uniform_alignment,
             region_base: base,
             threadgroup: row.threads,
             grid: row.grid,
@@ -174,7 +183,7 @@ fn go(lib: &str, row: &mut Row, took: &mut Duration) -> Result<(), Stop> {
         if unsafe { push_of(kernel, &args, push.as_mut_ptr(), push.len(), err.as_mut_ptr(), err.len()) } != 0 {
             return Err(Stop::Refused(message(&err)));
         }
-        let which = shapes.iter().position(|&m| m == (local != row.threads)).expect("built above");
+        let which = shapes.iter().position(|&s| s == local).expect("built above");
         runs.push((which, push, groups));
     }
     let subgroup = (info.required_subgroup_size, info.require_full_subgroups != 0);

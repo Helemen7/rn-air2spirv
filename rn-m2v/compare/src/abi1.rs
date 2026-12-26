@@ -72,9 +72,10 @@ fn go(lib: &str, row: &mut Row, took: &mut Duration) -> Result<(), Stop> {
         }
         let buffer = if dim == 0x100 {
             let mut table = vec![0u8; 64 * 8];
-            for (i, b) in &buffers {
+            for ((i, b), r) in buffers.iter().zip(&row.buffers) {
+                let offset = r.offset;
                 for at in [*i as usize, 32 + *i as usize] {
-                    table[at * 8..at * 8 + 8].copy_from_slice(&b.address.to_le_bytes());
+                    table[at * 8..at * 8 + 8].copy_from_slice(&(b.address + offset).to_le_bytes());
                 }
             }
             gpu.buffer(&table, 0)?
@@ -84,7 +85,12 @@ fn go(lib: &str, row: &mut Row, took: &mut Duration) -> Result<(), Stop> {
                 None => gpu.buffer(&[], 4096)?,
             }
         };
-        set.push((binding, vk::DescriptorType::STORAGE_BUFFER, buffer));
+        // as rn_vk.c: the descriptor starts at the app's offset
+        let offset = row.buffers.iter().find(|r| r.index == metal).map_or(0, |r| r.offset);
+        if offset % u64::from(gpu.storage_alignment.max(1)) != 0 {
+            return Err(Stop::NotRun("an offset this tool cannot bind".into()));
+        }
+        set.push((binding, vk::DescriptorType::STORAGE_BUFFER, buffer, offset));
     }
     let ids = [info[TAIL + 3], info[TAIL + 4], info[TAIL + 5]];
     let push_bytes = info[TAIL + 6];

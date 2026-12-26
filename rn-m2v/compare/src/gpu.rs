@@ -22,6 +22,7 @@ pub struct Gpu {
     family: u32,
     memory: vk::PhysicalDeviceMemoryProperties,
     pub storage_alignment: u32,
+    pub uniform_alignment: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -77,7 +78,8 @@ impl Gpu {
             let device = vk_err("device", instance.create_device(physical, &info, None))?;
             let memory = instance.get_physical_device_memory_properties(physical);
             let storage_alignment = instance.get_physical_device_properties(physical).limits.min_storage_buffer_offset_alignment as u32;
-            Ok(Gpu { entry, instance, physical, device, family, memory, storage_alignment })
+            let uniform_alignment = instance.get_physical_device_properties(physical).limits.min_uniform_buffer_offset_alignment as u32;
+            Ok(Gpu { entry, instance, physical, device, family, memory, storage_alignment, uniform_alignment })
         }
     }
 
@@ -108,7 +110,7 @@ impl Gpu {
     pub fn run(
         &self,
         modules: &[Vec<u32>],
-        bindings: &[(u32, vk::DescriptorType, Buffer)],
+        bindings: &[(u32, vk::DescriptorType, Buffer, u64)],
         sets: u32,
         push_bytes: u32,
         spec: &[(u32, u32)],
@@ -120,7 +122,7 @@ impl Gpu {
         unsafe {
             let entries: Vec<_> = bindings
                 .iter()
-                .map(|&(b, ty, _)| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE))
+                .map(|&(b, ty, _, _)| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE))
                 .collect();
             let first = vk_err("set layout", d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&entries), None))?;
             let empty = vk_err("set layout", d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default(), None))?;
@@ -155,8 +157,8 @@ impl Gpu {
             ];
             let pool = vk_err("pool", d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None))?;
             let set = vk_err("set", d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts[..1])))?[0];
-            for &(b, ty, buffer) in bindings {
-                let info = [vk::DescriptorBufferInfo::default().buffer(buffer.handle).range(vk::WHOLE_SIZE)];
+            for &(b, ty, buffer, offset) in bindings {
+                let info = [vk::DescriptorBufferInfo::default().buffer(buffer.handle).offset(offset).range(vk::WHOLE_SIZE)];
                 d.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b).descriptor_type(ty).buffer_info(&info)], &[]);
             }
             let cpool = vk_err("command pool", d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(self.family), None))?;

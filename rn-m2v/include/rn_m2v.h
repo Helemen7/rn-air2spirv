@@ -62,7 +62,8 @@ int rn_m2v_kernel_info(const rn_m2v_kernel *kernel, rn_m2v_info *info);
 
 typedef struct { uint32_t index, bytes; } rn_m2v_tg_length;   // setThreadgroupMemoryLength:atIndex:
 
-// The SPIR-V (entry point "main") specialised for one threadgroup size: make the module and pipeline from it with no
+// The SPIR-V (entry point "main") specialised for one region's threadgroup size (an edge region of dispatchThreads has its own, smaller,
+// size; rn_m2v_args.threadgroup stays the nominal one): make the module and pipeline from it with no
 // VkSpecializationInfo. multi_region 1 is for an edge region of dispatchThreads whose size is not the Metal threadgroup size.
 // Release with rn_m2v_free.
 int rn_m2v_kernel_module(const rn_m2v_kernel *kernel, const uint32_t threadgroup[3], int multi_region, const rn_m2v_tg_length *tgs, uint32_t ntgs, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
@@ -76,7 +77,8 @@ typedef struct {
     const rn_m2v_resource *textures; uint32_t ntextures;
     const rn_m2v_resource *samplers; uint32_t nsamplers;
     uint64_t zero_address;            // 64 zero bytes (16-byte aligned) and, past them, upstream's fence word: see PushField::ZeroAddress
-    uint32_t storage_alignment;       // minStorageBufferOffsetAlignment: a descriptor is bound at offset rounded down to it
+    uint32_t storage_alignment;       // minStorageBufferOffsetAlignment: a set-0 descriptor is bound at offset rounded down to
+    uint32_t uniform_alignment;       //   the alignment of its descriptor type (this one: minUniformBufferOffsetAlignment)
     uint32_t region_base[3];          // first threadgroup of this region
     uint32_t threadgroup[3];          // Metal's nominal threadgroup size
     uint32_t grid[3];                 // threads_per_grid; all 0 for an indirect dispatch
