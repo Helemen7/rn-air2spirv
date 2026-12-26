@@ -101,7 +101,7 @@ fn go(lib: &str, row: &mut Row, took: &mut Duration) -> Result<(), Stop> {
         let thread_base = [0, 1, 2].map(|d| base[d] * row.threads[d]);
         let push: Vec<u8> = [row.grid, thread_base, base, groups_whole].concat().iter().flat_map(|v| v.to_le_bytes()).collect();
         let push = push[..(push_bytes as usize).min(push.len())].to_vec();
-        gpu.run(std::slice::from_ref(&words), &set, 1, push_bytes, &spec, (0, false), &[(0, push, groups)])?;
+        gpu.run(std::slice::from_ref(&words), &set, 1, push_bytes, &spec, (0, false), &[(0, push, groups)], false)?;
     }
     for b in &mut row.buffers {
         let made = buffers.iter().find(|(i, _)| *i == b.index).expect("made above").1;

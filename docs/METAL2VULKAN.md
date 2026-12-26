@@ -3,7 +3,8 @@
 State on 2026-12-26. `rn-m2v/` is a second translator library over upstream metal2vulkan. It covers compute kernels with buffers and
 is **not** used by the RedNavi plug-in. `rn-capi/` with `translator/` stays the default and is unchanged.
 
-Everything here ran on an Intel Mac with Mesa's lavapipe. Nothing ran on RADV or on a Radeon.
+It ran on an Intel Mac with Mesa's lavapipe and on an RX 7800 XT with RedNavi's RADV (compute kernels with buffers only, through
+`m2v_compare`). Inside the plug-in nothing ran.
 
 ## Pin
 
@@ -93,9 +94,9 @@ builds it:
 
 | Floor item | Expectation | How sure |
 |---|---|---|
-| Vulkan 1.3; `bufferDeviceAddress`, descriptor indexing set, 8/16-bit, memory model, timeline semaphores, synchronization2, dynamic rendering, tessellation and the other core features | RADV offers them on RDNA 3 | from RADV's general support; not queried on our build |
-| `VK_EXT_robustness2` with `nullDescriptor`, `VK_EXT_line_rasterization` | offered by RADV | not queried on our build |
-| `VK_KHR_surface`, `VK_KHR_swapchain` | **at risk**: the documented RADV build uses `-Dplatforms=` (no window system) | check `vulkaninfo` with our ICD |
+| Vulkan 1.3; `bufferDeviceAddress`, descriptor indexing set, 8/16-bit, memory model, timeline semaphores, synchronization2, dynamic rendering, tessellation and the other core features | RADV offers them on RDNA 3 | version 1.4.366 and the subgroup range (32 to 64) read on our build; the rest from RADV's general support |
+| `VK_EXT_robustness2` with `nullDescriptor`, `VK_EXT_line_rasterization` | `robustness2` and `nullDescriptor` offered; line rasterization expected | the first read on our build |
+| `VK_KHR_surface`, `VK_KHR_swapchain` | offered | read on our build |
 | `VK_KHR`/`EXT_calibrated_timestamps` | optional in effect; `mesa-bridge` does not answer the GPU timestamp query | hardware |
 | `external_memory_host` | used by us already | verified in daily use |
 | External fd, dma-buf, DRM modifiers | listed "where listed"; the bridge has none | code (`mesa-bridge/README.md`) |
@@ -105,14 +106,13 @@ B would replace pipeline creation, encoders, the heap, render passes and synchro
 device: IOSurface sharing, presentation to WindowServer, VCN video decode, memory budget and residency, MPS stitching, and the OpenGL
 path. None of these has an equivalent in the runtime.
 
-**Recommendation: A.** B is a rewrite of the plug-in with a floor item (window system) that may not be met, and it gives nothing for the
-six items above. Look again when A is done and the runtime has been run on the card by itself.
+**Recommendation: A.** B is a rewrite of the plug-in, and the six items above stay our work. Look again when A is done and the runtime has been run on the card by itself.
 
 ## Coverage of `rn-m2v`
 
 | Feature | State |
 |---|---|
-| Compute, buffers, inline bytes, function constants, threadgroup memory, `dispatchThreads`, buffer offsets | right results on lavapipe |
+| Compute, buffers, inline bytes, function constants, threadgroup memory, `dispatchThreads`, buffer offsets | right results on lavapipe and on the RX 7800 XT |
 | SIMD-group operations | right on lavapipe, including its emulated form; a threadgroup size that needs a multiple of 8 and is not one is refused |
 | Textures, samplers, texture queries, imageblocks, stage input, argument buffers | refused, or translated and not run |
 | Vertex, fragment, visible functions, stitching, buffer arrays | not in the ABI |
@@ -152,10 +152,25 @@ ledger does not list (63 divergent, 11 refused), mostly blending, `ARGB8`, ASTC 
 `m2v_compare` is our way to send the same fixture kernels through both of our libraries, against the answers Metal recorded. It sets up
 buffers only, and it imitates the plug-in's binding for the old library, so an old `WRONG` can be the harness and not the translator.
 
+### On the RX 7800 XT (2026-12-26)
+
+319 rows, each in its own process, buffers in video memory (`M2V_COMPARE_VRAM=1`):
+
+| | pass | wrong | refused | translated, not run | tool | GPU hangs |
+|---|---|---|---|---|---|---|
+| `rn-m2v` | 149 | 0 | 99 | 69 | 2 | 0 |
+| old library | 45 | 88 | 39 | 145 | 2 | 3 |
+
+- The three hangs repeat: `fixture-rows-attend` ("a sum in a loop of eight", "a sum outside every loop") and `fixture-ab-pointers`
+  ("words behind a pointer converted to an integer"). The kext's graphics-queue reset recovered each one.
+- RADV answers `DeviceProfile::binds_kernel_buffers`, lavapipe does not. So on RADV a kernel needs `robust_storage_buffers`
+  (`VkPipelineRobustnessCreateInfo`), and each storage descriptor covers the Metal buffer from its first byte, with the whole bind
+  offset in the push data: Metal lets a kernel read before the bind offset.
+- With the buffers in host memory one row is wrong, "thirty two threads race on four atomics": the integer XOR and SUB are lost, the
+  fetch-add and the compare-and-swap loop are not. PCIe has no other atomics. The plug-in's shared buffers are not affected
+  (nine operations checked with a Metal program).
+
 ## To test on the RX 7800 XT
 
-1. `vulkaninfo` with our RADV ICD: version, `VK_EXT_robustness2`, `VK_KHR_surface`, calibrated timestamps, subgroup size range.
-2. Build the three crates there (or copy the dylibs) and run `m2v_compare` with our ICD. Run nothing else on the GPU. Expect the new
-   column to have no `WRONG`, `VULKAN` or `CRASH`; a hang is possible with any new module.
-3. Check `rn_m2v_device_enables` against what RADV reports.
-4. Repeat the timing script on the desktop.
+1. Check `rn_m2v_device_enables` against what RADV reports.
+2. Repeat the timing script on the desktop.

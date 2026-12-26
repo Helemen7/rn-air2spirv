@@ -239,7 +239,11 @@ fn run_one(which: &str, lib: &str, line: &str, conf: &Path, fixtures: &Path, scr
                 Some(want) => {
                     let differing = want.iter().zip(&got).filter(|(a, b)| a != b).count();
                     let first = want.iter().zip(&got).position(|(a, b)| a != b);
-                    ("WRONG".into(), format!("{differing} of {} bytes differ, first at {first:?}, lengths {}/{}", want.len(), got.len(), want.len()), ms)
+                    ("WRONG".into(), {
+                        let at = first.unwrap_or(0) / 16 * 16;
+                        let line = |b: &[u8]| b[at.min(b.len())..(at + 16).min(b.len())].iter().map(|v| format!("{v:02x}")).collect::<String>();
+                        format!("{differing} of {} bytes differ, first at {first:?}, lengths {}/{}, at {at} {} not {}", want.len(), got.len(), want.len(), line(&got), line(&want))
+                    }, ms)
                 }
             }
         }

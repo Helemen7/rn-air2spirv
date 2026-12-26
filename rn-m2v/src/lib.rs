@@ -49,6 +49,7 @@ pub struct Info {
     uses_zero_memory: u32,
     buffers_read: u32,
     buffers_written: u32,
+    robust_storage_buffers: u32,
 }
 
 #[repr(C)]
@@ -80,7 +81,6 @@ pub struct Args {
     samplers: *const Resource,
     nsamplers: u32,
     zero_address: u64,
-    storage_alignment: u32,
     uniform_alignment: u32,
     region_base: [u32; 3],
     threadgroup: [u32; 3],
@@ -245,6 +245,8 @@ pub unsafe extern "C" fn rn_m2v_compile_kernel(
             match dependency.fact {
                 RuntimeFact::LocalSizeConstraint { multiple: m } => multiple = m,
                 RuntimeFact::AddressAlignment { .. } => {}
+                // Stated in rn_m2v_info: the caller makes the pipeline with robust buffer access 2.
+                RuntimeFact::RobustStorageBuffers => {}
                 // SIMD groups emulated in workgroup memory: a size limit pipeline creation checks, nothing to bind.
                 RuntimeFact::SimdgroupEmulation { .. } => {}
                 ref other => return Err(format!("not supported yet: the kernel needs {other:?} from the runtime")),
@@ -295,6 +297,7 @@ pub unsafe extern "C" fn rn_m2v_kernel_info(kernel: *const Kernel, info: *mut In
         uses_zero_memory: u32::from(p.interface.push.iter().any(|s| s.fields.iter().any(|f| matches!(f.field, PushField::ZeroAddress)))),
         buffers_read: p.buffers.read_only | p.buffers.written,
         buffers_written: p.buffers.written,
+        robust_storage_buffers: u32::from(p.dependencies.iter().any(|d| d.fact == RuntimeFact::RobustStorageBuffers)),
     };
     for set in &p.layout.sets {
         for b in &set.bindings {
@@ -441,7 +444,8 @@ pub unsafe extern "C" fn rn_m2v_kernel_push(
                         let uniform = kernel.pipeline.layout.sets.iter().flat_map(|s| &s.bindings).any(|b| {
                             b.source == BindingSource::Buffer(slot) && ash::vk::DescriptorType::from(b.ty) == ash::vk::DescriptorType::UNIFORM_BUFFER
                         });
-                        let align = u64::from(if uniform { args.uniform_alignment } else { args.storage_alignment }.max(1));
+                        // A storage descriptor starts at the buffer's first byte, so an access before the bind offset is inside it, as in Metal.
+                        let align = if uniform { u64::from(args.uniform_alignment.max(16)) } else { u64::MAX };
                         let residual = buffer(slot).map_or(0, |b| (b.offset % align) as u32);
                         bytes[..4].copy_from_slice(&residual.to_le_bytes());
                     }

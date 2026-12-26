@@ -38,6 +38,7 @@ struct Info {
     uses_zero_memory: u32,
     buffers_read: u32,
     buffers_written: u32,
+    robust_storage_buffers: u32,
 }
 #[repr(C)]
 struct Buffer {
@@ -55,7 +56,6 @@ struct Args {
     samplers: *const c_void,
     nsamplers: u32,
     zero_address: u64,
-    storage_alignment: u32,
     uniform_alignment: u32,
     region_base: [u32; 3],
     threadgroup: [u32; 3],
@@ -154,7 +154,7 @@ fn go(lib: &str, row: &mut Row, took: &mut Duration) -> Result<(), Stop> {
         sets = sets.max(b.set + 1);
         let buffer = buffers.iter().find(|(i, ..)| *i == b.metal_index).map(|&(_, b, _)| b).unwrap_or(zero);
         let ty = vk::DescriptorType::from_raw(b.descriptor_type as i32);
-        let align = u64::from(if ty == vk::DescriptorType::UNIFORM_BUFFER { gpu.uniform_alignment } else { gpu.storage_alignment }).max(1);
+        let align = if ty == vk::DescriptorType::UNIFORM_BUFFER { u64::from(gpu.uniform_alignment.max(16)) } else { u64::MAX };
         let offset = row.buffers.iter().find(|r| r.index == b.metal_index).map_or(0, |r| r.offset);
         set.push((b.binding, ty, buffer, offset / align * align));
     }
@@ -173,7 +173,6 @@ fn go(lib: &str, row: &mut Row, took: &mut Duration) -> Result<(), Stop> {
             samplers: std::ptr::null(),
             nsamplers: 0,
             zero_address: zero.address,
-            storage_alignment: gpu.storage_alignment,
             uniform_alignment: gpu.uniform_alignment,
             region_base: base,
             threadgroup: row.threads,
@@ -187,7 +186,7 @@ fn go(lib: &str, row: &mut Row, took: &mut Duration) -> Result<(), Stop> {
         runs.push((which, push, groups));
     }
     let subgroup = (info.required_subgroup_size, info.require_full_subgroups != 0);
-    gpu.run(&modules, &set, sets, info.push_bytes, &[], subgroup, &runs)?;
+    gpu.run(&modules, &set, sets, info.push_bytes, &[], subgroup, &runs, info.robust_storage_buffers != 0)?;
     for b in &mut row.buffers {
         let made = buffers.iter().find(|(i, ..)| *i == b.index).expect("made above").1;
         // SAFETY: the mapping is at least as long as the bytes it was made from.

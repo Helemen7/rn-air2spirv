@@ -57,6 +57,8 @@ typedef struct {
     uint32_t threadgroup_multiple;                   // the threadgroup's thread count must be a multiple of this (1: any)
     uint32_t uses_zero_memory;                       // 1: rn_m2v_args.zero_address is needed
     uint32_t buffers_read, buffers_written;          // bit n: [[buffer(n)]]
+    uint32_t robust_storage_buffers;                 // 1: make the pipeline with VkPipelineRobustnessCreateInfo, storageBuffers ROBUST_BUFFER_ACCESS_2 (the
+                                                     //    pipelineRobustness feature), and end each set-0 descriptor at the last byte of its Metal buffer
 } rn_m2v_info;
 int rn_m2v_kernel_info(const rn_m2v_kernel *kernel, rn_m2v_info *info);
 
@@ -77,8 +79,8 @@ typedef struct {
     const rn_m2v_resource *textures; uint32_t ntextures;
     const rn_m2v_resource *samplers; uint32_t nsamplers;
     uint64_t zero_address;            // 64 zero bytes (16-byte aligned) and, past them, upstream's fence word: see PushField::ZeroAddress
-    uint32_t storage_alignment;       // minStorageBufferOffsetAlignment: a set-0 descriptor is bound at offset rounded down to
-    uint32_t uniform_alignment;       //   the alignment of its descriptor type (this one: minUniformBufferOffsetAlignment)
+    uint32_t uniform_alignment;       // max(16, minUniformBufferOffsetAlignment): a set-0 uniform descriptor starts at the bind offset rounded down to it;
+                                      //   a storage descriptor starts at the first byte of the buffer, whatever the bind offset (an access may lie before it)
     uint32_t region_base[3];          // first threadgroup of this region
     uint32_t threadgroup[3];          // Metal's nominal threadgroup size
     uint32_t grid[3];                 // threads_per_grid; all 0 for an indirect dispatch
