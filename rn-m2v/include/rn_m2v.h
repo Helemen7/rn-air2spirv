@@ -34,8 +34,8 @@ int rn_m2v_device_from_vulkan(void *get_instance_proc_addr, void *instance, void
 size_t rn_m2v_device_enables(const rn_m2v_device *device, char *buf, size_t len);
 void rn_m2v_device_free(rn_m2v_device *device);
 
-// A function constant: index, or negative to name it; size bytes at data in Metal's layout. Its type is read from the function.
-typedef struct { int32_t index; const char *name; uint32_t size; const void *data; } rn_m2v_const;
+// A function constant: index, or negative to name it; size bytes at data in Metal's layout. 
+typedef struct { int32_t index; const char *name; uint32_t size; const void *data; uint32_t data_type; } rn_m2v_const;   // data_type: MTLDataType, 0 to take the container's (a metallib states it, bare bitcode does not)
 
 // air: a metallib, or one function's AIR bitcode.
 int rn_m2v_compile_kernel(const rn_m2v_device *device, const void *air, size_t bytes, const char *entry, const rn_m2v_const *consts, uint32_t nconsts, rn_m2v_kernel **out, char *err, size_t errlen);

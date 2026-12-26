@@ -7,6 +7,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use metal2vulkan::device::{Device, DeviceDescription};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues, Library};
+use metal2vulkan::metal::DataType;
 use metal2vulkan::pipeline::{
     specialize, threadgroup_constants, BindingSource, ComputePipeline, ComputePipelineDescriptor,
     FunctionDescriptor, PushField, PushLoc, RuntimeFact, SlotClass, SlotRef, SpecKey, StageSource,
@@ -22,6 +23,7 @@ pub struct Const {
     name: *const c_char,
     size: u32,
     data: *const u8,
+    data_type: u32,
 }
 
 #[repr(C)]
@@ -219,7 +221,11 @@ pub unsafe extern "C" fn rn_m2v_compile_kernel(
                 };
                 // Metal ignores a value for a constant the function does not declare.
                 let Some(found) = found else { continue };
-                let ty = found.ty.ok_or_else(|| format!("function constant {:?} has no known type", found.name))?;
+                let ty = if c.data_type != 0 {
+                    DataType::try_from(c.data_type).map_err(|_| format!("function constant {:?}: unknown MTLDataType {}", found.name, c.data_type))?
+                } else {
+                    found.ty.ok_or_else(|| format!("function constant {:?}: the container does not state its type, give data_type", found.name))?
+                };
                 let value = FunctionConstantValue::new(ty, data);
                 values = match found.index {
                     Some(i) => values.with_index(i, value),
@@ -238,6 +244,8 @@ pub unsafe extern "C" fn rn_m2v_compile_kernel(
             match dependency.fact {
                 RuntimeFact::LocalSizeConstraint { multiple: m } => multiple = m,
                 RuntimeFact::AddressAlignment { .. } => {}
+                // SIMD groups emulated in workgroup memory: a size limit pipeline creation checks, nothing to bind.
+                RuntimeFact::SimdgroupEmulation { .. } => {}
                 ref other => return Err(format!("not supported yet: the kernel needs {other:?} from the runtime")),
             }
         }
