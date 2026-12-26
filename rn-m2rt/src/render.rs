@@ -713,10 +713,18 @@ pub unsafe extern "C" fn rn_rt_render_set_provoking_vertex(e: *mut Encoder, last
     on(e, move |r| r.set_provoking_vertex_mode(if last != 0 { rt::ProvokingVertexMode::LastVertex } else { rt::ProvokingVertexMode::FirstVertex }))
 }
 
-/// `index` u32::MAX: Metal's own (the all-ones index).
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_render_set_restart_index(e: *mut Encoder, index: u32) -> i32 {
-    on(e, move |r| r.set_primitive_restart(if index == u32::MAX { rt::PrimitiveRestart::AllOnes } else { rt::PrimitiveRestart::Index(index) }))
+pub unsafe extern "C" fn rn_rt_render_set_restart(e: *mut Encoder, mode: u32, index: u32, lists: u32) -> i32 {
+    use rt::PrimitiveRestart as P;
+    on(e, move |r| {
+        r.set_primitive_restart(match (mode, lists != 0) {
+            (0, _) => P::Never,
+            (1, false) => P::AllOnes,
+            (1, true) => P::AllOnesInLists,
+            (_, false) => P::Index(index),
+            (_, true) => P::IndexInLists(index),
+        })
+    })
 }
 
 #[no_mangle]

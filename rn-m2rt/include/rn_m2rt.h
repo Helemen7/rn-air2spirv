@@ -277,7 +277,9 @@ void rn_rt_render_end(rn_rt_render_encoder *);       // ends and frees it
 enum { RN_RT_VERTEX = 0, RN_RT_FRAGMENT = 1, RN_RT_OBJECT = 2, RN_RT_MESH = 3 };
 int rn_rt_render_set_alpha_test_reference(rn_rt_render_encoder *e, float value);
 int rn_rt_render_set_provoking_vertex(rn_rt_render_encoder *e, uint32_t last);
-int rn_rt_render_set_restart_index(rn_rt_render_encoder *e, uint32_t index);          // UINT32_MAX: the all-ones index
+// Where a strip restarts. lists: lists restart too, as in an OpenGL pass.
+enum { RN_RT_RESTART_NEVER = 0, RN_RT_RESTART_ALL_ONES = 1, RN_RT_RESTART_INDEX = 2 };
+int rn_rt_render_set_restart(rn_rt_render_encoder *e, uint32_t mode, uint32_t index, uint32_t lists);
 int rn_rt_render_set_pipeline(rn_rt_render_encoder *e, const rn_rt_render_pipeline *p);
 // stage: RN_RT_VERTEX to RN_RT_MESH
 int rn_rt_render_set_buffer(rn_rt_render_encoder *e, uint32_t stage, const rn_rt_buffer *b, uint64_t offset, uint32_t index);
