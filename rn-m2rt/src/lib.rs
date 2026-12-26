@@ -19,6 +19,7 @@ use metal2vulkan::metal::DataType;
 use metal2vulkan::pipeline::{ComputePipelineDescriptor, FunctionDescriptor, StageSource};
 use metal2vulkan_runtime as rt;
 
+mod argument;
 mod blit;
 mod encode;
 mod heap;

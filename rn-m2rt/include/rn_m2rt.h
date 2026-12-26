@@ -223,6 +223,13 @@ char *rn_rt_render_reflection(const rn_rt_render_desc *);
 char *rn_rt_compute_reflection(const rn_rt_library *, const char *name, const rn_rt_constant *, uint32_t nconstants);
 void rn_rt_string_free(char *);
 
+// ---- argument buffers, as JSON: {"length", "alignment", "members": [{"id", "count", "span", "offset", "stride", "size", "type", "layout"}]}; null on failure, freed by
+// rn_rt_string_free. type: 0 buffer (its address), 1 texture, 2 sampler, 3 constant bytes, 4 another object's gpuResourceID, 5 a struct of arguments; span: the argument
+// indices one element takes; layout: of a struct's element, or of the argument buffer a buffer points to.
+typedef struct { uint32_t data_type, index, array_length, constant_block_alignment; } rn_rt_argument;      // MTLArgumentDescriptor's fields that place an argument
+char *rn_rt_argument_layout(const rn_rt_library *, const char *name, const rn_rt_constant *, uint32_t nconstants, uint32_t buffer_index);
+char *rn_rt_argument_layout_descriptors(const rn_rt_argument *, uint32_t n);
+
 // ---- the render encoder
 typedef struct {       // an attachment of MTLRenderPassDescriptor; texture null: none. clear: the color, or the depth or stencil value in [0]
     const rn_rt_texture *texture, *resolve;
