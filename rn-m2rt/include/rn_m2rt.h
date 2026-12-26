@@ -106,12 +106,20 @@ uint32_t rn_rt_library_type(const rn_rt_library *, uint32_t i);      // MTLFunct
 int rn_rt_library_hash(const rn_rt_library *, uint32_t i, uint8_t out[32]);                // of the function's AIR
 
 typedef struct { int32_t index; const char *name; uint32_t data_type; const void *data; size_t size; } rn_rt_constant;   // index -1: by name; data_type: MTLDataType, 0: the function's
+typedef struct rn_rt_function {       // a function of a descriptor; name null: none. specialized: made with constant values (none among them too)
+    const rn_rt_library *library;
+    const char *name;
+    const rn_rt_constant *constants;
+    uint32_t nconstants, specialized;
+    const char *specialized_name;       // or null
+    const struct rn_rt_function *linked;   // the stage's MTLLinkedFunctions: nfunctions of `functions`, then nprivate private and nbinary binary ones
+    uint32_t nfunctions, nprivate, nbinary;
+} rn_rt_function;
 typedef struct {
     uint32_t max_total_threads_per_threadgroup;      // 0: the device's
     uint32_t multiple_of_execution_width;
 } rn_rt_compute_options;
-rn_rt_compute_pipeline *rn_rt_compute_pipeline_new(rn_rt_device *, const rn_rt_library *, const char *name, const rn_rt_constant *, uint32_t nconstants,
-                                                   const rn_rt_compute_options *);
+rn_rt_compute_pipeline *rn_rt_compute_pipeline_new(rn_rt_device *, const rn_rt_function *, const rn_rt_compute_options *);
 void rn_rt_compute_pipeline_free(rn_rt_compute_pipeline *);
 void rn_rt_compute_pipeline_limits(const rn_rt_compute_pipeline *, uint32_t *max_threads, uint32_t *execution_width, uint32_t *static_threadgroup_memory);
 
@@ -185,12 +193,6 @@ int rn_rt_blit_wait_fence(rn_rt_blit_encoder *, const rn_rt_fence *);
 void rn_rt_blit_end(rn_rt_blit_encoder *);           // ends and frees it
 
 // ---- render pipeline and depth-stencil states. Enums are Metal's, by value.
-typedef struct {       // a function of a descriptor; name null: none. specialized: made with constant values (none among them too)
-    const rn_rt_library *library;
-    const char *name;
-    const rn_rt_constant *constants;
-    uint32_t nconstants, specialized;
-} rn_rt_function;
 typedef struct {       // MTLRenderPipelineColorAttachmentDescriptor; pixel_format 0: none
     uint32_t pixel_format, blending, source_rgb, destination_rgb, rgb_operation, source_alpha, destination_alpha, alpha_operation, write_mask;
 } rn_rt_color;
@@ -230,6 +232,19 @@ typedef struct { uint32_t data_type, index, array_length, constant_block_alignme
 char *rn_rt_argument_layout(const rn_rt_library *, const char *name, const rn_rt_constant *, uint32_t nconstants, uint32_t buffer_index);
 char *rn_rt_argument_layout_descriptors(const rn_rt_argument *, uint32_t n);
 
+// ---- visible function tables. A handle is a linked function of the pipeline (null: it does not link that one); a table's entries are handles.
+typedef struct rn_rt_handle rn_rt_handle;
+typedef struct rn_rt_table rn_rt_table;
+rn_rt_handle *rn_rt_compute_function_handle(const rn_rt_compute_pipeline *, const rn_rt_function *);
+rn_rt_handle *rn_rt_render_function_handle(const rn_rt_render_pipeline *, const rn_rt_function *, uint32_t stage);
+void rn_rt_handle_free(rn_rt_handle *);
+rn_rt_table *rn_rt_compute_table_new(const rn_rt_compute_pipeline *, uint64_t count);
+rn_rt_table *rn_rt_render_table_new(const rn_rt_render_pipeline *, uint64_t count);
+void rn_rt_table_free(rn_rt_table *);
+int rn_rt_table_set(rn_rt_table *, const rn_rt_handle *const *, uint32_t first, uint32_t n);      // a null handle: a null entry
+uint64_t rn_rt_table_gpu_resource_id(const rn_rt_table *);
+int rn_rt_compute_set_table(rn_rt_compute_encoder *, const rn_rt_table *, uint32_t index);        // null: unbinds
+
 // ---- the render encoder
 typedef struct {       // an attachment of MTLRenderPassDescriptor; texture null: none. clear: the color, or the depth or stencil value in [0]
     const rn_rt_texture *texture, *resolve;
@@ -260,6 +275,7 @@ int rn_rt_render_set_bytes(rn_rt_render_encoder *e, uint32_t stage, const void *
 int rn_rt_render_set_vertex_buffer_stride(rn_rt_render_encoder *e, const rn_rt_buffer *b, uint64_t offset, uint64_t stride, uint32_t index);
 int rn_rt_render_set_vertex_buffer_offset_stride(rn_rt_render_encoder *e, uint64_t offset, uint64_t stride, uint32_t index);
 int rn_rt_render_set_vertex_bytes_stride(rn_rt_render_encoder *e, const void *p, size_t length, uint64_t stride, uint32_t index);
+int rn_rt_render_set_table(rn_rt_render_encoder *e, uint32_t stage, const rn_rt_table *t, uint32_t index);
 int rn_rt_render_set_texture(rn_rt_render_encoder *e, uint32_t stage, const rn_rt_texture *t, uint32_t index);
 int rn_rt_render_set_sampler(rn_rt_render_encoder *e, uint32_t stage, const rn_rt_sampler *s, uint32_t index);
 int rn_rt_render_set_sampler_lod(rn_rt_render_encoder *e, uint32_t stage, const rn_rt_sampler *s, float min, float max, uint32_t index);

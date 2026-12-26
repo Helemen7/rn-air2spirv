@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use metal2vulkan::metal::{self, BlendFactor, BlendOperation, CompareFunction, PixelFormat, StencilOperation, VertexFormat, VertexStepFunction};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
-use metal2vulkan::pipeline::{
+use metal2vulkan::pipeline::{FunctionDescriptor, LinkedFunction, 
     ColorAttachmentDescriptor, MeshPipelineDescriptor, NumberedSampler, RenderPipelineDescriptor, StageSource, TessellationDescriptor, VertexAttributeDescriptor,
     VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan_runtime as rt;
 
 use crate::encode::usage;
-use crate::{call, function_descriptor, give, heap::Heap, sampler::Sampler, take, texture::Texture, Buffer, Constant, Device, Indices};
+use crate::{call, function_descriptor, text, give, heap::Heap, sampler::Sampler, take, texture::Texture, Buffer, Constant, Device, Indices};
 
 /// A function of a pipeline descriptor; no name: none.
 #[repr(C)]
@@ -24,6 +24,47 @@ pub struct Function {
     constants: *const Constant,
     nconstants: u32,
     specialized: u32,
+    specialized_name: *const c_char,
+    // The stage's linked functions: `nfunctions` of `functions`, then `nprivate` private and `nbinary` binary ones.
+    linked: *const Function,
+    nfunctions: u32,
+    nprivate: u32,
+    nbinary: u32,
+}
+
+impl Function {
+    pub(crate) unsafe fn linked_function(&self) -> Result<LinkedFunction, String> {
+        let d = function_descriptor(self.library, self.name, self.constants, self.nconstants, self.specialized != 0)?;
+        let mut f = LinkedFunction::new(d.function).with_specialized(self.specialized != 0);
+        if self.nconstants != 0 {
+            f = f.with_constants(d.constants);
+        }
+        if let Some(name) = text(self.specialized_name)? {
+            f = f.with_specialized_name(name);
+        }
+        Ok(f)
+    }
+
+    /// None: no name, so no function.
+    pub(crate) unsafe fn described(&self) -> Result<Option<FunctionDescriptor>, String> {
+        if self.name.is_null() {
+            return Ok(None);
+        }
+        let mut d = function_descriptor(self.library, self.name, self.constants, self.nconstants, self.specialized != 0)?;
+        let n = (self.nfunctions + self.nprivate + self.nbinary) as usize;
+        for k in 0..n {
+            let f = (*self.linked.add(k)).linked_function()?;
+            let list = if k < self.nfunctions as usize {
+                &mut d.linked.functions
+            } else if k < (self.nfunctions + self.nprivate) as usize {
+                &mut d.linked.private_functions
+            } else {
+                &mut d.linked.binary_functions
+            };
+            list.push(f);
+        }
+        Ok(Some(d))
+    }
 }
 
 #[repr(C)]
@@ -100,10 +141,7 @@ pub(crate) enum Described {
 
 impl PipelineDescriptor {
     unsafe fn stage(f: &Function) -> Result<Option<StageSource>, String> {
-        if f.name.is_null() {
-            return Ok(None);
-        }
-        function_descriptor(f.library, f.name, f.constants, f.nconstants, f.specialized != 0).map(|d| Some(StageSource::Function(d)))
+        Ok(f.described()?.map(StageSource::Function))
     }
 
     fn colors(&self) -> Result<[Option<ColorAttachmentDescriptor>; 8], String> {
@@ -406,7 +444,7 @@ pub enum Encoder {
     Recording(Vec<Recorded>),
 }
 
-unsafe fn on(e: *mut Encoder, f: impl FnOnce(&mut rt::RenderCommandEncoder) -> Result<(), rt::Error> + 'static) -> i32 {
+pub(crate) unsafe fn on(e: *mut Encoder, f: impl FnOnce(&mut rt::RenderCommandEncoder) -> Result<(), rt::Error> + 'static) -> i32 {
     match &mut *e {
         Encoder::Direct(r) => call(0, || f(r).map(|()| 1).map_err(|e| e.to_string())),
         Encoder::Recording(list) => {
@@ -879,4 +917,10 @@ pub unsafe extern "C" fn rn_rt_default_sample_positions(d: *mut Device, count: u
 #[no_mangle]
 pub unsafe extern "C" fn rn_rt_programmable_sample_positions(d: *const Device) -> i32 {
     i32::from((*d).device.programmable_sample_positions_supported())
+}
+
+impl Pipeline {
+    pub(crate) fn state(&self) -> &rt::RenderPipelineState {
+        self.state.as_ref().expect("a pipeline that was handed out has its state")
+    }
 }

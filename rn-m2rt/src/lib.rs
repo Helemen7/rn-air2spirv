@@ -20,6 +20,7 @@ use metal2vulkan::pipeline::{ComputePipelineDescriptor, FunctionDescriptor, Stag
 use metal2vulkan_runtime as rt;
 
 mod argument;
+mod table;
 mod blit;
 mod encode;
 mod heap;
@@ -414,14 +415,11 @@ pub(crate) unsafe fn function_descriptor(
 #[no_mangle]
 pub unsafe extern "C" fn rn_rt_compute_pipeline_new(
     d: *mut Device,
-    library: *const rt::Library,
-    name: *const c_char,
-    constants: *const Constant,
-    nconstants: u32,
+    function: *const render::Function,
     options: *const ComputeOptions,
 ) -> *mut Pipeline {
     call(null_mut(), || {
-        let stage = function_descriptor(library, name, constants, nconstants, nconstants != 0)?;
+        let stage = (*function).described()?.ok_or("no function")?;
         let mut descriptor = ComputePipelineDescriptor::new(StageSource::Function(stage));
         if let Some(o) = options.as_ref() {
             descriptor.max_total_threads_per_threadgroup = Some(o.max_total_threads_per_threadgroup).filter(|&n| n != 0);
@@ -712,4 +710,10 @@ pub unsafe extern "C" fn rn_rt_blit_end(e: *mut rt::BlitCommandEncoder) {
         Box::from_raw(e).end_encoding();
         Ok(())
     })
+}
+
+impl Pipeline {
+    pub(crate) fn state(&self) -> &rt::ComputePipelineState {
+        self.state.as_ref().expect("a pipeline that was handed out has its state")
+    }
 }
