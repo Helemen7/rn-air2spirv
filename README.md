@@ -9,12 +9,17 @@ validated Vulkan 1.2 SPIR-V module that RADV can run, plus the list of resources
   <https://github.com/nullmoth/nvidia-macos-driver> under `translator/`; the history of that directory is kept here with the original authors. Licence:
   **GNU Lesser General Public License v3.0 or later** (`LICENSE`, `COPYING`), as stated in NullMoth's `NOTICE`. Their changes are released under the same licence.
 - `wrapper/` is NullMoth's C wrapper for their NVK-based plug-in. It is kept as imported and **not used** by RedNavi.
+- `rn-m2v/` is new: a second library over **upstream** metal2vulkan, pinned to `219300f541ef4a8f75b1ebcd1290dc5cc7a58b22` and not
+  modified. It covers compute kernels with buffers only and is not used by the plug-in yet. See [docs/METAL2VULKAN.md](docs/METAL2VULKAN.md)
+  for the pin, how to bump it, its coverage, the conformance command and what is not verified. It needs no `llvm-dis` or `spirv-val`.
 - `rn-capi/` is new, written for RedNavi, and under the same licence (it links the library): the C interface that the plug-in loads.
 
-Nothing in the RedNavi repository (BSD-3-Clause) includes any of this code: the plug-in loads `librn_air2spirv.dylib` at run time (`RedNaviMTL/rn_air.h` there is the interface).
+Nothing in the RedNavi repository (GPL-3.0-only) includes any of this code: the plug-in loads `librn_air2spirv.dylib` at run time (`RedNaviMTL/rn_air.h` there is the interface).
 The two projects stay separate works; the library can be replaced by a modified build.
 
 ## Build
+
+The library the plug-in uses (the default):
 
 ```sh
 cd rn-capi
@@ -59,6 +64,6 @@ into `stitching`, and `stitching` has not been run against it: the two lines hav
 
 ## Credits
 
-- **Anees Iqbal**: metal2vulkan. **NullMoth Systems**: the version and the history of `translator/` kept here.
+- **Anees Iqbal** (steelbrain): metal2vulkan. **NullMoth Systems**: the version and the history of `translator/` kept here.
 - **darrenintr**: the translator work described above, and the first working version of the translator for the Metal plug-in on the RX 7600.
 - **Helemen7**: `rn-capi/` and the changes for MetalPerformanceShaders, stitching and buffer arrays on this branch.
