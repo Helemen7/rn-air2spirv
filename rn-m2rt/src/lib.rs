@@ -8,7 +8,8 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt::Display;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::ptr::null_mut;
+use std::ptr::{null_mut, NonNull};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -214,6 +215,32 @@ pub unsafe extern "C" fn rn_rt_buffer_new(d: *mut Device, length: u64, storage: 
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn rn_rt_buffer_new_no_copy(
+    d: *mut Device,
+    bytes: *mut c_void,
+    length: u64,
+    release: Handler,
+    context: *mut c_void,
+) -> *mut Buffer {
+    call(null_mut(), || {
+        let pointer = NonNull::new(bytes.cast::<u8>()).ok_or("no bytes")?;
+        // The runtime releases the pages of a failed buffer too: the caller has them back by the null, and is not called.
+        let made = Arc::new(AtomicBool::new(false));
+        let (context, kept) = (Context(context), made.clone());
+        let release = Box::new(move || {
+            let whole = context;
+            if kept.load(Ordering::Acquire) {
+                release(whole.0)
+            }
+        });
+        let (block, _) = (*d).device.import_host_memory(pointer, length, Some(release)).map_err(|e| e.to_string())?;
+        let buffer = (*d).device.new_buffer(block.id, 0, length, None).map_err(|e| e.to_string())?;
+        made.store(true, Ordering::Release);
+        Ok(give(Buffer { buffer, contents: pointer.as_ptr(), _bytes: block, _copy: None }))
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn rn_rt_buffer_free(b: *mut Buffer) {
     take(b)
 }
@@ -264,6 +291,31 @@ pub unsafe extern "C" fn rn_rt_library_name(l: *const rt::Library, i: u32, buf: 
             *buf.add(n) = 0;
         }
         Ok(name.len() + 1)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_rt_library_type(l: *const rt::Library, i: u32) -> u32 {
+    use metal2vulkan::library::FunctionStage as S;
+    call(0, || {
+        Ok(match (*l).function_at(i).map_err(|e| e.to_string())?.info().stage {
+            S::Vertex => 1,
+            S::Fragment => 2,
+            S::Kernel => 3,
+            S::Visible => 5,
+            S::Intersection => 6,
+            S::Mesh => 7,
+            S::Object => 8,
+            _ => 0,
+        })
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_rt_library_hash(l: *const rt::Library, i: u32, out: *mut [u8; 32]) -> i32 {
+    call(0, || {
+        *out = (*l).function_at(i).map_err(|e| e.to_string())?.info().air_hash;
+        Ok(1)
     })
 }
 
@@ -474,6 +526,18 @@ pub unsafe extern "C" fn rn_rt_event_set(e: *mut rt::SharedEvent, value: u64) {
     call((), || {
         (*e).set_signaled_value(value);
         Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_rt_event_notify(e: *mut rt::SharedEvent, value: u64, f: extern "C" fn(*mut c_void, u64), context: *mut c_void) -> i32 {
+    let context = Context(context);
+    call(0, || {
+        let listener = move |value| {
+            let whole = context;
+            f(whole.0, value)
+        };
+        (*e).notify_listener(value, listener).map(|_| 1).map_err(|e| e.to_string())
     })
 }
 

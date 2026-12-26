@@ -35,6 +35,9 @@ void rn_rt_device_vulkan(const rn_rt_device *, void **instance, void **physical_
 enum { RN_RT_SHARED = 0, RN_RT_MANAGED = 1, RN_RT_PRIVATE = 2 };     // MTLStorageMode's values
 // bytes: null for a zeroed buffer; not with RN_RT_PRIVATE.
 rn_rt_buffer *rn_rt_buffer_new(rn_rt_device *, uint64_t length, uint32_t storage, const void *bytes);
+// A shared buffer that is the caller's own pages: address and length at a multiple of the page size. They stay mapped until `release` is called, once, on any
+// thread, after the buffer is freed and the GPU is done with it. On failure they are the caller's again and `release` is not called.
+rn_rt_buffer *rn_rt_buffer_new_no_copy(rn_rt_device *, void *bytes, uint64_t length, void (*release)(void *context), void *context);
 void rn_rt_buffer_free(rn_rt_buffer *);
 void *rn_rt_buffer_contents(const rn_rt_buffer *);        // null for RN_RT_PRIVATE
 uint64_t rn_rt_buffer_gpu_address(const rn_rt_buffer *);
@@ -44,6 +47,9 @@ rn_rt_library *rn_rt_library_new(const void *data, size_t bytes);    // a metall
 void rn_rt_library_free(rn_rt_library *);
 uint32_t rn_rt_library_count(const rn_rt_library *);
 size_t rn_rt_library_name(const rn_rt_library *, uint32_t i, char *buf, size_t len);      // returns the bytes needed, with the final 0
+
+uint32_t rn_rt_library_type(const rn_rt_library *, uint32_t i);      // MTLFunctionType, 0 where the stage is not one
+int rn_rt_library_hash(const rn_rt_library *, uint32_t i, uint8_t out[32]);                // of the function's AIR
 
 typedef struct { int32_t index; const char *name; uint32_t data_type; const void *data; size_t size; } rn_rt_constant;   // index -1: by name; data_type: MTLDataType, 0: the function's
 typedef struct {
@@ -77,6 +83,7 @@ rn_rt_event *rn_rt_event_new(rn_rt_device *);        // MTLSharedEvent
 void rn_rt_event_free(rn_rt_event *);
 uint64_t rn_rt_event_value(const rn_rt_event *);
 void rn_rt_event_set(rn_rt_event *, uint64_t value);
+int rn_rt_event_notify(rn_rt_event *, uint64_t value, void (*f)(void *context, uint64_t value), void *context);     // called once, when the value is reached
 int rn_rt_event_wait(rn_rt_event *, uint64_t value, uint64_t timeout_ms);       // 1: reached, 0: timed out, -1: failed
 
 rn_rt_compute_encoder *rn_rt_compute_begin(rn_rt_command_buffer *, int concurrent);
