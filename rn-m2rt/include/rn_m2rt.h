@@ -33,6 +33,7 @@ const char *rn_rt_error(void);        // this thread's last failure; valid until
 rn_rt_device *rn_rt_device_new(const char *loader, const char *driver, const char *cache_dir);
 void rn_rt_device_free(rn_rt_device *);
 const char *rn_rt_device_name(const rn_rt_device *);
+uint64_t rn_rt_device_vram(const rn_rt_device *);            // the largest device-local heap's size, 0 if not known
 const char *rn_rt_device_lost(const rn_rt_device *);      // null, or the reason in rn_rt_error's storage
 void rn_rt_device_vulkan(const rn_rt_device *, void **instance, void **physical_device, void **device, uint32_t *queue_family);
 

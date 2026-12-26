@@ -106,6 +106,8 @@ pub struct Device {
     pub(crate) samplers: Arc<Indices>,
     pub(crate) textures: Arc<Indices>,
     name: CString,
+    /// The size of the largest device-local heap (VRAM).
+    vram: u64,
     // Dropped after the device.
     _instance: rt::Instance,
 }
@@ -178,7 +180,13 @@ pub unsafe extern "C" fn rn_rt_device_new(loader: *const c_char, driver: *const 
                     });
                     let properties = instance.raw().1.get_physical_device_properties(physical.raw());
                     let name = properties.device_name_as_c_str().map(CStr::to_owned).unwrap_or_default();
-                    return Ok(give(Device { device, samplers: samplers?, textures: textures?, name, _instance: instance }));
+                    let memory = instance.raw().1.get_physical_device_memory_properties(physical.raw());
+                    let vram = (memory.memory_heaps_as_slice().iter())
+                        .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                        .map(|heap| heap.size)
+                        .max()
+                        .unwrap_or(0);
+                    return Ok(give(Device { device, samplers: samplers?, textures: textures?, name, vram, _instance: instance }));
                 }
                 Err(e) => why = e.to_string(),
             }
@@ -195,6 +203,11 @@ pub unsafe extern "C" fn rn_rt_device_free(d: *mut Device) {
 #[no_mangle]
 pub unsafe extern "C" fn rn_rt_device_name(d: *const Device) -> *const c_char {
     (*d).name.as_ptr()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_rt_device_vram(d: *const Device) -> u64 {
+    (*d).vram
 }
 
 #[no_mangle]
