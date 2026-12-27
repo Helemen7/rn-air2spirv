@@ -46,9 +46,15 @@ if [[ $platform != Darwin || ${1:-} == --portable ]]; then
     if [[ -n ${RN_M2V_METAL4_SOURCE:-} ]]; then
         pin=dd023e0effed020921639f3ac2a0729971b63fd1
         source_dir=$(cd "$RN_M2V_METAL4_SOURCE" && pwd -P)
-        if [[ $(git -C "$source_dir" rev-parse HEAD) != "$pin" ||
-              -n $(git -C "$source_dir" status --porcelain --ignored --untracked-files=all) ]]; then
+        head=$(git -C "$source_dir" rev-parse HEAD)
+        root=$(git -C "$source_dir" rev-parse --show-toplevel)
+        status=$(git -C "$source_dir" status --porcelain --ignored --untracked-files=all)
+        if [[ $head != "$pin" || "$root" != "$source_dir" || -n $status ]]; then
             echo "Expected a clean metal2vulkan checkout at $pin" >&2
+            exit 1
+        fi
+        if ! command -v "$clang_bin" >/dev/null; then
+            echo "RN_M2V_METAL4_SOURCE requires CLANG to assemble the LLVM fixtures" >&2
             exit 1
         fi
         "$clang_bin" -c -emit-llvm -Wno-override-module shaders/copy_word.ll -o "$work/copy_word.bc"
@@ -61,6 +67,11 @@ if [[ $platform != Darwin || ${1:-} == --portable ]]; then
                 /^\[dependencies\]/,$p' Cargo.toml |
             sed "s|\.upstream/$pin/|pin/|g" > "$work/translator/Cargo.toml"
         unset M2V_REV
+        if [[ ${RN_M2V_FETCH_LOCKED:-0} == 1 ]]; then
+            # Explicit opt-in for a cold Cargo cache. Resolve with the copy
+            # in the temporary package only. The build stays offline.
+            cargo fetch --locked --manifest-path "$work/translator/Cargo.toml"
+        fi
         CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --offline --locked \
             --manifest-path "$work/translator/Cargo.toml" --target-dir "$work/build"
         cmp Cargo.lock "$work/translator/Cargo.lock"

@@ -62,59 +62,66 @@ static int run(id<MTLDevice> dev, id<MTLComputePipelineState> pso, BOOL stress) 
     [set addAllocation:input]; [set addAllocation:output]; [set commit];
     [q addResidencySet:set];
     MTLSize one = MTLSizeMake(1,1,1);
-    unsigned rounds = stress ? ROUNDS : 1;
+    unsigned rounds = stress ? ROUNDS : 1, warm = stress ? 8 : 0;
     uint64_t peak = 0;
-    for (unsigned r = 0; r < rounds; r++) @autoreleasepool {
+    for (unsigned r = 0; r < rounds + warm; r++) @autoreleasepool {
         words[0] = 0xa5a51234 ^ r;
         memcpy(input.contents, words, sizeof(words));
         words[3] = 0xfeedface;
         uint32_t cleared[] = {0,0,0,words[3]};
         memcpy(legacy.contents, cleared, 16); memcpy(output.contents, cleared, 16);
-        uint64_t start = now();
-        id<MTLCommandBuffer> last = nil;
-        for (unsigned i = 0; i < 2; i++) {
-            id<MTLCommandBuffer> cmd = [oldQueue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-            CHECK(enc);
-            [enc setComputePipelineState:pso];
-            for (unsigned j = i * 2; j < (i ? 3U : 2U); j++) {
-                [enc setBuffer:input offset:4*j atIndex:0];
-                [enc setBuffer:legacy offset:4*j atIndex:1];
-                if (j == 1) [enc dispatchThreads:one threadsPerThreadgroup:one];
-                else [enc dispatchThreadgroups:one threadsPerThreadgroup:one];
-            }
-            [enc endEncoding]; [cmd commit];
-            if (last) {
+        // Alternate which path goes first. Both read the same inputs and
+        // wait for their final output, including all CPU encoding costs.
+        for (unsigned arm = 0; arm < 2; arm++) {
+            if (!((r + arm) & 1)) {
+                uint64_t start = now();
+                id<MTLCommandBuffer> last = nil;
+                for (unsigned i = 0; i < 2; i++) {
+                    id<MTLCommandBuffer> cmd = [oldQueue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                    CHECK(enc);
+                    [enc setComputePipelineState:pso];
+                    for (unsigned j = i * 2; j < (i ? 3U : 2U); j++) {
+                        [enc setBuffer:input offset:4*j atIndex:0];
+                        [enc setBuffer:legacy offset:4*j atIndex:1];
+                        if (j == 1) [enc dispatchThreads:one threadsPerThreadgroup:one];
+                        else [enc dispatchThreadgroups:one threadsPerThreadgroup:one];
+                    }
+                    [enc endEncoding]; [cmd commit];
+                    if (last) {
+                        [last waitUntilCompleted];
+                        CHECK(last.status == MTLCommandBufferStatusCompleted);
+                    }
+                    last = cmd;
+                }
                 [last waitUntilCompleted];
-                CHECK(last.status == MTLCommandBufferStatusCompleted);
+                if (r >= warm) old[r-warm] = now() - start;
+                CHECK(last.status == MTLCommandBufferStatusCompleted && !memcmp(legacy.contents, words, 16));
+            } else {
+                uint64_t start = now();
+                for (unsigned i = 0; i < 2; i++) {
+                    [batch[i] beginCommandBufferWithAllocator:a];
+                    id<MTL4ComputeCommandEncoder> enc = [batch[i] computeCommandEncoder];
+                    CHECK(enc);
+                    [enc setComputePipelineState:pso];
+                    [enc setArgumentTable:table];
+                    for (unsigned j = i * 2; j < (i ? 3U : 2U); j++) {
+                        [table setAddress:input.gpuAddress + 4*j atIndex:0];
+                        [table setAddress:output.gpuAddress + 4*j atIndex:1];
+                        if (j == 1) [enc dispatchThreads:one threadsPerThreadgroup:one];
+                        else [enc dispatchThreadgroups:one threadsPerThreadgroup:one];
+                    }
+                    [enc endEncoding]; [batch[i] endCommandBuffer];
+                }
+                // These writes must not redirect the recorded commands.
+                [table setAddress:0 atIndex:0]; [table setAddress:0 atIndex:1];
+                CHECK(complete(q, batch, 2));
+                if (r >= warm) modern[r-warm] = now() - start;
+                CHECK(!memcmp(output.contents, words, 16));
+                if ([a allocatedSize] > peak) peak = [a allocatedSize];
+                [a reset];
             }
-            last = cmd;
         }
-        [last waitUntilCompleted];
-        old[r] = now() - start;
-        CHECK(last.status == MTLCommandBufferStatusCompleted && !memcmp(legacy.contents, words, 16));
-        start = now();
-        for (unsigned i = 0; i < 2; i++) {
-            [batch[i] beginCommandBufferWithAllocator:a];
-            id<MTL4ComputeCommandEncoder> enc = [batch[i] computeCommandEncoder];
-            CHECK(enc);
-            [enc setComputePipelineState:pso];
-            [enc setArgumentTable:table];
-            for (unsigned j = i * 2; j < (i ? 3U : 2U); j++) {
-                [table setAddress:input.gpuAddress + 4*j atIndex:0];
-                [table setAddress:output.gpuAddress + 4*j atIndex:1];
-                if (j == 1) [enc dispatchThreads:one threadsPerThreadgroup:one];
-                else [enc dispatchThreadgroups:one threadsPerThreadgroup:one];
-            }
-            [enc endEncoding]; [batch[i] endCommandBuffer];
-        }
-        // These writes must not redirect the recorded commands.
-        [table setAddress:0 atIndex:0]; [table setAddress:0 atIndex:1];
-        CHECK(complete(q, batch, 2));
-        modern[r] = now() - start;
-        CHECK(!memcmp(output.contents, words, 16));
-        if ([a allocatedSize] > peak) peak = [a allocatedSize];
-        [a reset];
     }
     [q removeResidencySet:set];
     printf("copy_word: %u legacy and Metal 4 readbacks matched, guard intact, peak pages %llu bytes\n",
@@ -122,7 +129,7 @@ static int run(id<MTLDevice> dev, id<MTLComputePipelineState> pso, BOOL stress) 
     if (stress) {
         qsort(old, rounds, sizeof(*old), compare);
         qsort(modern, rounds, sizeof(*modern), compare);
-        printf("CPU submit through completion (ns, includes first run) p50/p99 old %llu/%llu Metal 4 %llu/%llu\n",
+        printf("CPU encode through completion (ns, 8 warmup pairs excluded) p50/p99 old %llu/%llu Metal 4 %llu/%llu\n",
             (unsigned long long)old[63], (unsigned long long)old[126],
             (unsigned long long)modern[63], (unsigned long long)modern[126]);
     }

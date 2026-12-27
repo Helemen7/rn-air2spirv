@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <time.h>
 
-enum { BATCH = 8, DRAWS = 64, ROUNDS = 2000, WARM = 32 };
+enum { BATCH = 8, DRAWS = 64, ROUNDS = 2000, WARM = 32, TRIALS = 9 };
 enum mode { EXPLICIT, BATCHED, CACHED };
 #define REQUIRE(ok) do { if (!(ok)) { fprintf(stderr,"bench:%d: %s\n",__LINE__,#ok); abort(); } } while (0)
 
@@ -71,7 +71,11 @@ static void encode(rn4_record *r, rn4_arena *a, rn4_table *table, enum mode mode
     REQUIRE(!rn4_compute_end(&e) && !rn4_seal(r));
 }
 
-static void measure(enum mode mode, const char *name) {
+typedef struct {
+    uint64_t allocations, binds, claims, peak;
+    uint64_t p50[TRIALS], p95[TRIALS], p99[TRIALS];
+} summary;
+static void measure(enum mode mode, summary *out, unsigned trial) {
     rn4_arena arenas[BATCH];
     rn4_table table = {0};
     metrics m = {0};
@@ -124,11 +128,29 @@ static void measure(enum mode mode, const char *name) {
     REQUIRE(m.claims == ROUNDS * (mode == EXPLICIT ? BATCH : 1));
     REQUIRE(mode == EXPLICIT ? m.allocations > 0 : m.allocations == 0);
     qsort(samples, ROUNDS, sizeof(*samples), compare);
-    printf("%-10s %9" PRIu64 " %9" PRIu64 " %5" PRIu64 " %8" PRIu64
-           " %9" PRIu64 " %9" PRIu64 " %9" PRIu64 "\n",
-           name, m.allocations, m.binds, m.claims/ROUNDS, m.peak,
-           samples[ROUNDS/2-1], samples[ROUNDS*95/100-1], samples[ROUNDS*99/100-1]);
+    if (!trial) {
+        out->allocations = m.allocations;
+        out->binds = m.binds;
+        out->claims = m.claims / ROUNDS;
+        out->peak = m.peak;
+    }
+    REQUIRE(out->allocations == m.allocations && out->binds == m.binds);
+    REQUIRE(out->claims == m.claims / ROUNDS && out->peak == m.peak);
+    out->p50[trial] = samples[ROUNDS/2-1];
+    out->p95[trial] = samples[ROUNDS*95/100-1];
+    out->p99[trial] = samples[ROUNDS*99/100-1];
 }
+
+static void report(const char *name, summary *s) {
+    qsort(s->p50, TRIALS, sizeof(*s->p50), compare);
+    qsort(s->p95, TRIALS, sizeof(*s->p95), compare);
+    qsort(s->p99, TRIALS, sizeof(*s->p99), compare);
+    printf("%-10s %9" PRIu64 " %9" PRIu64 " %5" PRIu64 " %8" PRIu64
+           " %9" PRIu64 " %9" PRIu64 " %9" PRIu64 " [%" PRIu64 ",%" PRIu64 "]\n",
+           name, s->allocations, s->binds, s->claims, s->peak,
+           s->p50[TRIALS/2], s->p95[TRIALS/2], s->p99[TRIALS/2], s->p99[0], s->p99[TRIALS-1]);
+}
+
 enum { STREAM_STEPS = 4096 };
 typedef struct {
     unsigned full, moves, dispatches;
@@ -198,10 +220,18 @@ static void streaming(bool explicit) {
 int main(void) {
     printf("CPU model only: %d measured batches x %d records x %d dispatches, %d warmup batches\n",
            ROUNDS, BATCH, DRAWS, WARM);
-    puts("mode       pageAlloc     binds  /batch peakPageB    p50_ns    p95_ns    p99_ns");
-    measure(EXPLICIT, "explicit");
-    measure(BATCHED, "batch");
-    measure(CACHED, "batch+diff");
+    printf("Counts per trial. Median percentiles over %d trials with rotating order.\n", TRIALS);
+    summary results[3] = {0};
+    for (unsigned trial = 0; trial < TRIALS; trial++) {
+        for (unsigned j = 0; j < 3; j++) {
+            enum mode mode = (enum mode)((j + trial) % 3);
+            measure(mode, &results[mode], trial);
+        }
+    }
+    puts("mode       pageAlloc     binds  /batch peakPageB    p50_ns    p95_ns    p99_ns p99_range_ns");
+    report("explicit", results+EXPLICIT);
+    report("batch", results+BATCHED);
+    report("batch+diff", results+CACHED);
     streaming(true); streaming(false);
     return 0;
 }
