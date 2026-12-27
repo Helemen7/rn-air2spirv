@@ -98,6 +98,9 @@ static bool rn4_lower(void *context, const rn4_op *op) {
         case RN4_MEMORY:
             [enc setThreadgroupMemoryLength:op->bytes atIndex:op->index];
             break;
+        case RN4_IMAGEBLOCK:
+            [enc setImageblockWidth:op->imageblock.width height:op->imageblock.height];
+            break;
         case RN4_BARRIER:
             // The pinned runtime already orders encoders. Strengthen an
             // intra-pass dispatch barrier to the runtime's global barrier.

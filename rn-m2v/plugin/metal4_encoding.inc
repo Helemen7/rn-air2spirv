@@ -214,6 +214,9 @@ static rn4_resource rn4_direct_buffer(id<MTLBuffer> buffer, id device) {
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
     [self rnCheck:rn4_threadgroup_memory(&_encoder, index, length, _owner.device.maxThreadgroupMemoryLength)];
 }
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
+    [self rnCheck:rn4_imageblock_size(&_encoder, width, height)];
+}
 - (void)rnBarrier:(MTLStages)after before:(MTLStages)before visibility:(MTL4VisibilityOptions)visibility {
     if (!rn4_compute_stages(after) || !rn4_compute_stages(before) ||
         (visibility & ~MTL4VisibilityOptionDevice)) { [self rnCheck:RN4_UNSUPPORTED]; return; }

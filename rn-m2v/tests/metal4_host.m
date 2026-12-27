@@ -115,6 +115,10 @@ static char token;
 }
 - (void)updateFence:(id<MTLFence>)fence { CHECK(fence); [_command.trace.ops addObject:@"update"]; }
 - (void)waitForFence:(id<MTLFence>)fence { CHECK(fence); [_command.trace.ops addObject:@"wait"]; }
+- (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h {
+    CHECK(w == 16 && h == 8);
+    [_command.trace.ops addObject:@"imageblock"];
+}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope { [_command.trace.ops addObject:@"barrier"]; }
 - (void)endEncoding { [_command.trace.ops addObject:@"end"]; }
 @end
@@ -466,6 +470,7 @@ static void runHost(void) {
     id<MTL4ComputeCommandEncoder> sequence = [b computeCommandEncoder];
     [sequence setComputePipelineState:(id)state];
     [sequence setArgumentTable:table];
+    [sequence setImageblockWidth:16 height:8];
     [sequence dispatchThreads:one threadsPerThreadgroup:one];
     [sequence barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit
                       visibilityOptions:MTL4VisibilityOptionDevice];
@@ -481,8 +486,8 @@ static void runHost(void) {
         dispatch_semaphore_signal(done);
     }];
     awaitSignal(done);
-    CHECK([trace.ops isEqual:(@[@"begin", @"pso", @0, @"threads", @"barrier", @"end",
-        @"blit", @"copy", @"fill", @"end", @"begin", @"pso", @"barrier", @0, @"groups", @"end"])]);
+    CHECK([trace.ops isEqual:(@[@"begin", @"pso", @"imageblock", @0, @"threads", @"barrier", @"end",
+        @"blit", @"copy", @"fill", @"end", @"begin", @"pso", @"imageblock", @"barrier", @0, @"groups", @"end"])]);
     [a reset];
     [b beginCommandBufferWithAllocator:a];
     sequence = [b computeCommandEncoder];

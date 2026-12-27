@@ -243,6 +243,12 @@ static void mixed_passes(void) {
     OK(rn4_fill(&e, &out, 0, 64, 0xa5));
     CHECK(e.blitted && !e.dispatched);
     OK(rn4_pipeline(&e, &device, &pipeline, 64));
+    CHECK(rn4_imageblock_size(&e, 0, 1) == RN4_RANGE);
+    CHECK(rn4_imageblock_size(&e, 4, 7) == RN4_RANGE);
+    CHECK(rn4_imageblock_size(&e, 64, 32) == RN4_RANGE);
+    CHECK(rn4_imageblock_size(&e, UINT64_MAX, UINT64_MAX) == RN4_RANGE);
+    OK(rn4_imageblock_size(&e, 32, 32));
+    OK(rn4_imageblock_size(&e, 32, 32));
     OK(rn4_threadgroup_memory(&e, 2, 128, 1024));
     OK(rn4_dispatch(&e, &table, false, one, one));
     OK(rn4_copy(&e, &in, 12, &out, 4, 4));
@@ -258,14 +264,15 @@ static void mixed_passes(void) {
     sink output = {0};
     OK(rn4_replay(&r, emit, &output));
     const rn4_opcode expected[] = { RN4_BLIT_BEGIN, RN4_FILL, RN4_END,
-        RN4_BEGIN, RN4_PIPELINE, RN4_MEMORY, RN4_BIND_BUFFER, RN4_GROUPS, RN4_END,
+        RN4_BEGIN, RN4_PIPELINE, RN4_IMAGEBLOCK, RN4_MEMORY, RN4_BIND_BUFFER, RN4_GROUPS, RN4_END,
         RN4_BLIT_BEGIN, RN4_COPY, RN4_FILL, RN4_COPY, RN4_END,
-        RN4_BEGIN, RN4_PIPELINE, RN4_MEMORY, RN4_BIND_BUFFER, RN4_THREADS, RN4_END };
+        RN4_BEGIN, RN4_PIPELINE, RN4_IMAGEBLOCK, RN4_MEMORY, RN4_BIND_BUFFER, RN4_THREADS, RN4_END };
     CHECK(output.count == sizeof(expected)/sizeof(*expected));
     for (size_t i = 0; i < output.count; i++) CHECK(output.ops[i].code == expected[i]);
-    CHECK(output.ops[10].copy.dest == &result && output.ops[10].copy.to == 4 && output.ops[10].length == 4);
-    CHECK(output.ops[11].fill.value == 0xcc && output.ops[16].bytes == 128 && output.ops[16].index == 2);
-    CHECK(output.ops[17].object == &supply && result.count > 0);
+    CHECK(output.ops[11].copy.dest == &result && output.ops[11].copy.to == 4 && output.ops[11].length == 4);
+    CHECK(output.ops[12].fill.value == 0xcc && output.ops[18].bytes == 128 && output.ops[18].index == 2);
+    CHECK(output.ops[17].imageblock.width == 32 && output.ops[17].imageblock.height == 32);
+    CHECK(output.ops[19].object == &supply && result.count > 0);
     OK(rn4_finish(&r, true));
     CHECK(!pipeline.count && !supply.count && !result.count);
     OK(rn4_arena_destroy(&a));

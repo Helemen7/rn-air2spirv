@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // These methods share the compute protocol. Do not skip work or allow
 // an earlier dispatch to be submitted after a refused operation.
-- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
-    [self rnCheck:RN4_UNSUPPORTED];
-}
 - (void)dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)indirectBuffer {
     [self rnCheck:RN4_UNSUPPORTED];
 }

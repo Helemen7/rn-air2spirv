@@ -10,9 +10,11 @@
 
 typedef enum {
     RN4_BEGIN, RN4_PIPELINE, RN4_BIND_BUFFER, RN4_BIND_TEXTURE, RN4_BIND_SAMPLER,
-    RN4_GROUPS, RN4_THREADS, RN4_INDIRECT, RN4_MEMORY, RN4_BARRIER,
+    RN4_GROUPS, RN4_THREADS, RN4_INDIRECT, RN4_MEMORY, RN4_IMAGEBLOCK, RN4_BARRIER,
     RN4_UPDATE_FENCE, RN4_WAIT_FENCE, RN4_BLIT_BEGIN, RN4_COPY, RN4_FILL, RN4_END
 } rn4_opcode;
+
+typedef struct { uint32_t width, height; } rn4_imageblock;
 
 typedef struct rn4_op {
     rn4_opcode code;
@@ -25,6 +27,7 @@ typedef struct rn4_op {
         struct { void *dest; uint64_t from, to; } copy;
         struct { uint64_t offset; uint8_t value; } fill;
         const struct rn4_op *previous_update;
+        rn4_imageblock imageblock;
         uint32_t bytes;
     };
 } rn4_op;
@@ -213,6 +216,7 @@ typedef struct {
     uint64_t active[RN4_WORDS];
     const rn4_op *bound[RN4_SLOTS], *updates;
     uint32_t memory[RN4_BUFFERS];
+    rn4_imageblock imageblock;
     rn4_opcode pass;
     bool dispatched, blitted;
 } rn4_encoder;
@@ -253,6 +257,8 @@ static inline rn4_result rn4_pass(rn4_encoder *e, rn4_opcode next) {
         memset(e->active, 0, sizeof(e->active));
         memset(e->bound, 0, sizeof(e->bound));
         if (e->pipeline && !rn4_append(r, (rn4_op){ .code = RN4_PIPELINE, .object = e->pipeline }))
+            return r->error;
+        if (e->imageblock.width && !rn4_append(r, (rn4_op){ .code = RN4_IMAGEBLOCK, .imageblock = e->imageblock }))
             return r->error;
         for (unsigned i = 0; i < RN4_BUFFERS; i++)
             if (e->memory[i] && !rn4_append(r, (rn4_op){ .code = RN4_MEMORY, .index = i, .bytes = e->memory[i] }))
@@ -405,6 +411,21 @@ static inline rn4_result rn4_threadgroup_memory(rn4_encoder *e, uint64_t index, 
     if (rn4_pass(e, RN4_BEGIN)) return e->record->error;
     e->memory[index] = (uint32_t)bytes;
     rn4_append(e->record, (rn4_op){ .code = RN4_MEMORY, .index = (uint32_t)index, .bytes = (uint32_t)bytes });
+    return e->record->error;
+}
+
+// Match imageblock_checked in the pinned runtime before narrowing. The
+// runtime is still authoritative for the specialized kernel's memory limit.
+static inline rn4_result rn4_imageblock_size(rn4_encoder *e, uint64_t width, uint64_t height) {
+    rn4_result check = rn4_check(e);
+    if (check) return check;
+    if (!width || !height || width > 1024 || height > 1024 || (width & (width - 1)) ||
+        (height & (height - 1)) || width * height > 1024) return RN4_RANGE;
+    if (e->imageblock.width == width && e->imageblock.height == height) return RN4_OK;
+    e->imageblock = (rn4_imageblock){0};
+    if (rn4_pass(e, RN4_BEGIN)) return e->record->error;
+    e->imageblock = (rn4_imageblock){(uint32_t)width, (uint32_t)height};
+    rn4_append(e->record, (rn4_op){ .code = RN4_IMAGEBLOCK, .imageblock = e->imageblock });
     return e->record->error;
 }
 
