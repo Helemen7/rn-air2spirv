@@ -12,7 +12,7 @@ static const uint8_t *deny;
 static int fd;
 
 static bool writable(const void *p, size_t n) {
-    return p && n && p != deny;
+    return p && n && (!deny || !rn_io_overlap(p,n,deny,1));
 }
 static rn_io_reader reader = {pread, writable, &cancelled, &stats};
 
@@ -134,6 +134,57 @@ static void raw_bytes(void) {
     assert(execute(&op, 1) == EIO && !stats.file_bytes);
     reader.read_at = pread;
     assert(lseek(fd, 0, SEEK_CUR) == 77);
+}
+
+static ssize_t truncate_after_chunk(int f, void *p, size_t n, off_t pos) {
+    if (pos == MiB) assert(!ftruncate(f,MiB+5));
+    return pread(f,p,n,pos);
+}
+
+static void file_edges(void) {
+    FILE *changing = tmpfile();
+    assert(changing);
+    int f = fileno(changing);
+    rn_io_request op = {.kind=RN_IO_BYTES, .file={&device,f,0}, .bytes=output+GUARD, .size=MiB+23};
+    assert(pwrite(f,file_data,op.size,0) == (ssize_t)op.size);
+    memset(output,PAD,BYTES);
+    reader.read_at = truncate_after_chunk;
+    assert(execute(&op,1) == ENODATA && stats.reads == 3 && stats.file_bytes == MiB+5);
+    reader.read_at = pread;
+    exact(GUARD,0,MiB+5,BYTES);
+    // Same request now fails preflight, without modifying a byte.
+    memset(output,PAD,BYTES);
+    assert(execute(&op,1) == ENODATA && !stats.reads);
+    filled(output,BYTES);
+#ifdef __linux__
+    // Logical 4 GiB boundary, only one additional small extent on disk.
+    op.file.offset = (UINT64_C(1)<<32) + 73;
+    op.size = 71;
+    assert(pwrite(f,file_data+479,op.size,(off_t)op.file.offset) == (ssize_t)op.size);
+    assert(!execute(&op,1) && stats.reads == 1);
+    exact(GUARD,479,op.size,256);
+    op.file.offset++;
+    assert(execute(&op,1) == ENODATA && !stats.reads);
+#endif
+    assert(!fclose(changing));
+
+    // Exercise the production range hook across a page boundary. Use an
+    // actual protected mapping, with the test hook identifying the first
+    // forbidden byte. The macOS host test uses the real Mach VM walk.
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    assert(page && page <= BYTES/3);
+    uint8_t *map = mmap(NULL,3*page,PROT_READ,MAP_PRIVATE,fd,0);
+    assert(map != MAP_FAILED && !mprotect(map+page,page,PROT_READ|PROT_WRITE));
+    memset(map+page,PAD,page);
+    deny = map+2*page;
+    op = (rn_io_request){.kind=RN_IO_BYTES, .file={&device,fd,211}, .bytes=map+page, .size=page+1};
+    assert(execute(&op,1) == EFAULT && !stats.reads);
+    filled(map+page,page);
+    op.size--;
+    assert(!execute(&op,1) && !memcmp(map+page,file_data+211,page));
+    assert(!memcmp(map,file_data,page) && !memcmp(map+2*page,file_data+2*page,page));
+    deny = NULL;
+    assert(!munmap(map,3*page));
 }
 
 static rn_io_request buffer_op(rn_m2v_buffer *b, rn_io_storage storage, size_t n) {
@@ -563,6 +614,7 @@ static void textures(void) {
 int main(void) {
     fixture();
     raw_bytes();
+    file_edges();
     buffers();
     faults();
     grouping();

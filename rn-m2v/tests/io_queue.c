@@ -327,6 +327,65 @@ static void scratch_lanes(void) {
     destroy(&q);
 }
 
+// The commit owns the last reference to this allocation. Its release
+// destroys the very queue, job, resource, file and device that just ran.
+typedef struct {
+    sample s;
+    queue q;
+    rn_m2v_buffer buffer;
+    int file;
+} final_owner;
+
+static gate holding = GATE, retire = GATE, in_handler = GATE, finish_handler = GATE;
+static atomic_uint destroyed;
+static void hold_final(void) {
+    signal_gate(&holding);
+    wait_gate(&retire);
+}
+static void notify_final(void *context) {
+    final_owner *o = context;
+    assert(!o->q.device.pending && o->q.device.buffers == 1);
+    assert(!memcmp(o->s.data,"IJKLMNOP",8) && fcntl(o->file,F_GETFD) >= 0);
+    notify(&o->s); // Includes self-wait, duplicate commit and cancellation.
+    assert(!o->s.result && !destroyed);
+}
+static void release_final(void *context) {
+    final_owner *o = context;
+    release_owner(&o->s);
+    rn_io_abandon(&o->s.job);
+    destroy(&o->q);
+    assert(!close(o->file));
+    free(o);
+    assert(destroyed++ == 0);
+}
+static void drop_last_owner(void) {
+    final_owner *o = calloc(1,sizeof(*o));
+    assert(o);
+    o->file = dup(fd);
+    assert(o->file >= 0);
+    create(&o->q,1,1);
+    init(&o->s,&o->q,8);
+    o->q.device.on_wait = hold_final;
+    o->buffer = (rn_m2v_buffer){.device=&o->q.device,.data=o->s.data,.length=8,.gpu_only=true};
+    o->s.op.file.fd = o->file;
+    o->s.op.kind = RN_IO_BUFFER;
+    o->s.op.target = (rn_io_resource){.device=&o->q.device,.storage=RN_IO_PRIVATE,
+                                      .buffer=&o->buffer,.length=8};
+    o->s.handler = &in_handler;
+    o->s.resume = &finish_handler;
+    assert(rn_io_commit(&o->s.job,o,work,notify_final,release_final));
+    // The caller cannot access o after the ownership transfer.
+    wait_gate(&holding);
+    assert(!destroyed);
+    signal_gate(&retire);
+    wait_gate(&in_handler);
+    assert(!destroyed);
+    signal_gate(&finish_handler);
+    join_workers();
+    assert(destroyed == 1);
+    close_gate(&holding); close_gate(&retire); close_gate(&in_handler); close_gate(&finish_handler);
+}
+
 static gate event_waiting = GATE, event_sent = GATE, cancelling = GATE;
 static int wait_timeline(const rn_m2v_event *event, uint64_t value, uint64_t ms) {
     assert(ms && ms <= 100);
@@ -411,6 +470,7 @@ int main(void) {
     callbacks();
     cancellation();
     scratch_lanes();
+    drop_last_owner();
     timelines();
     stress();
     assert(!fclose(file));
