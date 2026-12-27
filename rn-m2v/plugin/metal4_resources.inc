@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include "metal4_commands.h"
+#include "metal4_blit.h"
 
 static void rn4_hold_object(void *p) { (void)CFBridgingRetain((__bridge id)p); }
 static void rn4_drop_object(void *p) { (void)CFBridgingRelease(p); }

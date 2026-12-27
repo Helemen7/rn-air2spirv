@@ -4,60 +4,14 @@
 - (void)dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)indirectBuffer {
     [self rnUnsupported:_cmd];
 }
-- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset
-    sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
-    sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destinationTexture
-    destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
-    destinationOrigin:(MTLOrigin)destinationOrigin {
-    [self rnUnsupported:_cmd];
-}
-- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset
-    sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
-    sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destinationTexture
-    destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
-    destinationOrigin:(MTLOrigin)destinationOrigin options:(MTLBlitOption)options {
-    [self rnUnsupported:_cmd];
-}
 - (void)copyFromTensor:(id<MTLTensor>)sourceTensor sourceOrigin:(MTLTensorExtents *)sourceOrigin
     sourceDimensions:(MTLTensorExtents *)sourceDimensions toTensor:(id<MTLTensor>)destinationTensor
     destinationOrigin:(MTLTensorExtents *)destinationOrigin
     destinationDimensions:(MTLTensorExtents *)destinationDimensions {
     [self rnUnsupported:_cmd];
 }
-- (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture {
-    [self rnUnsupported:_cmd];
-}
-- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice
-    sourceLevel:(NSUInteger)sourceLevel toTexture:(id<MTLTexture>)destinationTexture
-    destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
-    sliceCount:(NSUInteger)sliceCount levelCount:(NSUInteger)levelCount {
-    [self rnUnsupported:_cmd];
-}
-- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice
-    sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize
-    toTexture:(id<MTLTexture>)destinationTexture destinationSlice:(NSUInteger)destinationSlice
-    destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin {
-    [self rnUnsupported:_cmd];
-}
-- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice
-    sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize
-    toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset
-    destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
-    destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
-    [self rnUnsupported:_cmd];
-}
-- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice
-    sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize
-    toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset
-    destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
-    destinationBytesPerImage:(NSUInteger)destinationBytesPerImage options:(MTLBlitOption)options {
-    [self rnUnsupported:_cmd];
-}
 - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source sourceRange:(NSRange)sourceRange
     destination:(id<MTLIndirectCommandBuffer>)destination destinationIndex:(NSUInteger)destinationIndex {
-    [self rnUnsupported:_cmd];
-}
-- (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
     [self rnUnsupported:_cmd];
 }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture {

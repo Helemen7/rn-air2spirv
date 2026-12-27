@@ -23,8 +23,9 @@ static bool rn4_lower(void *context, const rn4_op *op) {
     id device = cmd.queue.device;
     id object = (__bridge id)op->object;
     if (cmd.error) return false;
-    if (!enc && op->code != RN4_BEGIN && op->code != RN4_BLIT_BEGIN && op->code != RN4_END &&
-        op->code != RN4_COPY && op->code != RN4_FILL) return false;
+    // The compute opcodes precede RN4_BLIT_BEGIN. All transfers follow it.
+    if (op->code > RN4_BEGIN && op->code < RN4_BLIT_BEGIN && !enc) return false;
+    if (op->code > RN4_BLIT_BEGIN && op->code < RN4_END && !replay->blit) return false;
     switch (op->code) {
         case RN4_BLIT_BEGIN:
             if (enc || replay->blit) return false;
@@ -33,16 +34,53 @@ static bool rn4_lower(void *context, const rn4_op *op) {
             break;
         case RN4_COPY: {
             id destination = (__bridge id)op->copy.dest;
-            if (!replay->blit || !rn4_live(object, device, RN4_BUFFER) ||
+            if (!rn4_live(object, device, RN4_BUFFER) ||
                 !rn4_live(destination, device, RN4_BUFFER)) return false;
             [replay->blit copyFromBuffer:object sourceOffset:op->copy.from toBuffer:destination
                        destinationOffset:op->copy.to size:op->length];
             break;
         }
         case RN4_FILL:
-            if (!replay->blit || !rn4_live(object, device, RN4_BUFFER)) return false;
+            if (!rn4_live(object, device, RN4_BUFFER)) return false;
             [replay->blit fillBuffer:object range:NSMakeRange(op->fill.offset, op->length)
                                value:op->fill.value];
+            break;
+        case RN4_UPLOAD: case RN4_DOWNLOAD: {
+            id texture = (__bridge id)op->linear.texture;
+            if (!rn4_live(object, device, RN4_BUFFER) || !rn4_live(texture, device, RN4_TEXTURE))
+                return false;
+            MTLOrigin origin = MTLOriginMake(op->linear.x, op->linear.y, 0);
+            MTLSize size = MTLSizeMake(op->linear.width, op->linear.height, 1);
+            if (op->code == RN4_UPLOAD)
+                [replay->blit copyFromBuffer:object sourceOffset:op->linear.offset
+                    sourceBytesPerRow:op->linear.row sourceBytesPerImage:0 sourceSize:size
+                    toTexture:texture destinationSlice:0 destinationLevel:op->index destinationOrigin:origin];
+            else
+                [replay->blit copyFromTexture:texture sourceSlice:0 sourceLevel:op->index
+                    sourceOrigin:origin sourceSize:size toBuffer:object destinationOffset:op->linear.offset
+                    destinationBytesPerRow:op->linear.row destinationBytesPerImage:0];
+            break;
+        }
+        case RN4_IMAGE_COPY: {
+            id dest = (__bridge id)op->region.dest;
+            if (!rn4_live(object, device, RN4_TEXTURE) || !rn4_live(dest, device, RN4_TEXTURE)) return false;
+            if (op->whole)
+                [replay->blit copyFromTexture:object toTexture:dest];
+            else if (op->region.levels > 1)
+                [replay->blit copyFromTexture:object sourceSlice:0 sourceLevel:op->region.src
+                    toTexture:dest destinationSlice:0 destinationLevel:op->region.dst
+                    sliceCount:1 levelCount:op->region.levels];
+            else
+                [replay->blit copyFromTexture:object sourceSlice:0 sourceLevel:op->region.src
+                    sourceOrigin:MTLOriginMake(op->region.x, op->region.y, 0)
+                    sourceSize:MTLSizeMake(op->region.width, op->region.height, 1)
+                    toTexture:dest destinationSlice:0 destinationLevel:op->region.dst
+                    destinationOrigin:MTLOriginMake(op->region.dx, op->region.dy, 0)];
+            break;
+        }
+        case RN4_MIPMAP:
+            if (!rn4_live(object, device, RN4_TEXTURE)) return false;
+            [replay->blit generateMipmapsForTexture:object];
             break;
         case RN4_BEGIN:
             if (enc || replay->blit) return false;

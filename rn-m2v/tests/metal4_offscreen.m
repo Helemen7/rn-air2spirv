@@ -195,6 +195,63 @@ static int run(id<MTLDevice> dev, id<MTLComputePipelineState> pso, BOOL stress) 
     return 0;
 }
 
+static void afterBlit(id<MTL4ComputeCommandEncoder> enc) {
+    [enc barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit
+                 visibilityOptions:MTL4VisibilityOptionDevice];
+}
+
+static int transfers(id<MTLDevice> dev) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:4 height:4 mipmapped:YES];
+    d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> src = [dev newTextureWithDescriptor:d], dst = [dev newTextureWithDescriptor:d];
+    id<MTLBuffer> upload = [dev newBufferWithLength:80 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> read = [dev newBufferWithLength:80 options:MTLResourceStorageModeShared];
+    id<MTL4CommandQueue, RNM2V4QueueFeedback> q = (id)[dev newMTL4CommandQueue];
+    id<MTL4CommandAllocator> a = [dev newCommandAllocator];
+    id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+    CHECK(q && a && cb && src && dst && upload.contents && read.contents);
+    const uint32_t solid = 0xffff00ff, guard = 0x7a7a7a7a;
+    uint32_t words[20];
+    for (unsigned i = 0; i < 20; i++) words[i] = i % 5 ? solid : guard;
+    memcpy(upload.contents, words, 80);
+    memset(read.contents, 0x7a, 80);
+    [cb beginCommandBufferWithAllocator:a];
+    id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    CHECK(e);
+    MTLOrigin zero = MTLOriginMake(0,0,0);
+    [e copyFromBuffer:upload sourceOffset:4 sourceBytesPerRow:20 sourceBytesPerImage:0
+        sourceSize:MTLSizeMake(4,4,1) toTexture:src destinationSlice:0 destinationLevel:0
+        destinationOrigin:zero options:MTLBlitOptionNone];
+    afterBlit(e);
+    [e generateMipmapsForTexture:src];
+    afterBlit(e);
+    [e copyFromTexture:src toTexture:dst];
+    afterBlit(e);
+    // Check base-level subregion, 2x2 mip and final 1x1 mip with padding.
+    [e copyFromTexture:dst sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(1,2,0)
+        sourceSize:MTLSizeMake(2,2,1) toBuffer:read destinationOffset:4
+        destinationBytesPerRow:12 destinationBytesPerImage:0];
+    [e copyFromTexture:dst sourceSlice:0 sourceLevel:1 sourceOrigin:zero
+        sourceSize:MTLSizeMake(2,2,1) toBuffer:read destinationOffset:32
+        destinationBytesPerRow:8 destinationBytesPerImage:0];
+    [e copyFromTexture:dst sourceSlice:0 sourceLevel:2 sourceOrigin:zero
+        sourceSize:MTLSizeMake(1,1,1) toBuffer:read destinationOffset:76
+        destinationBytesPerRow:4 destinationBytesPerImage:0];
+    CHECK([e stages] == MTLStageBlit);
+    [e endEncoding]; [cb endCommandBuffer];
+    CHECK(complete(q, &cb, 1));
+    memcpy(words, read.contents, 80);
+    for (unsigned i = 0; i < 20; i++) {
+        BOOL written = i == 1 || i == 2 || i == 4 || i == 5 || (i >= 8 && i < 12) || i == 19;
+        CHECK(words[i] == (written ? solid : guard));
+    }
+    [a reset];
+    puts("RGBA8 upload, mipmaps, texture copy and readback matched, padding intact");
+    return 0;
+}
+
 static int sample(id<MTLDevice> dev, id<MTLComputePipelineState> pso) {
     NSError *error = nil;
     id<MTL4CommandQueue, RNM2V4QueueFeedback> q = (id)[dev newMTL4CommandQueue];
@@ -297,6 +354,7 @@ int main(int argc, char **argv) {
         if (run(dev, copy, argc == 5)) return 1;
         id<MTLComputePipelineState> rgba = kernel(dev, directory, @"sample_rgba");
         CHECK(rgba);
-        return sample(dev, rgba);
+        if (sample(dev, rgba)) return 1;
+        return transfers(dev);
     }
 }

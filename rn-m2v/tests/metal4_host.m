@@ -128,6 +128,30 @@ static char token;
     CHECK(dst && range.location == 4 && range.length == 4 && value == 0x33);
     [_command.trace.ops addObject:@"fill"];
 }
+- (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)offset
+     sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)image sourceSize:(MTLSize)size
+             toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)slice
+      destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin {
+    CHECK(src && dst && offset == 4 && row == 20 && !image && !level && !slice &&
+        !origin.x && !origin.y && !origin.z && size.width == 4 && size.height == 4 && size.depth == 1);
+    [_command.trace.ops addObject:@"upload"];
+}
+- (void)generateMipmapsForTexture:(id<MTLTexture>)t {
+    CHECK(t && t.mipmapLevelCount == 3);
+    [_command.trace.ops addObject:@"mipmap"];
+}
+- (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst {
+    CHECK(src && dst && src != dst);
+    [_command.trace.ops addObject:@"image"];
+}
+- (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)slice
+            sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size
+               toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)offset
+  destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)image {
+    CHECK(src && dst && offset == 64 && row == 8 && !image && level == 1 && !slice &&
+        !origin.x && !origin.y && !origin.z && size.width == 2 && size.height == 2 && size.depth == 1);
+    [_command.trace.ops addObject:@"download"];
+}
 - (void)updateFence:(id<MTLFence>)fence { CHECK(fence); [_command.trace.ops addObject:@"update"]; }
 - (void)waitForFence:(id<MTLFence>)fence { CHECK(fence); [_command.trace.ops addObject:@"wait"]; }
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h {
@@ -593,6 +617,46 @@ static void runHost(void) {
     [b beginCommandBufferWithAllocator:a];
     INVALID([b writeTimestampIntoHeap:(id)state atIndex:0]);
     INVALID([b endCommandBuffer]);
+    [a reset];
+
+    // Direct texture transfers reuse the native blit encoder. Invalid format
+    // and cross-device sources cancel the whole logical command first.
+    HostTexture *ts = [HostTexture new], *td = [HostTexture new];
+    for (HostTexture *t in @[ts,td]) {
+        t.device = device; t.width = t.height = 4; t.depth = t.sampleCount = t.arrayLength = 1;
+        t.textureType = MTLTextureType2D; t.mipmapLevelCount = 3;
+        t.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    }
+    HostBuffer *pixels = [HostBuffer new];
+    pixels.length = 80; pixels.device = device;
+    [b beginCommandBufferWithAllocator:a];
+    sequence = [b computeCommandEncoder];
+    ts.device = other;
+    INVALID([sequence copyFromTexture:(id)ts toTexture:(id)td]);
+    ts.device = device; ts.pixelFormat = MTLPixelFormatBC1_RGBA;
+    [b beginCommandBufferWithAllocator:a];
+    sequence = [b computeCommandEncoder];
+    INVALID([sequence generateMipmapsForTexture:(id)ts]);
+    ts.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    [trace.ops removeAllObjects];
+    [b beginCommandBufferWithAllocator:a];
+    sequence = [b computeCommandEncoder];
+    MTLOrigin zero = MTLOriginMake(0,0,0);
+    [sequence copyFromBuffer:(id)pixels sourceOffset:4 sourceBytesPerRow:20 sourceBytesPerImage:80
+       sourceSize:MTLSizeMake(4,4,1) toTexture:(id)ts destinationSlice:0 destinationLevel:0 destinationOrigin:zero];
+    [sequence generateMipmapsForTexture:(id)ts];
+    [sequence copyFromTexture:(id)ts toTexture:(id)td];
+    [sequence copyFromTexture:(id)td sourceSlice:0 sourceLevel:1 sourceOrigin:zero sourceSize:MTLSizeMake(2,2,1)
+        toBuffer:(id)pixels destinationOffset:64 destinationBytesPerRow:8 destinationBytesPerImage:0
+        options:MTLBlitOptionNone];
+    CHECK([sequence stages] == MTLStageBlit);
+    [sequence endEncoding]; [b endCommandBuffer];
+    [q rnCommit:batch count:1 feedback:^(id<MTL4CommitFeedback> f) {
+        CHECK(!f.error);
+        dispatch_semaphore_signal(done);
+    }];
+    awaitSignal(done);
+    CHECK([trace.ops isEqual:(@[@"blit", @"upload", @"mipmap", @"image", @"download", @"end"])]);
     [a reset];
 }
 

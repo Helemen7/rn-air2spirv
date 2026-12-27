@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // Exercise the actual recorder with object lifetimes and a strict command sink.
 // No shader execution, Metal framework, loader, device, or GPU address access.
-#include "../plugin/metal4_commands.h"
+#include "../plugin/metal4_blit.h"
 #include "../plugin/metal4_waits.h"
 #include <stdio.h>
 
@@ -284,6 +284,81 @@ static void mixed_passes(void) {
     OK(rn4_arena_destroy(&a));
 }
 
+static void texture_transfers(void) {
+    object source = {1}, dest = {1}, buffer = {1};
+    rn4_image src = {&source, &device, 4, 4, 3, 70, 4}, dst = {&dest, &device, 4, 4, 3, 70, 4};
+    rn4_resource b = {&buffer, &device, RN4_BUFFER, 0, 80};
+    rn4_place base = {0}, part = {0,0,{1,2,0}}, mip = {.level = 1};
+    rn4_size all = {4,4,1}, section = {2,2,1};
+    rn4_arena a;
+    rn4_record r = {0};
+    rn4_encoder e = {0};
+    OK(rn4_arena_init(&a, &device, refs, RN4_DEFAULT_LIMIT));
+    OK(rn4_begin(&r, &a, &device));
+    OK(rn4_compute_begin(&e, &r));
+    CHECK(rn4_linear(&e, RN4_UPLOAD, &b, 8, 20, 0, &src, base, all, 0) == RN4_RANGE);
+    CHECK(rn4_linear(&e, RN4_UPLOAD, &b, 0, 12, 0, &src, base, all, 0) == RN4_RANGE);
+    CHECK(rn4_linear(&e, RN4_UPLOAD, &b, 1, 16, 0, &src, base, all, 0) == RN4_ALIGNMENT);
+    CHECK(rn4_linear(&e, RN4_UPLOAD, &b, 0, 17, 0, &src, base, all, 0) == RN4_ALIGNMENT);
+    CHECK(rn4_linear(&e, RN4_DOWNLOAD, &b, 0, 16, 63, &src, base, all, 0) == RN4_RANGE);
+    CHECK(rn4_linear(&e, RN4_DOWNLOAD, &b, 0, 16, 0, &src, base, all, 1) == RN4_UNSUPPORTED);
+    CHECK(rn4_linear(&e, RN4_DOWNLOAD, &b, 0, UINT64_MAX, 0, &src, base, all, 0) == RN4_RANGE);
+    CHECK(rn4_linear(&e, RN4_UPLOAD, &b, UINT64_MAX, 16, 0, &src, base, all, 0) == RN4_RANGE);
+    CHECK(rn4_linear(&e, RN4_UPLOAD, &b, 0, 16, 0, &src, mip, all, 0) == RN4_RANGE);
+    CHECK(rn4_image_copy(&e, &src, base, &src, base, NULL, 1, 3, true) == RN4_UNSUPPORTED);
+    CHECK(rn4_image_copy(&e, &src, base, &dst, part, &all, 1, 1, false) == RN4_RANGE);
+    CHECK(rn4_image_copy(&e, &src, base, &dst, base, NULL, 1, UINT64_MAX, false) == RN4_RANGE);
+    CHECK(rn4_image_copy(&e, &src, base, &dst, mip, NULL, 1, 1, false) == RN4_RANGE);
+    CHECK(rn4_image_copy(&e, &src, base, &dst, base, NULL, 2, 1, false) == RN4_RANGE);
+    CHECK(rn4_image_copy(&e, &src, base, &dst, base, NULL, 1, 1, true) == RN4_RANGE);
+    rn4_place bad[] = { {.level = UINT64_MAX}, {.slice = 1}, {.origin = {0,0,1}},
+                        {.origin = {UINT64_MAX,0,0}}, {.origin = {0,UINT64_MAX,0}} };
+    for (unsigned i = 0; i < sizeof(bad)/sizeof(*bad); i++) {
+        CHECK(rn4_image_copy(&e, &src, bad[i], &dst, base, &section, 1, 1, false) == RN4_RANGE);
+        CHECK(rn4_linear(&e, RN4_DOWNLOAD, &b, 0, 8, 0, &src, bad[i], section, 0) == RN4_RANGE);
+    }
+    dst.device = &foreign;
+    CHECK(rn4_image_copy(&e, &src, base, &dst, base, NULL, 1, 3, true) == RN4_FOREIGN);
+    CHECK(rn4_mipmap(&e, &dst) == RN4_FOREIGN);
+    dst.device = &device;
+    dst.format++;
+    CHECK(rn4_image_copy(&e, &src, base, &dst, base, NULL, 1, 3, true) == RN4_UNSUPPORTED);
+    dst.format--;
+    dst.levels = 1;
+    CHECK(rn4_mipmap(&e, &dst) == RN4_RANGE);
+    dst.levels = 4;
+    CHECK(rn4_mipmap(&e, &dst) == RN4_RANGE);
+    dst.levels = 3;
+    dst.texel = 0;
+    CHECK(rn4_mipmap(&e, &dst) == RN4_UNSUPPORTED);
+    dst.texel = 4;
+    CHECK(!r.count && !e.blitted && a.allocated == 0);
+    // Offset 4 + three 20-byte rows + the last 16 payload bytes = exactly 80.
+    OK(rn4_linear(&e, RN4_UPLOAD, &b, 4, 20, 80, &src, base, all, 0));
+    OK(rn4_mipmap(&e, &src));
+    OK(rn4_image_copy(&e, &src, base, &dst, base, NULL, 1, 3, true));
+    OK(rn4_image_copy(&e, &src, mip, &dst, mip, NULL, 1, 2, false));
+    OK(rn4_image_copy(&e, &src, part, &dst, mip, &section, 1, 1, false));
+    OK(rn4_linear(&e, RN4_DOWNLOAD, &b, 64, 8, 0, &dst, mip, section, 0));
+    OK(rn4_compute_end(&e));
+    OK(rn4_seal(&r));
+    OK(rn4_claim((rn4_record *[]){&r}, 1, &device));
+    drop(&buffer); drop(&source); drop(&dest);
+    CHECK(buffer.count == 2 && source.count == 5 && dest.count == 4);
+    sink s = {0};
+    OK(rn4_replay(&r, emit, &s));
+    CHECK(s.count == 8 && s.ops[0].code == RN4_BLIT_BEGIN && s.ops[7].code == RN4_END);
+    CHECK(s.ops[1].code == RN4_UPLOAD && s.ops[1].linear.row == 20 && s.ops[1].linear.offset == 4);
+    CHECK(s.ops[2].code == RN4_MIPMAP && s.ops[2].object == &source);
+    CHECK(s.ops[3].code == RN4_IMAGE_COPY && s.ops[3].whole && s.ops[3].region.dest == &dest);
+    CHECK(s.ops[4].region.levels == 2 && s.ops[4].region.src == 1 && !s.ops[4].whole);
+    CHECK(s.ops[5].region.x == 1 && s.ops[5].region.y == 2 && s.ops[5].region.dst == 1);
+    CHECK(s.ops[6].code == RN4_DOWNLOAD && s.ops[6].linear.texture == &dest && s.ops[6].index == 1);
+    OK(rn4_finish(&r, true));
+    CHECK(!buffer.count && !source.count && !dest.count);
+    OK(rn4_arena_destroy(&a));
+}
+
 static void make_record(rn4_record *r, rn4_arena *a, object *p, unsigned n) {
     rn4_encoder e = {0};
     OK(rn4_begin(r, a, a->device));
@@ -407,7 +482,7 @@ static void dependencies(void) {
 }
 
 int main(void) {
-    names(); slots(); snapshots(); fence_order(); mixed_passes(); lifecycle(); dependencies();
+    names(); slots(); snapshots(); fence_order(); mixed_passes(); texture_transfers(); lifecycle(); dependencies();
     puts("Metal 4 portable: live names, table snapshots, ordered replay, limits and 5000 resets passed");
     return 0;
 }

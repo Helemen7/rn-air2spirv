@@ -144,6 +144,29 @@ static rn4_resource rn4_direct_buffer(id<MTLBuffer> buffer, id device) {
     return (rn4_resource){(__bridge void *)buffer, (__bridge const void *)device, RN4_BUFFER, 0, buffer.length};
 }
 
+static rn4_place rn4_location(NSUInteger level, NSUInteger slice, MTLOrigin origin) {
+    return (rn4_place){ level, slice, {origin.x, origin.y, origin.z} };
+}
+
+static rn4_image rn4_direct_image(id<MTLTexture> texture, id device) {
+    if (!rn4_live(texture, device, RN4_TEXTURE)) return (rn4_image){0};
+    rn4_image image = { (__bridge void *)texture, (__bridge const void *)device,
+                        texture.width, texture.height, texture.mipmapLevelCount, texture.pixelFormat, 0 };
+    // Only linear, uncompressed color texels with an unambiguous byte size.
+    if (texture.textureType != MTLTextureType2D || texture.depth != 1 || texture.arrayLength != 1 ||
+        texture.sampleCount != 1 || texture.storageMode == MTLStorageModeMemoryless) return image;
+    switch (texture.pixelFormat) {
+        case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm:
+        case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB:
+        case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
+        case MTLPixelFormatRGBA16Float:
+            image.texel = rn_row_bytes(texture.pixelFormat, 1);
+            break;
+        default: break;
+    }
+    return image;
+}
+
 @implementation RNM2V4ComputeEncoder {
     RNM2V4CommandBuffer *_owner;
     RNM2V4Table *_table;
@@ -224,6 +247,79 @@ static rn4_resource rn4_direct_buffer(id<MTLBuffer> buffer, id device) {
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     rn4_resource dest = rn4_direct_buffer(buffer, _owner.device);
     [self rnCheck:rn4_fill(&_encoder, &dest, range.location, range.length, value)];
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset
+    sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+    sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destinationTexture
+    destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
+    destinationOrigin:(MTLOrigin)destinationOrigin {
+    [self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset sourceBytesPerRow:sourceBytesPerRow
+       sourceBytesPerImage:sourceBytesPerImage sourceSize:sourceSize toTexture:destinationTexture
+          destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:destinationOrigin
+                   options:MTLBlitOptionNone];
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset
+    sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+    sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destinationTexture
+    destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
+    destinationOrigin:(MTLOrigin)destinationOrigin options:(MTLBlitOption)options {
+    rn4_resource buffer = rn4_direct_buffer(sourceBuffer, _owner.device);
+    rn4_image texture = rn4_direct_image(destinationTexture, _owner.device);
+    rn4_place to = rn4_location(destinationLevel, destinationSlice, destinationOrigin);
+    [self rnCheck:rn4_linear(&_encoder, RN4_UPLOAD, &buffer, sourceOffset, sourceBytesPerRow,
+                             sourceBytesPerImage, &texture, to, rn4_dimensions(sourceSize), options)];
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture {
+    rn4_image source = rn4_direct_image(sourceTexture, _owner.device);
+    rn4_image dest = rn4_direct_image(destinationTexture, _owner.device);
+    rn4_place base = {0};
+    [self rnCheck:rn4_image_copy(&_encoder, &source, base, &dest, base, NULL, 1, source.levels, true)];
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice
+    sourceLevel:(NSUInteger)sourceLevel toTexture:(id<MTLTexture>)destinationTexture
+    destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
+    sliceCount:(NSUInteger)sliceCount levelCount:(NSUInteger)levelCount {
+    rn4_image source = rn4_direct_image(sourceTexture, _owner.device);
+    rn4_image dest = rn4_direct_image(destinationTexture, _owner.device);
+    rn4_place from = rn4_location(sourceLevel, sourceSlice, MTLOriginMake(0, 0, 0));
+    rn4_place to = rn4_location(destinationLevel, destinationSlice, MTLOriginMake(0, 0, 0));
+    [self rnCheck:rn4_image_copy(&_encoder, &source, from, &dest, to, NULL, sliceCount, levelCount, false)];
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice
+    sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize
+    toTexture:(id<MTLTexture>)destinationTexture destinationSlice:(NSUInteger)destinationSlice
+    destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin {
+    rn4_image source = rn4_direct_image(sourceTexture, _owner.device);
+    rn4_image dest = rn4_direct_image(destinationTexture, _owner.device);
+    rn4_size size = rn4_dimensions(sourceSize);
+    rn4_place from = rn4_location(sourceLevel, sourceSlice, sourceOrigin);
+    rn4_place to = rn4_location(destinationLevel, destinationSlice, destinationOrigin);
+    [self rnCheck:rn4_image_copy(&_encoder, &source, from, &dest, to, &size, 1, 1, false)];
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice
+    sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize
+    toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset
+    destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+    destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+    [self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel
+             sourceOrigin:sourceOrigin sourceSize:sourceSize toBuffer:destinationBuffer
+        destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow
+    destinationBytesPerImage:destinationBytesPerImage options:MTLBlitOptionNone];
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice
+    sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize
+    toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset
+    destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+    destinationBytesPerImage:(NSUInteger)destinationBytesPerImage options:(MTLBlitOption)options {
+    rn4_resource buffer = rn4_direct_buffer(destinationBuffer, _owner.device);
+    rn4_image texture = rn4_direct_image(sourceTexture, _owner.device);
+    rn4_place from = rn4_location(sourceLevel, sourceSlice, sourceOrigin);
+    [self rnCheck:rn4_linear(&_encoder, RN4_DOWNLOAD, &buffer, destinationOffset, destinationBytesPerRow,
+                             destinationBytesPerImage, &texture, from, rn4_dimensions(sourceSize), options)];
+}
+- (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
+    rn4_image image = rn4_direct_image(texture, _owner.device);
+    [self rnCheck:rn4_mipmap(&_encoder, &image)];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
     [self rnCheck:rn4_threadgroup_memory(&_encoder, index, length, _owner.device.maxThreadgroupMemoryLength)];

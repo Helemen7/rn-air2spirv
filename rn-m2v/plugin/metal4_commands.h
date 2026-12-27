@@ -11,14 +11,15 @@
 typedef enum {
     RN4_BEGIN, RN4_PIPELINE, RN4_BIND_BUFFER, RN4_BUFFER_OFFSET, RN4_BIND_TEXTURE, RN4_BIND_SAMPLER,
     RN4_GROUPS, RN4_THREADS, RN4_INDIRECT, RN4_MEMORY, RN4_IMAGEBLOCK, RN4_BARRIER,
-    RN4_UPDATE_FENCE, RN4_WAIT_FENCE, RN4_BLIT_BEGIN, RN4_COPY, RN4_FILL, RN4_END
+    RN4_UPDATE_FENCE, RN4_WAIT_FENCE, RN4_BLIT_BEGIN, RN4_COPY, RN4_FILL,
+    RN4_UPLOAD, RN4_DOWNLOAD, RN4_IMAGE_COPY, RN4_MIPMAP, RN4_END
 } rn4_opcode;
 
 typedef struct { uint32_t width, height; } rn4_imageblock;
 
 typedef struct rn4_op {
     rn4_opcode code;
-    union { uint32_t index, length; };
+    union { uint32_t index, length, whole; };
     void *object;
     union {
         rn4_binding bind; // non-owning shadow. Only op.object owns a binding.
@@ -26,11 +27,25 @@ typedef struct rn4_op {
         struct { uint64_t offset; uint32_t group[3]; } indirect;
         struct { void *dest; uint64_t from, to; } copy;
         struct { uint64_t offset; uint8_t value; } fill;
+        struct { void *texture; uint32_t offset, row; uint16_t x, y, width, height; } linear;
+        struct { void *dest; uint16_t x, y, width, height, dx, dy; uint8_t src, dst, levels; } region;
         const struct rn4_op *previous_update;
         rn4_imageblock imageblock;
         uint32_t bytes;
     };
 } rn4_op;
+
+// All transfer payloads fit in the original dispatch record.
+_Static_assert(sizeof(rn4_op) <= 40, "do not enlarge the compute command pages");
+
+static inline void *rn4_second_object(const rn4_op *op) {
+    switch (op->code) {
+        case RN4_COPY: return op->copy.dest;
+        case RN4_IMAGE_COPY: return op->region.dest;
+        case RN4_UPLOAD: case RN4_DOWNLOAD: return op->linear.texture;
+        default: return NULL;
+    }
+}
 
 enum { RN4_PAGE_OPS = 64, RN4_DEFAULT_LIMIT = 4 * 1024 * 1024,
        RN4_MAX_BATCH = 64, RN4_MAX_SETS = 32 };
@@ -136,7 +151,8 @@ static inline rn4_op *rn4_append(rn4_record *r, rn4_op op) {
     rn4_op *dst = a->current->ops + a->cursor++;
     *dst = op;
     if (op.object) a->refs.retain(op.object);
-    if (op.code == RN4_COPY) a->refs.retain(op.copy.dest);
+    void *other = rn4_second_object(&op);
+    if (other) a->refs.retain(other);
     r->count++;
     return dst;
 }
@@ -171,7 +187,8 @@ static inline bool rn4_visit(const rn4_record *r, rn4_emit emit, void *context) 
 static inline bool rn4_drop_op(void *context, const rn4_op *op) {
     rn4_arena *a = context;
     if (op->object) a->refs.release(op->object);
-    if (op->code == RN4_COPY) a->refs.release(op->copy.dest);
+    void *other = rn4_second_object(op);
+    if (other) a->refs.release(other);
     return true;
 }
 
