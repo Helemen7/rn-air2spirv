@@ -45,6 +45,11 @@ static char token;
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 64; }
 - (NSUInteger)allocatedSize { return 1; }
 @end
+@interface HostFence : RNM2VFence
+@end
+@implementation HostFence
+- (rn_m2v_fence *)handle { return (void *)&token; }
+@end
 @interface HostEvent : RNM2VEvent
 @end
 @implementation HostEvent
@@ -108,6 +113,8 @@ static char token;
     CHECK(dst && range.location == 4 && range.length == 4 && value == 0x33);
     [_command.trace.ops addObject:@"fill"];
 }
+- (void)updateFence:(id<MTLFence>)fence { CHECK(fence); [_command.trace.ops addObject:@"update"]; }
+- (void)waitForFence:(id<MTLFence>)fence { CHECK(fence); [_command.trace.ops addObject:@"wait"]; }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope { [_command.trace.ops addObject:@"barrier"]; }
 - (void)endEncoding { [_command.trace.ops addObject:@"end"]; }
 @end
@@ -483,6 +490,30 @@ static void runHost(void) {
     INVALID([sequence dispatchThreadsWithIndirectBuffer:src.gpuAddress]);
     INVALID([b endCommandBuffer]);
     INVALID([q commit:batch count:1]);
+    [a reset];
+
+    HostFence *fence = [HostFence new]; fence.device = device;
+    [b beginCommandBufferWithAllocator:a];
+    sequence = [b computeCommandEncoder];
+    [sequence updateFence:fence afterEncoderStages:MTLStageDispatch];
+    INVALID([sequence waitForFence:fence beforeEncoderStages:MTLStageDispatch]);
+    INVALID([b endCommandBuffer]);
+    [a reset];
+    [trace.ops removeAllObjects];
+    [b beginCommandBufferWithAllocator:a];
+    sequence = [b computeCommandEncoder];
+    [sequence updateFence:fence afterEncoderStages:MTLStageDispatch];
+    [sequence endEncoding];
+    sequence = [b computeCommandEncoder];
+    [sequence waitForFence:fence beforeEncoderStages:MTLStageDispatch];
+    [sequence endEncoding];
+    [b endCommandBuffer];
+    [q rnCommit:batch count:1 feedback:^(id<MTL4CommitFeedback> f) {
+        CHECK(!f.error);
+        dispatch_semaphore_signal(done);
+    }];
+    awaitSignal(done);
+    CHECK([trace.ops isEqual:(@[@"begin", @"update", @"end", @"begin", @"wait", @"end"])]);
     [a reset];
 }
 

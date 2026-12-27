@@ -14,7 +14,7 @@ typedef enum {
     RN4_UPDATE_FENCE, RN4_WAIT_FENCE, RN4_BLIT_BEGIN, RN4_COPY, RN4_FILL, RN4_END
 } rn4_opcode;
 
-typedef struct {
+typedef struct rn4_op {
     rn4_opcode code;
     union { uint32_t index, length; };
     void *object;
@@ -24,6 +24,7 @@ typedef struct {
         struct { uint64_t offset; uint32_t group[3]; } indirect;
         struct { void *dest; uint64_t from, to; } copy;
         struct { uint64_t offset; uint8_t value; } fill;
+        const struct rn4_op *previous_update;
         uint32_t bytes;
     };
 } rn4_op;
@@ -210,7 +211,7 @@ typedef struct {
     void *pipeline;
     uint64_t max_threads, serial, version;
     uint64_t active[RN4_WORDS];
-    const rn4_op *bound[RN4_SLOTS];
+    const rn4_op *bound[RN4_SLOTS], *updates;
     uint32_t memory[RN4_BUFFERS];
     rn4_opcode pass;
     bool dispatched, blitted;
@@ -413,7 +414,16 @@ static inline rn4_result rn4_sync(rn4_encoder *e, rn4_opcode code, const void *d
     if (device != e->record->arena->device) return RN4_FOREIGN;
     if (code == RN4_BARRIER ? fence != NULL :
         (!fence || (code != RN4_UPDATE_FENCE && code != RN4_WAIT_FENCE))) return RN4_UNSUPPORTED;
+    // The Metal pass spans any number of internal blit/compute transitions.
+    // Updating a fence and then waiting for it within that pass can deadlock.
+    // Link only updates in the immutable stream, with no extra allocation.
+    if (code == RN4_WAIT_FENCE)
+        for (const rn4_op *op = e->updates; op; op = op->previous_update)
+            if (op->object == fence) return RN4_FENCE_ORDER;
     if (rn4_pass(e, RN4_BEGIN)) return e->record->error;
-    rn4_append(e->record, (rn4_op){ .code = code, .object = fence });
+    const rn4_op *op = rn4_append(e->record, (rn4_op){
+        .code = code, .object = fence, .previous_update = e->updates
+    });
+    if (op && code == RN4_UPDATE_FENCE) e->updates = op;
     return e->record->error;
 }

@@ -161,7 +161,11 @@ static void snapshots(void) {
     OK(rn4_threadgroup_memory(&e, 0, 32, 4096));
     CHECK(rn4_sync(&e, RN4_WAIT_FENCE, &foreign, &fence) == RN4_FOREIGN);
     OK(rn4_sync(&e, RN4_UPDATE_FENCE, &device, &fence));
+    CHECK(rn4_sync(&e, RN4_WAIT_FENCE, &device, &fence) == RN4_FENCE_ORDER);
+    OK(rn4_compute_end(&e));
+    OK(rn4_compute_begin(&e, &r));
     OK(rn4_sync(&e, RN4_WAIT_FENCE, &device, &fence));
+    OK(rn4_sync(&e, RN4_UPDATE_FENCE, &device, &fence));
     OK(rn4_sync(&e, RN4_BARRIER, &device, NULL));
     OK(rn4_compute_end(&e));
     CHECK(rn4_compute_end(&e) == RN4_STATE);
@@ -176,7 +180,8 @@ static void snapshots(void) {
     const rn4_opcode expected[] = { RN4_BEGIN, RN4_PIPELINE, RN4_BIND_BUFFER, RN4_BIND_TEXTURE,
         RN4_BIND_SAMPLER, RN4_GROUPS, RN4_THREADS, RN4_BIND_BUFFER, RN4_THREADS, RN4_BIND_TEXTURE,
         RN4_BIND_SAMPLER, RN4_THREADS, RN4_INDIRECT, RN4_BIND_BUFFER, RN4_GROUPS, RN4_BIND_BUFFER,
-        RN4_THREADS, RN4_MEMORY, RN4_UPDATE_FENCE, RN4_WAIT_FENCE, RN4_BARRIER, RN4_END };
+        RN4_THREADS, RN4_MEMORY, RN4_UPDATE_FENCE, RN4_END, RN4_BEGIN, RN4_WAIT_FENCE,
+        RN4_UPDATE_FENCE, RN4_BARRIER, RN4_END };
     CHECK(out.count == sizeof(expected)/sizeof(*expected));
     for (size_t i = 0; i < out.count; i++) CHECK(out.ops[i].code == expected[i]);
     CHECK(out.ops[2].object == &buf && out.ops[2].bind.offset == 4 && out.ops[2].bind.stride == 16);
@@ -187,6 +192,28 @@ static void snapshots(void) {
     OK(rn4_finish(&r, true));
     CHECK(!buf.count && !next.count && !tex.count && !sampler.count && !pipeline.count && !fence.count);
     OK(rn4_arena_destroy(&a));
+}
+
+static void fence_order(void) {
+    object buffer = {1}, first = {1}, other = {1};
+    rn4_resource resource = {&buffer, &device, RN4_BUFFER, 0x1000, 8};
+    rn4_arena arena;
+    rn4_record r = {0};
+    rn4_encoder e = {0};
+    OK(rn4_arena_init(&arena, &device, refs, RN4_DEFAULT_LIMIT));
+    OK(rn4_begin(&r, &arena, &device));
+    OK(rn4_compute_begin(&e, &r));
+    OK(rn4_sync(&e, RN4_UPDATE_FENCE, &device, &first));
+    OK(rn4_sync(&e, RN4_WAIT_FENCE, &device, &other));
+    for (unsigned n = 0; n < RN4_PAGE_OPS; n++) OK(rn4_sync(&e, RN4_UPDATE_FENCE, &device, &other));
+    OK(rn4_fill(&e, &resource, 0, 4, 123));
+    size_t before = r.count;
+    CHECK(rn4_sync(&e, RN4_WAIT_FENCE, &device, &other) == RN4_FENCE_ORDER);
+    CHECK(rn4_sync(&e, RN4_WAIT_FENCE, &device, &first) == RN4_FENCE_ORDER);
+    CHECK(r.count == before);
+    OK(rn4_finish(&r, false));
+    CHECK(first.count == 1 && other.count == 1 && buffer.count == 1);
+    OK(rn4_arena_destroy(&arena));
 }
 
 static void mixed_passes(void) {
@@ -367,7 +394,7 @@ static void dependencies(void) {
 }
 
 int main(void) {
-    names(); slots(); snapshots(); mixed_passes(); lifecycle(); dependencies();
+    names(); slots(); snapshots(); fence_order(); mixed_passes(); lifecycle(); dependencies();
     puts("Metal 4 portable: live names, table snapshots, ordered replay, limits and 5000 resets passed");
     return 0;
 }

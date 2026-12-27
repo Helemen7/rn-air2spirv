@@ -11,7 +11,7 @@
 
 typedef enum {
     RN4_OK, RN4_RANGE, RN4_ALIGNMENT, RN4_FOREIGN, RN4_STALE, RN4_UNSUPPORTED,
-    RN4_STATE, RN4_BUSY, RN4_CAPACITY, RN4_DUPLICATE, RN4_BACKEND
+    RN4_STATE, RN4_BUSY, RN4_CAPACITY, RN4_DUPLICATE, RN4_FENCE_ORDER, RN4_BACKEND
 } rn4_result;
 
 static inline const char *rn4_reason(rn4_result result) {
@@ -26,6 +26,7 @@ static inline const char *rn4_reason(rn4_result result) {
         case RN4_BUSY: return "allocator still in use";
         case RN4_CAPACITY: return "command memory or resource limit reached";
         case RN4_DUPLICATE: return "duplicate command buffer";
+        case RN4_FENCE_ORDER: return "cannot wait for a fence updated in the same Metal 4 pass";
         case RN4_BACKEND: return "backend refused command";
     }
     return "unknown Metal 4 error";
