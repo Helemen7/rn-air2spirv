@@ -625,7 +625,7 @@ static bool enqueue_wait(void *ctx, void *event, uint64_t value) {
     wait_sink *w = ctx;
     if (w->refuse && w->n + 1 == w->refuse) return false;
     CHECK(w->n < RN4_MAX_WAITS);
-    w->seen[w->n++] = (rn4_wait){event, value};
+    w->seen[w->n++] = (rn4_wait){event, value, 0};
     return true;
 }
 
@@ -646,19 +646,38 @@ static void dependencies(void) {
     OK(rn4_wait_encode(&waits, enqueue_wait, &log));
     CHECK(log.n == 2 && log.seen[0].event == event && log.seen[1].event == event+1);
     CHECK(log.seen[1].value == UINT64_MAX);
-    // A subsequent replay error leaves waits available for the retry.
-    CHECK(waits.count == 2);
-    rn4_wait_clear(&waits);
-    CHECK(event[0].count == 1 && event[1].count == 1);
+    // Submit a second command before any schedule confirmation. It must
+    // still have the prefix even if the first one never schedules.
+    uint64_t first = waits.revision;
+    log = (wait_sink){0};
+    OK(rn4_wait_encode(&waits, enqueue_wait, &log));
+    CHECK(log.n == 2 && log.seen[0].value == 1023);
+    OK(rn4_wait_add(&waits, &device, event, 2048));
+    OK(rn4_wait_add(&waits, &device, event+2, 1));
+    uint64_t second = waits.revision;
+    void *removed[RN4_MAX_WAITS];
+    CHECK(rn4_wait_scheduled(&waits, first, removed) == 1 && removed[0] == event+1);
+    drop(removed[0]);
+    CHECK(waits.count == 2 && waits.items[0].event == event && waits.items[0].value == 2048);
+    CHECK(waits.items[1].event == event+2);
+    CHECK(!rn4_wait_scheduled(&waits, first, removed));
+    CHECK(rn4_wait_scheduled(&waits, second, removed) == 2 && !waits.count);
+    drop(removed[0]); drop(removed[1]);
+    CHECK(event[0].count == 1 && event[1].count == 1 && event[2].count == 1);
     for (unsigned i = 0; i < RN4_MAX_WAITS; i++) OK(rn4_wait_add(&waits, &device, event+i, i));
     CHECK(rn4_wait_add(&waits, &device, event+RN4_MAX_WAITS, 1) == RN4_CAPACITY);
     OK(rn4_wait_add(&waits, &device, event+1, 100));
     CHECK(waits.count == RN4_MAX_WAITS && waits.items[1].value == 100);
-    rn4_wait_clear(&waits);
+    CHECK(!rn4_wait_scheduled(&waits, second, removed)); // stale callback after reuse
+    CHECK(rn4_wait_scheduled(&waits, waits.revision, removed) == RN4_MAX_WAITS);
+    for (size_t i = 0; i < RN4_MAX_WAITS; i++) drop(removed[i]);
+    waits.revision = UINT64_MAX-1;
     OK(rn4_wait_add(&waits, &device, event+RN4_MAX_WAITS, 1));
+    CHECK(rn4_wait_add(&waits, &device, event+RN4_MAX_WAITS, 2) == RN4_CAPACITY);
+    CHECK(waits.count == 1 && waits.items[0].value == 1);
     rn4_wait_clear(&waits);
     for (unsigned i = 0; i <= RN4_MAX_WAITS; i++) CHECK(event[i].count == 1);
-    puts("Metal 4 queue: 1026 consecutive waits -> 2 dependencies, refusal, retry and bounded flush passed");
+    puts("Metal 4 queue: 1026 consecutive waits -> 2 dependencies, refusal, retry and delayed scheduling passed");
 }
 
 int main(void) {

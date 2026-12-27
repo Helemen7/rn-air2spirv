@@ -331,6 +331,16 @@ static bool rn4_lower_wait(void *context, void *object, uint64_t value) {
 }
 - (void)removeResidencySet:(id<MTLResidencySet>)set { [self removeResidencySets:&set count:1]; }
 
+- (void)rnTrackWaits:(id<MTLCommandBuffer>)cmd {
+    uint64_t through = _waits.revision;
+    [cmd addScheduledHandler:^(id<MTLCommandBuffer> scheduled) {
+        void *removed[RN4_MAX_WAITS];
+        size_t count;
+        @synchronized (self) { count = rn4_wait_scheduled(&self->_waits, through, removed); }
+        for (size_t i = 0; i < count; i++) rn4_drop_object(removed[i]);
+    }];
+}
+
 - (void)rnSubmit:(const id<MTL4CommandBuffer> [])buffers count:(NSUInteger)count handlers:(NSArray *)handlers {
     if (!handlers) { rn_invalid(@"Metal 4 commit options have no readable feedback handlers"); return; }
     @synchronized (self) {
@@ -355,6 +365,7 @@ static bool rn4_lower_wait(void *context, void *object, uint64_t value) {
         }
         BOOL consumesWaits = _waits.count && !native.error;
         id<MTLCommandBuffer> cmd = (id)native;
+        if (consumesWaits) [self rnTrackWaits:cmd];
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (consumesWaits && done.error) self.rnEventError = done.error;
             // commands.m calls this after retirement/publication, even on
@@ -376,7 +387,6 @@ static bool rn4_lower_wait(void *context, void *object, uint64_t value) {
             }];
         }];
         [cmd commit];
-        if (consumesWaits) rn4_wait_clear(&_waits);
     }
 }
 - (void)commit:(const id<MTL4CommandBuffer> [])buffers count:(NSUInteger)count {
@@ -390,19 +400,17 @@ static bool rn4_lower_wait(void *context, void *object, uint64_t value) {
     [self rnSubmit:buffers count:count handlers:handler ? @[[handler copy]] : @[]];
 }
 
-// Signals must be submitted even without a subsequent compute batch. Also
-// flush a full prefix rather than dropping the 33rd distinct event.
+// Signals must be submitted even without a subsequent compute batch.
 - (void)rnFlushWaitsAndSignal:(id<MTLEvent>)event value:(uint64_t)value {
     id<MTLCommandBuffer> cmd = [(id<MTLCommandQueue>)_native commandBuffer];
     if (!cmd) { rn_invalid(@"Metal 4 event command allocation failed"); return; }
     if (rn4_wait_encode(&_waits, rn4_lower_wait, (__bridge void *)cmd)) {
         rn_invalid(cmd.error.localizedDescription); return;
     }
-    if (event) {
-        [(RedNaviM2VCommandBuffer *)cmd rnHold:event];
-        [cmd encodeSignalEvent:event value:value];
-        if (cmd.error) { rn_invalid(cmd.error.localizedDescription); return; }
-    }
+    [(RedNaviM2VCommandBuffer *)cmd rnHold:event];
+    [cmd encodeSignalEvent:event value:value];
+    if (cmd.error) { rn_invalid(cmd.error.localizedDescription); return; }
+    if (_waits.count) [self rnTrackWaits:cmd];
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
         if (done.error) {
             self.rnEventError = done.error;
@@ -410,7 +418,6 @@ static bool rn4_lower_wait(void *context, void *object, uint64_t value) {
         }
     }];
     [cmd commit];
-    rn4_wait_clear(&_waits);
 }
 - (void)rnEvent:(id<MTLEvent>)event value:(uint64_t)value signal:(BOOL)signal {
     if (![event isKindOfClass:RNM2VEvent.class] || event.device != _device || !((RNM2VEvent *)event).handle) {
@@ -422,8 +429,8 @@ static bool rn4_lower_wait(void *context, void *object, uint64_t value) {
         const void *device = (__bridge const void *)event.device;
         rn4_result rc = rn4_wait_add(&_waits, device, (__bridge void *)event, value);
         if (rc == RN4_CAPACITY) {
-            [self rnFlushWaitsAndSignal:nil value:0];
-            rc = rn4_wait_add(&_waits, device, (__bridge void *)event, value);
+            rn_invalid(@"Metal 4 pending event wait limit exceeded");
+            return;
         }
         rn4_require(rc);
     }

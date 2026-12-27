@@ -76,6 +76,7 @@ static char token;
 @property(nonatomic, strong) dispatch_semaphore_t gate;
 @property(nonatomic) NSUInteger failDispatch;
 @property(nonatomic) NSUInteger dispatches;
+@property(nonatomic, strong) dispatch_semaphore_t scheduleGate;
 @property(nonatomic) BOOL failSchedule;
 @property(nonatomic) BOOL failAllocation;
 @property(nonatomic) NSUInteger made;
@@ -90,6 +91,7 @@ static char token;
 @interface HostCommand : RedNaviM2VCommandBuffer
 @property(nonatomic, strong) HostTrace *trace;
 @property(nonatomic, strong) dispatch_semaphore_t gate;
+@property(nonatomic, strong) dispatch_semaphore_t scheduleGate;
 @property(nonatomic) BOOL failSchedule;
 @end
 @interface HostSink : NSObject
@@ -199,6 +201,7 @@ static char token;
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value { [_trace.ops addObject:@(value)]; }
 - (BOOL)rnSubmit { _trace.submitted++; return YES; }
 - (BOOL)rnAwaitSchedule {
+    if (_scheduleGate) awaitSignal(_scheduleGate);
     if (_failSchedule) [self recordFailure:@"injected schedule failure"];
     return !_failSchedule;
 }
@@ -219,6 +222,7 @@ static char token;
     command.queue = self;
     command.trace = _trace;
     command.gate = _trace.gate;
+    command.scheduleGate = _trace.scheduleGate;
     command.failSchedule = _trace.failSchedule;
     _trace.made++;
     return command;
@@ -497,6 +501,13 @@ static void runHost(void) {
     encode(b, a, state, table);
     [q commit:batch count:1];
     CHECK([trace.ops[0] isEqual:@3] && [trace.ops[1] isEqual:@"begin"]);
+    // Observe an ordered completion before testing a new, lower wait.
+    encode(b, a, state, table);
+    [q rnCommit:batch count:1 feedback:^(id<MTL4CommitFeedback> f) {
+        CHECK(!f.error);
+        dispatch_semaphore_signal(done);
+    }];
+    awaitSignal(done);
     [trace.ops removeAllObjects];
     [q waitForEvent:event value:2];
     [q signalEvent:event value:4];
@@ -557,6 +568,29 @@ static void runHost(void) {
         CHECK(won == 1 && refused == 1 && trace.made == before+1);
         [a reset];
     }
+
+    // A wait must survive until the backend confirms scheduling. Force
+    // the first schedule to fail *after* the next command is encoded.
+    dispatch_semaphore_t schedulePermit = dispatch_semaphore_create(0);
+    [trace.ops removeAllObjects];
+    [rival waitForEvent:event value:5];
+    trace.scheduleGate = schedulePermit;
+    trace.failSchedule = YES;
+    for (unsigned i = 0; i < 2; i++) {
+        encode(b, a, state, table);
+        [rival rnCommit:batch count:1 feedback:^(id<MTL4CommitFeedback> f) {
+            CHECK(f.error); // second callback also carries the prior wait failure
+            dispatch_semaphore_signal(done);
+        }];
+        trace.scheduleGate = nil;
+        trace.failSchedule = NO;
+    }
+    CHECK([trace.ops isEqual:(@[@5, @"begin", @"pso", @"threads", @"end",
+                                 @5, @"begin", @"pso", @"threads", @"end"])]);
+    dispatch_semaphore_signal(schedulePermit);
+    awaitSignal(done); awaitSignal(done);
+    INVALID([rival waitForEvent:event value:6]);
+    [a reset];
 
     // A Metal 4 encoder can mix transfers with compute. The second dispatch
     // does not reselect the pipeline or the table.
