@@ -46,6 +46,12 @@ static int device_boundaries(id<MTLDevice> dev) {
         REJECT(newCommandAllocatorWithDescriptor:foreign);
         REJECT(newMTL4CommandQueueWithDescriptor:foreign);
         REJECT(newArgumentTableWithDescriptor:foreign);
+        // Even well-formed Metal 4 descriptors must not bypass admission.
+        REJECT(newCommandAllocatorWithDescriptor:[MTL4CommandAllocatorDescriptor new]);
+        REJECT(newMTL4CommandQueueWithDescriptor:[MTL4CommandQueueDescriptor new]);
+        MTL4ArgumentTableDescriptor *table = [MTL4ArgumentTableDescriptor new];
+        table.maxBufferBindCount = 2;
+        REJECT(newArgumentTableWithDescriptor:table);
         REJECT(newTextureViewPoolWithDescriptor:foreign);
         REJECT(newCompilerWithDescriptor:foreign);
         REJECT(newArchiveWithURL:url);

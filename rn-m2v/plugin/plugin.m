@@ -395,6 +395,13 @@ static void pack_color(MTLRenderPipelineColorAttachmentDescriptor *src, rn_m2v_c
 #include "table_objects.inc"
 #include "indirect.inc"
 #include "residency.inc"
+#include "metal4_device.inc"
+
+// Only the three scalar getters below publish Metal 4 names. Leave the
+// exported C ABI, other translation units and encoded argument bytes intact.
+#define rn_m2v_buffer_gpu_address(h) rn4_export(self, self.device, RN4_BUFFER, (rn_m2v_buffer_gpu_address)(h), self.length)
+#define rn_m2v_texture_gpu_resource_id(h) rn4_export(self, self.device, RN4_TEXTURE, (rn_m2v_texture_gpu_resource_id)(h), 1)
+#define rn_m2v_sampler_gpu_resource_id(h) rn4_export(self, self.device, RN4_SAMPLER, (rn_m2v_sampler_gpu_resource_id)(h), 1)
 
 static id rn_m2v_make_render_pipeline(rn_m2v_device *device, MTLRenderPipelineDescriptor *desc,
     MTLAutoreleasedRenderPipelineReflection *reflection, NSError **error) {

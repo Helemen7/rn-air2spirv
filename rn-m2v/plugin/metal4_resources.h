@@ -45,7 +45,12 @@ typedef struct {
 } rn4_name;
 
 typedef struct {
-    rn4_name *items;
+    rn4_name name;
+    uint64_t through; // largest inclusive end through this entry of the same kind
+} rn4_entry;
+
+typedef struct {
+    rn4_entry *items;
     size_t count, capacity;
 } rn4_index;
 
@@ -58,11 +63,24 @@ static inline size_t rn4_lower_bound(const rn4_index *index, rn4_kind kind, uint
     size_t lo = 0, hi = index->count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        const rn4_name *p = &index->items[mid];
+        const rn4_name *p = &index->items[mid].name;
         if (p->kind < kind || (p->kind == kind && p->base < base)) lo = mid + 1;
         else hi = mid;
     }
     return lo;
+}
+
+// Heap placements can overlap and independent names can be recycled. Keep
+// all publishers and refuse exactly the ambiguous interval until one leaves.
+static inline void rn4_refresh(rn4_index *index, size_t at, rn4_kind kind) {
+    uint64_t high = at && index->items[at - 1].name.kind == kind ? index->items[at - 1].through : 0;
+    for (size_t i = at; i < index->count && index->items[i].name.kind == kind; i++) {
+        rn4_entry *p = &index->items[i];
+        uint64_t end = p->name.base + (p->name.length - 1);
+        if (end > high) high = end;
+        if (p->through == high) break;
+        p->through = high;
+    }
 }
 
 static inline rn4_result rn4_publish(rn4_index *index, rn4_name name) {
@@ -70,43 +88,52 @@ static inline rn4_result rn4_publish(rn4_index *index, rn4_name name) {
         name.length - 1 > UINT64_MAX - name.base ||
         (name.kind != RN4_BUFFER && name.length != 1)) return RN4_RANGE;
     size_t at = rn4_lower_bound(index, name.kind, name.base);
-    // No guessed winner for overlapping placements. The bridge disables
-    // resolution on an index it could not populate without ambiguity.
-    if (at && index->items[at - 1].kind == name.kind &&
-        name.base - index->items[at - 1].base < index->items[at - 1].length) return RN4_DUPLICATE;
-    if (at < index->count && index->items[at].kind == name.kind &&
-        index->items[at].base - name.base < name.length) return RN4_DUPLICATE;
     if (index->count == index->capacity) {
         if (index->capacity == RN4_MAX_NAMES) return RN4_CAPACITY;
         size_t n = index->capacity ? index->capacity * 2 : 16;
-        rn4_name *p = realloc(index->items, n * sizeof(*p));
+        rn4_entry *p = realloc(index->items, n * sizeof(*p));
         if (!p) return RN4_CAPACITY;
         index->items = p;
         index->capacity = n;
     }
-    memmove(index->items + at + 1, index->items + at, (index->count - at) * sizeof(name));
-    index->items[at] = name;
+    memmove(index->items + at + 1, index->items + at, (index->count - at) * sizeof(rn4_entry));
+    index->items[at] = (rn4_entry){ name, 0 };
     index->count++;
+    rn4_refresh(index, at, name.kind);
     return RN4_OK;
 }
 
 static inline void rn4_unpublish(rn4_index *index, rn4_name name) {
     size_t at = rn4_lower_bound(index, name.kind, name.base);
-    if (at == index->count) return;
-    rn4_name *item = index->items + at;
-    if (item->kind != name.kind || item->base != name.base || item->cookie != name.cookie) return;
-    index->count--;
-    memmove(item, item + 1, (index->count - at) * sizeof(*item));
+    for (; at < index->count; at++) {
+        rn4_entry *item = index->items + at;
+        if (item->name.kind != name.kind || item->name.base != name.base) break;
+        if (item->name.cookie != name.cookie) continue;
+        index->count--;
+        memmove(item, item + 1, (index->count - at) * sizeof(*item));
+        rn4_refresh(index, at, name.kind);
+        break;
+    }
 }
 
 static inline const rn4_name *rn4_lookup(const rn4_index *index, rn4_kind kind, uint64_t value) {
     if (!value) return NULL;
     size_t at = rn4_lower_bound(index, kind, value);
-    if (at < index->count && index->items[at].kind == kind && index->items[at].base == value)
-        return index->items + at;
-    if (!at) return NULL;
-    const rn4_name *p = index->items + at - 1;
-    return p->kind == kind && value - p->base < p->length ? p : NULL;
+    if (at < index->count && index->items[at].name.kind == kind && index->items[at].name.base == value) {
+        if (at + 1 < index->count && index->items[at + 1].name.kind == kind &&
+            index->items[at + 1].name.base == value) return NULL;
+        at++;
+    }
+    const rn4_name *match = NULL;
+    while (at) {
+        const rn4_entry *p = index->items + --at;
+        if (p->name.kind != kind || p->through < value) break;
+        if (value - p->name.base < p->name.length) {
+            if (match) return NULL;
+            match = &p->name;
+        }
+    }
+    return match;
 }
 
 typedef struct {

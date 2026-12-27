@@ -34,9 +34,20 @@ static void names(void) {
     CHECK(!rn4_lookup(&index, RN4_SAMPLER, 17));
     CHECK(rn4_lookup(&index, RN4_TEXTURE, 16)->cookie == cells + 2);
     CHECK(rn4_lookup(&index, RN4_SAMPLER, 16)->cookie == cells + 3);
-    CHECK(rn4_publish(&index, (rn4_name){ 16, 12, cells, RN4_BUFFER }) == RN4_DUPLICATE);
-    CHECK(rn4_publish(&index, (rn4_name){ 12, 8, cells, RN4_BUFFER }) == RN4_DUPLICATE);
-    CHECK(rn4_publish(&index, (rn4_name){ 26, 8, cells, RN4_BUFFER }) == RN4_DUPLICATE);
+    rn4_name overlap = { 26, 8, cells+1, RN4_BUFFER };
+    rn4_name duplicate = { 16, 4, cells+2, RN4_BUFFER };
+    OK(rn4_publish(&index, overlap));
+    OK(rn4_publish(&index, duplicate));
+    CHECK(!rn4_lookup(&index, RN4_BUFFER, 16));
+    CHECK(!rn4_lookup(&index, RN4_BUFFER, 19));
+    CHECK(rn4_lookup(&index, RN4_BUFFER, 20)->cookie == cells);
+    CHECK(!rn4_lookup(&index, RN4_BUFFER, 26));
+    CHECK(rn4_lookup(&index, RN4_BUFFER, 29)->cookie == cells + 1);
+    CHECK(!rn4_lookup(&index, RN4_BUFFER, 32));
+    rn4_unpublish(&index, duplicate);
+    rn4_unpublish(&index, overlap);
+    CHECK(rn4_lookup(&index, RN4_BUFFER, 26)->cookie == cells);
+    CHECK(!rn4_lookup(&index, RN4_BUFFER, 29));
     for (unsigned i = 0; i < 1000; i++) {
         uint64_t base = 16 * i + 16;
         CHECK(rn4_lookup(&index, RN4_BUFFER, base + 11)->cookie == &cells[i]);

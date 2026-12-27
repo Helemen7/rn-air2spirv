@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// Command buffers are reusable envelopes. A submission owns a distinct
+// recording so a new begin never redirects, or frees, GPU work in flight.
+@interface RNM2V4Recording : NSObject {
+@public
+    RNM2V4Allocator *allocator;
+    rn4_record record;
+    NSArray<RNM2VResidencySet *> *sets;
+}
+@end
+@implementation RNM2V4Recording
+- (void)dealloc {
+    if (record.phase != RN4_IDLE) rn4_finish(&record, false);
+}
+@end
+
+static NSArray *rn4_sets(id device, NSArray *previous, const id<MTLResidencySet> *sets,
+                         NSUInteger count, BOOL remove) {
+    if (count > RN4_MAX_SETS || (count && !sets)) {
+        rn_invalid(@"invalid Metal 4 residency set array");
+        return previous;
+    }
+    NSMutableArray *next = previous ? [previous mutableCopy] : [NSMutableArray array];
+    for (NSUInteger i = 0; i < count; i++) {
+        id<MTLResidencySet> set = sets[i];
+        if (![set isKindOfClass:RNM2VResidencySet.class] || set.device != device) {
+            rn_invalid(@"foreign Metal 4 residency set");
+            return previous;
+        }
+        if (remove) [next removeObjectIdenticalTo:set];
+        else if ([next indexOfObjectIdenticalTo:set] == NSNotFound) [next addObject:set];
+    }
+    if (next.count > RN4_MAX_SETS) {
+        rn_invalid(@"more than 32 Metal 4 residency sets");
+        return previous;
+    }
+    return [next copy];
+}
+
+@interface RNM2V4CommandBuffer : NSObject <MTL4CommandBuffer> {
+@public
+    RNM2V4Recording *current;
+}
+@property(readonly) id<MTLDevice> device;
+@property(atomic, copy) NSString *label;
+- (instancetype)initWithDevice:(id)device;
+- (void)rnCancel;
+@end
+
+@interface RNM2V4ComputeEncoder : NSObject <MTL4ComputeCommandEncoder>
+@property(atomic, copy) NSString *label;
+- (instancetype)initWithBuffer:(RNM2V4CommandBuffer *)buffer;
+@end
+
+@implementation RNM2V4CommandBuffer
+- (instancetype)initWithDevice:(id)device {
+    if ((self = [super init])) _device = device;
+    return self;
+}
+- (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator {
+    [self rnBegin:allocator options:nil];
+}
+- (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator
+                               options:(MTL4CommandBufferOptions *)options {
+    [self rnBegin:allocator options:options];
+}
+- (void)rnBegin:(id<MTL4CommandAllocator>)allocator options:(MTL4CommandBufferOptions *)options {
+    if (![allocator isKindOfClass:RNM2V4Allocator.class] || allocator.device != _device) {
+        rn_invalid(@"foreign Metal 4 command allocator"); return;
+    }
+    if (options && (![options isKindOfClass:MTL4CommandBufferOptions.class] || options.logState)) {
+        rn_invalid(@"unsupported Metal 4 command buffer options or log state"); return;
+    }
+    @synchronized (_device) {
+        if (current) { rn4_require(RN4_STATE); return; }
+        RNM2V4Recording *next = [RNM2V4Recording new];
+        next->allocator = (RNM2V4Allocator *)allocator;
+        rn4_require(rn4_begin(&next->record, &next->allocator->arena, (__bridge const void *)_device));
+        current = next;
+    }
+}
+- (void)rnCancel {
+    RNM2V4Recording *failed;
+    @synchronized (_device) { failed = current; current = nil; }
+    // Releasing a no-copy buffer can run client code. Hold no device lock.
+    if (failed) rn4_finish(&failed->record, false);
+}
+- (id<MTL4ComputeCommandEncoder>)computeCommandEncoder {
+    if (!current || current->record.phase != RN4_OPEN) { rn4_require(RN4_STATE); return nil; }
+    RNM2V4ComputeEncoder *encoder = [[RNM2V4ComputeEncoder alloc] initWithBuffer:self];
+    if (!encoder) [self rnCancel];
+    return encoder;
+}
+- (void)endCommandBuffer {
+    @synchronized (_device) {
+        if (!current) { rn4_require(RN4_STATE); return; }
+        rn4_require(rn4_seal(&current->record));
+    }
+}
+- (void)useResidencySet:(id<MTLResidencySet>)set {
+    [self useResidencySets:&set count:1];
+}
+- (void)useResidencySets:(const id<MTLResidencySet> [])sets count:(NSUInteger)n {
+    if (!current || (current->record.phase != RN4_OPEN && current->record.phase != RN4_ENCODING)) {
+        rn4_require(RN4_STATE); return;
+    }
+    current->sets = rn4_sets(_device, current->sets, sets, n, NO);
+}
+- (id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d {
+    return nil;
+}
+- (id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d
+                                                         options:(MTL4RenderEncoderOptions)options {
+    return nil;
+}
+- (id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder { return nil; }
+- (void)writeTimestampIntoHeap:(id<MTL4CounterHeap>)heap atIndex:(NSUInteger)i {
+    rn_invalid(@"Metal 4 timestamp counters are unavailable");
+}
+- (void)resolveCounterHeap:(id<MTL4CounterHeap>)heap withRange:(NSRange)range
+                intoBuffer:(MTL4BufferRange)buffer waitFence:(id<MTLFence>)wait updateFence:(id<MTLFence>)update {
+    rn_invalid(@"Metal 4 counter resolution is unavailable");
+}
+- (void)pushDebugGroup:(NSString *)name { (void)name; }
+- (void)popDebugGroup {}
+@end
+
+static rn4_size rn4_dimensions(MTLSize size) {
+    return (rn4_size){size.width, size.height, size.depth};
+}
+static BOOL rn4_compute_stages(MTLStages stages) {
+    return stages == MTLStageDispatch || stages == MTLStageAll;
+}
+
+@implementation RNM2V4ComputeEncoder {
+    RNM2V4CommandBuffer *_owner;
+    RNM2V4Table *_table;
+    rn4_encoder _encoder;
+}
+- (instancetype)initWithBuffer:(RNM2V4CommandBuffer *)buffer {
+    if ((self = [super init])) {
+        if (rn4_compute_begin(&_encoder, &buffer->current->record)) return nil;
+        _owner = buffer;
+    }
+    return self;
+}
+- (void)dealloc { if (_owner) [_owner rnCancel]; }
+- (id<MTL4CommandBuffer>)commandBuffer { return _owner; }
+- (MTLStages)stages { return _encoder.dispatched ? MTLStageDispatch : 0; }
+- (void)rnCheck:(rn4_result)result {
+    if (!result) return;
+    // A rejected void call must never leave a committable prefix.
+    RNM2V4CommandBuffer *failed = _owner;
+    _owner = nil;
+    _encoder.record = NULL;
+    _table = nil;
+    [failed rnCancel];
+    rn4_require(result);
+}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+    if (![state isKindOfClass:RedNaviM2VComputeState.class] || state.device != _owner.device ||
+        !((RedNaviM2VComputeState *)state).handle) { [self rnCheck:RN4_FOREIGN]; return; }
+    [self rnCheck:rn4_pipeline(&_encoder, (__bridge const void *)state.device,
+                                (__bridge void *)state, state.maxTotalThreadsPerThreadgroup)];
+}
+- (void)setArgumentTable:(id<MTL4ArgumentTable>)table {
+    [self rnCheck:rn4_check(&_encoder)];
+    if (table && (![table isKindOfClass:RNM2V4Table.class] || table.device != _owner.device)) {
+        [self rnCheck:RN4_FOREIGN]; return;
+    }
+    _table = (RNM2V4Table *)table;
+}
+- (void)rnDispatch:(MTLSize)grid group:(MTLSize)group threads:(BOOL)threads {
+    rn4_result result;
+    @synchronized (_table) {
+        result = rn4_dispatch(&_encoder, _table ? &_table->slots : NULL, threads,
+                              rn4_dimensions(grid), rn4_dimensions(group));
+    }
+    [self rnCheck:result];
+}
+- (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
+    [self rnDispatch:grid group:group threads:NO];
+}
+- (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
+    [self rnDispatch:grid group:group threads:YES];
+}
+- (void)dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)address threadsPerThreadgroup:(MTLSize)group {
+    rn4_resource resource = {0};
+    __attribute__((objc_precise_lifetime)) id live = rn4_find(_owner.device, RN4_BUFFER, address, &resource);
+    rn4_result result;
+    @synchronized (_table) {
+        result = rn4_dispatch_indirect(&_encoder, _table ? &_table->slots : NULL,
+                                      live ? &resource : NULL, address, rn4_dimensions(group));
+    }
+    [self rnCheck:result];
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    [self rnCheck:rn4_threadgroup_memory(&_encoder, index, length, _owner.device.maxThreadgroupMemoryLength)];
+}
+- (void)rnBarrier:(MTLStages)after before:(MTLStages)before visibility:(MTL4VisibilityOptions)visibility {
+    if (!rn4_compute_stages(after) || !rn4_compute_stages(before) ||
+        (visibility & ~MTL4VisibilityOptionDevice)) { [self rnCheck:RN4_UNSUPPORTED]; return; }
+    [self rnCheck:rn4_sync(&_encoder, RN4_BARRIER, (__bridge const void *)_owner.device, NULL)];
+}
+- (void)barrierAfterEncoderStages:(MTLStages)after beforeEncoderStages:(MTLStages)before
+                visibilityOptions:(MTL4VisibilityOptions)visibility {
+    [self rnBarrier:after before:before visibility:visibility];
+}
+- (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before
+              visibilityOptions:(MTL4VisibilityOptions)visibility {
+    [self rnBarrier:after before:before visibility:visibility];
+}
+- (void)barrierAfterStages:(MTLStages)after beforeQueueStages:(MTLStages)before
+          visibilityOptions:(MTL4VisibilityOptions)visibility {
+    [self rnBarrier:after before:before visibility:visibility];
+}
+- (void)rnFence:(id<MTLFence>)fence stages:(MTLStages)stages code:(rn4_opcode)code {
+    if (!rn4_compute_stages(stages)) { [self rnCheck:RN4_UNSUPPORTED]; return; }
+    if (![fence isKindOfClass:RNM2VFence.class] || !((RNM2VFence *)fence).handle) {
+        [self rnCheck:RN4_FOREIGN]; return;
+    }
+    [self rnCheck:rn4_sync(&_encoder, code, (__bridge const void *)fence.device, (__bridge void *)fence)];
+}
+- (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)stages {
+    [self rnFence:fence stages:stages code:RN4_UPDATE_FENCE];
+}
+- (void)waitForFence:(id<MTLFence>)fence beforeEncoderStages:(MTLStages)stages {
+    [self rnFence:fence stages:stages code:RN4_WAIT_FENCE];
+}
+- (void)insertDebugSignpost:(NSString *)name { (void)name; }
+- (void)pushDebugGroup:(NSString *)name { (void)name; }
+- (void)popDebugGroup {}
+- (void)endEncoding {
+    [self rnCheck:rn4_compute_end(&_encoder)];
+    _owner = nil;
+    _table = nil;
+}
+#include "metal4_unsupported.inc"
+@end
