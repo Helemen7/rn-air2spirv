@@ -18,7 +18,7 @@ static rn_io_reader reader = {pread, writable, &cancelled, &stats};
 
 static int execute(rn_io_request *ops, size_t n) {
     stats = (rn_io_stats){0};
-    int rc = rn_io_execute(&upload, &reader, ops, n);
+    int rc = rn_io_execute(&upload, &reader, ops, n, &(rn_io_progress){0});
     assert(device.pending == 0 && device.commands == 0);
     assert(stats.waits == stats.submits && stats.peak_stage <= 2 * MiB);
     return rc;

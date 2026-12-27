@@ -73,8 +73,11 @@ typedef struct sample {
     rn_io_job job;
     queue *parent;
     rn_io_request op;
+    rn_io_request *program;
+    size_t count;
+    rn_io_progress progress;
     rn_io_stats stats;
-    gate *entered, *go, *handler, *resume;
+    gate *entered, *go, *handler, *resume, *retry;
     struct sample *follow;
     bool submit_follow;
     int result;
@@ -92,11 +95,13 @@ static void init(sample *s, queue *q, unsigned offset) {
 
 static int work(void *owner, unsigned lane, const atomic_bool *cancel) {
     sample *s = owner;
-    assert(s->ran++ == 0 && lane < s->parent->queue.width);
+    assert((s->ran++ == 0 || s->progress.prepared) && lane < s->parent->queue.width);
+    if (s->retry && s->progress.prepared) signal_gate(s->retry);
     if (s->entered) signal_gate(s->entered);
     if (s->go) wait_gate(s->go);
     rn_io_reader r = {pread, writable, cancel, &s->stats};
-    return rn_io_execute(&s->parent->uploads[lane], &r, &s->op, 1);
+    return rn_io_execute(&s->parent->uploads[lane], &r, s->program ? s->program : &s->op,
+                         s->program ? s->count : 1, &s->progress);
 }
 static bool commit(sample *s);
 static void notify(void *owner) {
@@ -394,7 +399,6 @@ static int wait_timeline(const rn_m2v_event *event, uint64_t value, uint64_t ms)
     return rn_m2v_event_value(event) >= value;
 }
 static int wait_slice(const rn_m2v_event *event, uint64_t value, uint64_t ms) {
-    signal_gate(&cancelling);
     struct timespec end;
     assert(!clock_gettime(CLOCK_REALTIME, &end));
     end.tv_nsec += (long)ms * 1000000;
@@ -405,6 +409,10 @@ static int wait_slice(const rn_m2v_event *event, uint64_t value, uint64_t ms) {
     pthread_mutex_unlock(&timeout.lock);
     close_gate(&timeout);
     return rn_m2v_event_value(event) >= value;
+}
+static int wait_cancel(const rn_m2v_event *event, uint64_t value, uint64_t ms) {
+    signal_gate(&cancelling);
+    return wait_slice(event,value,ms);
 }
 static void timelines(void) {
     queue q;
@@ -418,7 +426,7 @@ static void timelines(void) {
     pending(&reader);
     assert(commit(&producer)); done(&producer,0);
     signal_gate(&event_sent); done(&reader,0);
-    e.wait=wait_slice;
+    e.wait=wait_cancel;
     stopped.op=(rn_io_request){.kind=RN_IO_WAIT,.target.device=&q.device,.event=&e,.value=19};
     assert(commit(&stopped)); wait_gate(&cancelling);
     rn_io_cancel(&stopped.job);
@@ -427,6 +435,71 @@ static void timelines(void) {
     join_workers();
     close_gate(&event_waiting); close_gate(&event_sent); close_gate(&cancelling);
     destroy(&q);
+}
+
+static void saturated(void) {
+    queue q;
+    create(&q,2,4);
+    rn_m2v_event e = {.device=&q.device, .wait=wait_slice};
+    sample readers[2], writer, after;
+    gate start[] = {GATE, GATE}, ready = GATE, go = GATE;
+    rn_io_request ops[2][3];
+    uint8_t result[2][8] = {{0}};
+    for (unsigned i=0; i<2; ++i) {
+        sample *s = readers+i;
+        init(s,&q,0);
+        ops[i][0] = ops[i][2] = s->op;
+        ops[i][1] = (rn_io_request){.kind=RN_IO_WAIT,.target.device=&q.device,.event=&e,.value=42};
+        ops[i][2].bytes = result[i];
+        ops[i][2].file.offset = 16;
+        s->program = ops[i]; s->count = 3; s->entered = &start[i];
+        assert(commit(s));
+        wait_gate(&start[i]);
+    }
+    init(&writer,&q,0); init(&after,&q,8);
+    writer.op = (rn_io_request){.kind=RN_IO_SIGNAL,.target.device=&q.device,.event=&e,.value=42};
+    writer.entered=&ready; writer.go=&go;
+    assert(commit(&writer));
+    rn_io_barrier(&q.queue);
+    assert(commit(&after));
+    wait_gate(&ready); // A waiting lane had to yield for this to happen.
+    pending(&after);
+    assert(!after.ran);
+    signal_gate(&go);
+    done(&writer,0); done(&after,0);
+    assert(e.value == 42 && !memcmp(after.data,"IJKLMNOP",8));
+    for (unsigned i=0; i<2; ++i) {
+        done(&readers[i],0);
+        assert(readers[i].stats.reads == 2 && !memcmp(readers[i].data,"ABCDEFGH",8));
+        assert(!memcmp(result[i],"QRSTUVWX",8));
+        close_gate(&start[i]);
+    }
+    assert(readers[0].ran + readers[1].ran >= 3);
+    join_workers();
+    close_gate(&ready); close_gate(&go);
+    destroy(&q);
+
+    // A serial queue, or a barrier on a concurrent queue, must still
+    // prevent a later job passing the waiter. Cancellation breaks the wait.
+    for (unsigned width=1; width<=2; ++width) {
+        create(&q,width,0);
+        gate retry = GATE;
+        init(readers,&q,0); init(&after,&q,8);
+        readers->op = (rn_io_request){.kind=RN_IO_WAIT,.target.device=&q.device,.event=&e,.value=43};
+        readers->retry = &retry;
+        assert(commit(readers));
+        if (width==2) rn_io_barrier(&q.queue);
+        assert(commit(&after));
+        wait_gate(&retry);
+        pending(&after);
+        assert(!after.ran);
+        rn_io_cancel(&readers->job);
+        done(readers,ECANCELED);
+        done(&after,0);
+        join_workers();
+        close_gate(&retry);
+        destroy(&q);
+    }
 }
 
 static void stress(void) {
@@ -472,6 +545,7 @@ int main(void) {
     scratch_lanes();
     drop_last_owner();
     timelines();
+    saturated();
     stress();
     assert(!fclose(file));
     puts("I/O queues, barriers, shared events, first error, callback reentry, retirement and 576 racing jobs passed");

@@ -60,7 +60,7 @@ static void measure(bench which, int fd, const uint8_t *src, uint8_t *out) {
             }
             stats.peak_stage = RN_IO_CHUNK;
         } else {
-            assert(!rn_io_execute(&u,&r,ops,count));
+            assert(!rn_io_execute(&u,&r,ops,count,&(rn_io_progress){0}));
         }
         double cost = now(CLOCK_PROCESS_CPUTIME_ID)-begin, elapsed = now(CLOCK_MONOTONIC)-start;
         if (i >= 0) { times[i] = elapsed; cpu[i] = cost; }

@@ -8,7 +8,9 @@
 #include <stdatomic.h>
 #include <stdint.h>
 
-enum { RN_IO_LANES = 2 };
+// Work normally returns an errno. RN_IO_DEFER means the lane is idle but
+// the command is waiting for an event and retains its program and owner.
+enum { RN_IO_LANES = 2, RN_IO_DEFER = -1 };
 typedef struct rn_io_job rn_io_job;
 typedef void (*rn_io_schedule)(void *executor, void (*invoke)(void *), void *arg);
 typedef int (*rn_io_work)(void *owner, unsigned lane, const atomic_bool *cancel);
@@ -22,7 +24,7 @@ typedef struct {
     void *executor;
     size_t limit, outstanding;
     unsigned width, busy;
-    bool barrier;
+    bool barrier, concurrent;
 } rn_io_queue;
 
 typedef enum {
@@ -47,7 +49,7 @@ static inline int rn_io_queue_init(rn_io_queue *q, unsigned width, size_t limit,
                                    rn_io_schedule schedule, void *executor) {
     if (!width || width > RN_IO_LANES || !schedule) return EINVAL;
     *q = (rn_io_queue){.width=width, .limit=limit ? limit : SIZE_MAX,
-                       .schedule=schedule, .executor=executor};
+                       .schedule=schedule, .executor=executor, .concurrent=width > 1};
     int rc = pthread_mutex_init(&q->lock, NULL);
     if (rc) return rc;
     rc = pthread_cond_init(&q->changed, NULL);
@@ -213,14 +215,48 @@ static inline int rn_io_wait(rn_io_job *j) {
     return rc;
 }
 
+// If all concurrent lanes wait for events, a later committed signal must
+// still make progress. Rotate the waiter behind the runnable prefix only.
+// A reservation or queue barrier is never passed, and an already satisfied
+// barrier does not travel with the waiter. No new worker when nobody waits
+// in line. The owner and outstanding count survive every rotation.
+static inline bool rn_io_yield_lane(rn_io_job *j) {
+    rn_io_queue *q = j->queue;
+    if (!q->concurrent) return false;
+    pthread_mutex_lock(&q->lock);
+    rn_io_job *tail = q->head;
+    if (!tail || tail->state != RN_IO_COMMITTED || tail->barrier) {
+        pthread_mutex_unlock(&q->lock);
+        return false;
+    }
+    while (tail->next && tail->next->state == RN_IO_COMMITTED && !tail->next->barrier)
+        tail = tail->next;
+    j->state = RN_IO_COMMITTED;
+    j->barrier = false;
+    j->prev = tail;
+    j->next = tail->next;
+    if (j->next) j->next->prev = j;
+    else q->tail = j;
+    tail->next = j;
+    q->busy &= ~(1u << j->lane);
+    rn_io_pump_locked(q);
+    pthread_mutex_unlock(&q->lock);
+    return true;
+}
+
 static void rn_io_invoke(void *arg) {
     rn_io_job *j = arg;
     rn_io_queue *q = j->queue;
     void *owner = j->owner;
     rn_io_callback release = j->release;
     int rc = j->error;
-    if (!rc && atomic_load_explicit(&j->cancel, memory_order_relaxed)) rc = ECANCELED;
-    if (!rc) rc = j->work(owner, j->lane, &j->cancel);
+    while (!rc) {
+        if (atomic_load_explicit(&j->cancel, memory_order_relaxed)) { rc = ECANCELED; break; }
+        rc = j->work(owner, j->lane, &j->cancel);
+        if (rc != RN_IO_DEFER) break;
+        if (rn_io_yield_lane(j)) return;
+        rc = 0;
+    }
 
     pthread_mutex_lock(&q->lock);
     j->error = rc;

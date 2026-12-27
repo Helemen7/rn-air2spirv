@@ -170,6 +170,35 @@ static void textureLoad(id<MTLIOCommandBuffer> c, id t, id f) {
         destinationOrigin:MTLOriginMake(2,3,0) sourceHandle:f sourceHandleOffset:7];
 }
 
+static int timedWait(const rn_m2v_event *event, uint64_t value, uint64_t ms) {
+    struct timespec t = {.tv_sec=(time_t)(ms/1000), .tv_nsec=(long)(ms%1000)*1000000};
+    while (nanosleep(&t,&t) == -1 && errno == EINTR) {}
+    return rn_m2v_event_value(event) >= value;
+}
+
+static void eventWaiters(id<MTLDevice> dev, id<MTLIOFileHandle> f, id<MTLSharedEvent> event) {
+    id<MTLIOCommandQueue> q = newQueue(dev, NO);
+    id<MTLIOCommandBuffer> a = [q commandBuffer];
+    id<MTLIOCommandBuffer> b = [q commandBufferWithUnretainedReferences];
+    id<MTLIOCommandBuffer> writer = [q commandBuffer];
+    uint8_t out[32] = {0};
+    timeline.wait = timedWait;
+    [a loadBytes:out size:8 sourceHandle:f sourceHandleOffset:0];
+    [a waitForEvent:event value:78];
+    [a loadBytes:out+8 size:8 sourceHandle:f sourceHandleOffset:8];
+    [b loadBytes:out+16 size:8 sourceHandle:f sourceHandleOffset:16];
+    [b waitForEvent:event value:78];
+    [b loadBytes:out+24 size:8 sourceHandle:f sourceHandleOffset:24];
+    [writer signalEvent:event value:78];
+    [a commit];
+    [b commit];
+    finish(writer,MTLIOStatusComplete);
+    [a waitUntilCompleted]; [b waitUntilCompleted];
+    CHECK(a.status == MTLIOStatusComplete && b.status == MTLIOStatusComplete);
+    CHECK(event.signaledValue == 78 && f.label && !memcmp(out,bytes,sizeof(out)));
+    timeline.wait = NULL;
+}
+
 static void loads(id<MTLDevice> dev, NSURL *url) {
     id<MTLIOCommandQueue> q = newQueue(dev, YES);
     id<MTLIOFileHandle> f = [dev newIOFileHandleWithURL:url error:NULL];
@@ -252,9 +281,10 @@ static void loads(id<MTLDevice> dev, NSURL *url) {
     finish(c, MTLIOStatusComplete);
     CHECK(hostBuffer.modified == 3 && hostBuffer.modified_len == 16 && !memcmp(shared+3,bytes,16));
 
+    eventWaiters(dev,f,ready);
     ready.device = (id)[RNIOTestDevice new];
     c = [q commandBuffer]; [c signalEvent:ready value:99]; finish(c, MTLIOStatusError);
-    CHECK(ready.signaledValue == 77);
+    CHECK(ready.signaledValue == 78);
     t.pixelFormat = MTLPixelFormatBC1_RGBA;
     c = [q commandBuffer]; textureLoad(c,t,f); finish(c, MTLIOStatusError);
     t.pixelFormat = MTLPixelFormatRGBA8Unorm; t.framebufferOnly = YES;

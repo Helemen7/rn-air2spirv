@@ -1,7 +1,6 @@
 // Included once by plugin.m. Both standalone and registered devices enter
 // through -rnHandle. Only the original initializer can admit a runtime device.
 #include "io_load.h"
-#include "io_queue.h"
 
 static NSError *rn_io_error(int code, NSString *message, BOOL file) {
     NSError *cause = [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:nil];
@@ -110,6 +109,7 @@ static int rn_io_take_scratch(void *ctx, size_t minimum, rn_io_resource *resourc
     int rc = rn_io_queue_init(&_queue, width, desc.maxCommandBufferCount, rn_io_dispatch,
                               (__bridge void *)self);
     if (rc) return rn_io_failure(error, rc, @"Metal I/O queue initialization failed", NO);
+    _queue.concurrent = desc.type == MTLIOCommandQueueTypeConcurrent;
     _pool = (rn_io_pool){.context=(__bridge void *)self, .lock=&_queue.lock,
                          .take=rn_io_take_scratch, .drop=release_objc};
     for (unsigned i = 0; i < width; i++) {
@@ -253,6 +253,7 @@ static void rn_io_notify_job(void *ptr) {
 @implementation RNM2VIOCommand {
     RNM2VIOQueue *_owner;
     rn_io_job _job;
+    rn_io_progress _progress;
     NSMutableData *_program;
     NSMutableArray *_references;
     NSMutableArray<MTLIOCommandBufferHandler> *_handlers;
@@ -416,8 +417,7 @@ static void rn_io_notify_job(void *ptr) {
         return _failure;
     }
 }
-- (int)rnRun:(unsigned)lane cancel:(const atomic_bool *)cancel {
-    if (!_owner->_runtime || _owner->_runtime != _owner->_device.rnHandle) return ENODEV;
+- (int)rnBindProgram:(rn_io_request *)ops count:(size_t)count {
     if (!_retained) {
         for (NSUInteger i = 0; i < _references.count; ++i) {
             id obj = ((RNM2VIOWeak *)_references[i]).value;
@@ -425,8 +425,6 @@ static void rn_io_notify_job(void *ptr) {
             _references[i] = obj;
         }
     }
-    size_t count = _program.length / sizeof(rn_io_request);
-    rn_io_request *ops = _program.mutableBytes;
     NSUInteger cursor = 0;
     for (size_t i = 0; i < count; ++i) {
         rn_io_request *op = &ops[i];
@@ -446,10 +444,20 @@ static void rn_io_notify_job(void *ptr) {
             if (rc) return rc;
         }
     }
+    return 0;
+}
+- (int)rnRun:(unsigned)lane cancel:(const atomic_bool *)cancel {
+    if (!_owner->_runtime || _owner->_runtime != _owner->_device.rnHandle) return ENODEV;
+    size_t count = _program.length / sizeof(rn_io_request);
+    rn_io_request *ops = _program.mutableBytes;
+    if (!_progress.prepared) {
+        int rc = [self rnBindProgram:ops count:count];
+        if (rc) return rc;
+    }
     rn_io_upload *u = &_owner->_uploads[lane];
     rn_io_stats stats = {0};
     rn_io_reader reader = {pread, rn_io_writable, cancel, &stats};
-    int rc = rn_io_execute(u, &reader, ops, count);
+    int rc = rn_io_execute(u, &reader, ops, count, &_progress);
     if (rc && rc != ECANCELED && u->error[0]) {
         NSString *detail = [NSString stringWithUTF8String:u->error];
         _failure = rn_io_error(rc, detail ?: @"Metal I/O upload failed", NO);

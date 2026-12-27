@@ -1,7 +1,8 @@
 // File -> CPU mapping / bounded shared staging -> runtime blit.
-// Callers keep source, device and destination alive until rn_io_execute returns.
+// Keep source, device and destination alive across a deferred event wait.
 #pragma once
 #include "io_upload.h"
+#include "io_queue.h"
 #include <time.h>
 
 // The encoder checks Objective-C identity, the executor checks resolved
@@ -76,33 +77,37 @@ static inline int rn_io_event(const rn_io_reader *r, const rn_io_request *op) {
         return rn_m2v_event_value(op->event) >= op->value ? 0 : EIO;
     }
     if (rn_m2v_event_value(op->event) >= op->value) return 0;
-    const long ms = 25;
-    while (!rn_io_cancelled(r)) {
-        struct timespec start, end;
-        if (clock_gettime(CLOCK_MONOTONIC, &start)) return EIO;
-        if (rn_m2v_event_wait(op->event, op->value, ms)) return 0;
-        if (clock_gettime(CLOCK_MONOTONIC, &end)) return EIO;
-        if ((end.tv_sec - start.tv_sec) * 1000000000LL + end.tv_nsec - start.tv_nsec < ms * 1000000L)
-            return EIO;
-    }
-    return ECANCELED;
+    const long ms = 10;
+    struct timespec start, end;
+    if (clock_gettime(CLOCK_MONOTONIC, &start)) return EIO;
+    if (rn_m2v_event_wait(op->event, op->value, ms)) return 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &end)) return EIO;
+    if ((end.tv_sec - start.tv_sec) * 1000000000LL + end.tv_nsec - start.tv_nsec < ms * 1000000L)
+        return EIO;
+    return rn_io_cancelled(r) ? ECANCELED : RN_IO_DEFER;
 }
 
-static inline int rn_io_execute(rn_io_upload *u, const rn_io_reader *r, rn_io_request *ops, size_t n) {
-    if (!u->device || !u->count || (!ops && n) || !r->stats || !r->writable || !r->read_at)
+typedef struct { size_t next; bool prepared; } rn_io_progress;
+
+static inline int rn_io_execute(rn_io_upload *u, const rn_io_reader *r, rn_io_request *ops, size_t n,
+                                rn_io_progress *progress) {
+    if (!u->device || !u->count || (!ops && n) || !r->stats || !r->writable || !r->read_at || !progress)
         return EINVAL;
     u->error[0] = '\0';
     // Invalid late commands (including known EOF) must not modify early targets.
-    for (size_t i = 0; i < n; i += ops[i].run_count) {
-        if (rn_io_cancelled(r)) return ECANCELED;
-        rn_io_group(&ops[i], n - i);
-        int rc = rn_io_validate(u->device, r, &ops[i]);
-        if (rc) return rc;
+    if (!progress->prepared) {
+        for (size_t i = 0; i < n; i += ops[i].run_count) {
+            if (rn_io_cancelled(r)) return ECANCELED;
+            rn_io_group(&ops[i], n - i);
+            int rc = rn_io_validate(u->device, r, &ops[i]);
+            if (rc) return rc;
+        }
+        progress->prepared = true;
     }
     u->requests = ops;
     u->request_count = n;
     int rc = 0;
-    for (size_t i = 0; i < n && !rc; i += ops[i].run_count) {
+    for (size_t i = progress->next; i < n && !rc; i += ops[i].run_count) {
         rn_io_request *op = &ops[i];
         rn_io_source f = op->file;
         if (rn_io_cancelled(r)) { rc = ECANCELED; break; }
@@ -111,6 +116,7 @@ static inline int rn_io_execute(rn_io_upload *u, const rn_io_reader *r, rn_io_re
         case RN_IO_WAIT:
             rc = rn_io_drain(u, r->stats, 0);
             if (!rc) rc = rn_io_event(r, op);
+            if (rc == RN_IO_DEFER) progress->next = i;
             break;
         case RN_IO_BARRIER:
             rc = rn_io_drain(u, r->stats, 0);
