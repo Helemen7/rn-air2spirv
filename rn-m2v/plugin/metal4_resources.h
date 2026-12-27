@@ -215,8 +215,12 @@ static inline unsigned rn4_slot(rn4_kind kind, unsigned index) {
 // A failed setter never erases a valid slot. Zero is the explicit unbind.
 // Keep the object behind a successful lookup, never re-resolve a number at
 // replay time (slot reuse, rebind and release must not redirect a dispatch).
-static inline rn4_result rn4_set(rn4_table *t, rn4_kind kind, uint64_t index, uint64_t value,
-                                 bool with_stride, uint64_t stride, const rn4_resource *resource) {
+// Return a displaced reference for release outside the table lock. Releasing
+// a no-copy buffer may reenter the adapter through the client's deallocator.
+static inline rn4_result rn4_replace(rn4_table *t, rn4_kind kind, uint64_t index, uint64_t value,
+                                     bool with_stride, uint64_t stride, const rn4_resource *resource,
+                                     void **displaced) {
+    *displaced = NULL;
     if ((unsigned)kind >= RN4_KINDS || index >= t->counts[kind]) return RN4_RANGE;
     if (with_stride && (!t->strides || kind != RN4_BUFFER)) return RN4_UNSUPPORTED;
     if ((!with_stride && stride) || (stride > UINT32_MAX && stride != UINT64_MAX)) return RN4_RANGE;
@@ -237,6 +241,15 @@ static inline rn4_result rn4_set(rn4_table *t, rn4_kind kind, uint64_t index, ui
     if (next.object) t->active[bit / 64] |= mask;
     else t->active[bit / 64] &= ~mask;
     if (t->version) t->version++;
-    if (old && next.object != old) t->refs.release(old);
+    if (next.object != old) *displaced = old;
     return RN4_OK;
+}
+
+// Convenience for a caller with exclusive, unshared access to a table.
+static inline rn4_result rn4_set(rn4_table *t, rn4_kind kind, uint64_t index, uint64_t value,
+                                 bool with_stride, uint64_t stride, const rn4_resource *resource) {
+    void *old;
+    rn4_result result = rn4_replace(t, kind, index, value, with_stride, stride, resource, &old);
+    if (old) t->refs.release(old);
+    return result;
 }

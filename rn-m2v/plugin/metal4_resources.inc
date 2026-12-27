@@ -157,9 +157,13 @@ static id rn4_find(id device, rn4_kind kind, uint64_t value, rn4_resource *out) 
       strided:(BOOL)strided stride:(NSUInteger)stride {
     rn4_resource resource = {0};
     __attribute__((objc_precise_lifetime)) id live = rn4_find(_device, kind, value, &resource);
+    void *old;
+    rn4_result result;
     @synchronized (self) {
-        rn4_require(rn4_set(&slots, kind, i, value, strided, stride, live ? &resource : NULL));
+        result = rn4_replace(&slots, kind, i, value, strided, stride, live ? &resource : NULL, &old);
     }
+    if (old) rn4_drop_object(old);
+    rn4_require(result);
 }
 - (void)setAddress:(MTLGPUAddress)address atIndex:(NSUInteger)i {
     [self rnSet:RN4_BUFFER index:i value:address strided:NO stride:0];

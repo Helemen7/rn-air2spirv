@@ -114,12 +114,19 @@ static NSArray *rn4_sets(id device, NSArray *previous, const id<MTLResidencySet>
     return nil;
 }
 - (id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder { return nil; }
+- (void)rnUnsupportedCommand:(SEL)selector {
+    // An outstanding encoder still owns a pointer into current. Poison it
+    // until it ends or is abandoned. With no encoder, discard the prefix now.
+    if (current && current->record.phase == RN4_ENCODING) current->record.error = RN4_UNSUPPORTED;
+    else if (current && current->record.phase == RN4_OPEN) [self rnCancel];
+    rn_invalid([NSString stringWithFormat:@"unsupported Metal 4 command %@", NSStringFromSelector(selector)]);
+}
 - (void)writeTimestampIntoHeap:(id<MTL4CounterHeap>)heap atIndex:(NSUInteger)i {
-    rn_invalid(@"Metal 4 timestamp counters are unavailable");
+    [self rnUnsupportedCommand:_cmd];
 }
 - (void)resolveCounterHeap:(id<MTL4CounterHeap>)heap withRange:(NSRange)range
                 intoBuffer:(MTL4BufferRange)buffer waitFence:(id<MTLFence>)wait updateFence:(id<MTLFence>)update {
-    rn_invalid(@"Metal 4 counter resolution is unavailable");
+    [self rnUnsupportedCommand:_cmd];
 }
 - (void)pushDebugGroup:(NSString *)name { (void)name; }
 - (void)popDebugGroup {}
@@ -154,14 +161,21 @@ static rn4_resource rn4_direct_buffer(id<MTLBuffer> buffer, id device) {
 - (MTLStages)stages {
     return (_encoder.dispatched ? MTLStageDispatch : 0) | (_encoder.blitted ? MTLStageBlit : 0);
 }
-- (void)rnCheck:(rn4_result)result {
-    if (!result) return;
+- (void)rnAbort {
     // A rejected void call must never leave a committable prefix.
     RNM2V4CommandBuffer *failed = _owner;
     _owner = nil;
     _encoder.record = NULL;
     _table = nil;
     [failed rnCancel];
+}
+- (void)rnUnsupported:(SEL)selector {
+    [self rnAbort];
+    rn_invalid([NSString stringWithFormat:@"unsupported Metal 4 encoder command %@", NSStringFromSelector(selector)]);
+}
+- (void)rnCheck:(rn4_result)result {
+    if (!result) return;
+    [self rnAbort];
     rn4_require(result);
 }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {

@@ -98,8 +98,13 @@ static void slots(void) {
     CHECK(rn4_set(&t, RN4_BUFFER, 30, b.base, false, 0, &b) == RN4_RANGE);
     CHECK(t.version == version && t.slots[RN4_BUFFER][30].offset == 28);
     CHECK(buf.count == 2 && tex.count == 2 && samp.count == 2);
-    OK(rn4_set(&t, RN4_BUFFER, 30, 0, false, 0, NULL));
-    CHECK(!t.slots[RN4_BUFFER][30].object && buf.count == 1);
+    void *displaced = &buf;
+    CHECK(rn4_replace(&t, RN4_BUFFER, 31, 0, false, 0, NULL, &displaced) == RN4_RANGE);
+    CHECK(!displaced && t.slots[RN4_BUFFER][30].object == &buf);
+    OK(rn4_replace(&t, RN4_BUFFER, 30, 0, false, 0, NULL, &displaced));
+    CHECK(!t.slots[RN4_BUFFER][30].object && buf.count == 2 && displaced == &buf);
+    t.refs.release(displaced);
+    CHECK(buf.count == 1);
     rn4_table_destroy(&t);
     CHECK(tex.count == 1 && samp.count == 1);
 }

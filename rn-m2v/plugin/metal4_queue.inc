@@ -126,23 +126,34 @@ static bool rn4_lower(void *context, const rn4_op *op) {
     // Read each committed list once per batch, even if used by both queue
     // and command buffer. Pending additions are never indirect declarations.
     NSMapTable *snapshots = nil;
-    for (RNM2V4Recording *r in records) {
-        if (queueSets.count || r->sets.count) {
-            if (!snapshots) snapshots = [NSMapTable strongToStrongObjectsMapTable];
-            for (NSArray *sets in @[queueSets ?: @[], r->sets ?: @[]]) {
-                for (RNM2VResidencySet *set in sets)
-                    if (![snapshots objectForKey:set]) [snapshots setObject:set.rnCommitted forKey:set];
-            }
+    NSMutableOrderedSet *common = nil;
+    if (queueSets.count) {
+        snapshots = [NSMapTable strongToStrongObjectsMapTable];
+        common = [NSMutableOrderedSet orderedSet];
+        for (RNM2VResidencySet *set in queueSets) {
+            NSArray *objects = set.rnCommitted;
+            [snapshots setObject:objects forKey:set];
+            [common addObjectsFromArray:objects];
         }
     }
     for (RNM2V4Recording *r in records) {
-        resident = nil;
-        if (queueSets.count || r->sets.count) {
-            NSMutableOrderedSet *all = [NSMutableOrderedSet orderedSet];
-            for (RNM2VResidencySet *set in queueSets) [all addObjectsFromArray:[snapshots objectForKey:set]];
-            for (RNM2VResidencySet *set in r->sets) [all addObjectsFromArray:[snapshots objectForKey:set]];
-            resident = all;
+        if (!r->sets.count) continue;
+        if (!snapshots) snapshots = [NSMapTable strongToStrongObjectsMapTable];
+        for (RNM2VResidencySet *set in r->sets)
+            if (![snapshots objectForKey:set]) [snapshots setObject:set.rnCommitted forKey:set];
+    }
+    for (RNM2V4Recording *r in records) {
+        // The common queue-only case shares one ordered set across the batch.
+        // Only records contributing a local set need their own union.
+        NSMutableOrderedSet *local = nil;
+        for (RNM2VResidencySet *set in r->sets) {
+            if ([queueSets containsObject:set]) continue;
+            NSArray *objects = [snapshots objectForKey:set];
+            if (!objects.count) continue;
+            if (!local) local = common ? [common mutableCopy] : [NSMutableOrderedSet orderedSet];
+            [local addObjectsFromArray:objects];
         }
+        resident = local ?: common;
         if (rn4_replay(&r->record, rn4_lower, (__bridge void *)self) || encoder || blit) {
             [command recordFailure:@"Metal 4 command rejected during compute replay"];
             [encoder endEncoding];
@@ -176,7 +187,6 @@ static NSArray *rn4_handlers(MTL4CommitOptions *options) {
     NSMethodSignature *signature = [options methodSignatureForSelector:getter];
     if (signature.numberOfArguments != 2 || signature.methodReturnType[0] != '@') return nil;
     NSArray *source = [(id<RNM2V4ReadableOptions>)options feedbackHandlers];
-    if (!source) return @[];
     if (![source isKindOfClass:NSArray.class]) return nil;
     NSMutableArray *result = [NSMutableArray arrayWithCapacity:source.count];
     Class block = NSClassFromString(@"NSBlock");

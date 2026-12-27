@@ -56,6 +56,13 @@ static char token;
 - (rn_m2v_event *)handle { return (void *)&token; }
 @end
 
+@interface HostSet : RNM2VResidencySet
+@property(nonatomic) NSUInteger reads;
+@end
+@implementation HostSet
+- (NSArray *)rnCommitted { _reads++; return [super rnCommitted]; }
+@end
+
 @interface HostTrace : NSObject
 @property(nonatomic, strong) NSMutableArray *ops;
 @property(nonatomic, strong) dispatch_semaphore_t gate;
@@ -519,6 +526,65 @@ static void runHost(void) {
     }];
     awaitSignal(done);
     CHECK([trace.ops isEqual:(@[@"begin", @"update", @"end", @"begin", @"wait", @"end"])]);
+    [a reset];
+
+    // Commit-time set union. Each list is read once. Local additions must
+    // not affect a sibling that only uses the queue's residency.
+    HostSet *shared = [HostSet new], *local = [HostSet new];
+    shared.device = local.device = device;
+    HostState *extra = [HostState new]; extra.device = device;
+    [shared addAllocation:(id)state]; [shared commit];
+    [local addAllocation:(id)state]; [local addAllocation:(id)extra]; [local commit];
+    [q addResidencySet:shared];
+    [b beginCommandBufferWithAllocator:a];
+    id<MTLResidencySet> sets[] = {shared, local, shared};
+    [b useResidencySets:sets count:3];
+    sequence = [b computeCommandEncoder];
+    [sequence setComputePipelineState:(id)state];
+    [sequence dispatchThreads:one threadsPerThreadgroup:one];
+    [sequence endEncoding]; [b endCommandBuffer];
+    encode(c, a, state, table);
+    NSUInteger declarations = trace.declarations;
+    [q rnCommit:batch count:2 feedback:^(id<MTL4CommitFeedback> f) {
+        CHECK(!f.error);
+        dispatch_semaphore_signal(done);
+    }];
+    awaitSignal(done);
+    CHECK(shared.reads == 1 && local.reads == 1 && trace.declarations == declarations + 3);
+    [q removeResidencySet:shared];
+    [a reset];
+
+    // An incomplete indirect argument or a nonresident one must never
+    // reach the driver or submit a prefix.
+    [b beginCommandBufferWithAllocator:a];
+    sequence = [b computeCommandEncoder];
+    [sequence setComputePipelineState:(id)state];
+    INVALID([sequence dispatchThreadgroupsWithIndirectBuffer:src.gpuAddress+8 threadsPerThreadgroup:one]);
+    [b beginCommandBufferWithAllocator:a];
+    sequence = [b computeCommandEncoder];
+    [sequence setComputePipelineState:(id)state];
+    [sequence dispatchThreadgroupsWithIndirectBuffer:src.gpuAddress threadsPerThreadgroup:one];
+    [sequence endEncoding]; [b endCommandBuffer];
+    NSUInteger submitted = trace.submitted;
+    [q rnCommit:batch count:1 feedback:^(id<MTL4CommitFeedback> f) {
+        CHECK([f.error.localizedDescription containsString:@"not resident"]);
+        dispatch_semaphore_signal(done);
+    }];
+    awaitSignal(done);
+    CHECK(trace.submitted == submitted);
+    [a reset];
+
+    [b beginCommandBufferWithAllocator:a];
+    sequence = [b computeCommandEncoder];
+    [sequence setComputePipelineState:(id)state];
+    [sequence dispatchThreads:one threadsPerThreadgroup:one];
+    INVALID([b writeTimestampIntoHeap:(id)state atIndex:0]);
+    INVALID([sequence endEncoding]);
+    INVALID([q commit:batch count:1]);
+    [a reset];
+    [b beginCommandBufferWithAllocator:a];
+    INVALID([b writeTimestampIntoHeap:(id)state atIndex:0]);
+    INVALID([b endCommandBuffer]);
     [a reset];
 }
 
