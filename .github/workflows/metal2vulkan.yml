@@ -14,15 +14,15 @@ jobs:
       new: ${{ steps.move.outputs.new }}
       built: ${{ steps.build.outcome }}
     steps:
-      - uses: actions/checkout@v4
-        with: { ref: main, persist-credentials: false }
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
       - id: move
         run: |
           moved=$(scripts/update_metal2vulkan.sh)
           echo "old=${moved% *}" >> "$GITHUB_OUTPUT"
           echo "new=${moved#* }" >> "$GITHUB_OUTPUT"
       - if: steps.move.outputs.new != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: lock, path: rn-m2rt/Cargo.lock }
       - id: build
         if: steps.move.outputs.new != ''
@@ -39,9 +39,8 @@ jobs:
       NEW: ${{ needs.update.outputs.new }}
       BUILT: ${{ needs.update.outputs.built }}
     steps:
-      - uses: actions/checkout@v4
-        with: { ref: main }
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with: { name: lock, path: rn-m2rt }
       - run: |
           branch=bot/metal2vulkan title="metal2vulkan: move to ${NEW%${NEW#????????}}"
