@@ -518,6 +518,14 @@ pub unsafe extern "C" fn rn_rt_command_buffer_wait_completed(c: *mut rt::Command
     done((*c).wait_until_completed())
 }
 
+/// Whether the GPU gave up the command buffer: the driver reports the end of work it dropped after a hang as it does any other's, and only the
+/// GPU timestamps, which that work would have written, are missing. The runtime gives a command buffer with nothing for the GPU the time of the
+/// work before it, so a completed one without an end time did not run to its end. (One made while the device has no timestamp query left would
+/// read the same; that takes a failed allocation of a query pool.)
+fn dropped(c: &rt::CommandBuffer) -> bool {
+    c.status() == rt::CommandBufferStatus::Completed && c.gpu_end_time() == 0
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rn_rt_command_buffer_status(c: *const rt::CommandBuffer) -> u32 {
     use rt::CommandBufferStatus as S;
@@ -526,7 +534,7 @@ pub unsafe extern "C" fn rn_rt_command_buffer_status(c: *const rt::CommandBuffer
         S::Enqueued => 1,
         S::Committed => 2,
         S::Scheduled => 3,
-        S::Completed => 4,
+        S::Completed if !dropped(&*c) => 4,
         _ => 5,
     }
 }
@@ -534,6 +542,10 @@ pub unsafe extern "C" fn rn_rt_command_buffer_status(c: *const rt::CommandBuffer
 #[no_mangle]
 pub unsafe extern "C" fn rn_rt_command_buffer_error(c: *const rt::CommandBuffer) -> i32 {
     match (*c).error() {
+        None if dropped(&*c) => {
+            fail("the GPU hung and the driver dropped the work");
+            2
+        }
         None => 0,
         Some(e) => {
             fail(format!("{e:?}"));

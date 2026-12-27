@@ -135,8 +135,8 @@ int rn_rt_command_buffer_enqueue(rn_rt_command_buffer *);
 int rn_rt_command_buffer_commit(rn_rt_command_buffer *);
 int rn_rt_command_buffer_wait_scheduled(rn_rt_command_buffer *);
 int rn_rt_command_buffer_wait_completed(rn_rt_command_buffer *);
-uint32_t rn_rt_command_buffer_status(const rn_rt_command_buffer *);  // MTLCommandBufferStatus's values
-int rn_rt_command_buffer_error(const rn_rt_command_buffer *);        // 1: it failed, the reason in rn_rt_error()
+uint32_t rn_rt_command_buffer_status(const rn_rt_command_buffer *);  // MTLCommandBufferStatus's values; error also for work the driver dropped after a hang
+int rn_rt_command_buffer_error(const rn_rt_command_buffer *);        // 0: it did not fail; else the reason is in rn_rt_error(). 2: the GPU hung and the driver dropped its work
 void rn_rt_command_buffer_times(const rn_rt_command_buffer *, uint64_t *kernel_start, uint64_t *kernel_end, uint64_t *gpu_start, uint64_t *gpu_end);
 typedef void (*rn_rt_handler)(void *context);                        // called once, on a thread of the runtime
 int rn_rt_command_buffer_on_scheduled(rn_rt_command_buffer *, rn_rt_handler, void *context);
