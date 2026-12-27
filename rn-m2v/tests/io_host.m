@@ -30,6 +30,21 @@ void rn_m2v_texture_release(rn_m2v_texture *t) { CHECK(t == &texture); }
 - (void)dealloc { if (_onDestroy) _onDestroy(); }
 @end
 
+// Test the actual copied methods on an unrelated receiver with no device
+// ivar at the wrapper's offset. Never instantiate or patch MTLIOAccelDevice.
+@interface RNIOIMPReceiver : NSObject {
+    uint64_t _padding[4];
+}
+@property(nonatomic) rn_m2v_device *token;
+- (rn_m2v_device *)rnHandle;
+@end
+@implementation RNIOIMPReceiver
+- (rn_m2v_device *)rnHandle {
+    CHECK(!_padding[0]);
+    return _token;
+}
+@end
+
 static void metadata(NSString *output) {
     Class wrapper = RedNaviM2VDevice.class;
     Class registered = NSClassFromString(@"RedNaviMTLDevice");
@@ -37,6 +52,12 @@ static void metadata(NSString *output) {
     CHECK(class_conformsToProtocol(registered, @protocol(MTLDevice)));
     CHECK(class_getMethodImplementation(wrapper, @selector(rnHandle)) !=
           class_getMethodImplementation(registered, @selector(rnHandle)));
+    // The registered getter must not supply a runtime without its
+    // associated owner. The positive cases below supply a CPU double.
+    SEL getter = @selector(rnHandle);
+    rn_m2v_device *(*registeredHandle)(id,SEL) =
+        (rn_m2v_device *(*)(id,SEL))class_getMethodImplementation(registered,getter);
+    CHECK(registeredHandle && !registeredHandle([RNIOIMPReceiver new],getter));
     rows = [NSMutableArray array];
     for (NSString *name in @[@"newIOFileHandleWithURL:error:", @"newIOHandleWithURL:error:",
             @"newIOCommandQueueWithDescriptor:error:", @"newIOFileHandleWithURL:compressionMethod:error:",
@@ -48,6 +69,7 @@ static void metadata(NSString *output) {
         struct objc_method_description d = protocol_getMethodDescription(@protocol(MTLDevice), sel, YES, YES);
         if (!d.types) d = protocol_getMethodDescription(@protocol(MTLDevice), sel, NO, YES);
         CHECK(d.types && matches(m, d.types) && matches(r, d.types));
+        CHECK(class_addMethod(RNIOIMPReceiver.class, sel, method_getImplementation(r), method_getTypeEncoding(r)));
         [rows addObject:@{@"protocol":@"MTLDevice", @"selector":name, @"abiMatch":@YES,
                           @"implementation":owner(registered,sel)}];
     }
@@ -411,6 +433,28 @@ static void failures(id<MTLDevice> dev, NSURL *url) {
     finish(ticket,MTLIOStatusComplete);
 }
 
+static void registeredCalls(NSURL *url) {
+    RNIOIMPReceiver *receiver = [RNIOIMPReceiver new];
+    id<MTLDevice> dev = (id)receiver;
+    NSError *error = nil;
+    CHECK(![dev newIOHandleWithURL:url error:&error] && [error.domain isEqual:MTLIOErrorDomain]);
+    receiver.token = &runtime;
+    factoryTests(dev,url);
+    loads(dev,url);
+    id<MTLIOFileHandle> file = [dev newIOHandleWithURL:url error:NULL];
+    id<MTLIOCommandQueue> q = newQueue(dev,YES);
+    id<MTLIOCommandBuffer> c = [q commandBuffer];
+    uint8_t output[8];
+    memset(output,0xa5,sizeof(output));
+    [c loadBytes:output size:sizeof(output) sourceHandle:file sourceHandleOffset:0];
+    [c enqueue];
+    receiver.token = NULL; // Device goes away between encoding and execution.
+    finish(c,MTLIOStatusError);
+    NSError *cause = c.error.userInfo[NSUnderlyingErrorKey];
+    CHECK(cause.code == ENODEV);
+    for (size_t i=0; i<sizeof(output); ++i) CHECK(output[i] == 0xa5);
+}
+
 static void lifetime(NSURL *url) {
     dispatch_semaphore_t destroyed = dispatch_semaphore_create(0);
     __weak RNIOTestDevice *weakDevice;
@@ -446,25 +490,30 @@ int main(int argc, char **argv) {
         if (argc == 2) {
             CHECK(rn_probe_admitted());
             metadata(@(argv[1]));
-            return 0;
+        } else {
+            CHECK(argc == 1 && !rn_probe_admitted() && !rn_device_admitted(0) &&
+                  !NSClassFromString(@"RedNaviMTLDevice"));
         }
-        CHECK(argc == 1 && !rn_probe_admitted() && !rn_device_admitted(0) &&
-              !NSClassFromString(@"RedNaviMTLDevice"));
         NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory()
             stringByAppendingPathComponent:[NSUUID UUID].UUIDString]];
         for (unsigned i = 0; i < sizeof(bytes); i++) bytes[i] = (uint8_t)(i*19+7);
         CHECK([[NSData dataWithBytes:bytes length:sizeof(bytes)] writeToURL:url
             options:NSDataWritingWithoutOverwriting error:NULL]);
-        @autoreleasepool {
-            id<MTLDevice> dev = (id)[RNIOTestDevice new];
-            factoryTests(dev,url);
-            loads(dev,url);
-            allocatorTest(dev,url);
-            failures(dev,url);
+        if (argc == 2) {
+            registeredCalls(url);
+            puts("Registered I/O methods on a CPU test receiver and missing runtime checks passed");
+        } else {
+            @autoreleasepool {
+                id<MTLDevice> dev = (id)[RNIOTestDevice new];
+                factoryTests(dev,url);
+                loads(dev,url);
+                allocatorTest(dev,url);
+                failures(dev,url);
+            }
+            lifetime(url);
+            puts("Metal I/O macOS host doubles: files, resource bytes, error, callback and lifetime passed");
         }
-        lifetime(url);
         CHECK([[NSFileManager defaultManager] removeItemAtURL:url error:NULL]);
-        puts("Metal I/O macOS host doubles: files, resource bytes, error, callback and lifetime passed");
     }
     return 0;
 }

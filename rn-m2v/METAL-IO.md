@@ -133,7 +133,7 @@ RN_IO_CALLS=/tmp/rn-mac-io.tsv bash tools/test-io.sh
 ```
 
 - 主庫若使用別的目標目錄，將 `RN_IO_RUNTIME` 設為相同 checkout 所建置的 `debug/librn_m2v.dylib` 絕對路徑。預設在 `${CARGO_TARGET_DIR:-$PWD/target}/debug/` 尋找。需要時在本目錄執行 `cargo build --offline --locked --lib`。
-- `tests/io_host.m` 與實際的 `plugin.m`、`plugin_ws.m`、`commands.m` 和 `display.m` 同時編譯。第一個程序檢查拒絕准入與未註冊狀態，再透過測試專用的裝置子類與 C 替身檢查真實 ObjC 路徑。第二個程序使用既有的 `rn_m2v_ws_probe` 名稱只驗證註冊類別、兩套裝置方法 IMP、I/O 協定的必要及選用方法編碼。兩者都不開啟 ICD。原 30 個協定的分母維持不變。
+- `tests/io_host.m` 與實際的 `plugin.m`、`plugin_ws.m`、`commands.m` 和 `display.m` 同時編譯。第一個程序檢查拒絕准入與未註冊狀態，再透過測試專用的裝置子類與 C 替身檢查真實 ObjC 路徑。第二個程序使用既有的 `rn_m2v_ws_probe` 名稱核對註冊類別、兩套裝置方法 IMP、I/O 協定的必要及選用方法編碼。它也把註冊類別上的五個方法裝到不同布局的測試接收者，檢查讀取結果及執行前失去 runtime 的錯誤。兩者都不實例化系統加速器或開啟 ICD。原 30 個協定的分母維持不變。
 - 可加 `RN_IO_REFERENCE=/path/to/Reference` 合併既有報告。建議使用同版 `tools/check.sh` 產出的三份 JSON。請把輸出 TSV 放在 checkout 外，勿提交 SDK 編碼或原始報告。
 
 ### 3. 離屏 GPU，獨立驗收
