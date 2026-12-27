@@ -60,6 +60,8 @@ static id rn_io_file(RedNaviM2VDevice *device, NSURL *url, NSError **error) {
     rn_m2v_device *_runtime;
     rn_io_queue _queue;
     rn_io_upload _uploads[RN_IO_LANES];
+    rn_io_pool _pool;
+    id<MTLIOScratchBufferAllocator> _allocator;
     long _priority;
     BOOL _ready;
 }
@@ -80,6 +82,8 @@ static void rn_io_dispatch(void *executor, void (*invoke)(void *), void *job) {
     dispatch_async_f(dispatch_get_global_queue(queue->_priority, 0), job, invoke);
 }
 
+static int rn_io_take_scratch(void *ctx, size_t minimum, rn_io_resource *resource, void **token);
+
 @implementation RNM2VIOQueue
 - (instancetype)init { return nil; }
 - (instancetype)initWithDevice:(RedNaviM2VDevice *)device descriptor:(MTLIOCommandQueueDescriptor *)desc
@@ -89,8 +93,9 @@ static void rn_io_dispatch(void *executor, void (*invoke)(void *), void *job) {
     if (![desc isKindOfClass:MTLIOCommandQueueDescriptor.class] ||
         (desc.type != MTLIOCommandQueueTypeSerial && desc.type != MTLIOCommandQueueTypeConcurrent))
         return rn_io_failure(error, EINVAL, @"Invalid Metal I/O queue descriptor", NO);
-    if (desc.scratchBufferAllocator)
-        return rn_io_failure(error, ENOTSUP, @"Custom Metal I/O scratch buffers are unavailable", NO);
+    _allocator = desc.scratchBufferAllocator;
+    if (_allocator && ![_allocator respondsToSelector:@selector(newScratchBufferWithMinimumSize:)])
+        return rn_io_failure(error, EINVAL, @"Invalid Metal I/O scratch allocator", NO);
     switch (desc.priority) {
     case MTLIOPriorityHigh: _priority = QOS_CLASS_USER_INITIATED; break;
     case MTLIOPriorityNormal: _priority = QOS_CLASS_DEFAULT; break;
@@ -105,7 +110,12 @@ static void rn_io_dispatch(void *executor, void (*invoke)(void *), void *job) {
     int rc = rn_io_queue_init(&_queue, width, desc.maxCommandBufferCount, rn_io_dispatch,
                               (__bridge void *)self);
     if (rc) return rn_io_failure(error, rc, @"Metal I/O queue initialization failed", NO);
-    for (unsigned i = 0; i < width; i++) rn_io_upload_init(&_uploads[i], _runtime, limit / width);
+    _pool = (rn_io_pool){.context=(__bridge void *)self, .lock=&_queue.lock,
+                         .take=rn_io_take_scratch, .drop=release_objc};
+    for (unsigned i = 0; i < width; i++) {
+        rn_io_upload_init(&_uploads[i], _runtime, limit / width);
+        if (_allocator) _uploads[i].pool = &_pool;
+    }
     _ready = YES;
     return self;
 }
@@ -197,6 +207,26 @@ static int rn_io_bind(rn_io_request *op, RedNaviM2VDevice *device, id obj) {
     case MTLStorageModeManaged: r->storage = RN_IO_MANAGED; return 0;
     case MTLStorageModePrivate: r->storage = RN_IO_PRIVATE; return 0;
     default: return ENOTSUP;
+    }
+}
+
+static int rn_io_take_scratch(void *ctx, size_t minimum, rn_io_resource *resource, void **token) {
+    RNM2VIOQueue *q = (__bridge RNM2VIOQueue *)ctx;
+    @autoreleasepool {
+        @try {
+            id<MTLIOScratchBuffer> scratch = [q->_allocator newScratchBufferWithMinimumSize:minimum];
+            if (!scratch) return ECANCELED;
+            if (![scratch respondsToSelector:@selector(buffer)]) return EINVAL;
+            id buffer = scratch.buffer;
+            rn_io_request op = {.kind=RN_IO_BUFFER};
+            int rc = rn_io_bind(&op, q->_device, buffer);
+            if (rc) return rc;
+            *resource = op.target;
+            // Preserve both objects through the last fence, including a
+            // wrapper that vends a different buffer on its next getter.
+            *token = (__bridge_retained void *)@[scratch, buffer];
+            return 0;
+        } @catch (NSException *exception) { return EIO; }
     }
 }
 

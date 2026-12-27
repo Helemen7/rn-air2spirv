@@ -302,6 +302,120 @@ static void events(void) {
     atomic_store(&cancelled,false);
 }
 
+typedef struct {
+    unsigned taken, returned;
+    bool empty, short_buffer, alias;
+    rn_io_resource resource;
+    rn_m2v_buffer loans[2];
+    uint8_t *data;
+} allocator;
+
+typedef struct {
+    allocator *pool;
+    rn_m2v_buffer *buffer;
+    bool valid;
+} token;
+
+static int take(void *ctx, size_t minimum, rn_io_resource *target, void **held) {
+    allocator *a = ctx;
+    assert(minimum > 0 && minimum <= RN_IO_CHUNK);
+    if (a->empty) return ECANCELED;
+    unsigned slot = a->taken++ % 2;
+    size_t size = a->resource.length ? a->resource.length : minimum;
+    if (a->short_buffer) size = minimum - 1;
+    rn_m2v_buffer *b = &a->loans[slot];
+    *b = (rn_m2v_buffer){.device=&device,.data=a->data+(a->alias ? 0 : slot*MiB),
+                         .length=size,.owned=true,.gpu_only=a->resource.storage == RN_IO_PRIVATE};
+    *target = a->resource;
+    target->buffer = b;
+    target->length = size;
+    token *t = malloc(sizeof(*t));
+    assert(t);
+    *t = (token){a,b,true};
+    *held = t;
+    return 0;
+}
+static void give(void *ptr) {
+    token *t = ptr;
+    assert(t && t->valid && !t->buffer->busy);
+    t->valid = false;
+    t->pool->returned++;
+    free(t);
+}
+
+static void scratch(void) {
+    rn_io_upload_destroy(&upload);
+    io_released(&device);
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    allocator a = {.resource.device=&device, .data=malloc(2*MiB)};
+    assert(a.data);
+    rn_io_pool pool = {.context=&a,.take=take,.drop=give,.lock=&lock};
+    rn_io_upload_init(&upload, &device, 0);
+    upload.pool = &pool;
+    rn_m2v_buffer b = {.device=&device, .data=output, .length=BYTES, .gpu_only=true};
+    rn_io_request ops[] = {buffer_op(&b, RN_IO_PRIVATE, 33),
+                           {.kind=RN_IO_BYTES, .bytes=a.data+3, .size=11, .file={&device,fd,0}}};
+    a.empty = true;
+    assert(execute(ops, 1) == ECANCELED && !stats.reads && !a.returned);
+    a.empty = false;
+    a.short_buffer = true;
+    assert(execute(ops, 1) == EINVAL && !stats.reads && a.returned == 1);
+    a.short_buffer = false;
+    a.resource.storage = RN_IO_PRIVATE;
+    assert(execute(ops, 1) == ENOTSUP && !stats.reads);
+    a.resource.storage = RN_IO_SHARED;
+    a.resource.device = &foreign;
+    assert(execute(ops, 1) == EXDEV && !stats.reads);
+    a.resource.device = &device;
+    a.alias = true;
+    assert(execute(ops, 2) == EINVAL && !stats.reads); // Destination overlap.
+    deny = a.data;
+    assert(execute(ops, 1) == EFAULT && !stats.reads);
+    deny = NULL;
+    ops[0].size = 2*MiB;
+    assert(execute(ops, 1) == EBUSY && stats.waits == 1 && stats.reads == 1);
+    assert(a.taken == a.returned && !upload.allocated);
+    a.alias = false;
+    for (int fault = IO_COMMAND; fault <= IO_WAIT; fault++) {
+        device.fault = fault;
+        assert(execute(ops, 1) == EIO && a.taken == a.returned && !upload.allocated);
+    }
+    device.fault = IO_OK;
+    memset(output, PAD, BYTES);
+    ops[0].size = 4*MiB + 29;
+    assert(!execute(ops, 1) && stats.allocations == 2 && stats.peak_stage == 2*MiB);
+    exact(GUARD, 5, ops[0].size, BYTES);
+    // Non-aligned, exact-sized loan, then a bigger one on the same lane.
+    ops[0].size = 29;
+    assert(!execute(ops, 1) && stats.peak_stage == 29);
+    rn_io_request mixed[] = {ops[0], {.kind=RN_IO_BARRIER}, buffer_op(&b,RN_IO_PRIVATE,61),
+                             {.kind=RN_IO_BARRIER}, buffer_op(&b,RN_IO_PRIVATE,123)};
+    assert(!execute(mixed, 5) && stats.allocations == 3 && stats.peak_stage == 184);
+    rn_m2v_texture t = {&device,output+GUARD,32,256,1,4,0,0};
+    rn_io_request texture = {.kind=RN_IO_TEXTURE, .file={&device,fd,5},
+        .target={.device=&device, .storage=RN_IO_PRIVATE, .texture=&t,
+                 .shape={{8,8,1},1,1,1,4,RN_IO_2D}},
+        .region={{1,1,0},{3,4,1},0,0,13,0}};
+    memset(output,PAD,256+2*GUARD);
+    assert(!execute(&texture,1) && stats.allocations == 2 && stats.peak_stage == 24);
+    assert(stats.waits == 4 && stats.file_bytes == 48 && stats.upload_bytes == 48);
+    for (size_t i=0; i<4; ++i) {
+        uint8_t *row = t.data+(1+i)*32;
+        filled(row,4);
+        assert(!memcmp(row+4,file_data+5+i*13,12));
+        filled(row+16,16);
+    }
+    filled(output,GUARD+32);
+    filled(t.data+5*32,3*32+GUARD);
+    assert(a.taken == a.returned && !upload.allocated && !device.buffers);
+    for (unsigned i=0; i<4; ++i) assert(!pool.active[i]);
+    rn_io_upload_destroy(&upload);
+    io_released(&device);
+    assert(!pthread_mutex_destroy(&lock));
+    free(a.data);
+    rn_io_upload_init(&upload, &device, 0);
+}
+
 static void textures(void) {
     // Check every byte of the selected subresource and its surrounding guards.
     // The ABI double independently checks the level, face and slice.
@@ -423,12 +537,13 @@ int main(void) {
     faults();
     grouping();
     events();
+    scratch();
     textures();
     rn_io_upload_destroy(&upload);
     io_released(&device);
     assert(!close(fd));
     free(output);
     free(file_data);
-    puts("I/O file, bytes, shared/managed/private buffers, 280 texture layouts, batching, cancellation and retirement passed");
+    puts("I/O file, bytes, shared/managed/private buffers, 280 texture layouts, scratch loans, batching, cancellation and retirement passed");
     return 0;
 }

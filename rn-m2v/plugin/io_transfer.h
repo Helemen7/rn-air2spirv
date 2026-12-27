@@ -172,3 +172,36 @@ static inline int rn_io_texture_layout(rn_io_texture t, rn_io_region region, rn_
     if (!rc) *out = (rn_io_layout){row, pitch, stride, span};
     return rc;
 }
+
+typedef enum { RN_IO_BYTES, RN_IO_BUFFER, RN_IO_TEXTURE, RN_IO_BARRIER, RN_IO_SIGNAL, RN_IO_WAIT } rn_io_kind;
+typedef enum { RN_IO_SHARED, RN_IO_MANAGED, RN_IO_PRIVATE } rn_io_storage;
+typedef struct {
+    rn_m2v_device *device;
+    int fd;
+    uint64_t offset;
+} rn_io_source;
+
+typedef struct {
+    rn_m2v_device *device;
+    rn_io_storage storage;
+    bool excluded; // Protected, sparse, aliasable or external resources.
+    rn_m2v_buffer *buffer;
+    size_t length;
+    rn_m2v_texture *texture;
+    rn_io_texture shape;
+} rn_io_resource;
+
+typedef struct rn_io_request {
+    rn_io_kind kind;
+    rn_io_source file;
+    rn_io_resource target;
+    void *bytes;
+    size_t offset, size;
+    rn_io_region region;
+    rn_m2v_event *event;
+    uint64_t value;
+    // Scratch values populated only by preflight.
+    size_t run_count, run_size;
+    rn_io_layout layout;
+    uint8_t *mapped;
+} rn_io_request;

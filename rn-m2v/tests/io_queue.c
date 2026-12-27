@@ -260,6 +260,73 @@ static void cancellation(void) {
     destroy(&q);
 }
 
+// Two distinct scratch buffers covering overlapping bytes. The first is
+// unavailable until the delayed GPU read has completed. The allocator and
+// release callbacks must both be able to acquire the queue lock.
+typedef struct {
+    rn_io_queue *queue;
+    rn_m2v_buffer buffers[2];
+    unsigned taken, returned;
+} loan_test;
+
+static int borrow_overlap(void *ptr, size_t minimum, rn_io_resource *out, void **held) {
+    loan_test *test = ptr;
+    assert(minimum == 8);
+    pthread_mutex_lock(&test->queue->lock);
+    rn_m2v_buffer *b = &test->buffers[test->taken++ != 0];
+    pthread_mutex_unlock(&test->queue->lock);
+    *out = (rn_io_resource){.device=b->device, .buffer=b, .length=b->length, .storage=RN_IO_SHARED};
+    *held = test;
+    return 0;
+}
+static void return_overlap(void *ptr) {
+    loan_test *test = ptr;
+    pthread_mutex_lock(&test->queue->lock);
+    test->returned++;
+    pthread_mutex_unlock(&test->queue->lock);
+}
+static gate loan_pending = GATE, release_loan = GATE;
+static void hold_loan(void) {
+    signal_gate(&loan_pending);
+    wait_gate(&release_loan);
+}
+static void scratch_lanes(void) {
+    queue q;
+    create(&q,2,0);
+    uint8_t storage[15] = {0};
+    loan_test test = {.queue=&q.queue};
+    rn_io_pool pool = {.context=&test, .take=borrow_overlap, .drop=return_overlap, .lock=&q.queue.lock};
+    sample jobs[3];
+    rn_m2v_buffer targets[3];
+    for (size_t i = 0; i < 2; ++i) {
+        q.uploads[i].pool = &pool;
+        test.buffers[i] = (rn_m2v_buffer){.device=&q.device, .data=storage+7*i, .length=8, .owned=true};
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        init(&jobs[i],&q,8*i);
+        targets[i]=(rn_m2v_buffer){.device=&q.device,.data=jobs[i].data,.length=8,.gpu_only=true};
+        jobs[i].op.kind = RN_IO_BUFFER;
+        jobs[i].op.target = (rn_io_resource){.device=&q.device,.storage=RN_IO_PRIVATE,
+                                              .buffer=&targets[i],.length=8};
+    }
+    q.device.on_wait = hold_loan;
+    assert(commit(&jobs[0]));
+    wait_gate(&loan_pending);
+    assert(commit(&jobs[1]));
+    done(&jobs[1],EBUSY);
+    assert(!jobs[1].stats.reads && test.returned == 1 && test.buffers[0].busy);
+    pending(&jobs[0]);
+    signal_gate(&release_loan);
+    done(&jobs[0],0);
+    assert(!memcmp(jobs[0].data,"ABCDEFGH",8) && !jobs[1].data[0]);
+    assert(commit(&jobs[2]));
+    done(&jobs[2],0);
+    assert(!memcmp(jobs[2].data,"QRSTUVWX",8) && test.returned == 3);
+    join_workers();
+    close_gate(&loan_pending); close_gate(&release_loan);
+    destroy(&q);
+}
+
 static gate event_waiting = GATE, event_sent = GATE, cancelling = GATE;
 static int wait_timeline(const rn_m2v_event *event, uint64_t value, uint64_t ms) {
     assert(ms && ms <= 100);
@@ -343,6 +410,7 @@ int main(void) {
     rejection();
     callbacks();
     cancellation();
+    scratch_lanes();
     timelines();
     stress();
     assert(!fclose(file));

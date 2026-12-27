@@ -110,6 +110,59 @@ static RedNaviM2VBuffer *newBuffer(id<MTLDevice> dev, rn_m2v_buffer *b, MTLStora
     return target;
 }
 
+static atomic_int scratchReturned;
+@interface RNIOScratchTest : NSObject <MTLIOScratchBuffer>
+@property(atomic,strong) id<MTLBuffer> buffer;
+@end
+@implementation RNIOScratchTest
+- (void)dealloc { scratchReturned++; }
+@end
+
+@interface RNIOAllocatorTest : NSObject <MTLIOScratchBufferAllocator>
+@property(nonatomic,strong) id<MTLDevice> device;
+@property(nonatomic) BOOL empty;
+@end
+@implementation RNIOAllocatorTest
+- (id<MTLIOScratchBuffer>)newScratchBufferWithMinimumSize:(NSUInteger)size {
+    if (_empty) return nil;
+    CHECK(size > 0 && size <= RN_IO_CHUNK);
+    rn_m2v_buffer *buf = NULL;
+    char detail[128] = {0};
+    CHECK(!rn_m2v_buffer_new(&runtime,RN_IO_CHUNK,&buf,detail,sizeof(detail)));
+    RNIOScratchTest *scratch = [RNIOScratchTest new];
+    scratch.buffer = (id)newBuffer(_device,buf,MTLStorageModeShared);
+    return scratch;
+}
+@end
+
+static void allocatorTest(id<MTLDevice> dev, NSURL *url) {
+    RNIOAllocatorTest *pool = [RNIOAllocatorTest new];
+    pool.device = dev;
+    MTLIOCommandQueueDescriptor *desc = [MTLIOCommandQueueDescriptor new];
+    desc.scratchBufferAllocator = pool;
+    id<MTLIOCommandQueue> q = [dev newIOCommandQueueWithDescriptor:desc error:NULL];
+    desc.scratchBufferAllocator = nil;
+    CHECK(q);
+    id<MTLIOFileHandle> f = [dev newIOFileHandleWithURL:url error:NULL];
+    RedNaviM2VBuffer *priv = newBuffer(dev,&privateBuffer,MTLStorageModePrivate);
+    memset(gpu,0xa5,sizeof(gpu));
+    id<MTLIOCommandBuffer> cb = [q commandBuffer];
+    [cb loadBuffer:(id)priv offset:1 size:31 sourceHandle:f sourceHandleOffset:17];
+    finish(cb, MTLIOStatusComplete);
+    CHECK(scratchReturned == 1 && gpu[0] == 0xa5 && !memcmp(gpu+1,bytes+17,31));
+    pool.empty = YES;
+    cb = [q commandBuffer];
+    [cb loadBuffer:(id)priv offset:1 size:31 sourceHandle:f sourceHandleOffset:77];
+    finish(cb, MTLIOStatusCancelled);
+    CHECK(scratchReturned == 1 && !memcmp(gpu+1,bytes+17,31));
+    pool.empty = NO;
+    pool.device = (id)[RNIOTestDevice new];
+    cb = [q commandBuffer];
+    [cb loadBuffer:(id)priv offset:1 size:31 sourceHandle:f sourceHandleOffset:77];
+    finish(cb, MTLIOStatusError);
+    CHECK(scratchReturned == 2);
+}
+
 static void textureLoad(id<MTLIOCommandBuffer> c, id t, id f) {
     [c loadTexture:t slice:1 level:1 size:MTLSizeMake(3,2,1) sourceBytesPerRow:15 sourceBytesPerImage:0
         destinationOrigin:MTLOriginMake(2,3,0) sourceHandle:f sourceHandleOffset:7];
@@ -265,7 +318,8 @@ static void failures(id<MTLDevice> dev, NSURL *url) {
 static void lifetime(NSURL *url) {
     dispatch_semaphore_t destroyed = dispatch_semaphore_create(0);
     __weak RNIOTestDevice *weakDevice;
-    __weak id weakFile, weakResource;
+    __weak id weakFile;
+    __weak id weakResource;
     @autoreleasepool {
         RNIOTestDevice *device = [RNIOTestDevice new];
         weakDevice = device;
@@ -308,6 +362,7 @@ int main(int argc, char **argv) {
             id<MTLDevice> dev = (id)[RNIOTestDevice new];
             factoryTests(dev,url);
             loads(dev,url);
+            allocatorTest(dev,url);
             failures(dev,url);
         }
         lifetime(url);

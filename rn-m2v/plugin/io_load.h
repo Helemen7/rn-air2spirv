@@ -4,39 +4,6 @@
 #include "io_upload.h"
 #include <time.h>
 
-typedef enum { RN_IO_BYTES, RN_IO_BUFFER, RN_IO_TEXTURE, RN_IO_BARRIER, RN_IO_SIGNAL, RN_IO_WAIT } rn_io_kind;
-typedef enum { RN_IO_SHARED, RN_IO_MANAGED, RN_IO_PRIVATE } rn_io_storage;
-typedef struct {
-    rn_m2v_device *device;
-    int fd;
-    uint64_t offset;
-} rn_io_source;
-
-typedef struct {
-    rn_m2v_device *device;
-    rn_io_storage storage;
-    bool excluded; // Protected, sparse, aliasable or external resources.
-    rn_m2v_buffer *buffer;
-    size_t length;
-    rn_m2v_texture *texture;
-    rn_io_texture shape;
-} rn_io_resource;
-
-typedef struct rn_io_request {
-    rn_io_kind kind;
-    rn_io_source file;
-    rn_io_resource target;
-    void *bytes;
-    size_t offset, size;
-    rn_io_region region;
-    rn_m2v_event *event;
-    uint64_t value;
-    // Scratch values populated only by preflight.
-    size_t run_count, run_size;
-    rn_io_layout layout;
-    uint8_t *mapped;
-} rn_io_request;
-
 // Collapse sequential asset pages before fstat, mapping checks and pread.
 // Never join raw pointers (adjacency does not imply one C allocation), change
 // file/target identity, cross a barrier or alter the caller's request sizes.
@@ -61,6 +28,7 @@ static inline void rn_io_group(rn_io_request *first, size_t remaining) {
 }
 
 static inline int rn_io_validate(rn_m2v_device *device, const rn_io_reader *r, rn_io_request *op) {
+    op->mapped = NULL;
     if (op->kind == RN_IO_BARRIER) return 0;
     if (op->kind == RN_IO_SIGNAL || op->kind == RN_IO_WAIT)
         return !op->event ? EINVAL : (op->target.device == device ? 0 : EXDEV);
@@ -124,6 +92,8 @@ static inline int rn_io_execute(rn_io_upload *u, const rn_io_reader *r, rn_io_re
         int rc = rn_io_validate(u->device, r, &ops[i]);
         if (rc) return rc;
     }
+    u->requests = ops;
+    u->request_count = n;
     int rc = 0;
     for (size_t i = 0; i < n && !rc; i += ops[i].run_count) {
         rn_io_request *op = &ops[i];
@@ -160,5 +130,11 @@ static inline int rn_io_execute(rn_io_upload *u, const rn_io_reader *r, rn_io_re
     rn_io_slot *last = &u->slots[u->next];
     if (!rc && last->command && !last->submitted && rn_io_cancelled(r)) rc = ECANCELED;
     // Even on cancellation or failure, outstanding copies own their slots.
-    return rn_io_drain(u, r->stats, rc);
+    rc = rn_io_drain(u, r->stats, rc);
+    if (u->pool) {
+        for (unsigned i = 0; i < u->count; ++i) rn_io_free_slot(u, &u->slots[i]);
+    }
+    u->requests = NULL;
+    u->request_count = 0;
+    return rc;
 }

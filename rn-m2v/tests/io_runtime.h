@@ -146,6 +146,8 @@ void rn_m2v_blit_end(rn_m2v_command *c) {
 
 int rn_m2v_command_commit_async(rn_m2v_command *c, char *s, size_t cap) {
     assert(!c->open && !c->submitted && c->count && !c->source->busy);
+    assert(!c->source->modified && c->source->modified_len);
+    c->source->modified_len = 0;
     if (c->device->fault == IO_SUBMIT) return io_fail(s, cap);
     c->submitted = c->source->busy = true;
     c->device->pending++;
