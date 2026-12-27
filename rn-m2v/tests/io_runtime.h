@@ -29,7 +29,11 @@ struct rn_m2v_texture {
     uint32_t slice, level;
 };
 struct rn_m2v_queue { rn_m2v_device *device; };
-typedef struct { const uint8_t *src; uint8_t *dst; size_t row, rows, src_pitch, dst_pitch; } io_copy;
+typedef struct {
+    const uint8_t *src;
+    uint8_t *dst;
+    size_t row, rows, src_pitch, dst_pitch, images, src_image, dst_image;
+} io_copy;
 struct rn_m2v_command {
     rn_m2v_device *device;
     rn_m2v_buffer *source;
@@ -113,7 +117,8 @@ static int io_encode(rn_m2v_command *c, rn_m2v_buffer *b, uint64_t off, io_copy 
                      char *s, size_t cap) {
     assert(c->open && c->device == b->device && b->owned && !b->busy);
     assert(c->count < RN_IO_BATCH && copy.row && copy.rows && copy.dst);
-    assert(rn_io_fits(b->length, off, (copy.rows - 1) * copy.src_pitch + copy.row));
+    assert(copy.images && rn_io_fits(b->length, off,
+        (copy.images - 1) * copy.src_image + (copy.rows - 1) * copy.src_pitch + copy.row));
     if (c->device->fault == IO_COPY) return io_fail(s, cap);
     c->source = b;
     copy.src = b->data + off;
@@ -124,19 +129,21 @@ static int io_encode(rn_m2v_command *c, rn_m2v_buffer *b, uint64_t off, io_copy 
 int rn_m2v_blit_copy_buffer_to_buffer(rn_m2v_command *c, rn_m2v_buffer *b, uint64_t off,
                                       rn_m2v_buffer *dst, uint64_t to, uint64_t n, char *s, size_t cap) {
     assert(c->device == dst->device && dst->gpu_only && rn_io_fits(dst->length, to, n));
-    return io_encode(c, b, off, (io_copy){NULL, dst->data + to, n, 1, 0, 0}, s, cap);
+    return io_encode(c, b, off, (io_copy){.dst=dst->data+to,.row=n,.rows=1,.images=1}, s, cap);
 }
 
 int rn_m2v_blit_copy_buffer_to_texture(rn_m2v_command *c, rn_m2v_buffer *b, uint64_t off,
     uint64_t pitch, uint64_t image, uint32_t w, uint32_t h, uint32_t depth, rn_m2v_texture *dst,
     uint32_t slice, uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t flags,
     char *s, size_t cap) {
-    assert(!flags && !image && depth == 1 && c->device == dst->device);
-    assert(slice == dst->slice && level == dst->level && z < dst->depth);
+    assert(!flags && depth && c->device == dst->device);
+    assert(slice == dst->slice && level == dst->level && rn_io_fits(dst->depth,z,depth));
     assert((x + w) * dst->texel <= dst->pitch && (y + h) * dst->pitch <= dst->image_pitch);
     assert(off % dst->texel == 0 && pitch % dst->texel == 0 && pitch >= w * dst->texel);
+    if (depth > 1) assert(image % dst->texel == 0 && image >= (h-1)*pitch+w*dst->texel);
     uint8_t *p = dst->data + z * dst->image_pitch + y * dst->pitch + x * dst->texel;
-    return io_encode(c, b, off, (io_copy){NULL, p, w * dst->texel, h, pitch, dst->pitch}, s, cap);
+    return io_encode(c, b, off, (io_copy){NULL,p,w*dst->texel,h,pitch,dst->pitch,
+                                          depth,image,dst->image_pitch}, s, cap);
 }
 
 void rn_m2v_blit_end(rn_m2v_command *c) {
@@ -163,8 +170,10 @@ int rn_m2v_command_wait(rn_m2v_command *c, char *s, size_t cap) {
     if (c->device->fault == IO_WAIT) return io_fail(s, cap);
     for (unsigned i = 0; i < c->count; ++i) {
         io_copy op = c->copies[i];
-        for (size_t j = 0; j < op.rows; j++)
-            memcpy(op.dst + j * op.dst_pitch, op.src + j * op.src_pitch, op.row);
+        for (size_t z = 0; z < op.images; z++)
+            for (size_t j = 0; j < op.rows; j++)
+                memcpy(op.dst + z*op.dst_image + j*op.dst_pitch,
+                       op.src + z*op.src_image + j*op.src_pitch, op.row);
     }
     return 0;
 }

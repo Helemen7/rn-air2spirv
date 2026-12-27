@@ -4,8 +4,8 @@
 #include <time.h>
 
 enum { SIZE = 16 * 1024 * 1024, STRIP = 4096, RUNS = 9 };
-typedef enum { CONTROL, BYTES, SHARED, SMALL, PRIVATE, TEXTURE } bench;
-static const char *names[] = {"copy-control", "loadBytes", "Shared", "Shared-4KiB", "Private", "RGBA8"};
+typedef enum { CONTROL, BYTES, SHARED, SMALL, PRIVATE, TEXTURE, VOLUME } bench;
+static const char *names[] = {"copy-control", "loadBytes", "Shared", "Shared-4KiB", "Private", "RGBA8", "RGBA8-3D"};
 static bool writable(const void *p, size_t n) { return p && n; }
 static double now(clockid_t clock) {
     struct timespec ts;
@@ -28,13 +28,18 @@ static void measure(bench which, int fd, const uint8_t *src, uint8_t *out) {
     assert(ops);
     for (size_t i=0; i<count; ++i) {
         ops[i] = (rn_io_request){
-            .kind=which == TEXTURE ? RN_IO_TEXTURE : which == BYTES ? RN_IO_BYTES : RN_IO_BUFFER,
+            .kind=which >= TEXTURE ? RN_IO_TEXTURE : which == BYTES ? RN_IO_BYTES : RN_IO_BUFFER,
             .file={&device,fd,i*STRIP}, .bytes=out, .size=SIZE/count, .offset=i*STRIP,
             .target={.device=&device, .storage=which == PRIVATE ? RN_IO_PRIVATE : RN_IO_SHARED,
                      .buffer=&b, .length=SIZE, .texture=&t,
                      .shape={{2048,2048,1},1,1,1,4,RN_IO_2D}},
             .region={.size={2048,2048,1},.row_pitch=8192}
         };
+    }
+    if (which == VOLUME) {
+        t = (rn_m2v_texture){&device,out,512,65536,256,4,0,0};
+        ops->target.shape = (rn_io_texture){{128,128,256},1,1,1,4,RN_IO_3D};
+        ops->region = (rn_io_region){.size={128,128,256}, .row_pitch=512, .image_pitch=65536};
     }
     uint8_t *stage = which == CONTROL ? malloc(RN_IO_CHUNK) : NULL;
     rn_io_stats stats;
@@ -61,7 +66,7 @@ static void measure(bench which, int fd, const uint8_t *src, uint8_t *out) {
         if (i >= 0) { times[i] = elapsed; cpu[i] = cost; }
         assert(!memcmp(src,out,SIZE));
         assert(stats.file_bytes == SIZE && stats.peak_stage <= RN_IO_CHUNK*RN_IO_SLOTS);
-        assert(stats.reads == SIZE / RN_IO_CHUNK);
+        assert(stats.reads == (which == VOLUME ? 256 : SIZE / RN_IO_CHUNK));
         assert(stats.upload_bytes == (which >= PRIVATE ? SIZE : 0));
         if (i>=0) assert(!stats.allocations);
     }
@@ -85,7 +90,7 @@ int main(void) {
     assert(fwrite(data,1,SIZE,f) == SIZE && !fflush(f));
     puts("16 MiB, warm file, median of 9, simulated blit bytes shown separately from adapter copies");
     puts("path            pread   CPU_copy  sim_blit peak_stage   waits  CPU_ms      MiB/s");
-    for (int which=CONTROL; which<=TEXTURE; which++) measure(which,fileno(f),data,out);
+    for (int which=CONTROL; which<=VOLUME; which++) measure(which,fileno(f),data,out);
     free(data); free(out);
     assert(!fclose(f));
     return 0;
