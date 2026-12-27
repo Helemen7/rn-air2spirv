@@ -1,0 +1,641 @@
+//! Reuse the device copy of an imported IOSurface across compositor passes.
+//! CPU-visible pixels still have to be complete before the adapter publishes
+//! the unlock seed. No scanout ownership or display connection is involved.
+
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub type ReadSeed = extern "C" fn(*mut c_void) -> u32;
+pub(super) const DEFAULT_LIMIT: u64 = 256 << 20;
+// Keep the normal client budget unchanged. A compositor can hold the
+// surfaces of several windows while preparing a second set for display.
+const COMPOSITOR_LIMIT: u64 = 512 << 20;
+const UNKNOWN: u64 = u64::MAX;
+static RESERVED: AtomicU64 = AtomicU64::new(0);
+static PEAK: AtomicU64 = AtomicU64::new(0);
+static LIMIT_MISSES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn occupancy() -> (u64, u64, u64) {
+    (
+        RESERVED.load(Ordering::Relaxed),
+        PEAK.load(Ordering::Relaxed),
+        LIMIT_MISSES.load(Ordering::Relaxed),
+    )
+}
+
+// Called once by the admitted compositor, before publishing its device.
+#[no_mangle]
+pub unsafe extern "C" fn rn_m2v_compositor_mirrors(device: *mut DeviceHandle) {
+    if let Some(d) = device.as_mut() {
+        d.mirror_limit = COMPOSITOR_LIMIT;
+    }
+}
+
+struct Reservation(u64);
+
+impl Reservation {
+    fn take(bytes: u64, limit: u64) -> Option<Self> {
+        RESERVED
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&n| n <= limit)
+            })
+            .ok()
+            .map(|old| {
+                PEAK.fetch_max(old + bytes, Ordering::Relaxed);
+                Self(bytes)
+            })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        RESERVED.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+pub(super) struct Mirror {
+    _block: Block,
+    host: Buffer,
+    history: Mutex<handoff::History>,
+    _reservation: Reservation,
+    id: u32,
+    read: ReadSeed,
+    seen: AtomicU64,
+    compositor: bool,
+}
+
+impl Mirror {
+    pub(super) fn make(
+        device: &Device,
+        key: HostImportKey,
+        host: &Block,
+        read: Option<ReadSeed>,
+        limit: u64,
+    ) -> Option<(Buffer, Self)> {
+        let read = read?;
+        if key.surface_id == 0
+            || !(256 << 10..=32 << 20).contains(&key.len)
+            || device.has_unified_memory()
+        {
+            return None;
+        }
+        if RESERVED.load(Ordering::Relaxed).saturating_add(key.len) > limit {
+            LIMIT_MISSES.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let private = device.take_block(MemoryClass::Private, key.len).ok()?;
+        if !private.device_local {
+            return None;
+        }
+        // Charge the rounded allocation. Only the unrounded host span is valid.
+        let Some(reservation) = Reservation::take(private.len, limit) else {
+            LIMIT_MISSES.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let buffer = device
+            .new_managed_buffer((host.id, 0), Some((private.id, 0)), key.len, key.len)
+            .ok()?;
+        Some((
+            buffer,
+            Self {
+                _block: private,
+                host: device.new_buffer(host.id, 0, key.len, None).ok()?,
+                history: Mutex::new(handoff::History::default()),
+                _reservation: reservation,
+                id: key.surface_id,
+                read,
+                seen: AtomicU64::new(UNKNOWN),
+                compositor: limit == COMPOSITOR_LIMIT,
+            },
+        ))
+    }
+
+    fn prepare(&self, import: &SharedHostImport, seed: u32) -> Result<bool, String> {
+        // Check here, after encoding. A retained texture may live across many
+        // writes from another process, including partial updates.
+        let seed = u64::from(seed);
+        if seed == 0 || self.seen.load(Ordering::Acquire) != seed {
+            import
+                .buffer
+                .did_modify_range(0, import._block.len)
+                .map_err(|e| format!("refresh IOSurface: {e}"))?;
+            self.seen.store(seed, Ordering::Release);
+        }
+        Ok(seed == 0)
+    }
+}
+
+impl SharedHostImport {
+    // CPU replacement is outside the draw stream. Never re-use the old damage
+    // baseline, even if the caller has not yet published an unlock seed.
+    pub(super) fn invalidate_export(&self) {
+        if let Some(m) = &self.mirror {
+            let mut h = m.history.lock().unwrap_or_else(|e| e.into_inner());
+            h.baseline = None;
+            m.seen.store(UNKNOWN, Ordering::Release);
+        }
+    }
+}
+
+// An IOSurface may be bound before a pipeline, reused in another pass or
+// used as a render target in the same command. A confirmed write dominates
+// all other accesses. Only drop potential render shader writebacks when
+// every bound render pipeline in the command is proven read-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Use {
+    Read,
+    RenderBinding,
+    Write,
+}
+
+impl Use {
+    fn needs_sync(self, render_may_write: Option<bool>) -> bool {
+        match self {
+            Self::Read => false,
+            Self::RenderBinding => render_may_write.unwrap_or(true),
+            Self::Write => true,
+        }
+    }
+}
+
+struct Access {
+    import: Arc<SharedHostImport>,
+    usage: Use,
+    descriptor: TextureUsage,
+    zero_seed: bool,
+    patch: Option<damage::Rect>,
+    seed: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Surfaces {
+    list: Vec<Access>,
+    damage: damage::Damage,
+    target: Option<(Arc<SharedHostImport>, Texture, u64)>,
+    complex: bool,
+    clear: bool,
+    queue: u64,
+    flight: Option<Arc<handoff::Flight>>,
+    local: bool,
+    chained: u64,
+    render_may_write: Option<bool>,
+}
+
+impl Surfaces {
+    pub(super) fn render_pipeline(&mut self, may_write: bool) {
+        *self.render_may_write.get_or_insert(false) |= may_write;
+    }
+
+    pub(super) fn record_shader(&mut self, texture: &TextureHandle, render: bool) {
+        let write = texture.usage.is_empty()
+            || texture
+                .usage
+                .intersects(TextureUsage::SHADER_WRITE | TextureUsage::BLOCK_WRITES_ONLY);
+        if render && write {
+            self.add(texture, Use::RenderBinding);
+        } else {
+            self.record(texture, write);
+        }
+    }
+
+    pub(super) fn record(&mut self, texture: &TextureHandle, write: bool) {
+        if write {
+            self.reject();
+        }
+        self.add(texture, if write { Use::Write } else { Use::Read });
+    }
+
+    fn add(&mut self, texture: &TextureHandle, usage: Use) {
+        let Some(import) = &texture.shared_host else {
+            return;
+        };
+        if usage != Use::Write
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|(s, _, _)| Arc::ptr_eq(s, import))
+        {
+            self.reject();
+        }
+        if import.mirror.is_none() {
+            return;
+        }
+        if let Some(prev) = self
+            .list
+            .iter_mut()
+            .find(|a| Arc::ptr_eq(&a.import, import))
+        {
+            prev.usage = prev.usage.max(usage);
+        } else {
+            self.list.push(Access {
+                import: Arc::clone(import),
+                descriptor: texture.usage,
+                zero_seed: false,
+                patch: None,
+                seed: 0,
+                usage,
+            });
+        }
+    }
+
+    // Count a mirrored IOSurface once per command, under its first binding.
+    pub(super) fn count(&self, totals: &mut pacing::SurfacesUsed) {
+        totals.chained += self.chained;
+        for a in &self.list {
+            let bin = if a.descriptor.is_empty() {
+                0
+            } else if a.descriptor == TextureUsage::SHADER_READ {
+                1
+            } else if a.descriptor == (TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET) {
+                2
+            } else {
+                3
+            };
+            totals.usage[bin] += 1;
+            totals.mirrored += 1;
+            totals.zero_seed += u64::from(a.zero_seed);
+            if a.usage.needs_sync(self.render_may_write) {
+                if self.local {
+                    totals.local += 1;
+                } else if let Some(r) = a.patch {
+                    totals.patches += 1;
+                    totals.patch_bytes += r.bytes();
+                    totals.requested += r.bytes();
+                } else {
+                    totals.requested += a.import._block.len;
+                }
+            } else if a.usage == Use::RenderBinding {
+                totals.avoided += a.import._block.len;
+            }
+        }
+    }
+
+    pub(super) fn new(queue: u64) -> Self {
+        Self {
+            queue,
+            ..Self::default()
+        }
+    }
+
+    // A single, direct LOAD/STORE of the cached root is sufficient to prove
+    // damage. All other writers, aliasing views and later passes opt out.
+    pub(super) fn attachment(&mut self, texture: &TextureHandle, load: u32, store: u32) {
+        let Some(import) = &texture.shared_host else {
+            self.reject();
+            return;
+        };
+        let Some((w, h, pitch)) = import.layout(texture) else {
+            self.record(texture, true);
+            return;
+        };
+        if self.target.is_some()
+            || self.list.iter().any(|a| Arc::ptr_eq(&a.import, import))
+            || store != 1
+            || (load != 1 && load != 2)
+        {
+            self.reject();
+        }
+        self.clear = load == 2;
+        self.damage.begin(w, h, load, store);
+        self.target = Some((Arc::clone(import), texture.texture.clone(), pitch));
+        self.add(texture, Use::Write);
+    }
+    pub(super) fn reject(&mut self) {
+        self.complex = true;
+        self.damage.reject();
+    }
+    pub(super) fn draw(&mut self) {
+        self.damage.draw();
+    }
+    pub(super) fn scissor(&mut self, x: u64, y: u64, w: u64, h: u64) {
+        self.damage.scissor(x, y, w, h);
+    }
+
+    fn sole_writer(&self) -> bool {
+        let Some((root, _, _)) = &self.target else {
+            return false;
+        };
+        !self.complex
+            && self.render_may_write != Some(true)
+            && self
+                .list
+                .iter()
+                .all(|a| !a.usage.needs_sync(self.render_may_write) || Arc::ptr_eq(root, &a.import))
+    }
+
+    fn local_allowed(&self, tex: &TextureHandle) -> bool {
+        let Some((root, _, _)) = &self.target else {
+            return false;
+        };
+        let Some(m) = &root.mirror else { return false };
+        self.sole_writer()
+            && m.compositor
+            && self.queue != 0
+            && tex
+                .shared_host
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(root, s))
+            && root.layout(tex).is_some()
+            && (m.read)(root.surface_ctx as *mut c_void) != 0
+    }
+
+    // Wait on foreign queues outside the submission lock. Re-check because a
+    // different producer may have committed while this thread was sleeping.
+    pub(super) fn serialize(&self) -> Result<Option<std::sync::MutexGuard<'static, ()>>, String> {
+        if self.list.is_empty() {
+            return Ok(None);
+        }
+        loop {
+            let guard = handoff::lock();
+            let mut wait = None;
+            for a in &self.list {
+                let m = a.import.mirror.as_ref().unwrap();
+                let h = m.history.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(prev) = &h.latest {
+                    if !handoff::may_chain(
+                        self.queue,
+                        prev.queue,
+                        prev.depth,
+                        a.import.aliased.load(Ordering::Acquire),
+                    ) && matches!(
+                        prev.command.status(),
+                        CommandBufferStatus::Committed | CommandBufferStatus::Scheduled
+                    ) {
+                        wait = Some(prev.command.clone());
+                        break;
+                    }
+                }
+            }
+            let Some(fence) = wait else {
+                return Ok(Some(guard));
+            };
+            drop(guard);
+            fence
+                .wait_until_completed()
+                .map_err(|e| format!("foreign IOSurface predecessor: {e}"))?;
+        }
+    }
+
+    pub(super) fn prepare(&mut self, command: &CommandBuffer) -> Result<(), String> {
+        if self.list.is_empty() {
+            return Ok(());
+        }
+        let single = self.sole_writer();
+        if self.local && !single {
+            return Err("exclusive output changed after admission".into());
+        }
+        let mut parents = Vec::new();
+        for a in &mut self.list {
+            let mirror = a.import.mirror.as_ref().unwrap();
+            let mut h = mirror.history.lock().unwrap_or_else(|e| e.into_inner());
+            let aliased = a.import.aliased.load(Ordering::Acquire);
+            let output = single
+                && self
+                    .target
+                    .as_ref()
+                    .is_some_and(|(s, _, _)| Arc::ptr_eq(s, &a.import));
+            if self.local && output && aliased {
+                return Err("exclusive output acquired an alias".into());
+            }
+            let mut pending = false;
+            if let Some(prev) = h.latest.clone() {
+                match prev.command.status() {
+                    CommandBufferStatus::Completed if prev.succeeded() => {}
+                    CommandBufferStatus::Committed | CommandBufferStatus::Scheduled => {
+                        if !handoff::may_chain(self.queue, prev.queue, prev.depth, aliased) {
+                            return Err("IOSurface changed while ordering submissions".into());
+                        }
+                        pending = true;
+                        parents.push(prev);
+                    }
+                    _ => {
+                        h.latest = None;
+                        h.local = false;
+                        h.baseline = None;
+                        h.lost = Some(mirror.seen.swap(UNKNOWN, Ordering::AcqRel) as u32);
+                    }
+                }
+            }
+            if pending {
+                // The host seed still describes older pixels. Ordered readers
+                // and writers must use the producer's GPU bytes, even at seed 0.
+                self.chained += 1;
+                a.seed = mirror.seen.load(Ordering::Acquire) as u32;
+                continue;
+            }
+            let seed = (mirror.read)(a.import.surface_ctx as *mut c_void);
+            a.seed = seed;
+            if !handoff::can_recover(h.lost, seed, output && self.clear) {
+                return Err("IOSurface producer failed".into());
+            }
+            if !output || !self.clear {
+                h.lost = None;
+            }
+            if self.local && output && seed == 0 {
+                return Err("unknown local IOSurface seed".into());
+            }
+            if h.local {
+                if aliased || seed == 0 || mirror.seen.load(Ordering::Acquire) != u64::from(seed) {
+                    return Err("local IOSurface acquired an external writer or alias".into());
+                }
+            } else {
+                if seed == 0 || mirror.seen.load(Ordering::Acquire) != u64::from(seed) {
+                    h.baseline = None;
+                }
+                a.zero_seed = mirror.prepare(&a.import, seed)?;
+            }
+            if output
+                && !self.local
+                && handoff::can_patch(h.baseline, seed, h.local, pending, aliased)
+            {
+                a.patch = self.damage.patch();
+            }
+        }
+        let flight = handoff::Flight::new(self.queue, command, parents);
+        self.flight = Some(flight.clone());
+        let writes = || {
+            self.list
+                .iter()
+                .filter(|a| a.usage.needs_sync(self.render_may_write))
+        };
+        if !self.local && writes().next().is_some() {
+            let mut blit = command
+                .blit_command_encoder()
+                .map_err(|e| format!("IOSurface blit: {e}"))?;
+            for a in writes() {
+                if let (Some(r), Some((_, texture, pitch))) = (a.patch, &self.target) {
+                    let m = a.import.mirror.as_ref().unwrap();
+                    let (place, size, layout) = r.transfer(*pitch);
+                    blit.copy_from_texture_to_buffer(texture, place, size, &m.host, layout)
+                        .map_err(|e| format!("IOSurface region export: {e}"))?;
+                } else {
+                    blit.synchronize_resource(Resource::Buffer(&a.import.buffer))
+                        .map_err(|e| format!("export IOSurface: {e}"))?;
+                }
+            }
+            blit.end_encoding();
+        }
+        for a in writes() {
+            let mirror = a.import.mirror.as_ref().unwrap();
+            let mut h = mirror.history.lock().unwrap_or_else(|e| e.into_inner());
+            h.latest = Some(flight.clone());
+            h.lost = None;
+            h.local = self.local;
+            h.baseline = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn succeeded(&self) -> bool {
+        self.flight.as_ref().is_none_or(|f| f.succeeded())
+    }
+
+    pub(super) fn invalidate(&self) {
+        // A failed preflight must not erase another command's pending
+        // generation. Only the writer that installed a flight can revoke it.
+        let Some(f) = &self.flight else {
+            return;
+        };
+        f.fail();
+        for a in &self.list {
+            if let Some(m) = &a.import.mirror {
+                let mut h = m.history.lock().unwrap_or_else(|e| e.into_inner());
+                if h.latest
+                    .as_ref()
+                    .is_some_and(|latest| Arc::ptr_eq(latest, f))
+                {
+                    *h = handoff::History {
+                        lost: Some(a.seed),
+                        ..Default::default()
+                    };
+                    m.seen.store(UNKNOWN, Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
+// The caller has an explicit same-queue, GPU-only contract for this output.
+// A refusal leaves the old publication and host synchronization path intact.
+#[no_mangle]
+pub unsafe extern "C" fn rn_m2v_command_keep_local(
+    command: *mut CommandHandle,
+    texture: *const TextureHandle,
+) -> i32 {
+    let (Some(c), Some(t)) = (command.as_mut(), texture.as_ref()) else {
+        return 1;
+    };
+    if c.render.is_some()
+        || c.compute.is_some()
+        || c.blit.is_some()
+        || !c.surfaces.local_allowed(t)
+        || c.commands.status() != CommandBufferStatus::NotEnqueued
+    {
+        return 1;
+    }
+    c.surfaces.local = true;
+    0
+}
+
+// Advance only the version we have actually synchronized. An intervening CPU
+// writer must force a fresh upload on the next use.
+fn published(seen: &AtomicU64, before: u32, after: u32) {
+    if before.wrapping_add(1) != after {
+        return;
+    }
+    let _ = seen.compare_exchange(
+        u64::from(before),
+        u64::from(after),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_m2v_command_surface_published(
+    command: *const CommandHandle,
+    id: u32,
+    before: u32,
+    after: u32,
+) {
+    let Some(command) = command.as_ref() else {
+        return;
+    };
+    if command.surfaces.local || !command.surfaces.succeeded() {
+        return;
+    }
+    for a in &command.surfaces.list {
+        if let Some(mirror) = &a.import.mirror {
+            if a.usage.needs_sync(command.surfaces.render_may_write) && mirror.id == id {
+                if let Some(f) = &command.surfaces.flight {
+                    let mut h = mirror.history.lock().unwrap_or_else(|e| e.into_inner());
+                    published(&mirror.seen, before, after);
+                    h.confirm(
+                        f.generation,
+                        before,
+                        after,
+                        mirror.seen.load(Ordering::Acquire),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_never_claims_an_external_edit_or_failed_upload() {
+        let seen = AtomicU64::new(12);
+        published(&seen, 12, 13);
+        assert_eq!(seen.load(Ordering::Relaxed), 13);
+        published(&seen, 13, 15);
+        published(&seen, 14, 15);
+        assert_eq!(seen.load(Ordering::Relaxed), 13);
+        seen.store(UNKNOWN, Ordering::Relaxed);
+        published(&seen, u32::MAX, 0);
+        assert_eq!(seen.load(Ordering::Relaxed), UNKNOWN);
+        seen.store(u64::from(u32::MAX), Ordering::Relaxed);
+        published(&seen, u32::MAX, 0);
+        assert_eq!(seen.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn unresolved_and_mixed_render_states_always_sync() {
+        let mut surfaces = Surfaces::default();
+        let bound = Use::RenderBinding;
+        assert!(bound.needs_sync(surfaces.render_may_write));
+        surfaces.render_pipeline(false);
+        assert!(!bound.needs_sync(surfaces.render_may_write));
+        surfaces.render_pipeline(true);
+        surfaces.render_pipeline(false);
+        assert!(bound.needs_sync(surfaces.render_may_write));
+        assert!(!Use::Read.needs_sync(surfaces.render_may_write));
+    }
+
+    #[test]
+    fn aliasing_render_and_blit_stores_dominate_all_read_bindings() {
+        for proof in [None, Some(false), Some(true)] {
+            for read in [Use::Read, Use::RenderBinding] {
+                assert!(read.max(Use::Write).needs_sync(proof));
+                assert!(Use::Write.max(read).needs_sync(proof));
+                assert!(read.max(Use::Write).max(read).needs_sync(proof));
+                assert!(Use::Write.max(read).max(Use::Write).needs_sync(proof));
+            }
+        }
+    }
+
+    #[test]
+    fn mirror_budget_is_released() {
+        let normal = Reservation::take(DEFAULT_LIMIT, DEFAULT_LIMIT).unwrap();
+        assert!(Reservation::take(1, DEFAULT_LIMIT).is_none());
+        let extra = Reservation::take(COMPOSITOR_LIMIT - DEFAULT_LIMIT, COMPOSITOR_LIMIT).unwrap();
+        assert!(Reservation::take(1, COMPOSITOR_LIMIT).is_none());
+        assert!(Reservation::take(u64::MAX, COMPOSITOR_LIMIT).is_none());
+        drop((normal, extra));
+        assert_eq!(occupancy().0, 0);
+        assert!(Reservation::take(COMPOSITOR_LIMIT, COMPOSITOR_LIMIT).is_some());
+    }
+}

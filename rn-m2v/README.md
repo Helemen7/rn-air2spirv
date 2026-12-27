@@ -1,0 +1,133 @@
+# rn-m2v：RedNavi 的外置 Metal 適配層
+
+**0.0.50 是獨立候選版，尚未通過 RX 7600 實機驗收。** 已安裝的 0.0.49 有自己的桌面紀錄。此處的建置和離線驗證不安裝驅動、不改 EFI，也不重啟服務。原有 `stage/` 屬舊產物。
+
+## 0.0.50 與主倉庫整合
+
+在 `translator(darren)` 分支使用本子目錄時，先在 RedNavi 倉庫執行 `export RN_M2V_DIR="$(cd ../rn-air2spirv/rn-m2v && pwd)"`。然後在 RedNavi 倉庫執行 `make test-m2v`、`make mtl-m2v` 或 `make mtl-m2v-signed`。預設 `make mtl` 會偵測本目錄，可用 `RN_M2V_DIR` 指定其他路徑。主倉庫使用 `--output` 指定空目錄，並以 `--vcn-root` 帶入解碼器。通過檢查的 `build/Release/m2v/unsigned` 和 `build/Release/m2v/signed` 各自指向同一輪產出的桌面版、離屏版、SHA256SUMS 和介面清單。主倉庫的 `make mtl-legacy` 仍會寫入原有的 AIR 路徑。
+
+- `src/abi/advanced.rs` 和 `pipeline.rs` 接收 object、mesh、tessellation、管線設定及多重採樣位置。直接和間接呼叫使用相同裝置的 runtime。
+- `arguments.rs` 和 `reflection.rs` 從函式、特化常數、參數描述和管線取得型別、索引、巢狀佈局和綁定。沒有反射資料的 metallib 可以回傳 nil。屬性和函式常數按需要讀取。
+- `functions.rs` 處理可見函式表、函式控制代碼和新增二進位函式。`indirect.rs` 連接間接指令的錄製、執行、重設、最佳化和複製。支援的種類仍受裝置功能約束。
+- `resources.rs` 以 runtime 記憶體區塊建立 Shared／Private heap。自動配置會追蹤在用範圍。駐留集合在 commit 之後保留資源並向 encoder 宣告使用，實體記憶體管理由 RADV 負責。
+- `tests/metal_coverage.m` 將必需和可選的協定方法、實作類別與呼叫規約核對結果寫入 `metal-coverage.json`。macOS 26.7.4 上的 30 個協定共 760 組，合併重複名稱後有 557 個 selector。這包含系統父類別的方法和明確回報不支援的入口。每個方法能否執行應另看功能測試。
+- `tests/runtime_entries.py` 逐一呼叫預設版全部 224 個匯出函式，檢查空控制代碼、錯誤緩衝區、輸出指標和回收回呼。兩份 `*-entries.json` 另列出各自真正引用的函式。`tests/encoder_boundaries.m` 針對 5 個命令協定的 253 組方法驗證錯誤處理與空操作，記錄到 `encoder-boundaries.json`。這些測試不提交 GPU 命令。
+- `--fx-header plugin/fx314.h` 使用獨立的 FX 標頭。這項檢查涵蓋 `fx314` 選配版額外的 `rn_m2v_fx_device`，不能用它推斷預設版已啟用 MetalFX。預設版不載入顯示輸出傳輸庫。`make mtl-m2v-p0` 的產物在主倉庫 `build/Release/m2v-p0/unsigned`。
+- `RN_M2V_COVERAGE=1 make test-m2v` 使用 LLVM 量測主機測試中實際跑過的離屏版 Objective-C 函式。輸出的 `host-coverage/index.html` 可逐個檔案檢查未命中的行和分支。Rust 內部、桌面專用程式碼與實機操作不在此統計內。
+- `device_boundaries.inc` 使用 runtime 的配置統計回報 `currentAllocatedSize`，包含記憶體池保留的空閒區段。裝置端可在 CPU 做像素與圖塊的區域換算。沒有對應後端的物件建立請求會直接拒絕，避免傳回系統父類別的異種資源。
+- `tests/advanced.m`、`tests/reflection.m` 及 Rust 單元測試會檢查緩衝區寫入、錯誤處理、駐留快照、巢狀資源及跨語言資料結構。離線轉譯測試還覆蓋 mesh、曲面細分、間接命令和可見函式表。需要獨立 GPU 驗收時，離屏程式的 `--extended` 選項會額外核對共用 heap、駐留集合、反射及間接 compute 回讀。建置時只編譯此程序。
+
+## 程式邊界
+
+- `Cargo.toml` 直接依賴同一個完整 Git commit 下的 `metal2vulkan` 和 `metal2vulkan-runtime`；`metal2vulkan-air` 由上游解析。`Cargo.lock` 也要保留。上游是完整的獨立 checkout，不在 RedNavi BSD 樹中複製或修改 LGPL 程式碼。不要手改 `.upstream/`。
+- `plugin/plugin.m` 做 Metal 物件、參數與錯誤的橋接。`plugin/plugin_ws.m` 的兩種建置共用具型別的方法，不對缺少的 selector 自動回傳零。`plugin/rn_m2v.h` 是與外部 dylib 的 C 介面。`@loader_path` 限定同包 runtime。
+- `src/abi/{pipeline,resources,encoding,commands,events}.rs` 只依賴上游公開 API。AIR 解析、特化、轉譯、資源、編碼和執行交給上游；沒有舊的 AIR v4／手寫 Vulkan 平行路徑。`src/slots.rs` 負責上游要求由消費者分配的資源編號。具名及內建 sampler 共用同一分配池，命令完成前不釋放編號。匯入的 IOSurface / no-copy 記憶體由 runtime 的 release 回呼歸還。
+- IOSurface 是資源，不代表要顯示。編碼、commit、wait 沒有 DCN、顯示租約或 framebuffer 寫入路徑。錯誤保留在 command buffer，失敗時不再提交殘缺畫面。預設離屏版只在列名測試程式中註冊 `RedNaviMTLDevice`。
+
+## 重建與離線驗證
+
+需要 macOS Command Line Tools、Cargo/Rust（符合上游 MSRV）、本機 Cargo 相依快取、含指定 commit 的本機 `../metal2vulkan`，以及此版 macOS 的 CoreDisplay、QuartzCore metallib。已準備好快照時不需要原始倉庫。工具只使用本機 Git，沒有自動追蹤 master。
+
+```bash
+python3 -I tools/upstream.py prepare
+```
+
+`prepare` 也接受 `--source /path/to/metal2vulkan`。它只從本機 Git 物件取出指定 commit，不會把未提交的變更帶進來。要檢查實際解析的三個 crate 及快照是否乾淨：
+
+```bash
+python3 -I tools/upstream.py check
+```
+
+```bash
+SPIRV_VAL="$HOME/rednavi/inputs/vk/spirv-val" bash tools/check.sh
+```
+
+`SPIRV_VAL` 指向可信的 SPIRV-Tools；省略時只檢查模組頭及編譯結果，不做外部驗證。檢查使用上游 `amd-780m-radv` **離線資料**，不是 RX 7600 的實測。測試包含 compute、RGBA/BGRA、CoreDisplay 的 ColorFill / GPUPass、QuartzCore 合成管線、ABI 生命週期、拒絕載入和失敗回呼。輸出為不含 Vulkan loader 或 ICD 的測試 bundle。既有的 `src/bin` 及硬體測試只編譯，不執行；其中部分會開已安裝的 ICD，不能視為 CPU 測試。
+
+## 顯示交接與候選版
+
+```bash
+bash tools/build-display.sh --sign
+```
+
+可用 `RN_M2V_VK_DIR` 指定已簽署 RADV 所在目錄，用 `RN_M2V_LOADER` 指定雜湊匹配的 Vulkan loader。這個命令使用本機 RedNavi 的三層憑證及 `rcodesign 0.29.0`，只簽新建的候選副本，預設放在 `target/display.*/`。先簽 vk 與 MacOS 下的 dylib，再排除已簽過的 dylib 並封裝外層。封裝後逐一核對憑證鏈和 runtime 雜湊。未指定 `--sign` 時不讀簽名金鑰。兩個版本都使用已核對雜湊的 Khronos loader 和同包 RADV；透過上游 `Instance::with_drivers` 的 exclusive direct loading 選擇 ICD，避免使用排除 WindowServer 的系統 passthrough shim，不改全域環境。實機請使用同目錄的 `rn_m2v_floor`，而非舊版 `src/bin` 的硬編碼路徑。
+
+- `RedNaviM2VDriver.bundle` 給獨立的 `rn_m2v_plugin_test`、`rn_m2v_ws_probe`、`rn_m2v_ws_compositor`。每個程式都以側載 bundle 的絕對路徑為參數。`metadata/rn_m2v_ws_probe` 及 `coverage/rn_m2v_ws_probe` 僅檢查方法與類別，不開裝置。
+- `RedNaviMTLDriver.bundle` 是 `RN_M2V_DESKTOP` 候選版，預設只接受系統 WindowServer 映像、RedNaviAccel2 服務和 `RedNaviMetalGate=2`。下方的選用解碼版另接受 Chrome 的 GPU 輔助程序。兩者都檢查停用和拒絕檔案。部署前須實機測試。
+- `plugin/commands.m` 保留 enqueue 次序，在每個 queue 的工作序列中依序提交及等待上游，使用另一條序列執行使用者回呼。`commitAndWaitUntilSubmitted` 等待 IOSurface 發布；`waitUntilCompleted` 在回呼外也等待完成回呼。`plugin/display.m` 對 render store 和 blit 的 IOSurface 目的地去重，完成後以寫入解鎖更新 seed；不把讀取當作寫入。drawable 的三種 present 請求延到成功完成後執行。失敗不呼叫 drawable；多表面發布不是原子交易。
+- 這條路徑依賴 `RedNaviAccel2` 現有的 IOSurface 主機拷貝分支來選擇顯示平面和可見區域，不自行映射顯存、申請 DCN 租約或 flip；不得和另一個直接輸出的 owner 混用。`tests/display.m` 在真實 IOSurface 上模擬 GPU fence 及 drawable，並不驗證實際 GPU、實際像素或螢幕。
+
+### 0.0.49 桌面合成記憶體與壓力測試
+
+WindowServer 和離屏合成測試可按需保留最多 512 MiB 的 IOSurface 裝置端副本。Chrome 等其他用戶端仍採 256 MiB 上限。這是副本的預算，未包含 Vulkan 配置池、紋理影像及其他顯存。單張大小、平面格式、更新種子和發布完成的檢查沿用先前邏輯。超出預算或無法分配本機顯存時，沿用共享記憶體路徑。
+
+在建置產物的目錄內，用各自獨立的程序執行以下測試。
+
+```bash
+./rn_m2v_ws_compositor "$PWD/RedNaviM2VDriver.bundle" --pressure
+./rn_m2v_ws_compositor "$PWD/RedNaviM2VDriver.bundle" --overflow
+```
+
+兩個測試分別保留 32 與 66 張 1080p 紋理，再合成 12 張其他來源，逐幀檢查輸出顏色和發布種子。後者刻意耗盡新版預算，驗證回退。離屏耗時包含其他程序佔用 GPU 造成的等待，不能直接換算為桌面換幀率。
+
+WindowServer 每約 12 秒記錄一次彙總。`mirror_MiB_now_peak` 是當前與歷史最高保留量。`budget_misses` 和 `total_misses` 分別是本期與累計因預算不足放棄建立副本的次數。已存在的共享副本仍可繼續使用，判讀時也要看 `shared_copy`、`imported` 和 `host_memory` 的資料量，這些統計會重疊。`queued` 包括 GPU 計時開始前的上傳和等待。
+
+### 0.0.48 選用 VideoToolbox 解碼與桌面統計
+
+從本目錄執行，將最後的路徑換成 RedNavi 原始碼目錄。
+
+```bash
+bash tools/build-display.sh --sign --vcn-root ../RedNavi_navi33
+```
+
+只有桌面版包含 `librn_vcn.dylib` 和 FFmpeg 相依庫。建置時先簽署全部 `Resources/vk/*.dylib`，再簽署 `MacOS/*.dylib` 和 bundle。Chrome 的 GPU 輔助程序通過角色、服務與控制檔檢查後，從同一個 bundle 載入解碼器並非同步註冊。WindowServer 不開啟視訊佇列。建立 `/Users/Shared/rednavi-chrome-off` 可停用新啟動的 Chrome 輔助程序的這條路徑。修改現有 `rednavi-deny` 或 `rednavi-on` 清單後，需重新建置以核對適用於 Chrome 的決定。更新 bundle 後需完整退出再開啟 Chrome。
+
+在建置輸出的 `target/display.*/` 內，分別用新程序執行下列實機測試。RADV 會保留同一程序已協商的最低介面版本，個別測試無法發現解碼器先協商到 v5 導致 Metal 初始化失敗的問題。
+
+```bash
+./video_and_metal "$PWD/RedNaviMTLDriver.bundle" video-first
+./video_and_metal "$PWD/RedNaviMTLDriver.bundle" metal-first
+```
+
+另外執行 RedNavi 的 `rn_vt_decoder_test`，檢查 H.264 和 HEVC 交錯排序、暫停續播與未主動要求排空時的最後一幀。驗證瀏覽器時，同時核對輔助程序的硬解工作階段、實際播放幀數及 `RedNaviAccel2` 的 `VCN Submits` 增量。這是全卡計數，其他應用程式也可能產生提交。
+
+桌面合成會省去經著色器反射確認唯讀的來源紋理回寫。新啟動的 WindowServer 載入後，可用以下指令檢查合成耗時與傳輸量。
+
+```bash
+/usr/bin/log show --last 1m --style compact --predicate 'subsystem == "org.rednavi.m2v" AND category == "pacing"'
+```
+
+### 0.0.43 畫面交接與重複上傳測試
+
+有 IOSurface 寫入、且未編碼事件等待的命令，呼叫 `waitUntilScheduled` 或 `commitAndWaitUntilScheduled` 時會等 GPU 回寫與 IOSurface 發布完成，避免主機端先讀到上一幀。一般命令仍可並行提交。顯式事件等待可能由呼叫者發出信號，此時若 CPU 要取用結果，請等命令完成。排程回呼仍代表已排程。
+
+`src/abi/surfaces.rs` 透過上游 managed buffer 在獨顯保留 IOSurface 副本，總上限為 256 MiB。提交時依 seed 更新，寫入後在同一命令尾端同步回主機。只快取單平面、每像素 4 位元組、高度超過 96 像素、配置長度介於 256 KiB 與 32 MiB 的表面。seed 為零時一律重傳。外部寫入者須依規定更新 seed。若無法配置本機顯存則沿用共享記憶體。
+
+進入本次建置印出的 `target/display.XXXXXXXX` 目錄後，在有復原環境的測試機執行以下離屏檢查。
+
+```bash
+shasum -a 256 -c SHA256SUMS
+./rn_m2v_ws_compositor "$PWD/RedNaviM2VDriver.bundle"
+./rn_m2v_ws_compositor "$PWD/RedNaviM2VDriver.bundle" --handoff
+./rn_m2v_ws_compositor "$PWD/RedNaviM2VDriver.bundle" --pacing
+```
+
+`--handoff` 輪替兩種排程等待並檢查 80 幀 1080p 的發布順序和每個像素。`--pacing` 驗證重用、CPU 改動、局部寫入、六個來源的內容與耗時。離屏量測無法推算桌面實際換幀率。由新啟動的 WindowServer 載入桌面版後，請以相同解析度、更新率及負載重跑 RedNavi 的 `rn_anim_pacing --mode ca --seconds 6 --size 960x540`，比較實際換幀和重複幀，另重測切換桌面與拖曳視窗。
+
+## 更新與回退
+
+先在獨立的上游倉庫取得並審查目標 commit。以下以該倉庫的 HEAD 為例。確保不在更新或建置期間編輯適配層。使用 `trial` 只驗證，不切換；也可以直接傳完整 40 位 SHA。
+
+```bash
+SPIRV_VAL="$HOME/rednavi/inputs/vk/spirv-val" python3 -I tools/upstream.py trial "$(git -C ../metal2vulkan rev-parse HEAD)"
+```
+
+確認輸出的目標 SHA 後，以 `apply` 取代 `trial`，並傳入剛驗過的**完整 SHA**。`apply` 會再跑一次候選驗證，而不是信任過期結果。快照、暫時專案、候選 lock 與建置目錄分開；一般失敗、缺少相依、API 不相容、工作區有額外檔案或測試失敗時停止，不改現用版本。只有通過後才替換 `Cargo.toml` 和 `Cargo.lock`，從不覆蓋本地橋接程式。管線快取按版本隔離。
+
+若版本確有變動，工具會列出 `.upstream/previous-…` 備份路徑。回退使用 `python3 -I tools/upstream.py restore` 加備份目錄作為參數；會先驗證舊版本，其他 manifest 修改不會被靜默覆蓋。兩個檔案分別原子替換，並非跨檔案交易；中途斷電時請比對備份中的兩個檔案後成對復原。保留舊快照和備份直至硬體驗證完成。更新上游並不會更新已安裝的驅動。
+
+## 尚未通過的上線條件
+
+0.0.50 仍缺少 tile shader 執行、光線追蹤與相交函式表、稀疏資源映射、GPU 效能計數器、tensor、跨程序共享事件、非繼承光柵狀態與 mesh 間接命令。部分 GPU 資源 ID、二進位封存、動態函式庫和私有 SPI 也不完整。多平面與其他影像格式要逐一做像素驗收。裝置的 Metal 4 和 MetalFX 尚未接入，主倉庫的 FSR 測試使用另一個後端。面板的 `RN_VT_DECODER_REGISTER=0` 會停用 Chrome GPU helper 的這條路徑，`MTL_HUD_ENABLED` 由系統處理。外置版不讀 `RN_METAL_REQUEST` 或 `RN_MTL_EXPERIMENTAL_METAL4`。
+
+實機驗證須另有獨立顯示或遠端復原通道及已驗證的回退版本。應先在獨立程序確認查詢、compute、離屏像素、IOSurface 主機與 GPU 回讀一致性、逐幀資源回收和長時間壓力測試。真正的顯示路徑還必須另外驗證Accel2 主機拷貝、完成同步、錯誤恢復及 WindowServer 的 SPI。不能以解除程序限制代替這些工作。

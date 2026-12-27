@@ -1,0 +1,159 @@
+// Included by commands.m. The desktop calls the narrow typed transport,
+// never opens a service, chooses a physical address or maps a scanout slot.
+#import "target_output.h"
+#import "rn_target_transport.h"
+#import <objc/runtime.h>
+
+static char targetKey;
+
+static BOOL rnEligibleTarget(MTLRenderPassDescriptor *desc, RNM2VOutputContract contract, id device) {
+    if (!contract.displayOnly || !contract.noOtherReaders || !contract.unmodifiedOutput ||
+        !desc || desc.depthAttachment.texture || desc.stencilAttachment.texture ||
+        desc.visibilityResultBuffer || desc.renderTargetWidth || desc.renderTargetHeight ||
+        desc.renderTargetArrayLength > 1 || desc.rasterizationRateMap ||
+        [desc getSamplePositions:NULL count:0]) return NO;
+    for (unsigned i = 1; i < 8; ++i)
+        if (desc.colorAttachments[i].texture || desc.colorAttachments[i].resolveTexture) return NO;
+    MTLRenderPassColorAttachmentDescriptor *att = desc.colorAttachments[0];
+    RedNaviM2VTexture *tex = (id)att.texture;
+    if (![tex isKindOfClass:RedNaviM2VTexture.class] || tex.device != device ||
+        !tex.handle || tex.parentTexture || tex.buffer || tex.heap || tex.iosurfacePlane ||
+        att.resolveTexture || att.level || att.slice || att.depthPlane ||
+        att.loadAction != MTLLoadActionClear || att.storeAction != MTLStoreActionStore ||
+        att.storeActionOptions || tex.pixelFormat != MTLPixelFormatBGRA8Unorm ||
+        tex.textureType != MTLTextureType2D || tex.sampleCount != 1 || tex.depth != 1 ||
+        tex.mipmapLevelCount != 1 || tex.arrayLength != 1 || tex.width != 1920 || tex.height != 1080 ||
+        !(tex.usage & MTLTextureUsageRenderTarget) || (tex.usage & MTLTextureUsageShaderWrite))
+        return NO;
+    MTLTextureSwizzleChannels sw = tex.swizzle, identity = MTLTextureSwizzleChannelsDefault;
+    IOSurfaceRef s = tex.iosurface;
+    return !memcmp(&sw, &identity, sizeof(sw)) && s && IOSurfaceGetID(s) &&
+        !IOSurfaceGetPlaneCount(s) && IOSurfaceGetPixelFormat(s) == 0x42475241 &&
+        IOSurfaceGetWidth(s) == 1920 && IOSurfaceGetHeight(s) == 1080 &&
+        IOSurfaceGetBytesPerElement(s) == 4 && IOSurfaceGetBytesPerRow(s) == 7680 &&
+        IOSurfaceGetAllocSize(s) >= 7680 * 1080;
+}
+
+@class RNM2VTargetPool;
+@interface RNM2VOutputLease : NSObject
+@property(nonatomic,strong) RNM2VTargetPool *pool;
+@property(nonatomic,strong) id surfaceObject;
+@property(nonatomic) struct rn_target_ticket ticket;
+@property(nonatomic) rn_m2v_texture *texture;
+@property(nonatomic) BOOL submitted;
+- (BOOL)publish:(IOSurfaceRef)surface seed:(uint32_t)seed;
+- (void)cancel;
+@end
+
+@interface RNM2VTargetPool : NSObject {
+    struct rn_target_link *_link;
+    rn_m2v_texture *_textures[3];
+    rn_m2v_buffer *_buffers[3];
+    uint64_t _va[3];
+    rn_m2v_buffer *_staging;
+    rn_m2v_queue *_repair;
+    BOOL _quarantined;
+}
+- (RNM2VOutputLease *)acquire:(IOSurfaceRef)surface device:(rn_m2v_device *)device;
+- (void)cancel:(struct rn_target_ticket)ticket uncertain:(BOOL)uncertain;
+- (BOOL)finish:(struct rn_target_ticket)ticket surface:(IOSurfaceRef)surface seed:(uint32_t)seed;
+@end
+
+void RNM2VEnableTargets(id device) {
+    objc_setAssociatedObject(device, &targetKey, [RNM2VTargetPool new], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+@implementation RNM2VTargetPool
+- (void)dealloc {
+    // IOServiceClose restores the display before releasing the BO pins.
+    rn_target_close(_link);
+    for (unsigned i=0;i<3;i++) {
+        rn_m2v_texture_release(_textures[i]);
+        rn_m2v_buffer_release(_buffers[i]);
+    }
+    rn_m2v_buffer_release(_staging);
+    rn_m2v_queue_release(_repair);
+}
+- (BOOL)prepare:(rn_m2v_device *)device {
+    if (!device || _quarantined) return NO;
+    if (_link) return YES;
+    _link = rn_target_open();
+    if (!_link) return NO;
+    _quarantined = YES;
+    char error[256] = {};
+    for (unsigned i=0;i<3;i++) {
+        if (rn_m2v_target_new(device,1920,1080,7680,&_buffers[i],&_textures[i],error,sizeof(error)))
+            return NO;
+        _va[i] = rn_m2v_buffer_gpu_address(_buffers[i]);
+        if (!_va[i]) return NO;
+    }
+    // Provision recovery before admitting even one exclusive pass.
+    if (rn_m2v_queue_new(device,&_repair,error,sizeof(error)) ||
+        rn_m2v_buffer_new(device,7680*1080,&_staging,error,sizeof(error)) ||
+        !rn_m2v_buffer_contents(_staging)) return NO;
+    _quarantined = NO;
+    return YES;
+}
+- (RNM2VOutputLease *)acquire:(IOSurfaceRef)surface device:(rn_m2v_device *)device {
+    @synchronized (self) {
+        if (![self prepare:device]) return nil;
+        RNM2VOutputLease *output = [RNM2VOutputLease new];
+        output.surfaceObject = (__bridge id)surface;
+        struct rn_target_ticket ticket = {};
+        if (!rn_target_begin(_link,IOSurfaceGetID(surface),_va,&ticket) || ticket.slot >= 3) return nil;
+        output.pool = self;
+        output.ticket = ticket;
+        output.texture = _textures[ticket.slot];
+        return output;
+    }
+}
+- (void)cancel:(struct rn_target_ticket)ticket uncertain:(BOOL)uncertain {
+    @synchronized (self) {
+        // An unconfirmed GPU writer must never relinquish its backing.
+        if (uncertain || !rn_target_finish(_link,ticket,0,0)) _quarantined = YES;
+    }
+}
+- (BOOL)finish:(struct rn_target_ticket)ticket surface:(IOSurfaceRef)s seed:(uint32_t)seed {
+    @synchronized (self) {
+        if (!_quarantined && rn_target_finish(_link,ticket,seed,1)) return YES;
+        // Mode, owner or generation changed at retirement. No new acquisition
+        // can reuse this buffer while a complete host image is reconstructed.
+        char error[256] = {};
+        rn_m2v_command *copy = NULL;
+        BOOL ok = !rn_m2v_command_new(_repair,&copy,error,sizeof(error)) &&
+                  !rn_m2v_blit_begin(copy,error,sizeof(error));
+        if (ok) {
+            ok = !rn_m2v_blit_copy_buffer_to_buffer(copy,_buffers[ticket.slot],0,_staging,0,
+                                                     7680*1080,error,sizeof(error));
+            rn_m2v_blit_end(copy);
+            if (ok) ok = !rn_m2v_command_commit(copy,error,sizeof(error));
+        }
+        if (copy) rn_m2v_command_release(copy);
+        if (ok && !IOSurfaceLock(s,0,NULL)) {
+            void *dst = IOSurfaceGetBaseAddress(s);
+            if (dst) memcpy(dst,rn_m2v_buffer_contents(_staging),7680*1080);
+            ok = !IOSurfaceUnlock(s,0,NULL) && dst;
+        } else ok = NO;
+        // On a failed repair the unlock still describes hostless bytes.
+        // Preserve that guard even if the first READY never reached P4.
+        rn_target_finish(_link,ticket,ok ? 0 : seed,0);
+        // A failed transport is never retried using an unconfirmed slot.
+        _quarantined = YES;
+        return ok;
+    }
+}
+@end
+
+@implementation RNM2VOutputLease
+- (BOOL)publish:(IOSurfaceRef)surface seed:(uint32_t)seed {
+    if (!_ticket.token || surface != (__bridge IOSurfaceRef)_surfaceObject) return NO;
+    BOOL ok = [_pool finish:_ticket surface:surface seed:seed];
+    _ticket.token = 0;
+    return ok;
+}
+- (void)cancel {
+    if (_ticket.token) [_pool cancel:_ticket uncertain:_submitted];
+    _ticket.token = 0;
+}
+- (void)dealloc { [self cancel]; }
+@end

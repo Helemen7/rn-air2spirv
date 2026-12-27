@@ -1,0 +1,45 @@
+[package]
+name = "rn-m2v"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "External LGPL runtime for RedNavi over pinned steelbrain/metal2vulkan"
+
+[lib]
+name = "rn_m2v"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "rn_m2v_floor"
+path = "src/bin/floor.rs"
+
+[[bin]]
+name = "rn_m2v_offscreen"
+path = "src/bin/offscreen.rs"
+
+[[bin]]
+name = "rn_m2v_iosurface"
+path = "src/bin/iosurface.rs"
+
+[[bin]]
+name = "rn_m2v_ws_shaders"
+path = "src/bin/ws_shaders.rs"
+
+[[bin]]
+name = "rn_m2v_ws_attrs"
+path = "src/bin/ws_attrs.rs"
+
+[[bin]]
+name = "rn_m2v_ws_colorfill"
+path = "src/bin/ws_colorfill.rs"
+
+[features]
+fx314 = []
+
+[dependencies]
+metal2vulkan = { path = ".upstream/dd023e0effed020921639f3ac2a0729971b63fd1/crates/metal2vulkan" }
+metal2vulkan-runtime = { path = ".upstream/dd023e0effed020921639f3ac2a0729971b63fd1/crates/metal2vulkan-runtime" }
+# Only the ICD function-pointer type and lifetime guard; Vulkan execution stays upstream.
+ash = { version = "0.38", default-features = false, features = ["std"] }
+libloading = "0.8"

@@ -1,0 +1,6 @@
+/target
+/stage
+/.upstream
+!/Cargo.lock
+*.profraw
+*.profdata

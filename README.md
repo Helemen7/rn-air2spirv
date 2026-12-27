@@ -8,10 +8,30 @@ back a SPIR-V module plus a plain description of what the module binds. This rep
 `librn_air2spirv.dylib`, the shared library that answers it; the plug-in `dlopen`s it at run time
 from the `vk` directory of its bundle.
 
+## Building the two interfaces on translator(darren)
+
+The root package builds the AIR C ABI for the in-tree driver. It uses the
+vendored translator and AIR crates in `m2v/` from
+[steelbrain/metal2vulkan at eee796c](https://github.com/steelbrain/metal2vulkan/commit/eee796c7836d80d63d551f73b00f5ff60a18fbc2),
+with local compatibility changes. Run `cargo test --locked --offline` with
+cached dependencies. Tests using an external fixture, Xcode or a live ICD
+require separate setup. Set `RN_AIR_VK_ICD` explicitly for the live checks.
+
+[The external desktop adapter](rn-m2v/README.md) is an independent Cargo
+package. It builds `librn_m2v.dylib` and the Metal plug-in against its own
+pinned upstream checkout. With a sibling steelbrain/metal2vulkan clone and
+cached dependencies, run these commands from this repository.
+
+```sh
+python3 -I rn-m2v/tools/upstream.py prepare --source ../metal2vulkan
+bash rn-m2v/tools/check.sh
+make -C ../RedNavi_navi33 test-m2v-p0 RN_M2V_DIR="$PWD/rn-m2v"
+```
+
 ## Layout
 
 - `src/lib.rs` — the shell: the C interface of `rn_air.h`, driving the translator crate.
-- `translator/` — the translator itself, the `metal2vulkan` crate (LGPL-3.0-or-later): NullMoth's
+- `translator/` — the historical translator, the `metal2vulkan` crate (LGPL-3.0-or-later): NullMoth's
   `translator/` directory of `nvidia-macos-driver`, based on metal2vulkan by Anees Iqbal
   (<https://github.com/steelbrain/metal2vulkan>), with the RedNavi changes:
   - `fc_air_specialize`: the predicate of a function constant is read from the static initializer;
