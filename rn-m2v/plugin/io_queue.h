@@ -73,10 +73,12 @@ static inline void rn_io_barrier(rn_io_queue *q) {
     pthread_mutex_unlock(&q->lock);
 }
 
-static inline void rn_io_reject(rn_io_job *j, int error) {
+static inline bool rn_io_reject(rn_io_job *j, int error) {
     pthread_mutex_lock(&j->queue->lock);
-    if (j->state < RN_IO_COMMITTED && !j->error) j->error = error;
+    bool first = j->state < RN_IO_COMMITTED && !j->error;
+    if (first) j->error = error;
     pthread_mutex_unlock(&j->queue->lock);
+    return first;
 }
 
 static inline void rn_io_reserve_locked(rn_io_job *j) {

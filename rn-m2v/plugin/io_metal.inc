@@ -38,7 +38,8 @@ static id rn_io_failure(NSError **error, int code, NSString *message, BOOL file)
 
 static id rn_io_file(RedNaviM2VDevice *device, NSURL *url, NSError **error) {
     if (!device.rnHandle) return rn_io_failure(error, ENODEV, @"No active Metal I/O device", NO);
-    if (![url isKindOfClass:NSURL.class] || !url.isFileURL ||
+    if (![url isKindOfClass:NSURL.class] || !url.isFileURL || !url.path.isAbsolutePath ||
+        [url.absoluteString containsString:@"%00"] ||
         (url.host.length && [url.host caseInsensitiveCompare:@"localhost"] != NSOrderedSame) ||
         url.user || url.password || url.port)
         return rn_io_failure(error, EINVAL, @"Metal I/O requires a local file URL", YES);
@@ -89,9 +90,11 @@ static int rn_io_take_scratch(void *ctx, size_t minimum, rn_io_resource *resourc
                          error:(NSError **)error {
     if (!(self = [super init])) return nil;
     if (!device.rnHandle) return rn_io_failure(error, ENODEV, @"No active Metal I/O device", NO);
-    if (![desc isKindOfClass:MTLIOCommandQueueDescriptor.class] ||
-        (desc.type != MTLIOCommandQueueTypeSerial && desc.type != MTLIOCommandQueueTypeConcurrent))
+    if (![desc isKindOfClass:MTLIOCommandQueueDescriptor.class])
         return rn_io_failure(error, EINVAL, @"Invalid Metal I/O queue descriptor", NO);
+    MTLIOCommandQueueType type = desc.type;
+    if (type != MTLIOCommandQueueTypeSerial && type != MTLIOCommandQueueTypeConcurrent)
+        return rn_io_failure(error, EINVAL, @"Invalid Metal I/O queue type", NO);
     _allocator = desc.scratchBufferAllocator;
     if (_allocator && ![_allocator respondsToSelector:@selector(newScratchBufferWithMinimumSize:)])
         return rn_io_failure(error, EINVAL, @"Invalid Metal I/O scratch allocator", NO);
@@ -103,13 +106,11 @@ static int rn_io_take_scratch(void *ctx, size_t minimum, rn_io_resource *resourc
     }
     _device = device;
     _runtime = device.rnHandle;
-    NSUInteger limit = desc.maxCommandsInFlight;
-    unsigned width = desc.type == MTLIOCommandQueueTypeSerial || limit == 1 ||
-                     desc.maxCommandBufferCount == 1 ? 1 : RN_IO_LANES;
-    int rc = rn_io_queue_init(&_queue, width, desc.maxCommandBufferCount, rn_io_dispatch,
-                              (__bridge void *)self);
+    NSUInteger limit = desc.maxCommandsInFlight, capacity = desc.maxCommandBufferCount;
+    unsigned width = type == MTLIOCommandQueueTypeSerial || limit == 1 || capacity == 1 ? 1 : RN_IO_LANES;
+    int rc = rn_io_queue_init(&_queue, width, capacity, rn_io_dispatch, (__bridge void *)self);
     if (rc) return rn_io_failure(error, rc, @"Metal I/O queue initialization failed", NO);
-    _queue.concurrent = desc.type == MTLIOCommandQueueTypeConcurrent;
+    _queue.concurrent = type == MTLIOCommandQueueTypeConcurrent;
     _pool = (rn_io_pool){.context=(__bridge void *)self, .lock=&_queue.lock,
                          .take=rn_io_take_scratch, .drop=release_objc};
     for (unsigned i = 0; i < width; i++) {
@@ -282,11 +283,10 @@ static void rn_io_notify_job(void *ptr) {
 - (void)rnFail:(int)code message:(NSString *)message {
     @synchronized (self) {
         [self rnCheckEncoding];
-        if (_failure) return;
+        if (_failure || !rn_io_reject(&_job, code)) return;
         NSString *group = _groups.lastObject ?: self.label;
         if (group.length) message = [NSString stringWithFormat:@"%@ (%@)", message, group];
         _failure = rn_io_error(code, message, NO);
-        rn_io_reject(&_job, code);
     }
 }
 - (void)rnKeep:(id)obj {
@@ -464,7 +464,7 @@ static void rn_io_notify_job(void *ptr) {
     rn_io_stats stats = {0};
     rn_io_reader reader = {pread, rn_io_writable, cancel, &stats};
     int rc = rn_io_execute(u, &reader, ops, count, &_progress);
-    if (rc && rc != ECANCELED && u->error[0]) {
+    if ((rc == EIO || rc == ENOMEM) && u->error[0]) {
         NSString *detail = [NSString stringWithUTF8String:u->error];
         _failure = rn_io_error(rc, detail ?: @"Metal I/O upload failed", NO);
     }

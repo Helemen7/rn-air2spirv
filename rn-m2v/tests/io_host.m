@@ -96,6 +96,7 @@ static void factoryTests(id<MTLDevice> dev, NSURL *url) {
     REFUSE(dev, newIOCommandQueueWithDescriptor:foreign);
     REFUSE(dev, newIOFileHandleWithURL:foreign);
     REFUSE(dev, newIOFileHandleWithURL:[NSURL URLWithString:@"file://example.invalid/tmp/rn"]);
+    REFUSE(dev, newIOFileHandleWithURL:[NSURL URLWithString:[url.absoluteString stringByAppendingString:@"%00tail"]]);
     REFUSE(dev, newIOFileHandleWithURL:[NSURL URLWithString:@"https://example.invalid/asset"]);
     REFUSE(dev, newIOFileHandleWithURL:[NSURL fileURLWithPath:NSTemporaryDirectory()]);
     REFUSE(dev, newIOFileHandleWithURL:url compressionMethod:MTLIOCompressionMethodLZ4);
@@ -375,6 +376,17 @@ static void failures(id<MTLDevice> dev, NSURL *url) {
     [c loadBytes:dst size:16 sourceHandle:f sourceHandleOffset:0];
     finish(c, MTLIOStatusComplete);
     CHECK(f.label == nil && !memcmp(dst,bytes,16)); // Keep f alive.
+
+    MTLIOCommandQueueDescriptor *desc = [MTLIOCommandQueueDescriptor new];
+    desc.maxCommandBufferCount = 1;
+    id<MTLIOCommandQueue> limited = [dev newIOCommandQueueWithDescriptor:desc error:NULL];
+    ticket = [limited commandBuffer]; [ticket enqueue];
+    c = [limited commandBuffer]; [c enqueue];
+    [c loadBytes:dst size:1 sourceHandle:foreign sourceHandleOffset:0];
+    finish(c,MTLIOStatusError);
+    NSError *underlying = c.error.userInfo[NSUnderlyingErrorKey];
+    CHECK([underlying.domain isEqual:NSPOSIXErrorDomain] && underlying.code == EAGAIN);
+    finish(ticket,MTLIOStatusComplete);
 }
 
 static void lifetime(NSURL *url) {
@@ -414,7 +426,8 @@ int main(int argc, char **argv) {
             metadata(@(argv[1]));
             return 0;
         }
-        CHECK(argc == 1 && !rn_probe_admitted() && !NSClassFromString(@"RedNaviMTLDevice"));
+        CHECK(argc == 1 && !rn_probe_admitted() && !rn_device_admitted(0) &&
+              !NSClassFromString(@"RedNaviMTLDevice"));
         NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory()
             stringByAppendingPathComponent:[NSUUID UUID].UUIDString]];
         for (unsigned i = 0; i < sizeof(bytes); i++) bytes[i] = (uint8_t)(i*19+7);

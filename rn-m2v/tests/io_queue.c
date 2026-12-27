@@ -82,6 +82,7 @@ typedef struct sample {
     bool submit_follow;
     int result;
     atomic_int ran, notified, released;
+    atomic_bool callback_done;
     uint8_t data[8];
 } sample;
 
@@ -118,6 +119,7 @@ static void notify(void *owner) {
         if (s->submit_follow) assert(commit(s->follow));
         assert(!rn_io_wait(&s->follow->job));
     }
+    atomic_store(&s->callback_done,true);
 }
 static void release_owner(void *owner) {
     sample *s = owner;
@@ -191,10 +193,12 @@ static void rejection(void) {
     sample first, full, cancelled, next;
     init(&first,&q,0); init(&full,&q,8); init(&cancelled,&q,16); init(&next,&q,0);
     rn_io_enqueue(&first.job);
+    rn_io_enqueue(&full.job);
+    assert(!rn_io_reject(&full.job,EFAULT));
     assert(commit(&full)); done(&full,EAGAIN);
     assert(!full.ran);
-    rn_io_reject(&first.job,EXDEV);
-    rn_io_reject(&first.job,EIO);
+    assert(rn_io_reject(&first.job,EXDEV));
+    assert(!rn_io_reject(&first.job,EIO));
     rn_io_cancel(&first.job);
     assert(commit(&first)); done(&first,EXDEV);
     assert(!first.ran);
@@ -502,6 +506,67 @@ static void saturated(void) {
     }
 }
 
+enum { SUBMITTERS = 8 };
+typedef struct {
+    sample *s;
+    gate *start, *committed, *observing;
+    atomic_uint submitted, accepted, watchers;
+    int expected;
+} contention;
+
+static void *submitter(void *context) {
+    contention *test = context;
+    sample *s = test->s;
+    wait_gate(test->start);
+    rn_io_enqueue(&s->job);
+    if (test->expected) rn_io_cancel(&s->job);
+    if (commit(s)) test->accepted++;
+    assert(!rn_io_reject(&s->job,EFAULT)); // Closed regardless of who won.
+    if (++test->submitted == SUBMITTERS) signal_gate(test->committed);
+    wait_gate(s->handler);
+    bool terminal;
+    assert(rn_io_result(&s->job,&terminal) == test->expected && terminal);
+    if (++test->watchers == SUBMITTERS) signal_gate(test->observing);
+    assert(rn_io_wait(&s->job) == test->expected && atomic_load(&s->callback_done));
+    return NULL;
+}
+
+static void competing_commits(void) {
+    const int results[] = {0, ECANCELED, EXDEV};
+    for (size_t k=0; k<sizeof(results)/sizeof(results[0]); ++k) {
+        queue q;
+        create(&q,2,2);
+        gate start = GATE, committed = GATE, observing = GATE, handler = GATE, resume = GATE;
+        sample ticket, s;
+        init(&ticket,&q,0); init(&s,&q,8);
+        rn_io_enqueue(&ticket.job);
+        rn_io_barrier(&q.queue);
+        if (results[k] == EXDEV) rn_io_reject(&s.job,EXDEV);
+        s.handler = &handler; s.resume = &resume;
+        pthread_t threads[SUBMITTERS];
+        contention test = {.s=&s,.start=&start,.committed=&committed,.observing=&observing,
+                           .expected=results[k]};
+        for (int i=0; i<SUBMITTERS; ++i)
+            assert(!pthread_create(threads+i,NULL,submitter,&test));
+        signal_gate(&start);
+        wait_gate(&committed);
+        assert(test.accepted == 1 && !s.ran);
+        pending(&s);
+        assert(commit(&ticket));
+        wait_gate(&observing);
+        assert(!s.callback_done && !s.released && s.notified == 1);
+        signal_gate(&resume);
+        for (int i=0; i<SUBMITTERS; ++i) assert(!pthread_join(threads[i],NULL));
+        done(&ticket,0); done(&s,results[k]);
+        join_workers();
+        assert(s.released == 1 && s.ran == !results[k]);
+        if (!results[k]) assert(!memcmp(s.data,"IJKLMNOP",8));
+        close_gate(&start); close_gate(&committed); close_gate(&observing);
+        close_gate(&handler); close_gate(&resume);
+        destroy(&q);
+    }
+}
+
 static void stress(void) {
     queue q;
     create(&q,2,0);
@@ -546,6 +611,7 @@ int main(void) {
     drop_last_owner();
     timelines();
     saturated();
+    competing_commits();
     stress();
     assert(!fclose(file));
     puts("I/O queues, barriers, shared events, first error, callback reentry, retirement and 576 racing jobs passed");
