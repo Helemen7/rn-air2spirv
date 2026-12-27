@@ -22,3 +22,10 @@ static id rn4_queue(RedNaviM2VDevice *device, MTL4CommandQueueDescriptor *desc, 
         return rn_pipeline_error(error, @"Metal 4 runtime queue creation failed");
     return [[RNM2V4Queue alloc] initWithQueue:queue descriptor:desc];
 }
+
+// Only the three scalar getters later in plugin.m publish Metal 4 names.
+// Call the original C functions unchanged. No symbols, other translation
+// units, earlier argument-buffer encoders or exported bytes are redirected.
+#define rn_m2v_buffer_gpu_address(h) rn4_export(self, RN4_BUFFER, (rn_m2v_buffer_gpu_address)(h))
+#define rn_m2v_texture_gpu_resource_id(h) rn4_export(self, RN4_TEXTURE, (rn_m2v_texture_gpu_resource_id)(h))
+#define rn_m2v_sampler_gpu_resource_id(h) rn4_export(self, RN4_SAMPLER, (rn_m2v_sampler_gpu_resource_id)(h))

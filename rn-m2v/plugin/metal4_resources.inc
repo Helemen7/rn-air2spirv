@@ -47,8 +47,13 @@ static void rn4_require(rn4_result result) {
 
 static char rn4_catalog_key, rn4_publication_key;
 
-static uint64_t rn4_export(id object, id device, rn4_kind kind, uint64_t value, uint64_t length) {
-    if (!value || !device || !length || objc_getAssociatedObject(object, &rn4_publication_key)) return value;
+static uint64_t rn4_export(id object, rn4_kind kind, uint64_t value) {
+    // Repeated getters need neither another device/length message nor a
+    // catalog lock. The resource and its publication have the same lifetime.
+    if (!value || objc_getAssociatedObject(object, &rn4_publication_key)) return value;
+    id device = [object device];
+    uint64_t length = kind == RN4_BUFFER ? ((RedNaviM2VBuffer *)object).length : 1;
+    if (!device || !length) return value;
     @synchronized (device) {
         if (objc_getAssociatedObject(object, &rn4_publication_key)) return value;
         RNM2V4Catalog *index = objc_getAssociatedObject(device, &rn4_catalog_key);

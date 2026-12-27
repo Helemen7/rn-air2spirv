@@ -15,13 +15,19 @@ static void awaitSignal(dispatch_semaphore_t semaphore) {
 // Non-null identity tokens are checked only by the bridge. They are not
 // stored in the base classes' owning ivars or passed to Rust.
 static char token;
+@interface HostLifetime : NSObject
+@property(nonatomic, strong) dispatch_semaphore_t released;
+@end
+@implementation HostLifetime
+- (void)dealloc { dispatch_semaphore_signal(_released); }
+@end
 @interface HostBuffer : RedNaviM2VBuffer
 @property(nonatomic) uint64_t base;
 - (uint64_t)gpuAddress;
 @end
 @implementation HostBuffer
 - (rn_m2v_buffer *)handle { return (void *)&token; }
-- (uint64_t)gpuAddress { return rn4_export(self, self.device, RN4_BUFFER, _base, self.length); }
+- (uint64_t)gpuAddress { return rn4_export(self, RN4_BUFFER, _base); }
 @end
 @interface HostTexture : RedNaviM2VTexture
 - (MTLResourceID)gpuResourceID;
@@ -29,7 +35,7 @@ static char token;
 @implementation HostTexture
 - (rn_m2v_texture *)handle { return (void *)&token; }
 - (MTLResourceID)gpuResourceID {
-    return (MTLResourceID){rn4_export(self, self.device, RN4_TEXTURE, 0x8888, 1)};
+    return (MTLResourceID){rn4_export(self, RN4_TEXTURE, 0x8888)};
 }
 @end
 @interface HostSampler : RedNaviM2VSampler
@@ -38,7 +44,7 @@ static char token;
 @implementation HostSampler
 - (rn_m2v_sampler *)handle { return (void *)&token; }
 - (MTLResourceID)gpuResourceID {
-    return (MTLResourceID){rn4_export(self, self.device, RN4_SAMPLER, 0x9999, 1)};
+    return (MTLResourceID){rn4_export(self, RN4_SAMPLER, 0x9999)};
 }
 @end
 @interface HostState : RedNaviM2VComputeState
@@ -537,6 +543,35 @@ static void runHost(void) {
     }
     [a reset];
     CHECK(trace.declarations == 1);
+
+    // Drain the caller's autoreleases before retirement. The recording
+    // alone must keep the buffer alive after clearing its last table slot.
+    dispatch_semaphore_t released = dispatch_semaphore_create(0);
+    dispatch_semaphore_t waitForRelease = dispatch_semaphore_create(0);
+    uint64_t captured = 0;
+    @autoreleasepool {
+        HostBuffer *value = [HostBuffer new];
+        value.base = 0x50000; value.length = 32; value.device = device;
+        HostLifetime *lifetime = [HostLifetime new];
+        lifetime.released = released;
+        value.deallocGuard = lifetime;
+        captured = value.gpuAddress;
+        [table setAddress:captured atIndex:0];
+        encode(b, a, state, table);
+        [table setAddress:0 atIndex:0];
+        trace.gate = waitForRelease;
+        [q rnCommit:batch count:1 feedback:^(id<MTL4CommitFeedback> f) {
+            CHECK(!f.error);
+            dispatch_semaphore_signal(done);
+        }];
+        trace.gate = nil;
+    }
+    CHECK(dispatch_semaphore_wait(released, DISPATCH_TIME_NOW) != 0);
+    INVALID([a reset]);
+    dispatch_semaphore_signal(waitForRelease);
+    awaitSignal(done); awaitSignal(released);
+    INVALID([table setAddress:captured atIndex:0]);
+    [a reset];
 
     // Two queues must never submit the same sealed recording twice.
     id<MTL4CommandQueue, RNM2V4QueueFeedback> rival = (id)[device newMTL4CommandQueue];
