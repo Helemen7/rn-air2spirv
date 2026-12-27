@@ -4,8 +4,9 @@
 #include <time.h>
 
 enum { SIZE = 16 * 1024 * 1024, STRIP = 4096, RUNS = 9 };
-typedef enum { CONTROL, BYTES, SHARED, SMALL, PRIVATE, TEXTURE, VOLUME } bench;
-static const char *names[] = {"copy-control", "loadBytes", "Shared", "Shared-4KiB", "Private", "RGBA8", "RGBA8-3D"};
+typedef enum { CONTROL, BYTES, SHARED, SMALL, PRIVATE, TEXTURE, VOLUME, STRIPS } bench;
+static const char *names[] = {"copy-control", "loadBytes", "Shared", "Shared-4KiB", "Private", "RGBA8",
+                              "RGBA8-3D", "RGBA8-rows"};
 static bool writable(const void *p, size_t n) { return p && n; }
 static double now(clockid_t clock) {
     struct timespec ts;
@@ -23,7 +24,7 @@ static void measure(bench which, int fd, const uint8_t *src, uint8_t *out) {
     rn_m2v_texture t = {&device,out,8192,SIZE,1,4,0,0};
     rn_io_upload u;
     rn_io_upload_init(&u,&device,0);
-    size_t count = which == SMALL ? SIZE / STRIP : 1;
+    size_t count = which == SMALL || which == STRIPS ? SIZE / STRIP : 1;
     rn_io_request *ops = calloc(count,sizeof(*ops));
     assert(ops);
     for (size_t i=0; i<count; ++i) {
@@ -40,6 +41,13 @@ static void measure(bench which, int fd, const uint8_t *src, uint8_t *out) {
         t = (rn_m2v_texture){&device,out,512,65536,256,4,0,0};
         ops->target.shape = (rn_io_texture){{128,128,256},1,1,1,4,RN_IO_3D};
         ops->region = (rn_io_region){.size={128,128,256}, .row_pitch=512, .image_pitch=65536};
+    }
+    if (which == STRIPS) {
+        t = (rn_m2v_texture){&device,out,STRIP,SIZE,1,4,0,0};
+        for (size_t i=0; i<count; ++i) {
+            ops[i].target.shape = (rn_io_texture){{STRIP/4,count,1},1,1,1,4,RN_IO_2D};
+            ops[i].region = (rn_io_region){.origin={0,i,0},.size={STRIP/4,1,1},.row_pitch=STRIP};
+        }
     }
     uint8_t *stage = which == CONTROL ? malloc(RN_IO_CHUNK) : NULL;
     rn_io_stats stats;
@@ -66,7 +74,8 @@ static void measure(bench which, int fd, const uint8_t *src, uint8_t *out) {
         if (i >= 0) { times[i] = elapsed; cpu[i] = cost; }
         assert(!memcmp(src,out,SIZE));
         assert(stats.file_bytes == SIZE && stats.peak_stage <= RN_IO_CHUNK*RN_IO_SLOTS);
-        assert(stats.reads == SIZE / RN_IO_CHUNK);
+        assert(stats.reads == (which == STRIPS ? SIZE / STRIP : SIZE / RN_IO_CHUNK));
+        if (which == STRIPS) assert(stats.waits == count / RN_IO_BATCH);
         assert(stats.upload_bytes == (which >= PRIVATE ? SIZE : 0));
         if (i>=0) assert(!stats.allocations);
     }
@@ -90,7 +99,7 @@ int main(void) {
     assert(fwrite(data,1,SIZE,f) == SIZE && !fflush(f));
     puts("16 MiB, warm file, median of 9, simulated blit bytes shown separately from adapter copies");
     puts("path            pread   CPU_copy  sim_blit peak_stage   waits  CPU_ms      MiB/s");
-    for (int which=CONTROL; which<=VOLUME; which++) measure(which,fileno(f),data,out);
+    for (int which=CONTROL; which<=STRIPS; which++) measure(which,fileno(f),data,out);
     free(data); free(out);
     assert(!fclose(f));
     return 0;
