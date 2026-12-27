@@ -63,6 +63,44 @@ static void names(void) {
     rn4_index_destroy(&index);
 }
 
+static void name_reuse(void) {
+    rn4_index catalog = {0};
+    char cells[6];
+    rn4_name input = { 0x1000, 4096, cells, RN4_BUFFER };
+    rn4_name output = { 0x2000, 4096, cells+1, RN4_BUFFER };
+    rn4_name overlap = { 0x1ff8, 16, cells+2, RN4_BUFFER };
+    OK(rn4_publish(&catalog, output));
+    OK(rn4_publish(&catalog, input));
+    for (unsigned off = 0; off < 4096; off += 4) {
+        CHECK(rn4_lookup(&catalog, RN4_BUFFER, input.base + off)->cookie == cells);
+        CHECK(rn4_lookup(&catalog, RN4_BUFFER, output.base + off)->cookie == cells+1);
+    }
+    CHECK(catalog.recent[0] && catalog.recent[1]);
+    OK(rn4_publish(&catalog, overlap));
+    CHECK(!catalog.recent[0] && !catalog.recent[1]);
+    // Unique hits near the start/end still may not cache either whole
+    // interval: the last and first words of the two ranges now overlap.
+    CHECK(rn4_lookup(&catalog, RN4_BUFFER, input.base)->cookie == cells);
+    CHECK(rn4_lookup(&catalog, RN4_BUFFER, 0x2fff)->cookie == cells+1);
+    CHECK(!rn4_lookup(&catalog, RN4_BUFFER, 0x1ffc));
+    CHECK(!rn4_lookup(&catalog, RN4_BUFFER, 0x2000));
+    CHECK(!catalog.recent[0] && !catalog.recent[1]);
+    rn4_unpublish(&catalog, overlap);
+    CHECK(rn4_lookup(&catalog, RN4_BUFFER, 0x2000)->cookie == cells+1);
+    rn4_unpublish(&catalog, output);
+    CHECK(!rn4_lookup(&catalog, RN4_BUFFER, 0x2000));
+    output.cookie = cells+3;
+    OK(rn4_publish(&catalog, output));
+    CHECK(rn4_lookup(&catalog, RN4_BUFFER, 0x2000)->cookie == cells+3);
+    OK(rn4_publish(&catalog, (rn4_name){0x2000, 1, cells+4, RN4_TEXTURE}));
+    OK(rn4_publish(&catalog, (rn4_name){0x2000, 1, cells+5, RN4_SAMPLER}));
+    CHECK(rn4_lookup(&catalog, RN4_BUFFER, 0x2000)->cookie == cells+3);
+    CHECK(rn4_lookup(&catalog, RN4_TEXTURE, 0x2000)->cookie == cells+4);
+    CHECK(rn4_lookup(&catalog, RN4_SAMPLER, 0x2000)->cookie == cells+5);
+    CHECK(!rn4_lookup(&catalog, RN4_KINDS, 0x2000));
+    rn4_index_destroy(&catalog);
+}
+
 static void slots(void) {
     rn4_table t = {0};
     CHECK(rn4_table_init(&t, &device, refs, 1, 32, 0, 0, false) == RN4_RANGE);
@@ -624,7 +662,7 @@ static void dependencies(void) {
 }
 
 int main(void) {
-    names(); slots(); snapshots(); execute_ranges(); fence_order(); mixed_passes(); texture_transfers(); lifecycle();
+    names(); name_reuse(); slots(); snapshots(); execute_ranges(); fence_order(); mixed_passes(); texture_transfers(); lifecycle();
     default_limits(); dependencies();
     puts("Metal 4 portable: live names, table snapshots, ordered replay, limits and 5000 resets passed");
     return 0;

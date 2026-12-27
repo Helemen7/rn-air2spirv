@@ -14,8 +14,8 @@ flags=(-std=c11 -Wall -Wextra -Werror -pedantic -pthread)
 mkdir -p target
 work=$(mktemp -d "$PWD/target/metal4.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-for test in core stress bench; do
-    "$cc_bin" "${flags[@]}" -O2 "tests/metal4_$test.c" -o "$work/$test"
+for test in core stress bench lookup; do
+    "$cc_bin" "${flags[@]}" -O2 -Iplugin "tests/metal4_$test.c" -o "$work/$test"
     "$work/$test"
 done
 # GCC ASan/TSan on high-ASLR Linux can conflict with a PIE's address range.

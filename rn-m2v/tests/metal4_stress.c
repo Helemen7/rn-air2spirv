@@ -31,21 +31,30 @@ static void intervals(void) {
             rn4_unpublish(&catalog, intervals[i]);
             intervals[i].cookie = NULL;
         } else {
-            intervals[i] = (rn4_name){1 + roll(512), 1 + roll(32), &intervals[i], RN4_BUFFER};
+            rn4_kind kind = roll(2) ? RN4_BUFFER : (rn4_kind)roll(3);
+            uint64_t length = kind == RN4_BUFFER ? 1 + roll(32) : 1;
+            intervals[i] = (rn4_name){1 + roll(512), length, &intervals[i], kind};
             OK(rn4_publish(&catalog, intervals[i]));
         }
-        uint64_t value = roll(550);
-        unsigned matches = 0;
-        void *expected = NULL;
-        for (unsigned j = 0; j < N; j++) {
-            rn4_name m = intervals[j];
-            if (m.cookie && value >= m.base && value - m.base < m.length) {
-                matches++;
-                expected = m.cookie;
+        unsigned counts[RN4_KINDS] = {0};
+        for (unsigned j = 0; j < N; j++)
+            if (intervals[j].cookie) counts[intervals[j].kind]++;
+        for (unsigned k = 0; k < RN4_KINDS; k++) CHECK(counts[k] == catalog.by_kind[k]);
+        for (unsigned probe = 0; probe < 6; probe++) {
+            rn4_kind kind = probe < 4 ? RN4_BUFFER : (rn4_kind)(probe - 3);
+            uint64_t value = roll(550);
+            unsigned matches = 0;
+            void *expected = NULL;
+            for (unsigned j = 0; j < N; j++) {
+                rn4_name m = intervals[j];
+                if (m.cookie && m.kind == kind && value >= m.base && value - m.base < m.length) {
+                    matches++;
+                    expected = m.cookie;
+                }
             }
+            const rn4_name *found = rn4_lookup(&catalog, kind, value);
+            CHECK(matches == 1 ? found && found->cookie == expected : !found);
         }
-        const rn4_name *found = rn4_lookup(&catalog, RN4_BUFFER, value);
-        CHECK(matches == 1 ? found && found->cookie == expected : !found);
     }
     rn4_index_destroy(&catalog);
 }
@@ -219,6 +228,6 @@ static void concurrent_retirement(void) {
 }
 int main(void) {
     intervals(); differential(); concurrent_retirement();
-    puts("Metal 4 stress: 40000 interval mutations, 24576 dispatch comparisons, 16384 concurrent retirements passed");
+    puts("Metal 4 stress: 40000 mutations, 240000 typed lookups, 24576 dispatch comparisons, 16384 concurrent retirements passed");
     return 0;
 }

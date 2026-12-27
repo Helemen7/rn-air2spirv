@@ -53,6 +53,10 @@ typedef struct {
 typedef struct {
     rn4_entry *items;
     size_t count, capacity;
+    // Recent disjoint buffer ranges only. Zero means unused. One-based
+    // positions never escape the catalog lock or retain an object.
+    uint32_t recent[2];
+    uint32_t by_kind[RN4_KINDS];
 } rn4_index;
 
 static inline void rn4_index_destroy(rn4_index *index) {
@@ -60,15 +64,28 @@ static inline void rn4_index_destroy(rn4_index *index) {
     *index = (rn4_index){0};
 }
 
+// The entries of a kind are contiguous. Search only scalar bases within
+// that slice. For an odd span keep the larger half on either path, so the
+// next step has the same length regardless of the result of the comparison.
 static inline size_t rn4_lower_bound(const rn4_index *index, rn4_kind kind, uint64_t base) {
-    size_t lo = 0, hi = index->count;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        const rn4_name *p = &index->items[mid].name;
-        if (p->kind < kind || (p->kind == kind && p->base < base)) lo = mid + 1;
-        else hi = mid;
+    if ((unsigned)kind >= RN4_KINDS) return index->count;
+    size_t pos = 0, n = index->by_kind[kind];
+    for (unsigned i = 0; i < (unsigned)kind; i++) pos += index->by_kind[i];
+    if (!n) return pos;
+    const rn4_entry *p = index->items + pos;
+    while (n > 1) {
+        size_t step = n / 2;
+        const rn4_entry *next = p + step;
+#if defined(__clang__)
+        // Non-local workloads visit both halves. Keep this comparison
+        // unpredictable for Clang, including on the cold lookup path.
+        p = __builtin_unpredictable(next[-1].name.base < base) ? next : p;
+#else
+        p = next[-1].name.base < base ? next : p;
+#endif
+        n -= step;
     }
-    return lo;
+    return (size_t)(p - index->items) + (p->name.base < base);
 }
 
 // Heap placements can overlap and independent names can be recycled. Keep
@@ -100,6 +117,8 @@ static inline rn4_result rn4_publish(rn4_index *index, rn4_name name) {
     memmove(index->items + at + 1, index->items + at, (index->count - at) * sizeof(rn4_entry));
     index->items[at] = (rn4_entry){ name, 0 };
     index->count++;
+    index->by_kind[name.kind]++;
+    index->recent[0] = index->recent[1] = 0;
     rn4_refresh(index, at, name.kind);
     return RN4_OK;
 }
@@ -111,13 +130,15 @@ static inline void rn4_unpublish(rn4_index *index, rn4_name name) {
         if (item->name.kind != name.kind || item->name.base != name.base) break;
         if (item->name.cookie != name.cookie) continue;
         index->count--;
+        index->by_kind[name.kind]--;
+        index->recent[0] = index->recent[1] = 0;
         memmove(item, item + 1, (index->count - at) * sizeof(*item));
         rn4_refresh(index, at, name.kind);
         break;
     }
 }
 
-static inline const rn4_name *rn4_lookup(const rn4_index *index, rn4_kind kind, uint64_t value) {
+static inline const rn4_entry *rn4_search(const rn4_index *index, rn4_kind kind, uint64_t value) {
     if (!value) return NULL;
     size_t at = rn4_lower_bound(index, kind, value);
     if (at < index->count && index->items[at].name.kind == kind && index->items[at].name.base == value) {
@@ -125,16 +146,44 @@ static inline const rn4_name *rn4_lookup(const rn4_index *index, rn4_kind kind, 
             index->items[at + 1].name.base == value) return NULL;
         at++;
     }
-    const rn4_name *match = NULL;
+    const rn4_entry *match = NULL;
     while (at) {
         const rn4_entry *p = index->items + --at;
         if (p->name.kind != kind || p->through < value) break;
         if (value - p->name.base < p->name.length) {
             if (match) return NULL;
-            match = &p->name;
+            match = p;
         }
     }
     return match;
+}
+
+// Streaming input/output offsets tend to alternate between two ranges.
+// Never cache a hit on a partially overlapping allocation: a later offset
+// could be ambiguous. Every insertion or deletion invalidates both entries.
+static inline const rn4_name *rn4_lookup(rn4_index *index, rn4_kind kind, uint64_t value) {
+    if (kind == RN4_BUFFER) {
+        for (unsigned i = 0; i < 2; i++) {
+            uint32_t at = index->recent[i];
+            if (!at) break;
+            const rn4_name *p = &index->items[at - 1].name;
+            if (value >= p->base && value - p->base < p->length) return p;
+        }
+    }
+    const rn4_entry *found = rn4_search(index, kind, value);
+    if (!found) return NULL;
+    if (kind == RN4_BUFFER) {
+        size_t at = (size_t)(found - index->items);
+        bool before = at && found[-1].name.kind == RN4_BUFFER &&
+                      found[-1].through >= found->name.base;
+        bool after = at + 1 < index->count && found[1].name.kind == RN4_BUFFER &&
+                     found[1].name.base - found->name.base < found->name.length;
+        if (!before && !after) {
+            index->recent[1] = index->recent[0];
+            index->recent[0] = (uint32_t)(at + 1);
+        }
+    }
+    return &found->name;
 }
 
 typedef struct {
