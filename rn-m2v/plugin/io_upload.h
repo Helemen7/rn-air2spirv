@@ -172,6 +172,35 @@ static inline int rn_io_upload_buffer(rn_io_upload *u, const rn_io_reader *r,
     return 0;
 }
 
+// Preserve both pitches of an aligned 3D source. Never read the trailing
+// padding of the last image (it may end exactly at EOF). Preflight proved
+// row*height <= image span <= image pitch <= RN_IO_CHUNK on this path.
+static inline int rn_io_upload_volume(rn_io_upload *u, const rn_io_reader *r, int fd,
+                                      uint64_t src, rn_m2v_texture *dst, rn_io_region region,
+                                      rn_io_layout layout) {
+    rn_io_xyz p = region.origin, n = region.size;
+    size_t pitch = n.y == 1 ? layout.row : layout.row_pitch;
+    size_t image = (n.y - 1) * pitch + layout.row;
+    for (uint64_t z = 0; z < n.z; ) {
+        rn_io_slot *s;
+        int rc = rn_io_reserve(u, r, image, &s);
+        if (rc) return rc;
+        size_t count = 1 + (s->loan.capacity - s->used - image) / layout.image_pitch;
+        if (count > n.z - z) count = n.z - z;
+        size_t span = (count - 1) * layout.image_pitch + image;
+        rc = rn_io_read(r, fd, src + z * layout.image_pitch, s->loan.mapping + s->used, span);
+        if (rc) return rc;
+        if (rn_m2v_blit_copy_buffer_to_texture(s->command, s->buffer, s->used, pitch,
+                count > 1 ? layout.image_pitch : 0, (uint32_t)n.x, (uint32_t)n.y, (uint32_t)count,
+                dst, 0, (uint32_t)region.level, (uint32_t)p.x, (uint32_t)p.y, (uint32_t)(p.z + z),
+                0, u->error, sizeof(u->error))) return EIO;
+        rn_io_advance(s, span);
+        r->stats->upload_bytes += count * layout.row * n.y;
+        z += count;
+    }
+    return 0;
+}
+
 // Split only between whole texels. Read modest row padding in the same pread
 // when the blit can skip it. Odd or very large file strides are gathered
 // directly into adjacent staging rows, without a second packing buffer.
@@ -179,6 +208,12 @@ static inline int rn_io_upload_texture(rn_io_upload *u, const rn_io_reader *r, i
                                        uint64_t src, rn_m2v_texture *dst, uint64_t texel,
                                        rn_io_region region, rn_io_layout layout) {
     rn_io_xyz p = region.origin, n = region.size;
+    if (n.z > 1 && layout.image_pitch <= RN_IO_CHUNK &&
+        layout.row_pitch % texel == 0 && layout.image_pitch % texel == 0) {
+        size_t packed = layout.row * n.y;
+        if (layout.image_pitch <= packed + packed / 4)
+            return rn_io_upload_volume(u, r, fd, src, dst, region, layout);
+    }
     for (uint64_t z = 0; z < n.z; z++) {
         for (uint64_t x = 0; x < layout.row; ) {
             size_t row = layout.row - x < RN_IO_CHUNK ? layout.row - x : RN_IO_CHUNK;

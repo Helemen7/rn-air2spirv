@@ -454,7 +454,7 @@ static void textures(void) {
         size_t w = width-ox-i%9, h = line ? 1 : height-oy-i%4, d = volume ? 4 : 1;
         size_t row = w*pixel;
         size_t pitch = row + (i % 4 == 0 ? 0 : i % 4 == 1 ? pixel : i % 4 == 2 ? 1 : 127);
-        size_t image = (h-1)*pitch + row + 31;
+        size_t image = (h-1)*pitch + row + (i % 3 == 0 ? 0 : i % 3 == 1 ? 2*pixel : 31);
         size_t span = (d-1)*image + (h-1)*pitch + row;
         size_t src = i % 2 ? BYTES - span : 17;
         op.file.offset = src;
@@ -476,12 +476,30 @@ static void textures(void) {
                        file_data + src + z*image + y*pitch, row);
         assert(!execute(&op, 1));
         assert(op.layout.span == span && stats.upload_bytes == row*h*d);
+        if (volume && !(pitch%pixel) && !(image%pixel) && image <= row*h + row*h/4)
+            assert(stats.reads == 1 && stats.file_bytes == span && stats.submits == 1);
         assert(stats.file_bytes >= stats.upload_bytes && stats.file_bytes <= span);
         assert(!memcmp(oracle, output, total));
         op.file.offset = BYTES - span + 1;
         assert(execute(&op, 1) == ENODATA && !stats.reads);
         assert(!memcmp(oracle, output, total));
     }
+    // Dense 3D with padded images and nonzero x/y/z at mip 1. The source
+    // ends at the last useful texel and spans two full batches plus a tail.
+    t = (rn_m2v_texture){&device,output+GUARD,264,66*264,135,4,0,1};
+    op.target.shape = (rn_io_texture){{132,132,270},2,1,1,4,RN_IO_3D};
+    op.region = (rn_io_region){{2,3,4},{61,62,130},0,1,256,16384};
+    size_t last_image = 61*256 + 61*4;
+    op.file.offset = BYTES - (129*16384 + last_image);
+    memset(output,PAD,BYTES);
+    memset(oracle,PAD,BYTES);
+    for (size_t z = 0; z < 130; ++z)
+        for (size_t y = 0; y < 62; ++y)
+            memcpy(oracle+GUARD+(z+4)*t.image_pitch+(y+3)*t.pitch+8,
+                   file_data+op.file.offset+z*16384+y*256,61*4);
+    assert(!execute(&op,1) && stats.reads == 3 && stats.submits == 3);
+    assert(stats.file_bytes == op.layout.span-2*(16384-last_image));
+    assert(stats.upload_bytes == 130*62*61*4 && !memcmp(output,oracle,BYTES));
     free(oracle);
     // A multi-chunk upload with file padding that can be skipped by blit.
     t = (rn_m2v_texture){&device, output+GUARD, 4096, 4096*768, 1, 4, 1, 1};
