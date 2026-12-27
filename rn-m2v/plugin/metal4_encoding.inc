@@ -154,7 +154,7 @@ static rn4_image rn4_direct_image(id<MTLTexture> texture, id device) {
                         texture.width, texture.height, texture.mipmapLevelCount, texture.pixelFormat, 0 };
     // Only linear, uncompressed color texels with an unambiguous byte size.
     if (texture.textureType != MTLTextureType2D || texture.depth != 1 || texture.arrayLength != 1 ||
-        texture.sampleCount != 1 || texture.storageMode == MTLStorageModeMemoryless) return image;
+        texture.sampleCount != 1) return image;
     switch (texture.pixelFormat) {
         case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm:
         case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB:

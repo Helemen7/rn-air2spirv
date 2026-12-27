@@ -17,12 +17,14 @@ static void awaitSignal(dispatch_semaphore_t semaphore) {
 static char token;
 @interface HostBuffer : RedNaviM2VBuffer
 @property(nonatomic) uint64_t base;
+- (uint64_t)gpuAddress;
 @end
 @implementation HostBuffer
 - (rn_m2v_buffer *)handle { return (void *)&token; }
 - (uint64_t)gpuAddress { return rn4_export(self, self.device, RN4_BUFFER, _base, self.length); }
 @end
 @interface HostTexture : RedNaviM2VTexture
+- (MTLResourceID)gpuResourceID;
 @end
 @implementation HostTexture
 - (rn_m2v_texture *)handle { return (void *)&token; }
@@ -31,6 +33,7 @@ static char token;
 }
 @end
 @interface HostSampler : RedNaviM2VSampler
+- (MTLResourceID)gpuResourceID;
 @end
 @implementation HostSampler
 - (rn_m2v_sampler *)handle { return (void *)&token; }
@@ -154,6 +157,10 @@ static char token;
 }
 - (void)updateFence:(id<MTLFence>)fence { CHECK(fence); [_command.trace.ops addObject:@"update"]; }
 - (void)waitForFence:(id<MTLFence>)fence { CHECK(fence); [_command.trace.ops addObject:@"wait"]; }
+- (void)setThreadgroupMemoryLength:(NSUInteger)bytes atIndex:(NSUInteger)index {
+    CHECK(bytes == 128 && index == 2);
+    [_command.trace.ops addObject:@"memory"];
+}
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h {
     CHECK(w == 16 && h == 8);
     [_command.trace.ops addObject:@"imageblock"];
@@ -213,6 +220,7 @@ static char token;
 @property(nonatomic, strong) HostTrace *trace;
 @end
 @implementation HostDevice
+- (NSUInteger)maxThreadgroupMemoryLength { return 4096; }
 - (rn_m2v_device *)rnHandle { return (void *)&token; }
 - (id)newCommandQueue {
     HostQueue *queue = [HostQueue new];
@@ -224,9 +232,17 @@ static char token;
 
 static const char *abi(const char *type) {
     while (*type && strchr("rnNoORV", *type)) type++;
-    if (*type == '^' || *type == '*') return "^";
-    if (*type == '@') return "@";
+    if (*type == '@' && type[1] != '?') return "@";
     return type;
+}
+static void checkTypes(Method m, const char *types) {
+    CHECK(m && types);
+    NSMethodSignature *a = [NSMethodSignature signatureWithObjCTypes:types];
+    NSMethodSignature *b = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
+    CHECK(a && b && a.numberOfArguments == b.numberOfArguments);
+    CHECK(!strcmp(abi(a.methodReturnType), abi(b.methodReturnType)));
+    for (NSUInteger j = 2; j < a.numberOfArguments; j++)
+        CHECK(!strcmp(abi([a getArgumentTypeAtIndex:j]), abi([b getArgumentTypeAtIndex:j])));
 }
 static void checkABI(Class cls, Protocol *protocol) {
     CHECK(class_conformsToProtocol(cls, protocol));
@@ -237,13 +253,7 @@ static void checkABI(Class cls, Protocol *protocol) {
         for (unsigned i = 0; i < count; i++) {
             Method m = class_getInstanceMethod(cls, methods[i].name);
             if (!m && !required) continue;
-            CHECK(m);
-            NSMethodSignature *a = [NSMethodSignature signatureWithObjCTypes:methods[i].types];
-            NSMethodSignature *b = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
-            CHECK(a.numberOfArguments == b.numberOfArguments);
-            CHECK(!strcmp(abi(a.methodReturnType), abi(b.methodReturnType)));
-            for (NSUInteger j = 2; j < a.numberOfArguments; j++)
-                CHECK(!strcmp(abi([a getArgumentTypeAtIndex:j]), abi([b getArgumentTypeAtIndex:j])));
+            checkTypes(m, methods[i].types);
         }
         free(methods);
     }
@@ -259,14 +269,19 @@ static void metadata(BOOL registered) {
     checkABI(RNM2V4Feedback.class, @protocol(MTL4CommitFeedback));
     Class accel = NSClassFromString(@"RedNaviMTLDevice");
     CHECK((accel != Nil) == registered);
-    if (registered) {
-        SEL factories[] = { @selector(newCommandAllocator), @selector(newCommandBuffer),
-            @selector(newMTL4CommandQueue), @selector(newCommandAllocatorWithDescriptor:error:),
-            @selector(newArgumentTableWithDescriptor:error:), @selector(newMTL4CommandQueueWithDescriptor:error:) };
-        for (unsigned i = 0; i < sizeof(factories)/sizeof(*factories); i++) {
-            Method source = class_getInstanceMethod(RedNaviM2VDevice.class, factories[i]);
-            Method installed = class_getInstanceMethod(accel, factories[i]);
-            CHECK(source && installed && method_getImplementation(source) == method_getImplementation(installed));
+    SEL factories[] = { @selector(newCommandAllocator), @selector(newCommandBuffer),
+        @selector(newMTL4CommandQueue), @selector(newCommandAllocatorWithDescriptor:error:),
+        @selector(newArgumentTableWithDescriptor:error:), @selector(newMTL4CommandQueueWithDescriptor:error:) };
+    for (unsigned i = 0; i < sizeof(factories)/sizeof(*factories); i++) {
+        SEL sel = factories[i];
+        struct objc_method_description desc = protocol_getMethodDescription(@protocol(MTLDevice), sel, YES, YES);
+        if (!desc.types) desc = protocol_getMethodDescription(@protocol(MTLDevice), sel, NO, YES);
+        Method source = class_getInstanceMethod(RedNaviM2VDevice.class, sel);
+        checkTypes(source, desc.types);
+        if (registered) {
+            Method installed = class_getInstanceMethod(accel, sel);
+            checkTypes(installed, desc.types);
+            CHECK(method_getImplementation(source) == method_getImplementation(installed));
             CHECK(!strcmp(method_getTypeEncoding(source), method_getTypeEncoding(installed)));
         }
     }
@@ -329,6 +344,11 @@ static void runHost(void) {
     tex.device = device;
     HostSampler *sampler = [HostSampler new];
     sampler.device = device;
+    tex.framebufferOnly = YES;
+    INVALID([table setTexture:tex.gpuResourceID atIndex:0]);
+    tex.framebufferOnly = NO; tex.storageMode = MTLStorageModeMemoryless;
+    INVALID([table setTexture:tex.gpuResourceID atIndex:0]);
+    tex.storageMode = MTLStorageModeShared;
     [table setTexture:tex.gpuResourceID atIndex:0];
     [table setSamplerState:sampler.gpuResourceID atIndex:0];
     [table setAddress:buffer.gpuAddress attributeStride:16 atIndex:1];
@@ -498,6 +518,37 @@ static void runHost(void) {
     [a reset];
     CHECK(trace.declarations == 1);
 
+    // Two queues must never submit the same sealed recording twice.
+    id<MTL4CommandQueue, RNM2V4QueueFeedback> rival = (id)[device newMTL4CommandQueue];
+    for (unsigned round = 0; round < 32; round++) {
+        encode(b, a, state, table);
+        NSUInteger before = trace.made;
+        __block unsigned won = 0, refused = 0;
+        dispatch_group_t group = dispatch_group_create();
+        for (unsigned i = 0; i < 2; i++) {
+            id<MTL4CommandQueue, RNM2V4QueueFeedback> contender = i ? q : rival;
+            dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                @autoreleasepool {
+                    id<MTL4CommandBuffer> list[] = {b};
+                    @try {
+                        [contender rnCommit:list count:1 feedback:^(id<MTL4CommitFeedback> f) {
+                            CHECK(!f.error);
+                            dispatch_semaphore_signal(done);
+                        }];
+                        @synchronized (trace) { won++; }
+                    } @catch (NSException *exception) {
+                        CHECK([exception.name isEqual:NSInvalidArgumentException]);
+                        @synchronized (trace) { refused++; }
+                    }
+                }
+            });
+        }
+        CHECK(!dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)));
+        awaitSignal(done);
+        CHECK(won == 1 && refused == 1 && trace.made == before+1);
+        [a reset];
+    }
+
     // A Metal 4 encoder can mix transfers with compute. The second dispatch
     // does not reselect the pipeline or the table.
     HostBuffer *src = [HostBuffer new], *dst = [HostBuffer new];
@@ -510,6 +561,7 @@ static void runHost(void) {
     [sequence setComputePipelineState:(id)state];
     [sequence setArgumentTable:table];
     [sequence setImageblockWidth:16 height:8];
+    [sequence setThreadgroupMemoryLength:128 atIndex:2];
     [sequence dispatchThreads:one threadsPerThreadgroup:one];
     [sequence barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit
                       visibilityOptions:MTL4VisibilityOptionDevice];
@@ -525,8 +577,8 @@ static void runHost(void) {
         dispatch_semaphore_signal(done);
     }];
     awaitSignal(done);
-    CHECK([trace.ops isEqual:(@[@"begin", @"pso", @"imageblock", @0, @"threads", @"barrier", @"end",
-        @"blit", @"copy", @"fill", @"end", @"begin", @"pso", @"imageblock", @0, @"groups", @"end"])]);
+    CHECK([trace.ops isEqual:(@[@"begin", @"pso", @"imageblock", @"memory", @0, @"threads", @"barrier", @"end",
+        @"blit", @"copy", @"fill", @"end", @"begin", @"pso", @"imageblock", @"memory", @0, @"groups", @"end"])]);
     [a reset];
     [b beginCommandBufferWithAllocator:a];
     sequence = [b computeCommandEncoder];

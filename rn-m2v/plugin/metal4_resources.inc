@@ -81,7 +81,8 @@ static BOOL rn4_live(id object, id device, rn4_kind kind) {
         case RN4_TEXTURE: {
             RedNaviM2VTexture *t = object;
             return [t isKindOfClass:RedNaviM2VTexture.class] && t.device == device && t.handle &&
-                   !t.framebufferOnly && ![(id<MTLTexture>)t isAliasable];
+                   !t.framebufferOnly && t.storageMode != MTLStorageModeMemoryless &&
+                   ![(id<MTLTexture>)t isAliasable];
         }
         case RN4_SAMPLER: {
             RedNaviM2VSampler *s = object;
