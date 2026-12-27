@@ -542,6 +542,75 @@ static void strips(void) {
     filled(output,sizeof(oracle));
 }
 
+static uint64_t random_span(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    return *state = x;
+}
+
+static void spans(void) {
+    // Independent wide-arithmetic oracle; no big allocations or file reads.
+    // Inputs use the whole u32 extent and u64 stride domains.
+    uint64_t state = 0x760033;
+    unsigned valid = 0, short_pitch = 0, overflow = 0;
+    for (unsigned iteration=0; iteration<32768; ++iteration) {
+        uint64_t w = 1 + random_span(&state)%UINT32_MAX;
+        uint64_t h = iteration%7 ? 1+random_span(&state)%UINT32_MAX : 1;
+        uint64_t d = iteration%5 ? 1+random_span(&state)%UINT32_MAX : 1;
+        uint64_t texel = UINT64_C(1) << (iteration%5);
+        uint64_t row = w*texel;
+        uint64_t pitches[] = {row, row-1, 0, UINT64_MAX, random_span(&state),
+                              row+1, UINT64_MAX/h, row+random_span(&state)%4096};
+        uint64_t pitch = pitches[random_span(&state)%8];
+        uint64_t resolved = !pitch && h==1 ? row : pitch;
+        __uint128_t image = (__uint128_t)(h-1)*resolved+row;
+        uint64_t base = image > UINT64_MAX ? UINT64_MAX : (uint64_t)image;
+        uint64_t strides[] = {base, base-1, 0, UINT64_MAX, random_span(&state),
+                              base, UINT64_MAX/d, base+random_span(&state)%4096};
+        uint64_t step = strides[random_span(&state)%8];
+        uint64_t stride = !step && d==1 ? base : step;
+        __uint128_t span = (__uint128_t)(d-1)*stride+image;
+        rn_io_texture shape = {{w,h,d},1,1,1,texel,RN_IO_3D};
+        rn_io_region region = {.size={w,h,d},.row_pitch=pitch,.image_pitch=step};
+        rn_io_layout layout;
+        int rc = rn_io_texture_layout(shape,region,&layout);
+        if (resolved < row || (image <= UINT64_MAX && stride < image)) {
+            assert(rc == EINVAL);
+            short_pitch++;
+        } else if (span > UINT64_MAX) {
+            assert(rc == EOVERFLOW);
+            overflow++;
+        } else {
+            assert(!rc && layout.row == row && layout.row_pitch == resolved);
+            assert(layout.span == span && layout.image_pitch == stride);
+            valid++;
+        }
+    }
+    assert(valid && short_pitch && overflow && valid+short_pitch+overflow == 32768);
+}
+
+static void wide_rows(void) {
+    // Geometry stress beyond a single staging chunk. This is not a device
+    // claim about hardware texture-size limits.
+    const size_t row = MiB+12, source_pitch = row+7, pitch = MiB+32;
+    rn_m2v_texture t = {&device,output+GUARD,pitch,pitch*6,1,4,0,0};
+    rn_io_request op = {.kind=RN_IO_TEXTURE,.file={&device,fd,BYTES-(3*source_pitch+row)},
+        .target={.device=&device,.storage=RN_IO_PRIVATE,.texture=&t,
+                 .shape={{pitch/4,6,1},1,1,1,4,RN_IO_2D}},
+        .region={{2,1,0},{row/4,4,1},0,0,source_pitch,0}};
+    memset(output,PAD,BYTES);
+    assert(!execute(&op,1) && stats.file_bytes == row*4 && stats.upload_bytes == row*4);
+    assert(stats.reads == 8 && stats.peak_stage == 2*MiB);
+    filled(output,GUARD+pitch);
+    for (size_t y=0; y<4; ++y) {
+        uint8_t *line = t.data+(y+1)*pitch;
+        filled(line,8);
+        assert(!memcmp(line+8,file_data+op.file.offset+y*source_pitch,row));
+        filled(line+8+row,pitch-8-row);
+    }
+    filled(t.data+5*pitch,pitch+GUARD);
+}
+
 static void textures(void) {
     // Check every byte of the selected subresource and its surrounding guards.
     // The ABI double independently checks the level, face and slice.
@@ -684,12 +753,14 @@ int main(void) {
     events();
     scratch();
     strips();
+    spans();
+    wide_rows();
     textures();
     rn_io_upload_destroy(&upload);
     io_released(&device);
     assert(!close(fd));
     free(output);
     free(file_data);
-    puts("I/O file, bytes, shared/managed/private buffers, 280 texture layouts, scratch loans, batching, cancellation and retirement passed");
+    puts("I/O file, bytes, buffers, 280 texture layouts, 32768 wide-arithmetic comparisons, scratch, batching and retirement passed");
     return 0;
 }

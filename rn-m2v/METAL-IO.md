@@ -87,7 +87,7 @@ Apple 的公開行為參考 [MTLIOCommandQueueDescriptor](https://developer.appl
 | `newIOCommandQueueWithDescriptor:error:`、`commandBuffer`、`commandBufferWithUnretainedReferences` | `io_queue.c` 的 `order`、`rejection`、`drop_last_owner` | `newQueue`、`failures`、`lifetime` 驗證描述符快照、弱參照消失與裝置保活 |
 | `loadBytes:size:sourceHandle:sourceHandleOffset:` | `raw_bytes`、`file_edges` 檢查短讀、EINTR、前後哨兵、唯讀頁面邊界 | `loads`、`failures` 以真實 VM 檢查跨頁範圍與原始位元組 |
 | `loadBuffer:offset:size:sourceHandle:sourceHandleOffset:` | `buffers`、`grouping`、`faults` 核對偏移、三種模式、修改範圍、延遲上傳與復原 | `loads`、`allocatorTest` 及 `io_offscreen.m` 的 Private 回讀 |
-| `loadTexture:slice:level:size:sourceBytesPerRow:sourceBytesPerImage:destinationOrigin:sourceHandle:sourceHandleOffset:` | `textures`、`strips` 的 280 組配置及額外跨批次 3D、逐列合併和 EOF 反例 | `textureLoad`、`loads` 及 `io_offscreen.m` 的 mip 1、slice 1、非零 origin 與列尾哨兵 |
+| `loadTexture:slice:level:size:sourceBytesPerRow:sourceBytesPerImage:destinationOrigin:sourceHandle:sourceHandleOffset:` | `textures`、`strips` 的 280 組配置及額外跨批次 3D、逐列合併和 EOF 反例，`spans` 另用 128 位運算比對 32,768 組範圍，`wide_rows` 檢查跨 1 MiB 的單列 | `textureLoad`、`loads` 及 `io_offscreen.m` 的 mip 1、slice 1、非零 origin 與列尾哨兵 |
 | `enqueue`、`commit`、`addBarrier`、`enqueueBarrier` | `order`、`barriers`、`faults` 的反序提交、丟棄預約、獨立佇列與提交數 | `loads`、`failures`、離屏初始化先於區域更新 |
 | `tryCancel`、`waitUntilCompleted`、`status`、`error`、`addCompletedHandler:` | `cancellation`、`callbacks`、`competing_commits`、`stress` 的取消時機、回呼循環、八方提交競爭、576 筆排程 | `finish`、`loads`、`failures`、`lifetime` 的首錯、回呼重入與釋放 |
 | `signalEvent:value:`、`waitForEvent:value:` | `events`、`timelines`、`saturated` 覆蓋失敗不發訊、兩筆都在等待、取消和 barrier | `eventWaiters`、`loads` 與離屏一般 Metal 佇列等候 I/O 訊號 |
