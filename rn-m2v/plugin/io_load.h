@@ -14,23 +14,61 @@ static inline bool rn_io_contiguous(const rn_io_request *first, size_t total, co
         total <= UINT64_MAX - first->file.offset && next->file.offset == first->file.offset + total;
 }
 
+// Vertically adjacent strips of a single image, with the same row stride.
+// Preserve the validity of every constituent request: a nonzero image pitch
+// describes the original region, so leave those requests independent.
+static inline bool rn_io_contiguous_rows(const rn_io_request *first, size_t rows,
+                                         const rn_io_request *next) {
+    rn_io_region a = first->region, b = next->region;
+    return first->kind == RN_IO_TEXTURE && next->kind == RN_IO_TEXTURE &&
+        rows && rows <= UINT32_MAX && b.size.y && b.size.y <= UINT32_MAX - rows &&
+        a.level == b.level && a.slice == b.slice && a.size.x == b.size.x &&
+        a.size.z == 1 && b.size.z == 1 && !a.image_pitch && !b.image_pitch &&
+        a.origin.x == b.origin.x && a.origin.z == b.origin.z &&
+        a.origin.y <= UINT32_MAX - rows && a.origin.y + rows == b.origin.y &&
+        a.row_pitch && a.row_pitch == b.row_pitch &&
+        rows <= (UINT64_MAX - first->file.offset) / a.row_pitch &&
+        next->file.offset == first->file.offset + rows * a.row_pitch;
+}
+
+static inline bool rn_io_same_shape(rn_io_texture a, rn_io_texture b) {
+    return a.extent.x == b.extent.x && a.extent.y == b.extent.y && a.extent.z == b.extent.z &&
+        a.levels == b.levels && a.arrays == b.arrays && a.samples == b.samples &&
+        a.texel == b.texel && a.dimension == b.dimension;
+}
+
+static inline rn_io_region rn_io_group_region(const rn_io_request *op) {
+    rn_io_region region = op->region;
+    region.size.y = op->run_size;
+    return region;
+}
+
 // Collapse sequential asset pages before fstat, mapping checks and pread.
 // Never join raw pointers (adjacency does not imply one C allocation), change
 // file/target identity, cross a barrier or alter the caller's request sizes.
 static inline void rn_io_group(rn_io_request *first, size_t remaining) {
     first->run_count = 1;
-    first->run_size = first->size;
-    if (first->kind != RN_IO_BUFFER || !first->size) return;
+    bool texture = first->kind == RN_IO_TEXTURE;
+    first->run_size = texture ? first->region.size.y : first->size;
+    if ((!texture && first->kind != RN_IO_BUFFER) || !first->run_size) return;
     while (first->run_count < remaining) {
         const rn_io_request *next = first + first->run_count;
         size_t total = first->run_size;
-        if (!rn_io_contiguous(first, total, next) ||
+        if (next->kind != first->kind ||
             next->file.fd != first->file.fd || next->file.device != first->file.device ||
-            next->target.device != first->target.device || next->target.buffer != first->target.buffer ||
-            next->target.storage != first->target.storage || next->target.length != first->target.length ||
+            next->target.device != first->target.device || next->target.storage != first->target.storage ||
             next->target.excluded != first->target.excluded)
             break;
-        first->run_size += next->size;
+        if (texture) {
+            if (next->target.texture != first->target.texture ||
+                !rn_io_same_shape(first->target.shape, next->target.shape) ||
+                !rn_io_contiguous_rows(first, total, next)) break;
+            first->run_size += next->region.size.y;
+        } else {
+            if (next->target.buffer != first->target.buffer || next->target.length != first->target.length ||
+                !rn_io_contiguous(first, total, next)) break;
+            first->run_size += next->size;
+        }
         first->run_count++;
     }
 }
@@ -48,7 +86,7 @@ static inline int rn_io_validate(rn_m2v_device *device, const rn_io_reader *r, r
     }
     if (op->kind == RN_IO_TEXTURE) {
         if (!target.texture) return EINVAL;
-        int rc = rn_io_texture_layout(target.shape, op->region, &op->layout);
+        int rc = rn_io_texture_layout(target.shape, rn_io_group_region(op), &op->layout);
         if (rc) return rc;
         return rn_io_file_range(op->file.fd, op->file.offset, op->layout.span);
     }
@@ -123,7 +161,7 @@ static inline int rn_io_execute(rn_io_upload *u, const rn_io_reader *r, rn_io_re
             break;
         case RN_IO_TEXTURE:
             rc = rn_io_upload_texture(u, r, f.fd, f.offset, op->target.texture,
-                                      op->target.shape.texel, op->region, op->layout);
+                                      op->target.shape.texel, rn_io_group_region(op), op->layout);
             break;
         case RN_IO_BUFFER:
         case RN_IO_BYTES:

@@ -261,6 +261,16 @@ static void loads(id<MTLDevice> dev, NSURL *url) {
     memcpy(expected+4*32+8,bytes+22,12);
     CHECK(!memcmp(pixels,expected,sizeof(expected)));
 
+    c = [q commandBuffer];
+    for (NSUInteger row=0; row<4; ++row) {
+        [c loadTexture:(id)t slice:1 level:1 size:MTLSizeMake(4,1,1)
+           sourceBytesPerRow:20 sourceBytesPerImage:0 destinationOrigin:MTLOriginMake(1,1+row,0)
+           sourceHandle:f sourceHandleOffset:8+20*row];
+        memcpy(expected+(1+row)*32+4,bytes+8+20*row,16);
+    }
+    finish(c, MTLIOStatusComplete);
+    CHECK(!memcmp(pixels,expected,sizeof(expected)));
+
     // Adjacent loads bind one range. A barrier, another file handle (even
     // for the same path) or another buffer must start a different range.
     c = [q commandBuffer];

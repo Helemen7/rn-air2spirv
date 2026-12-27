@@ -200,7 +200,8 @@ typedef struct rn_io_request {
     rn_io_region region;
     rn_m2v_event *event;
     uint64_t value;
-    // Scratch values populated only by preflight.
+    // Scratch values populated only by preflight. run_size counts bytes for
+    // bytes/buffer operations and adjacent rows for texture operations.
     size_t run_count, run_size;
     rn_io_layout layout;
     uint8_t *mapped;

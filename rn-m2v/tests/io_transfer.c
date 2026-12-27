@@ -479,6 +479,69 @@ static void scratch(void) {
     rn_io_upload_init(&upload, &device, 0);
 }
 
+static void strips(void) {
+    rn_m2v_texture t = {&device,output+GUARD,32,256,1,4,1,1}, other = t;
+    rn_io_request a[3];
+    size_t start = BYTES-(5*20+16);
+    uint8_t oracle[256+2*GUARD];
+    memset(oracle,PAD,sizeof(oracle));
+    memset(output,PAD,sizeof(oracle));
+    for (size_t i=0; i<3; ++i)
+        a[i] = (rn_io_request){.kind=RN_IO_TEXTURE, .file={&device,fd,start+i*40},
+            .target={.device=&device,.storage=RN_IO_PRIVATE,.texture=&t,
+                     .shape={{16,16,1},2,2,1,4,RN_IO_2D_ARRAY}},
+            .region={{1,1+i*2,0},{4,2,1},1,1,20,0}};
+    for (size_t i=0; i<6; ++i)
+        memcpy(oracle+GUARD+(1+i)*32+4,file_data+start+i*20,16);
+    assert(!execute(a,3) && stats.reads == 1 && stats.submits == 1 && stats.file_bytes == 116);
+    assert(a[0].region.size.y == 2 && a[0].run_count == 3 && a[0].run_size == 6);
+    assert(!memcmp(output,oracle,sizeof(oracle)));
+    rn_io_request separated[] = {a[0],{.kind=RN_IO_BARRIER},a[1],a[2]};
+    memset(output,PAD,sizeof(oracle));
+    assert(!execute(separated,4) && stats.reads == 2 && stats.submits == 2);
+    assert(!memcmp(output,oracle,sizeof(oracle)));
+
+#define DISTINCT(field, value) do { \
+        rn_io_request pair[] = {a[0],a[1]}; \
+        pair[1].field = (value); \
+        rn_io_group(pair,2); \
+        assert(pair[0].run_count == 1); \
+    } while (0)
+    DISTINCT(region.level,0);
+    DISTINCT(region.slice,0);
+    DISTINCT(region.origin.x,0);
+    DISTINCT(region.origin.y,2); // Overlap
+    DISTINCT(region.origin.y,4); // Gap
+    DISTINCT(region.origin.z,1);
+    DISTINCT(region.size.x,3);
+    DISTINCT(region.size.y,0);
+    DISTINCT(region.size.z,2);
+    DISTINCT(region.row_pitch,16);
+    DISTINCT(region.image_pitch,40);
+    DISTINCT(target.texture,&other);
+    DISTINCT(target.storage,RN_IO_MANAGED);
+    DISTINCT(target.excluded,true);
+    DISTINCT(target.shape.samples,4);
+    DISTINCT(file.offset,start+39);
+    DISTINCT(file.offset,start+41);
+    DISTINCT(file.fd,-1);
+    DISTINCT(kind,RN_IO_BARRIER);
+#undef DISTINCT
+    memset(output,PAD,sizeof(oracle));
+    a[2].file.offset++;
+    assert(execute(a,3) == ENODATA && !stats.reads);
+    a[2].file.offset--;
+    a[2].region.size.y = 4;
+    assert(execute(a,3) == ERANGE && !stats.reads);
+    a[2].region.size.y = 0;
+    assert(execute(a,3) == EINVAL && !stats.reads);
+    a[0].file.offset = UINT64_MAX-32;
+    assert(!rn_io_contiguous_rows(a,2,a+1));
+    a[0].region.row_pitch = a[1].region.row_pitch = UINT64_MAX;
+    assert(!rn_io_contiguous_rows(a,2,a+1));
+    filled(output,sizeof(oracle));
+}
+
 static void textures(void) {
     // Check every byte of the selected subresource and its surrounding guards.
     // The ABI double independently checks the level, face and slice.
@@ -620,6 +683,7 @@ int main(void) {
     grouping();
     events();
     scratch();
+    strips();
     textures();
     rn_io_upload_destroy(&upload);
     io_released(&device);

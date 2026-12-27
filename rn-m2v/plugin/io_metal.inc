@@ -320,15 +320,21 @@ static void rn_io_notify_job(void *ptr) {
                 [self rnFail:EINVAL message:@"Invalid Metal I/O destination"];
                 return;
             }
-            // Only a retained file/buffer pair has a stable identity here.
+            // Only a retained file/resource pair has a stable identity here.
             // Keep one pair and bind the combined range once at execution.
-            if (_retained && op.kind == RN_IO_BUFFER && _program.length) {
+            if (_retained && target && _program.length) {
                 rn_io_request *ops = _program.mutableBytes;
                 rn_io_request *last = &ops[_program.length / sizeof(*ops) - 1];
-                if (rn_io_contiguous(last, last->size, &op) && _references.lastObject == target &&
+                if (last->kind == op.kind && _references.lastObject == target &&
                     _references[_references.count - 2] == source) {
-                    last->size += op.size;
-                    return;
+                    if (rn_io_contiguous(last, last->size, &op)) {
+                        last->size += op.size;
+                        return;
+                    }
+                    if (rn_io_contiguous_rows(last, last->region.size.y, &op)) {
+                        last->region.size.y += op.region.size.y;
+                        return;
+                    }
                 }
             }
             [self rnKeep:source];
