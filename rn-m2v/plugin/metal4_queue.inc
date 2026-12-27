@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#import "metal4_feedback.h"
+
 // Lower a whole Metal 4 commit into one existing runtime command. This keeps
 // native submission, event ordering, IOSurface publication and retirement in
 // commands.m. A replay error poisons the command before any GPU submission.
@@ -173,14 +175,11 @@ static NSArray *rn4_take(id device, const id<MTL4CommandBuffer> *buffers, NSUInt
     }
 }
 
-@interface RNM2V4Queue : NSObject <MTL4CommandQueue>
+@interface RNM2V4Queue : NSObject <MTL4CommandQueue, RNM2V4QueueFeedback>
 @property(readonly) id<MTLDevice> device;
 @property(readonly) NSString *label;
 @property(atomic, strong) NSError *rnEventError;
 - (instancetype)initWithQueue:(RedNaviM2VQueue *)queue descriptor:(MTL4CommandQueueDescriptor *)desc;
-// Explicit adapter extension for platforms with opaque MTL4CommitOptions.
-- (void)rnCommit:(const id<MTL4CommandBuffer> [])buffers count:(NSUInteger)count
-        feedback:(MTL4CommitFeedbackHandler)handler;
 @end
 
 @implementation RNM2V4Queue {

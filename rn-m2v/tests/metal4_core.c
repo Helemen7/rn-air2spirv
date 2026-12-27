@@ -119,7 +119,7 @@ static bool emit(void *context, const rn4_op *op) {
 static void snapshots(void) {
     rn4_arena a;
     rn4_record r = {0};
-    rn4_encoder e;
+    rn4_encoder e = {0};
     rn4_table t, small;
     object buf = {1}, next = {1}, tex = {1}, sampler = {1}, pipeline = {1}, fence = {1};
     rn4_resource b = { &buf, &device, RN4_BUFFER, 0x1000, 64 };
@@ -189,7 +189,7 @@ static void snapshots(void) {
 }
 
 static void make_record(rn4_record *r, rn4_arena *a, object *p, unsigned n) {
-    rn4_encoder e;
+    rn4_encoder e = {0};
     OK(rn4_begin(r, a, a->device));
     OK(rn4_compute_begin(&e, r));
     OK(rn4_pipeline(&e, a->device, p, 64));
@@ -203,7 +203,7 @@ static void lifecycle(void) {
     object p = {1};
     rn4_record r = {0}, r2 = {0}, r3 = {0};
     rn4_record *batch[] = { &r, &r2 };
-    rn4_encoder e;
+    rn4_encoder e = {0};
     CHECK(rn4_arena_init(&a, &device, refs, sizeof(rn4_page) - 1) == RN4_RANGE);
     OK(rn4_arena_init(&a, &device, refs, sizeof(rn4_page) * 2));
     OK(rn4_arena_init(&other, &foreign, refs, RN4_DEFAULT_LIMIT));

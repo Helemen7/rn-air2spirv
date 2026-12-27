@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// Real macOS frameworks and adapter, with a recording sink instead of an
+// accelerator. Include the adapter so its private publication helpers stay
+// private. Only this test executable has these subclasses.
+#import "../plugin/plugin.m"
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "metal4_host:%d: %s\n", __LINE__, #x); abort(); } } while (0)
+#define INVALID(call) do { BOOL caught = NO; @try { call; } @catch (NSException *exception) { \
+    caught = [exception.name isEqual:NSInvalidArgumentException]; } CHECK(caught); } while (0)
+
+static void awaitSignal(dispatch_semaphore_t semaphore) {
+    CHECK(dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)) == 0);
+}
+
+// Non-null identity tokens are checked only by the bridge. They are not
+// stored in the base classes' owning ivars or passed to Rust.
+static char token;
+@interface HostBuffer : RedNaviM2VBuffer
+@property(nonatomic) uint64_t base;
+@end
+@implementation HostBuffer
+- (rn_m2v_buffer *)handle { return (void *)&token; }
+- (uint64_t)gpuAddress { return rn4_export(self, self.device, RN4_BUFFER, _base, self.length); }
+@end
+@interface HostTexture : RedNaviM2VTexture
+@end
+@implementation HostTexture
+- (rn_m2v_texture *)handle { return (void *)&token; }
+- (MTLResourceID)gpuResourceID {
+    return (MTLResourceID){rn4_export(self, self.device, RN4_TEXTURE, 0x8888, 1)};
+}
+@end
+@interface HostSampler : RedNaviM2VSampler
+@end
+@implementation HostSampler
+- (rn_m2v_sampler *)handle { return (void *)&token; }
+- (MTLResourceID)gpuResourceID {
+    return (MTLResourceID){rn4_export(self, self.device, RN4_SAMPLER, 0x9999, 1)};
+}
+@end
+@interface HostState : RedNaviM2VComputeState
+@end
+@implementation HostState
+- (rn_m2v_compute *)handle { return (void *)&token; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return 64; }
+- (NSUInteger)allocatedSize { return 1; }
+@end
+@interface HostEvent : RNM2VEvent
+@end
+@implementation HostEvent
+- (rn_m2v_event *)handle { return (void *)&token; }
+@end
+
+@interface HostTrace : NSObject
+@property(nonatomic, strong) NSMutableArray *ops;
+@property(nonatomic, strong) dispatch_semaphore_t gate;
+@property(nonatomic) NSUInteger failDispatch;
+@property(nonatomic) NSUInteger dispatches;
+@property(nonatomic) BOOL failSchedule;
+@property(nonatomic) BOOL failAllocation;
+@property(nonatomic) NSUInteger made;
+@property(nonatomic) NSUInteger submitted;
+@property(nonatomic) NSUInteger retired;
+@property(nonatomic) NSUInteger declarations;
+@end
+@implementation HostTrace
+- (instancetype)init { if ((self = [super init])) _ops = [NSMutableArray array]; return self; }
+@end
+
+@interface HostCommand : RedNaviM2VCommandBuffer
+@property(nonatomic, strong) HostTrace *trace;
+@property(nonatomic, strong) dispatch_semaphore_t gate;
+@property(nonatomic) BOOL failSchedule;
+@end
+@interface HostSink : NSObject
+@property(nonatomic, strong) HostCommand *command;
+@end
+
+@implementation HostSink
+- (void)setComputePipelineState:(id)state { CHECK(state); [_command.trace.ops addObject:@"pso"]; }
+- (void)setBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)i {
+    [_command.trace.ops addObject:buffer ? @(offset) : @"clear"];
+}
+- (void)setBuffer:(id)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
+    [_command.trace.ops addObject:@(stride)];
+    [self setBuffer:buffer offset:offset atIndex:i];
+}
+- (void)setTexture:(id)texture atIndex:(NSUInteger)i {
+    [_command.trace.ops addObject:texture ? @"texture" : @"clear-texture"];
+}
+- (void)setSamplerState:(id)sampler atIndex:(NSUInteger)i {
+    [_command.trace.ops addObject:sampler ? @"sampler" : @"clear-sampler"];
+}
+- (void)rnDispatch:(NSString *)kind {
+    HostTrace *trace = _command.trace;
+    [trace.ops addObject:kind];
+    trace.dispatches++;
+    if (trace.dispatches == trace.failDispatch) [_command recordFailure:@"injected replay error"];
+}
+- (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group { [self rnDispatch:@"threads"]; }
+- (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group { [self rnDispatch:@"groups"]; }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { [_command.trace.ops addObject:@"barrier"]; }
+- (void)endEncoding { [_command.trace.ops addObject:@"end"]; }
+@end
+
+@implementation HostCommand
+- (id)computeCommandEncoder {
+    HostSink *sink = [HostSink new];
+    sink.command = self;
+    [_trace.ops addObject:@"begin"];
+    return sink;
+}
+- (void)rnHold:(id)object {
+    if ([object isKindOfClass:HostState.class]) _trace.declarations++;
+    [super rnHold:object];
+}
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value { [_trace.ops addObject:@(value)]; }
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value { [_trace.ops addObject:@(value)]; }
+- (BOOL)rnSubmit { _trace.submitted++; return YES; }
+- (BOOL)rnAwaitSchedule {
+    if (_failSchedule) [self recordFailure:@"injected schedule failure"];
+    return !_failSchedule;
+}
+- (void)rnAwaitRetirement {
+    if (_gate) awaitSignal(_gate);
+    _trace.retired++;
+}
+@end
+
+@interface HostQueue : RedNaviM2VQueue
+@property(nonatomic, strong) HostTrace *trace;
+@end
+@implementation HostQueue
+- (rn_m2v_queue *)handle { return (void *)&token; }
+- (id)commandBuffer {
+    if (_trace.failAllocation) return nil;
+    HostCommand *command = [HostCommand new];
+    command.queue = self;
+    command.trace = _trace;
+    command.gate = _trace.gate;
+    command.failSchedule = _trace.failSchedule;
+    _trace.made++;
+    return command;
+}
+@end
+
+@interface HostDevice : RedNaviM2VDevice
+@property(nonatomic, strong) HostTrace *trace;
+@end
+@implementation HostDevice
+- (rn_m2v_device *)rnHandle { return (void *)&token; }
+- (id)newCommandQueue {
+    HostQueue *queue = [HostQueue new];
+    queue.device = self;
+    queue.trace = _trace;
+    return queue;
+}
+@end
+
+static const char *abi(const char *type) {
+    while (*type && strchr("rnNoORV", *type)) type++;
+    if (*type == '^' || *type == '*') return "^";
+    if (*type == '@') return "@";
+    return type;
+}
+static void checkABI(Class cls, Protocol *protocol) {
+    CHECK(class_conformsToProtocol(cls, protocol));
+    for (int required = 0; required <= 1; required++) {
+        unsigned count = 0;
+        struct objc_method_description *methods =
+            protocol_copyMethodDescriptionList(protocol, required, YES, &count);
+        for (unsigned i = 0; i < count; i++) {
+            Method m = class_getInstanceMethod(cls, methods[i].name);
+            if (!m && !required) continue;
+            CHECK(m);
+            NSMethodSignature *a = [NSMethodSignature signatureWithObjCTypes:methods[i].types];
+            NSMethodSignature *b = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
+            CHECK(a.numberOfArguments == b.numberOfArguments);
+            CHECK(!strcmp(abi(a.methodReturnType), abi(b.methodReturnType)));
+            for (NSUInteger j = 2; j < a.numberOfArguments; j++)
+                CHECK(!strcmp(abi([a getArgumentTypeAtIndex:j]), abi([b getArgumentTypeAtIndex:j])));
+        }
+        free(methods);
+    }
+}
+
+static void metadata(BOOL registered) {
+    checkABI(RNM2V4Allocator.class, @protocol(MTL4CommandAllocator));
+    checkABI(RNM2V4Table.class, @protocol(MTL4ArgumentTable));
+    checkABI(RNM2V4Queue.class, @protocol(MTL4CommandQueue));
+    checkABI(RNM2V4CommandBuffer.class, @protocol(MTL4CommandBuffer));
+    checkABI(RNM2V4ComputeEncoder.class, @protocol(MTL4CommandEncoder));
+    checkABI(RNM2V4ComputeEncoder.class, @protocol(MTL4ComputeCommandEncoder));
+    checkABI(RNM2V4Feedback.class, @protocol(MTL4CommitFeedback));
+    Class accel = NSClassFromString(@"RedNaviMTLDevice");
+    CHECK((accel != Nil) == registered);
+    if (registered) {
+        SEL factories[] = { @selector(newCommandAllocator), @selector(newCommandBuffer),
+            @selector(newMTL4CommandQueue), @selector(newCommandAllocatorWithDescriptor:error:),
+            @selector(newArgumentTableWithDescriptor:error:), @selector(newMTL4CommandQueueWithDescriptor:error:) };
+        for (unsigned i = 0; i < sizeof(factories)/sizeof(*factories); i++) {
+            Method source = class_getInstanceMethod(RedNaviM2VDevice.class, factories[i]);
+            Method installed = class_getInstanceMethod(accel, factories[i]);
+            CHECK(source && installed && method_getImplementation(source) == method_getImplementation(installed));
+            CHECK(!strcmp(method_getTypeEncoding(source), method_getTypeEncoding(installed)));
+        }
+    }
+    id<MTLDevice> denied = (id)[RedNaviM2VDevice new];
+    CHECK(![denied newCommandAllocator] && ![denied newMTL4CommandQueue] && ![denied newCommandBuffer]);
+}
+
+static void encode(id<MTL4CommandBuffer> cb, id<MTL4CommandAllocator> a, HostState *state,
+                   id<MTL4ArgumentTable> table) {
+    [cb beginCommandBufferWithAllocator:a];
+    id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    CHECK(e && e.commandBuffer == cb);
+    [e setComputePipelineState:(id)state];
+    [e setArgumentTable:table];
+    [e dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [e endEncoding];
+    [cb endCommandBuffer];
+}
+
+static void runHost(void) {
+    HostDevice *fixture = [HostDevice new];
+    HostTrace *trace = [HostTrace new];
+    fixture.trace = trace;
+    id<MTLDevice> device = (id)fixture, other = (id)[HostDevice new];
+    NSError *error = nil;
+    MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new];
+    ad.label = @"allocator";
+    id<MTL4CommandAllocator> a = [device newCommandAllocatorWithDescriptor:ad error:&error];
+    ad.label = @"changed";
+    CHECK(a && !error && a.device == device && [a.label isEqual:@"allocator"] && ![a allocatedSize]);
+    id<MTL4CommandBuffer> b = [device newCommandBuffer], c = [device newCommandBuffer];
+    CHECK(b.device == device && c.device == device);
+    MTL4CommandQueueDescriptor *qd = [MTL4CommandQueueDescriptor new];
+    static char key;
+    dispatch_queue_t target = dispatch_queue_create("metal4.host.feedback", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_set_specific(target, &key, &key, NULL);
+    qd.feedbackQueue = target;
+    qd.label = @"compute";
+    id<MTL4CommandQueue, RNM2V4QueueFeedback> q = (id)[device newMTL4CommandQueueWithDescriptor:qd error:&error];
+    CHECK(q && !error && q.device == device && [q.label isEqual:@"compute"]);
+    CHECK([device newMTL4CommandQueue] && [device newCommandAllocator]);
+    MTL4ArgumentTableDescriptor *d = [MTL4ArgumentTableDescriptor new];
+    d.maxBufferBindCount = 2;
+    d.maxTextureBindCount = 1;
+    d.maxSamplerStateBindCount = 1;
+    d.supportAttributeStrides = YES;
+    d.initializeBindings = YES;
+    d.label = @"table";
+    id<MTL4ArgumentTable> table = [device newArgumentTableWithDescriptor:d error:&error];
+    CHECK(table && table.device == device && !error && [table.label isEqual:@"table"]);
+    d.maxBufferBindCount = 1;
+    id<MTL4ArgumentTable> wrong = [other newArgumentTableWithDescriptor:d error:&error];
+    HostState *state = [HostState new];
+    state.device = device;
+    HostBuffer *buffer = [HostBuffer new];
+    buffer.base = 0x10000;
+    buffer.length = 64;
+    buffer.device = device;
+    HostTexture *tex = [HostTexture new];
+    tex.device = device;
+    HostSampler *sampler = [HostSampler new];
+    sampler.device = device;
+    [table setTexture:tex.gpuResourceID atIndex:0];
+    [table setSamplerState:sampler.gpuResourceID atIndex:0];
+    [table setAddress:buffer.gpuAddress attributeStride:16 atIndex:1];
+    INVALID([table setAddress:buffer.gpuAddress+2 atIndex:1]);
+    INVALID([table setAddress:buffer.gpuAddress+64 atIndex:1]);
+    INVALID([table setAddress:0 atIndex:2]);
+    INVALID([table setTexture:sampler.gpuResourceID atIndex:0]);
+    INVALID([table setSamplerState:tex.gpuResourceID atIndex:0]);
+    INVALID([table setResource:tex.gpuResourceID atBufferIndex:0]);
+    INVALID([wrong setAddress:buffer.gpuAddress atIndex:0]);
+    INVALID([wrong setTexture:tex.gpuResourceID atIndex:0]);
+    uint64_t stale = 0;
+    @autoreleasepool {
+        HostBuffer *tmp = [HostBuffer new];
+        tmp.base = 0x20000; tmp.length = 64; tmp.device = device;
+        stale = tmp.gpuAddress;
+    }
+    INVALID([table setAddress:stale atIndex:0]);
+
+    id<MTL4CommandBuffer> batch[] = {b,c};
+    INVALID([q commit:batch count:2]);
+    INVALID([b beginCommandBufferWithAllocator:[other newCommandAllocator]]);
+    [b beginCommandBufferWithAllocator:a];
+    INVALID([c beginCommandBufferWithAllocator:a]);
+    id<MTL4ComputeCommandEncoder> failed = [b computeCommandEncoder];
+    INVALID([failed setArgumentTable:wrong]); // cancelled, allocator available
+    [a reset];
+    [b beginCommandBufferWithAllocator:a options:[MTL4CommandBufferOptions new]];
+    id<MTL4ComputeCommandEncoder> enc = [b computeCommandEncoder];
+    INVALID([b endCommandBuffer]);
+    [enc setComputePipelineState:(id)state];
+    [enc setArgumentTable:table];
+    [table setAddress:buffer.gpuAddress+4 attributeStride:16 atIndex:1];
+    MTLSize one = MTLSizeMake(1,1,1);
+    [enc dispatchThreadgroups:one threadsPerThreadgroup:one];
+    [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                 visibilityOptions:MTL4VisibilityOptionDevice];
+    [table setAddress:buffer.gpuAddress+8 atIndex:1];
+    [table setTexture:(MTLResourceID){0} atIndex:0];
+    [table setSamplerState:(MTLResourceID){0} atIndex:0];
+    [enc dispatchThreads:one threadsPerThreadgroup:one];
+    CHECK([enc stages] == MTLStageDispatch);
+    [enc endEncoding];
+    INVALID([enc endEncoding]);
+    [b endCommandBuffer];
+    INVALID([a reset]);
+    INVALID([q commit:batch count:2]); // c is still idle
+    id<MTL4CommandBuffer> dup[] = {b,b};
+    INVALID([q commit:dup count:2]);
+    id<MTL4CommandBuffer> mixed[] = {b,[other newCommandBuffer]};
+    INVALID([q commit:mixed count:2]);
+    encode(c, a, state, table);
+    [table setAddress:0 atIndex:1];
+    __weak HostBuffer *kept = buffer;
+    buffer = nil;
+    CHECK(kept && trace.made == 0);
+    trace.gate = dispatch_semaphore_create(0);
+    dispatch_semaphore_t gate = trace.gate, done = dispatch_semaphore_create(0);
+    __block NSUInteger callbacks = 0;
+    [q rnCommit:batch count:2 feedback:^(id<MTL4CommitFeedback> f) {
+        CHECK(dispatch_get_specific(&key) == &key && !f.error && callbacks++ == 0);
+        dispatch_semaphore_signal(done);
+    }];
+    trace.gate = nil;
+    CHECK(trace.made == 1 && [a allocatedSize] > 0);
+    INVALID([q commit:batch count:2]);
+    INVALID([a reset]);
+    NSArray *expected = @[@"begin", @"pso", @16, @4, @"texture", @"sampler", @"groups",
+        @"barrier", @8, @"clear-texture", @"clear-sampler", @"threads", @"end",
+        @"begin", @"pso", @8, @"threads", @"end"];
+    CHECK([trace.ops isEqual:expected]);
+
+    // Re-record b while its first submission is still waiting to retire.
+    [b beginCommandBufferWithAllocator:a];
+    id<MTLResidencySet> set = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+    [set addAllocation:(id)state];
+    [set commit];
+    [set removeAllAllocations]; // pending removal does not alter the committed list
+    [b useResidencySet:set];
+    [q addResidencySet:set];
+    id<MTL4ComputeCommandEncoder> second = [b computeCommandEncoder];
+    [second setComputePipelineState:(id)state];
+    [second dispatchThreads:one threadsPerThreadgroup:one];
+    [second endEncoding];
+    [b endCommandBuffer];
+    [q rnCommit:batch count:1 feedback:^(id<MTL4CommitFeedback> f) {
+        CHECK(!f.error && callbacks++ == 1);
+        [a reset];
+        dispatch_semaphore_signal(done);
+    }];
+    [q removeResidencySet:set];
+    [set commit];
+    CHECK(kept && trace.declarations == 1);
+    dispatch_semaphore_signal(gate);
+    awaitSignal(done); awaitSignal(done);
+    CHECK(trace.submitted == 2 && trace.retired == 2 && callbacks == 2);
+
+    // A failure in the second recording never submits the first one. Failed
+    // scheduling, in contrast, must still wait for the submitted command.
+    for (unsigned failure = 1; failure <= 3; failure++) {
+        encode(b, a, state, table); encode(c, a, state, table);
+        trace.failDispatch = failure == 1 ? trace.dispatches + 2 : 0;
+        trace.failSchedule = failure == 2;
+        trace.failAllocation = failure == 3;
+        NSUInteger before = trace.submitted;
+        [q rnCommit:batch count:2 feedback:^(id<MTL4CommitFeedback> f) {
+            CHECK(f.error && [f.error.domain isEqual:MTL4CommandQueueErrorDomain]);
+            [a reset];
+            dispatch_semaphore_signal(done);
+        }];
+        awaitSignal(done);
+        CHECK(trace.submitted == before + (failure == 2) && trace.retired == trace.submitted);
+    }
+    trace.failAllocation = NO;
+
+    HostEvent *event = [HostEvent new];
+    event.device = other;
+    INVALID([q waitForEvent:event value:3]);
+    event.device = device;
+    [q signalEvent:event value:3];
+    [q waitForEvent:event value:3];
+    encode(b, a, state, table);
+    [q commit:batch count:1];
+    encode(b, a, state, table);
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+        CHECK(!f.error && callbacks++ == 2);
+        dispatch_semaphore_signal(done);
+    }];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+        CHECK(!f.error && callbacks++ == 3);
+        dispatch_semaphore_signal(done);
+    }];
+    if (rn4_handlers(options)) {
+        [q commit:batch count:1 options:options];
+        awaitSignal(done); awaitSignal(done);
+        CHECK(callbacks == 4);
+    } else {
+        INVALID([q commit:batch count:1 options:options]);
+        [q rnCommit:batch count:1 feedback:^(id<MTL4CommitFeedback> f) {
+            CHECK(!f.error && callbacks++ == 2);
+            dispatch_semaphore_signal(done);
+        }];
+        awaitSignal(done);
+        puts("Metal 4 options accessor unavailable: explicit feedback extension tested");
+    }
+    [a reset];
+    CHECK(trace.declarations == 1);
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        CHECK(argc == 2);
+        metadata(!strcmp(argv[1], "registered"));
+        runHost();
+        puts("Metal 4 macOS host: ABI, snapshots, queue order and retirement passed (test sink, no GPU)");
+    }
+    return 0;
+}
