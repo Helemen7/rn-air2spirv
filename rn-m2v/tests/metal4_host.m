@@ -526,7 +526,7 @@ static void runHost(void) {
     }];
     awaitSignal(done);
     CHECK([trace.ops isEqual:(@[@"begin", @"pso", @"imageblock", @0, @"threads", @"barrier", @"end",
-        @"blit", @"copy", @"fill", @"end", @"begin", @"pso", @"imageblock", @"barrier", @0, @"groups", @"end"])]);
+        @"blit", @"copy", @"fill", @"end", @"begin", @"pso", @"imageblock", @0, @"groups", @"end"])]);
     [a reset];
     [b beginCommandBufferWithAllocator:a];
     sequence = [b computeCommandEncoder];

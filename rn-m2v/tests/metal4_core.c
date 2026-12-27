@@ -260,6 +260,8 @@ static void mixed_passes(void) {
     OK(rn4_copy(&e, &in, 12, &out, 4, 4));
     OK(rn4_fill(&e, &out, 8, 4, 0xcc));
     OK(rn4_copy(&e, &out, 4, &out, 8, 4));
+    OK(rn4_sync(&e, RN4_BARRIER, &device, NULL));
+    OK(rn4_sync(&e, RN4_BARRIER, &device, NULL));
     OK(rn4_dispatch(&e, &table, true, one, one));
     CHECK(e.blitted && e.dispatched);
     OK(rn4_compute_end(&e));
@@ -333,6 +335,32 @@ static void texture_transfers(void) {
     CHECK(rn4_mipmap(&e, &dst) == RN4_UNSUPPORTED);
     dst.texel = 4;
     CHECK(!r.count && !e.blitted && a.allocated == 0);
+    // The public barriers must separate transfers but should never need
+    // an empty compute pass. Compare this stream with the unbroken one.
+    OK(rn4_linear(&e, RN4_UPLOAD, &b, 4, 20, 0, &src, base, all, 0));
+    OK(rn4_sync(&e, RN4_BARRIER, &device, NULL));
+    OK(rn4_mipmap(&e, &src));
+    OK(rn4_sync(&e, RN4_BARRIER, &device, NULL));
+    OK(rn4_image_copy(&e, &src, base, &dst, base, NULL, 1, 3, true));
+    OK(rn4_sync(&e, RN4_BARRIER, &device, NULL));
+    OK(rn4_linear(&e, RN4_DOWNLOAD, &b, 0, 16, 0, &dst, base, all, 0));
+    OK(rn4_compute_end(&e));
+    OK(rn4_seal(&r));
+    OK(rn4_claim((rn4_record *[]){&r}, 1, &device));
+    sink separated = {0};
+    OK(rn4_replay(&r, emit, &separated));
+    const rn4_opcode transfers[] = { RN4_UPLOAD, RN4_MIPMAP, RN4_IMAGE_COPY, RN4_DOWNLOAD };
+    CHECK(separated.count == 12);
+    for (unsigned i = 0; i < 4; i++) {
+        CHECK(separated.ops[3*i].code == RN4_BLIT_BEGIN);
+        CHECK(separated.ops[3*i+1].code == transfers[i]);
+        CHECK(separated.ops[3*i+2].code == RN4_END);
+    }
+    OK(rn4_finish(&r, true));
+    CHECK(buffer.count == 1 && source.count == 1 && dest.count == 1);
+    OK(rn4_reset(&a));
+    OK(rn4_begin(&r, &a, &device));
+    OK(rn4_compute_begin(&e, &r));
     // Offset 4 + three 20-byte rows + the last 16 payload bytes = exactly 80.
     OK(rn4_linear(&e, RN4_UPLOAD, &b, 4, 20, 80, &src, base, all, 0));
     OK(rn4_mipmap(&e, &src));

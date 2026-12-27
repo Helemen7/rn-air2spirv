@@ -265,11 +265,12 @@ static inline rn4_result rn4_compute_end(rn4_encoder *e) {
 static inline rn4_result rn4_pass(rn4_encoder *e, rn4_opcode next) {
     if (e->pass == next) return RN4_OK;
     rn4_record *r = e->record;
-    bool resume = e->pass == RN4_BLIT_BEGIN;
     if (e->pass != RN4_END && !rn4_append(r, (rn4_op){ .code = RN4_END })) return r->error;
     if (!rn4_append(r, (rn4_op){ .code = next })) return r->error;
     e->pass = next;
-    if (resume) {
+    // A barrier can already have closed the blit. The first compute
+    // afterward must still rebind everything, even when pass was END.
+    if (next == RN4_BEGIN && e->blitted) {
         e->serial = e->version = 0;
         memset(e->active, 0, sizeof(e->active));
         memset(e->bound, 0, sizeof(e->bound));
@@ -456,6 +457,15 @@ static inline rn4_result rn4_sync(rn4_encoder *e, rn4_opcode code, const void *d
     if (device != e->record->arena->device) return RN4_FOREIGN;
     if (code == RN4_BARRIER ? fence != NULL :
         (!fence || (code != RN4_UPDATE_FENCE && code != RN4_WAIT_FENCE))) return RN4_UNSUPPORTED;
+    // In the pinned runtime closing a blit flushes the last copy/fill
+    // and orders it before all subsequent passes (blit.rs, encoder.rs).
+    // Avoid creating a compute encoder solely to repeat that barrier.
+    if (code == RN4_BARRIER && e->blitted && e->pass != RN4_BEGIN) {
+        if (e->pass == RN4_BLIT_BEGIN && !rn4_append(e->record, (rn4_op){ .code = RN4_END }))
+            return e->record->error;
+        e->pass = RN4_END;
+        return RN4_OK;
+    }
     // The Metal pass spans any number of internal blit/compute transitions.
     // Updating a fence and then waiting for it within that pass can deadlock.
     // Link only updates in the immutable stream, with no extra allocation.
