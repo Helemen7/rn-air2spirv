@@ -3,8 +3,10 @@
 The part of the [RedNavi](https://github.com/Helemen7/RedNavi) Metal plug-in that turns Metal into Vulkan. `rn-m2rt/` is a C interface over [metal2vulkan](https://github.com/steelbrain/metal2vulkan)
 and its runtime by Anees Iqbal (steelbrain): Metal libraries in, Vulkan work on RADV out. The plug-in's Objective-C classes (`RedNaviMTL/rt/` in the RedNavi repository) call it.
 
-metal2vulkan is a dependency, unmodified, pinned by commit in `rn-m2rt/Cargo.toml` (`1c0a4de8`, 2026-12-26). To move the pin, change every `rev` there, run `cargo update`, commit `Cargo.lock` and run
-the plug-in's tests again.
+metal2vulkan is a dependency, unmodified, taken from the newest commit of its `master`; `rn-m2rt/Cargo.lock` holds which one, so that everybody builds the same. Every day the workflow
+[`metal2vulkan`](.github/workflows/metal2vulkan.yml) looks for newer commits, builds this library with them and keeps one pull request (`bot/metal2vulkan`) up to date. A machine without the card cannot say
+whether the pictures are still right, so that pull request is merged after `scripts/test_metal2vulkan.sh` of the RedNavi repository has passed. By hand: `scripts/update_metal2vulkan.sh [COMMIT]`, then
+`scripts/check_build.sh`.
 
 The earlier translator, which the old plug-in (`RedNaviMTL/compute.m`) loads as `librn_air2spirv.dylib`, is not in this branch. It is on [`legacy`](https://github.com/Helemen7/rn-air2spirv/tree/legacy), with its own licence notes and credits.
 

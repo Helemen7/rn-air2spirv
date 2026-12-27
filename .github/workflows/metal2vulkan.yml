@@ -1,0 +1,63 @@
+# Every day: when upstream has moved, build this library against its newest commit and keep one pull request open with it.
+# Upstream's code is built in a job that cannot write to this repository; the second job only commits Cargo.lock.
+name: metal2vulkan
+on:
+  schedule: [{ cron: "17 4 * * *" }]
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency: { group: metal2vulkan }
+jobs:
+  update:
+    runs-on: macos-latest
+    outputs:
+      old: ${{ steps.move.outputs.old }}
+      new: ${{ steps.move.outputs.new }}
+      built: ${{ steps.build.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: main, persist-credentials: false }
+      - id: move
+        run: |
+          moved=$(scripts/update_metal2vulkan.sh)
+          echo "old=${moved% *}" >> "$GITHUB_OUTPUT"
+          echo "new=${moved#* }" >> "$GITHUB_OUTPUT"
+      - if: steps.move.outputs.new != ''
+        uses: actions/upload-artifact@v4
+        with: { name: lock, path: rn-m2rt/Cargo.lock }
+      - id: build
+        if: steps.move.outputs.new != ''
+        continue-on-error: true
+        run: scripts/check_build.sh
+  propose:
+    needs: update
+    if: needs.update.outputs.new != ''
+    runs-on: ubuntu-latest
+    permissions: { contents: write, pull-requests: write }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OLD: ${{ needs.update.outputs.old }}
+      NEW: ${{ needs.update.outputs.new }}
+      BUILT: ${{ needs.update.outputs.built }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: main }
+      - uses: actions/download-artifact@v4
+        with: { name: lock, path: rn-m2rt }
+      - run: |
+          branch=bot/metal2vulkan title="metal2vulkan: move to ${NEW%${NEW#????????}}"
+          if [ "$BUILT" = success ]; then state="It builds, and every function of the header is in the library."
+          else title="$title (does not build)"; state="**It does not build**: rn-m2rt has to follow a change of upstream first. The log is in [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$branch"
+          git commit -m "$title" rn-m2rt/Cargo.lock
+          git push -f origin "$branch"
+          {
+            echo "Upstream: https://github.com/steelbrain/metal2vulkan/compare/$OLD...$NEW"
+            echo
+            echo "$state"
+            echo
+            echo "Nothing has been drawn with it yet. Before merging, run \`scripts/test_metal2vulkan.sh\` of the RedNavi repository against a machine with the card."
+          } > body.md
+          if [ -n "$(gh pr list --head "$branch" --state open --json number --jq '.[].number')" ]; then gh pr edit "$branch" --title "$title" --body-file body.md
+          else gh pr create --head "$branch" --base main --title "$title" --body-file body.md; fi
