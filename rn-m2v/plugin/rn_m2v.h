@@ -139,6 +139,7 @@ extern int rn_m2v_blit_copy_texture(rn_m2v_command *, rn_m2v_texture *, rn_m2v_t
 extern int rn_m2v_blit_copy_texture_region(rn_m2v_command *, rn_m2v_texture *, uint32_t, uint32_t, rn_m2v_texture *, uint32_t, uint32_t, uint32_t, uint32_t, char *, size_t);
 extern void rn_m2v_blit_end(rn_m2v_command *);
 extern int rn_m2v_command_commit(rn_m2v_command *, char *, size_t);
+extern int rn_m2v_command_export_target(rn_m2v_command *, const rn_m2v_buffer *, const rn_m2v_texture *);
 extern int rn_m2v_command_keep_local(rn_m2v_command *, const rn_m2v_texture *);
 // Logical synchronization requests for an already completed command.
 typedef struct {

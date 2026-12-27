@@ -32,6 +32,11 @@ python3 -I tools/source_manifest.py write "$work/source-manifest.json" "$video_r
 python3 -I tools/upstream.py check
 export CARGO_TARGET_DIR="$PWD/target/isolated-release"
 cargo build --release --offline --locked --lib --bin rn_m2v_floor
+if [[ ${RN_M2V_INTEGRATED_FX:-0} == 1 ]]; then
+    : "${video_root:?integrated FX requires --vcn-root with built FSR 3.1.4 objects}"
+    fx_target=${RN_M2V_FX_TARGET_DIR:-$PWD/target/fx-desktop-release}
+    cargo build --target-dir "$fx_target" --release --offline --locked --features fx314 --lib
+fi
 revision=$(sed -n 's|^metal2vulkan-runtime = .*\.upstream/\([a-f0-9]*\)/.*|\1|p' Cargo.toml)
 [[ ${#revision} == 40 ]]
 printf 'Staging: %s\n' "$work"
@@ -53,6 +58,8 @@ cp -R shaders "$work/"
 cp "$CARGO_TARGET_DIR/release/rn_m2v_floor" "$work/"
 for name in RedNaviM2VDriver RedNaviMTLDriver; do
     opts=()
+    abi=()
+    runtime="$CARGO_TARGET_DIR/release/librn_m2v.dylib"
     if [[ $name == RedNaviMTLDriver ]]; then opts=(-DRN_M2V_DESKTOP -framework Security); fi
     bundle="$work/$name.bundle"
     mac="$bundle/Contents/MacOS"
@@ -66,7 +73,7 @@ import plistlib, sys
 name, dest, revision, video = sys.argv[1:]
 info = plistlib.loads(Path('plugin/Info.plist').read_bytes())
 info.update(CFBundleExecutable=name, CFBundleName=name, CFBundleIdentifier='org.rednavi.'+name,
-            CFBundleVersion='0.0.50', CFBundleShortVersionString='0.0.50',
+            CFBundleVersion='0.0.54', CFBundleShortVersionString='0.0.54',
             RNMetalBackend='rn-m2v', RNMetal2VulkanRevision=revision,
             RNVideoDecoder=bool(video and name=='RedNaviMTLDriver'),
             CFBundleInfoDictionaryVersion='6.0', CFBundleDevelopmentRegion='en')
@@ -81,7 +88,17 @@ PY
         plutil -insert RNMetalDCNTargets -bool YES "$bundle/Contents/Info.plist"
     fi
     cp "$loader" "$vk_source"/libvulkan_radeon.dylib "$vk/"
-    cp "$CARGO_TARGET_DIR/release/librn_m2v.dylib" "$mac/"
+    if [[ $name == RedNaviMTLDriver && ${RN_M2V_INTEGRATED_FX:-0} == 1 ]]; then
+        runtime="$fx_target/release/librn_m2v.dylib"
+        opts+=(-DRN_M2V_FX314=1 -mmacosx-version-min=26 -framework MetalFX -lc++
+               -I"$video_root/RedNaviFX" -I"$video_root/build/toolchain/vulkan-headers/include"
+               plugin/fx314.m "$video_root/build/fsr314/RNFXVulkan.o" "$video_root/build/fsr314/libRNFSR314.a")
+        cp "$video_root/build/fsr314/FidelityFX-LICENSE.txt" "$bundle/Contents/Resources/licenses/"
+        plutil -insert RNFXExperimental -bool YES "$bundle/Contents/Info.plist"
+        plutil -insert RNMetalFXVersion -string 3.1.4 "$bundle/Contents/Info.plist"
+        abi=(--fx-header plugin/fx314.h)
+    fi
+    cp "$runtime" "$mac/"
     if [[ $name == RedNaviMTLDriver && -n $video_root ]]; then
         python3 -I tools/video_policy.py "$work/video_profile.h"
         opts+=(-DRN_M2V_VCN -include "$work/video_profile.h")
@@ -112,6 +129,8 @@ import plistlib, re, subprocess, sys
 contents = Path(sys.argv[1])
 runtime = contents / 'MacOS/librn_m2v.dylib'
 header = Path('plugin/rn_m2v.h').read_text()
+if plistlib.loads((contents / 'Info.plist').read_bytes()).get("RNFXExperimental"):
+    header += Path("plugin/fx314.h").read_text()
 declared = set(re.findall(r'\b(rn_m2v_\w+)\(', header))
 exported = set(re.findall(r'^_(rn_m2v_\w+)$', subprocess.check_output(
     ['nm', '-gjU', runtime], text=True), re.M))
@@ -141,7 +160,7 @@ PYHASH
     [[ "$recorded" == "$(shasum -a 256 "$mac/librn_m2v.dylib" | cut -d' ' -f1)" ]] || {
         echo "Runtime changed while sealing $bundle" >&2; exit 1
     }
-    python3 -I tests/runtime_entries.py "$mac/librn_m2v.dylib" "$mac/$name" "$work/$name-entries.json"
+    python3 -I tests/runtime_entries.py "$mac/librn_m2v.dylib" "$mac/$name" "$work/$name-entries.json" ${abi[@]+"${abi[@]}"}
     "$work/host" "$bundle"
     "$work/advanced" "$bundle"
     "$work/library" "$bundle"

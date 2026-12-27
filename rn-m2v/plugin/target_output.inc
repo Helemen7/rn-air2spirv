@@ -6,10 +6,10 @@
 
 static char targetKey;
 
-static BOOL rnEligibleTarget(MTLRenderPassDescriptor *desc, RNM2VOutputContract contract, id device) {
-    if (!contract.displayOnly || !contract.noOtherReaders || !contract.unmodifiedOutput ||
-        !desc || desc.depthAttachment.texture || desc.stencilAttachment.texture ||
-        desc.visibilityResultBuffer || desc.renderTargetWidth || desc.renderTargetHeight ||
+static BOOL rnEligibleTarget(MTLRenderPassDescriptor *desc, id device, BOOL native) {
+    if (!desc || desc.depthAttachment.texture || desc.stencilAttachment.texture ||
+        desc.visibilityResultBuffer || (desc.renderTargetWidth && (!native || desc.renderTargetWidth != 1920)) ||
+        (desc.renderTargetHeight && (!native || desc.renderTargetHeight != 1080)) ||
         desc.renderTargetArrayLength > 1 || desc.rasterizationRateMap ||
         [desc getSamplePositions:NULL count:0]) return NO;
     for (unsigned i = 1; i < 8; ++i)
@@ -19,11 +19,11 @@ static BOOL rnEligibleTarget(MTLRenderPassDescriptor *desc, RNM2VOutputContract 
     if (![tex isKindOfClass:RedNaviM2VTexture.class] || tex.device != device ||
         !tex.handle || tex.parentTexture || tex.buffer || tex.heap || tex.iosurfacePlane ||
         att.resolveTexture || att.level || att.slice || att.depthPlane ||
-        att.loadAction != MTLLoadActionClear || att.storeAction != MTLStoreActionStore ||
+        (att.loadAction != MTLLoadActionClear && !(native && att.loadAction == MTLLoadActionDontCare)) || att.storeAction != MTLStoreActionStore ||
         att.storeActionOptions || tex.pixelFormat != MTLPixelFormatBGRA8Unorm ||
         tex.textureType != MTLTextureType2D || tex.sampleCount != 1 || tex.depth != 1 ||
         tex.mipmapLevelCount != 1 || tex.arrayLength != 1 || tex.width != 1920 || tex.height != 1080 ||
-        !(tex.usage & MTLTextureUsageRenderTarget) || (tex.usage & MTLTextureUsageShaderWrite))
+        (!(tex.usage & MTLTextureUsageRenderTarget) && (!native || tex.usage)) || (tex.usage & MTLTextureUsageShaderWrite))
         return NO;
     MTLTextureSwizzleChannels sw = tex.swizzle, identity = MTLTextureSwizzleChannelsDefault;
     IOSurfaceRef s = tex.iosurface;
@@ -41,6 +41,10 @@ static BOOL rnEligibleTarget(MTLRenderPassDescriptor *desc, RNM2VOutputContract 
 @property(nonatomic) struct rn_target_ticket ticket;
 @property(nonatomic) rn_m2v_texture *texture;
 @property(nonatomic) BOOL submitted;
+// Only standard Metal passes keep a host image and may grow a later pass.
+@property(nonatomic,strong) RedNaviM2VTexture *original;
+@property(nonatomic) rn_m2v_buffer *buffer;
+@property(nonatomic) BOOL demoted, otherReader;
 - (BOOL)publish:(IOSurfaceRef)surface seed:(uint32_t)seed;
 - (void)cancel;
 @end
@@ -54,9 +58,9 @@ static BOOL rnEligibleTarget(MTLRenderPassDescriptor *desc, RNM2VOutputContract 
     rn_m2v_queue *_repair;
     BOOL _quarantined;
 }
-- (RNM2VOutputLease *)acquire:(IOSurfaceRef)surface device:(rn_m2v_device *)device;
+- (RNM2VOutputLease *)acquire:(RedNaviM2VTexture *)texture device:(rn_m2v_device *)device native:(BOOL)native;
 - (void)cancel:(struct rn_target_ticket)ticket uncertain:(BOOL)uncertain;
-- (BOOL)finish:(struct rn_target_ticket)ticket surface:(IOSurfaceRef)surface seed:(uint32_t)seed;
+- (BOOL)finish:(struct rn_target_ticket)ticket surface:(IOSurfaceRef)surface seed:(uint32_t)seed native:(BOOL)native;
 @end
 
 void RNM2VEnableTargets(id device) {
@@ -74,33 +78,44 @@ void RNM2VEnableTargets(id device) {
     rn_m2v_buffer_release(_staging);
     rn_m2v_queue_release(_repair);
 }
-- (BOOL)prepare:(rn_m2v_device *)device {
+- (BOOL)prepare:(rn_m2v_device *)device native:(BOOL)native {
     if (!device || _quarantined) return NO;
-    if (_link) return YES;
-    _link = rn_target_open();
-    if (!_link) return NO;
-    _quarantined = YES;
     char error[256] = {};
-    for (unsigned i=0;i<3;i++) {
-        if (rn_m2v_target_new(device,1920,1080,7680,&_buffers[i],&_textures[i],error,sizeof(error)))
-            return NO;
-        _va[i] = rn_m2v_buffer_gpu_address(_buffers[i]);
-        if (!_va[i]) return NO;
+    if (!_link) {
+        _link = rn_target_open();
+        if (!_link) return NO;
+        _quarantined = YES;
+        for (unsigned i=0;i<3;i++) {
+            if (rn_m2v_target_new(device,1920,1080,7680,&_buffers[i],&_textures[i],error,sizeof(error)))
+                return NO;
+            _va[i] = rn_m2v_buffer_gpu_address(_buffers[i]);
+            if (!_va[i]) return NO;
+        }
     }
-    // Provision recovery before admitting even one exclusive pass.
-    if (rn_m2v_queue_new(device,&_repair,error,sizeof(error)) ||
-        rn_m2v_buffer_new(device,7680*1080,&_staging,error,sizeof(error)) ||
-        !rn_m2v_buffer_contents(_staging)) return NO;
+    // Only exclusive, hostless passes need a separate recovery queue.
+    if (!native && !_repair) {
+        _quarantined = YES;
+        if (rn_m2v_queue_new(device,&_repair,error,sizeof(error)) ||
+            rn_m2v_buffer_new(device,7680*1080,&_staging,error,sizeof(error)) ||
+            !rn_m2v_buffer_contents(_staging)) return NO;
+    }
     _quarantined = NO;
     return YES;
 }
-- (RNM2VOutputLease *)acquire:(IOSurfaceRef)surface device:(rn_m2v_device *)device {
+- (RNM2VOutputLease *)acquire:(RedNaviM2VTexture *)texture device:(rn_m2v_device *)device native:(BOOL)native {
     @synchronized (self) {
-        if (![self prepare:device]) return nil;
+        if (![self prepare:device native:native]) return nil;
+        IOSurfaceRef surface = texture.iosurface;
         RNM2VOutputLease *output = [RNM2VOutputLease new];
         output.surfaceObject = (__bridge id)surface;
         struct rn_target_ticket ticket = {};
-        if (!rn_target_begin(_link,IOSurfaceGetID(surface),_va,&ticket) || ticket.slot >= 3) return nil;
+        int granted = native ? rn_target_begin_native(_link,IOSurfaceGetID(surface),_va,&ticket)
+                             : rn_target_begin(_link,IOSurfaceGetID(surface),_va,&ticket);
+        if (!granted || ticket.slot >= 3) return nil;
+        if (native) {
+            output.original = texture;
+            output.buffer = _buffers[ticket.slot];
+        }
         output.pool = self;
         output.ticket = ticket;
         output.texture = _textures[ticket.slot];
@@ -113,9 +128,15 @@ void RNM2VEnableTargets(id device) {
         if (uncertain || !rn_target_finish(_link,ticket,0,0)) _quarantined = YES;
     }
 }
-- (BOOL)finish:(struct rn_target_ticket)ticket surface:(IOSurfaceRef)s seed:(uint32_t)seed {
+- (BOOL)finish:(struct rn_target_ticket)ticket surface:(IOSurfaceRef)s seed:(uint32_t)seed native:(BOOL)native {
     @synchronized (self) {
         if (!_quarantined && rn_target_finish(_link,ticket,seed,1)) return YES;
+        if (native) {
+            // The GPU has already refreshed the complete host image.
+            // An unacknowledged release cannot make the pool reusable.
+            [self cancel:ticket uncertain:NO];
+            return YES;
+        }
         // Mode, owner or generation changed at retirement. No new acquisition
         // can reuse this buffer while a complete host image is reconstructed.
         char error[256] = {};
@@ -147,7 +168,7 @@ void RNM2VEnableTargets(id device) {
 @implementation RNM2VOutputLease
 - (BOOL)publish:(IOSurfaceRef)surface seed:(uint32_t)seed {
     if (!_ticket.token || surface != (__bridge IOSurfaceRef)_surfaceObject) return NO;
-    BOOL ok = [_pool finish:_ticket surface:surface seed:seed];
+    BOOL ok = [_pool finish:_ticket surface:surface seed:seed native:(_original != nil)];
     _ticket.token = 0;
     return ok;
 }

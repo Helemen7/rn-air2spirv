@@ -57,6 +57,9 @@ pub(super) struct History {
     pub latest: Option<Arc<Flight>>,
     pub baseline: Option<u32>,
     pub local: bool,
+    // This generation was rendered outside the cached device image. Its
+    // only authoritative imported bytes are on the host after retirement.
+    pub host_only: bool,
     pub lost: Option<u32>,
 }
 impl History {

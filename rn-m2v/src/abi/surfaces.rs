@@ -182,6 +182,7 @@ pub(super) struct Surfaces {
     list: Vec<Access>,
     damage: damage::Damage,
     target: Option<(SurfaceBinding, Texture, u64)>,
+    native: Option<(SurfaceBinding, Buffer)>,
     complex: bool,
     clear: bool,
     queue: u64,
@@ -358,7 +359,7 @@ impl Surfaces {
                         self.queue,
                         prev.queue,
                         prev.depth,
-                        a.import.aliased.load(Ordering::Acquire),
+                        h.host_only || a.import.aliased.load(Ordering::Acquire),
                     ) && matches!(
                         prev.command.status(),
                         CommandBufferStatus::Committed | CommandBufferStatus::Scheduled
@@ -404,7 +405,12 @@ impl Surfaces {
                 match prev.command.status() {
                     CommandBufferStatus::Completed if prev.succeeded() => {}
                     CommandBufferStatus::Committed | CommandBufferStatus::Scheduled => {
-                        if !handoff::may_chain(self.queue, prev.queue, prev.depth, aliased) {
+                        if !handoff::may_chain(
+                            self.queue,
+                            prev.queue,
+                            prev.depth,
+                            h.host_only || aliased,
+                        ) {
                             return Err("IOSurface changed while ordering submissions".into());
                         }
                         pending = true;
@@ -417,6 +423,12 @@ impl Surfaces {
                         h.lost = Some(mirror.seen.swap(UNKNOWN, Ordering::AcqRel) as u32);
                     }
                 }
+            }
+            if self.native.as_ref().is_some_and(|(s, _)| s.same(&a.import)) {
+                // The compositor clears the entire slot. Older pixels are
+                // never inputs, even on an imported-surface cache miss.
+                a.seed = (mirror.read)(a.import.owner.surface_ctx as *mut c_void);
+                continue;
             }
             if pending {
                 // The host seed still describes older pixels. Ordered readers
@@ -470,7 +482,11 @@ impl Surfaces {
                 .blit_command_encoder()
                 .map_err(|e| format!("IOSurface blit: {e}"))?;
             for a in writes() {
-                if let (Some(r), Some((_, texture, pitch))) = (a.patch, &self.target) {
+                if let Some((_, src)) = self.native.as_ref().filter(|(s, _)| s.same(&a.import)) {
+                    let mirror = a.import.mirror.as_ref().unwrap();
+                    blit.copy_from_buffer_to_buffer(src, 0, &mirror.host, 0, NATIVE_BYTES)
+                        .map_err(|e| format!("native IOSurface export: {e}"))?;
+                } else if let (Some(r), Some((_, texture, pitch))) = (a.patch, &self.target) {
                     let m = a.import.mirror.as_ref().unwrap();
                     let (place, size, layout) = r.transfer(*pitch);
                     blit.copy_from_texture_to_buffer(texture, place, size, &m.host, layout)
@@ -488,6 +504,10 @@ impl Surfaces {
             h.latest = Some(flight.clone());
             h.lost = None;
             h.local = self.local;
+            h.host_only = self.native.as_ref().is_some_and(|(s, _)| s.same(&a.import));
+            if h.host_only {
+                mirror.seen.store(UNKNOWN, Ordering::Release);
+            }
             h.baseline = None;
         }
         Ok(())
@@ -520,6 +540,58 @@ impl Surfaces {
             }
         }
     }
+}
+
+const NATIVE_BYTES: u64 = 7680 * 1080;
+
+// Called after the final encoder. Export straight from the linear render
+// buffer into the imported host pages in this submission. A refusal leaves
+// the encoder free to materialize into its original texture instead.
+#[no_mangle]
+pub unsafe extern "C" fn rn_m2v_command_export_target(
+    command: *mut CommandHandle,
+    buffer: *const BufferHandle,
+    texture: *const TextureHandle,
+) -> i32 {
+    let (Some(c), Some(b), Some(t)) = (command.as_mut(), buffer.as_ref(), texture.as_ref()) else {
+        return 1;
+    };
+    let Some(s) = &t.shared_host else { return 1 };
+    if c.render.is_some()
+        || c.compute.is_some()
+        || c.blit.is_some()
+        || c.commands.status() != CommandBufferStatus::NotEnqueued
+        || c.surfaces.local
+        || c.surfaces.native.is_some()
+        || b.buffer.length() != NATIVE_BYTES
+        || b.buffer.contents().is_some()
+        || s.chroma
+        || s.owner.chroma.is_some()
+        || s.start != 0
+        || s.aliased.load(Ordering::Acquire)
+        || !s
+            .mirror
+            .as_ref()
+            .is_some_and(|m| m.compositor && m.host.length() >= NATIVE_BYTES)
+        || c.surfaces
+            .list
+            .iter()
+            .any(|a| a.import.same(s) || a.usage.needs_sync(c.surfaces.render_may_write))
+    {
+        return 1;
+    }
+    {
+        let root = s.root.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(r) = root.as_ref() else { return 1 };
+        if (r.desc.width, r.desc.height, r.pitch, r.offset) != (1920, 1080, 7680, 0)
+            || r.desc.pixel_format != PixelFormat::BGRA8Unorm
+        {
+            return 1;
+        }
+    }
+    c.surfaces.add(t, Use::Write);
+    c.surfaces.native = Some((s.clone(), b.buffer.clone()));
+    0
 }
 
 // The caller has an explicit same-queue, GPU-only contract for this output.

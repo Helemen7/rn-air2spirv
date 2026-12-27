@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +28,13 @@ def snapshot(video_root):
             path = Path(video_root) / name
             if path.is_file():
                 files["RedNavi/" + name] = path
+        if os.getenv("RN_M2V_INTEGRATED_FX") == "1":
+            for name in ("build/fsr314/libRNFSR314.a", "build/fsr314/RNFXVulkan.o",
+                         "build/fsr314/FidelityFX-LICENSE.txt", "build/toolchain/vulkan-headers/include/vulkan/vulkan_core.h"):
+                files["RedNavi/" + name] = Path(video_root) / name
+            for path in (Path(video_root) / "RedNaviFX").glob("*"):
+                if path.is_file():
+                    files["RedNavi/RedNaviFX/" + path.name] = path
     return {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in sorted(files.items())}
 
 

@@ -1,0 +1,99 @@
+// RX 7600 offscreen test. The GPU, IOSurface and standard encoders are real.
+// Only the display endpoint is a fixture. No DCN service is opened.
+#import "scanout_device.h"
+#import "target_output.h"
+#import "rn_target_transport.h"
+#define REQUIRE(x) do { if (!(x)) { fprintf(stderr,"native:%d %s\n",__LINE__,#x); abort(); } } while (0)
+static IOSurfaceRef surface;
+static unsigned tickets, ready, aborted;
+static BOOL refuse, busy;
+static char linkStorage;
+struct rn_target_link *rn_target_open(void) { return (void *)&linkStorage; }
+void rn_target_close(struct rn_target_link *link) {}
+int rn_target_begin(struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
+                    struct rn_target_ticket *ticket) { abort(); }
+int rn_target_begin_native(struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
+                           struct rn_target_ticket *ticket) {
+    REQUIRE(link && id == IOSurfaceGetID(surface));
+    REQUIRE(addresses[0] && addresses[1] && addresses[2] && addresses[0]!=addresses[1] &&
+            addresses[1]!=addresses[2] && addresses[2]!=addresses[0]);
+    if (busy) return 0;
+    unsigned slot=tickets%3;
+    *ticket=(struct rn_target_ticket){++tickets,slot,7};
+    return 1;
+}
+int rn_target_finish(struct rn_target_link *link, struct rn_target_ticket ticket, uint32_t seed, int publish) {
+    REQUIRE(link && ticket.epoch==7 && ticket.token && ticket.slot==(ticket.token-1)%3);
+    if (!publish) { aborted++; return 1; }
+    REQUIRE(seed && seed == IOSurfaceGetSeed(surface));
+    if (refuse) return 0;
+    ready++;
+    return 1;
+}
+static void finish(id<MTLCommandBuffer> b) {
+    [b commit];
+    [b waitUntilCompleted];
+    if (b.error) NSLog(@"%@",b.error);
+    REQUIRE(b.status==MTLCommandBufferStatusCompleted);
+}
+static void check(const uint32_t *pixels,uint32_t color) {
+    for (unsigned i=0;i<1920*1080;i++) {
+        if (pixels[i]!=color) {
+            fprintf(stderr,"pixel %u got %08x expected %08x\n",i,pixels[i],color);
+            abort();
+        }
+    }
+}
+int main(int argc,const char **argv) { @autoreleasepool {
+    REQUIRE(argc==3);
+    id<MTLDevice,RNScanoutTestDevice> device=rn_open_test_device(argv[1],argv[2]);
+    REQUIRE(device);
+    RNM2VEnableTargets(device);
+    id<MTLCommandQueue> q=[device newCommandQueue];
+    surface=IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth:@1920,(id)kIOSurfaceHeight:@1080,(id)kIOSurfaceBytesPerRow:@7680,
+        (id)kIOSurfaceBytesPerElement:@4,(id)kIOSurfacePixelFormat:@(0x42475241)});
+    REQUIRE(surface && q);
+    MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                  width:1920 height:1080 mipmapped:NO];
+    desc.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+    desc.storageMode=MTLStorageModeShared;
+    id<MTLTexture> tex=[device newTextureWithDescriptor:desc iosurface:surface plane:0];
+    id<MTLBuffer> read=[device newBufferWithLength:7680*1080 options:MTLResourceStorageModeShared];
+    REQUIRE(tex && read);
+    MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture=tex;
+    pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+    pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+    for (int i=0; i<10; i++) { @autoreleasepool {
+        busy=i==0;
+        refuse=i==8;
+        uint32_t value=(i&1)?0xffff0000:0xff0000ff;
+        pass.colorAttachments[0].clearColor=MTLClearColorMake(i&1,0,!(i&1),1);
+        uint32_t before=IOSurfaceGetSeed(surface);
+        id<MTLCommandBuffer> cb=[q commandBuffer];
+        id<MTLRenderCommandEncoder> enc=[cb renderCommandEncoderWithDescriptor:pass];
+        REQUIRE(enc);
+        [enc endEncoding];
+        if (i==7) {
+            id<MTLBlitCommandEncoder> b=[cb blitCommandEncoder];
+            REQUIRE(b); [b endEncoding];
+        }
+        finish(cb);
+        REQUIRE(IOSurfaceGetSeed(surface)!=before && !IOSurfaceLock(surface,kIOSurfaceLockReadOnly,NULL));
+        check(IOSurfaceGetBaseAddress(surface),value);
+        REQUIRE(!IOSurfaceUnlock(surface,kIOSurfaceLockReadOnly,NULL));
+        id<MTLCommandBuffer> reader=[q commandBuffer];
+        id<MTLBlitCommandEncoder> blit=[reader blitCommandEncoder];
+        [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+              sourceSize:MTLSizeMake(1920,1080,1) toBuffer:read destinationOffset:0
+              destinationBytesPerRow:7680 destinationBytesPerImage:7680*1080];
+        [blit endEncoding];
+        finish(reader);
+        check(read.contents,value);
+        printf("frame=%d tickets=%u ready=%u abort=%u IOSurface+GPU reader ok\n",i,tickets,ready,aborted);
+    }}
+    REQUIRE(tickets==9 && ready==7 && aborted==2);
+    CFRelease(surface);
+    puts("Native Metal offscreen host coherence passed. DCN endpoint simulated.");
+} }

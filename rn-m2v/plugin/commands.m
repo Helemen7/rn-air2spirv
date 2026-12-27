@@ -255,9 +255,27 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 - (BOOL)retainedReferences { return YES; }
 #ifdef RN_M2V_DCN_TARGETS
 - (void)rnCheckTargetReader:(RedNaviM2VTexture *)texture {
-    if (_displayOutput && _finalPass && texture.iosurface &&
-        IOSurfaceGetID(texture.iosurface) == IOSurfaceGetID((__bridge IOSurfaceRef)_displayOutput.surfaceObject))
-        [self recordFailure:@"exclusive display output was bound for another use"];
+    if (!_displayOutput || _displayOutput.demoted || !texture.iosurface ||
+        IOSurfaceGetID(texture.iosurface) != IOSurfaceGetID((__bridge IOSurfaceRef)_displayOutput.surfaceObject)) return;
+    if (_displayOutput.original) _displayOutput.otherReader = YES;
+    else if (_finalPass) [self recordFailure:@"exclusive display output was bound for another use"];
+}
+// A standard Metal pass may be followed by another encoder. Make its pixels
+// visible through the original texture before any subsequent GPU work. The
+// slot remains leased until this command has actually retired.
+- (BOOL)rnMaterializeOutput {
+    RNM2VOutputLease *lease = _displayOutput;
+    if (!lease.original || lease.demoted) return YES;
+    if (_current || self.error || _committed) return NO;
+    if (rn_m2v_blit_begin(_handle,g_err,sizeof(g_err))) {
+        [self recordFailure:@(g_err)];
+        return NO;
+    }
+    int failed = rn_m2v_blit_copy_texture(_handle,lease.texture,lease.original.handle,g_err,sizeof(g_err));
+    rn_m2v_blit_end(_handle);
+    if (failed) { [self recordFailure:@(g_err)]; return NO; }
+    lease.demoted = YES;
+    return YES;
 }
 #endif
 - (void)rnHold:(id)resource {
@@ -280,6 +298,7 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 - (id)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
 #ifdef RN_M2V_DCN_TARGETS
     if (_finalPass) { [self recordFailure:@"compute after final display pass"]; return nil; }
+    if (![self rnMaterializeOutput]) return nil;
 #endif
     if (self.error || _committed) return nil;
     if (rn_m2v_compute_begin_ex(_handle, (uint32_t)dispatchType, g_err, sizeof(g_err))) {
@@ -300,26 +319,17 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 - (id<MTLRenderCommandEncoder>)rnFinalEncoder:(MTLRenderPassDescriptor *)descriptor
                                     contract:(RNM2VOutputContract)contract {
     if (_committed || self.error || _current || _displayOutput) return nil;
-    MTLRenderPassDescriptor *desc = [descriptor copy];
-    RNM2VTargetPool *pool = objc_getAssociatedObject(_queue.device,&targetKey);
-#ifdef RN_M2V_FX314
-    // A segmented/FX command must preserve an ordinary complete host image.
-    pool = nil;
-#endif
-    if (pool && !_frame.hasSurfaceWrites && !_hasEvent && !_encodedPass && !_localOutput &&
-        !_localSets.count && !_queue.rnSets.count &&
-        rnEligibleTarget(desc,contract,_queue.device)) {
-        RedNaviM2VTexture *texture = (id)desc.colorAttachments[0].texture;
-        _displayOutput = [pool acquire:texture.iosurface device:[(RedNaviM2VDevice *)_queue.device rnHandle]];
-    }
-    id encoder = [self renderCommandEncoderWithDescriptor:desc];
-    if (!encoder) { [_displayOutput cancel]; _displayOutput = nil; _finalPass = NO; }
-    return encoder;
+    BOOL exclusive = contract.displayOnly && contract.noOtherReaders && contract.unmodifiedOutput;
+    return [self rnRender:[descriptor copy] allowTarget:exclusive native:NO];
 }
 #endif
 - (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
 #ifdef RN_M2V_DCN_TARGETS
+    return [self rnRender:desc allowTarget:YES native:YES];
+}
+- (id)rnRender:(MTLRenderPassDescriptor *)desc allowTarget:(BOOL)allowTarget native:(BOOL)native {
     if (_finalPass) { [self recordFailure:@"another pass after exclusive display output"]; return nil; }
+    if (![self rnMaterializeOutput]) return nil;
 #endif
     if (self.error || _committed) return nil;
     if (!desc) { [self recordFailure:@"missing render pass descriptor"]; return nil; }
@@ -456,14 +466,34 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
     float xy[8][2];
     for (NSUInteger i=0;i<count;i++) { xy[i][0]=samples[i].x; xy[i][1]=samples[i].y; }
 #ifdef RN_M2V_DCN_TARGETS
-    if (_displayOutput) {
-        colors[0].texture = _displayOutput.texture;
-        _finalPass = YES;
+    if (allowTarget && !_displayOutput && !_current && !_frame.hasSurfaceWrites &&
+        !_hasEvent && !_encodedPass && !_localOutput && !_localSets.count && !_queue.rnSets.count) {
+        RNM2VTargetPool *pool = objc_getAssociatedObject(_queue.device,&targetKey);
+#ifdef RN_M2V_FX314
+        if (pool && RNM2VFXActive(_queue.device)) pool = nil;
+#endif
+        if (pool && rnEligibleTarget(desc,_queue.device,native)) {
+            RedNaviM2VTexture *texture = (id)desc.colorAttachments[0].texture;
+            _displayOutput = [pool acquire:texture device:[(RedNaviM2VDevice *)_queue.device rnHandle]
+                                    native:native];
+            if (_displayOutput) {
+                colors[0].texture = _displayOutput.texture;
+                _finalPass = !native;
+                if (native && colors[0].load_action == MTLLoadActionDontCare) {
+                    colors[0].load_action = MTLLoadActionClear;
+                    colors[0].clear_r = colors[0].clear_g = colors[0].clear_b = 0;
+                    colors[0].clear_a = 1;
+                }
+            }
+        }
     }
 #endif
     if (rn_m2v_render_begin_samples(_handle, colorCount ? colors : NULL, colorCount,
                                     hasDepth ? &depth : NULL, hasStencil ? &stencil : NULL,
                                     &passInfo, xy, (uint32_t)count, g_err, sizeof(g_err))) {
+#ifdef RN_M2V_DCN_TARGETS
+        if (!_displayOutput.demoted) { [_displayOutput cancel]; _displayOutput = nil; _finalPass = NO; }
+#endif
         [self recordFailure:@(g_err)];
         return nil;
     }
@@ -489,6 +519,7 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 - (id)blitCommandEncoder {
 #ifdef RN_M2V_DCN_TARGETS
     if (_finalPass) { [self recordFailure:@"blit after final display pass"]; return nil; }
+    if (![self rnMaterializeOutput]) return nil;
 #endif
     if (self.error || _committed) return nil;
     if (rn_m2v_blit_begin(_handle, g_err, sizeof(g_err))) { [self recordFailure:@(g_err)]; return nil; }
@@ -513,6 +544,9 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
     if (![event isKindOfClass:RNM2VEvent.class] || event.device != _queue.device) {
         [self recordFailure:@"foreign event"]; return;
     }
+#ifdef RN_M2V_DCN_TARGETS
+    if (![self rnMaterializeOutput]) return;
+#endif
     if (!signal) _waitsForEvent = YES;
     if (rn_m2v_command_event(_handle, event.handle, value, signal, g_err, sizeof(g_err)))
         [self recordFailure:@(g_err)];
@@ -617,8 +651,8 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
     if (submitted) [self rnAwaitRetirement];
 #ifdef RN_M2V_DCN_TARGETS
     if (_displayOutput) {
-        _displayOutput.submitted = submitted;
-        if (self.error) [_displayOutput cancel];
+        _displayOutput.submitted = submitted && self.error != nil;
+        if (self.error || _displayOutput.demoted) [_displayOutput cancel];
         else {
             RNM2VOutputLease *lease = _displayOutput;
             [_frame installOutputForSurface:(__bridge IOSurfaceRef)lease.surfaceObject
@@ -681,9 +715,18 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
         // Snapshot before retirement consumes the frame. A queue waiting for
         // an explicit event may need this very caller to signal it.
 #ifdef RN_M2V_DCN_TARGETS
-        if (_displayOutput && (_current || _hasEvent || _localOutput ||
-            ![_frame hasOnlyOutput:(__bridge IOSurfaceRef)_displayOutput.surfaceObject]))
-            [self recordFailure:@"exclusive display pass acquired another consumer or lost its store"];
+        if (_displayOutput && !_displayOutput.demoted && !self.error) {
+            BOOL sole = !_current && !_hasEvent && !_localOutput &&
+                        [_frame hasOnlyOutput:(__bridge IOSurfaceRef)_displayOutput.surfaceObject];
+            if (_displayOutput.original) {
+                if (!sole || _displayOutput.otherReader ||
+                    rn_m2v_command_export_target(_handle,_displayOutput.buffer,_displayOutput.original.handle)) {
+                    if (![self rnMaterializeOutput]) [self recordFailure:@"could not restore display attachment"];
+                }
+            } else if (!sole) {
+                [self recordFailure:@"exclusive display pass acquired another consumer or lost its store"];
+            }
+        }
 #endif
         _localHandoff = [self rnAdmitLocalOutput];
         _hostHandoff = _frame.hasSurfaceWrites && !_waitsForEvent && !_localHandoff;

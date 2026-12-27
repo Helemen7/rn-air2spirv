@@ -2,6 +2,14 @@
 
 **RX 7600 已在原始 Mac Blue 桌面上確認 0.0.52 的大型 x420 快取重用。** 離屏像素與單一平面寫入測試仍待實機驗證。可用 `RNMetalSourceSHA256` 識別建置來源，並檢查執行檔是否匯入 `rn_m2v_texture_import_planes`。此處的建置和離線驗證不安裝驅動、不改 EFI，也不重啟服務。原有 `stage/` 屬舊產物。
 
+## 0.0.54 原生 WindowServer 輸出
+
+與 [RedNavi 的 P4 0.0.128 和 Accel2 0.0.22](https://github.com/darrenintr/RedNavi_navi33/blob/main/docs/architecture/navi33-p0.md) 配套使用。在 RedNavi 根目錄執行 `make test RN_M2V_DIR="$(cd ../rn-air2spirv/rn-m2v && pwd)"` 可檢查這個 checkout。先依下方步驟準備固定版本的上游。
+
+選配桌面版使用標準 Metal 編碼器，只有經核心確認的合成器平面可以申請直接目標。GPU 完成繪製並同步整張 IOSurface 後才發布，保留其他讀者及回退共用的主機副本。實際使用 FX、插幀或遇到不相容編碼時保留一般輸出。獨佔且沒有讀者的私有介面另有契約。
+
+`tests/native_output.m` 在 RX 7600 上驗證了 10 幀的 IOSurface 和後續 GPU 讀取，顯示端使用測試替身。實機第一次重啟仍載入 Accel2 0.0.21，未觀察到原生目標鎖存。只有 `navi33-render-targets.native_latched` 的增量可證明實體直接輸出。
+
 ## 大型 x420 桌布的合成快取
 
 本版的 `plugin/x420.h` 和 `src/abi/x420.rs` 保留單一 IOSurface 匯入，亮度和色彩各自使用獨立的緩衝區和版本記錄。首次匯入須由已啟用合成器預算的裝置以 ShaderRead 讀取完整平面。僅處理 32 至 64 MiB、兩個平面互不重疊的 x420。亮度為 R16，色彩為半寬半高的 RG16。兩者都支援 Unorm 及 Uint。一般應用程式、其他多平面格式、未通過幾何檢查或無法同時配置兩個副本時沿用共享記憶體。
@@ -25,7 +33,7 @@
 
 之後在同一個 WindowServer 上，用系統內建 Mac Blue 靜態圖搭配不透明底層覆蓋原桌布，重跑同一個小型動畫。排除首秒後的 33.12 秒共確認切換 2,832 次，平均每秒 85.51 次。兩段完整的 12 秒紀錄中，WindowServer 的 `shared_copy` 為 28 及 23 MiB/s，原桌布的三段紀錄為 3,614、3,693 及 3,697 MiB/s。這些數字只反映當時的桌面合成負載。驗收驅動時應先關閉靜態覆蓋，再觀察原桌布的兩個平面能否重用。
 
-## 0.0.50 與主倉庫整合
+## 與主倉庫整合
 
 在相鄰的 RedNavi 倉庫執行 `make test-m2v`、`make mtl-m2v` 或 `make mtl-m2v-signed`。預設 `make mtl` 會偵測本目錄，可用 `RN_M2V_DIR` 指定其他路徑。主倉庫使用 `--output` 指定空目錄，並以 `--vcn-root` 帶入解碼器。通過檢查的 `build/Release/m2v/unsigned` 和 `build/Release/m2v/signed` 各自指向同一輪產出的桌面版、離屏版、SHA256SUMS 和介面清單。主倉庫的 `make mtl-legacy` 仍會寫入原有的 AIR 路徑。
 
@@ -34,7 +42,7 @@
 - `functions.rs` 處理可見函式表、函式控制代碼和新增二進位函式。`indirect.rs` 連接間接指令的錄製、執行、重設、最佳化和複製。支援的種類仍受裝置功能約束。
 - `resources.rs` 以 runtime 記憶體區塊建立 Shared／Private heap。自動配置會追蹤在用範圍。駐留集合在 commit 之後保留資源並向 encoder 宣告使用，實體記憶體管理由 RADV 負責。
 - `tests/metal_coverage.m` 將必需和可選的協定方法、實作類別與呼叫規約核對結果寫入 `metal-coverage.json`。macOS 26.7.4 上的 30 個協定共 760 組，合併重複名稱後有 557 個 selector。這包含系統父類別的方法和明確回報不支援的入口。每個方法能否執行應另看功能測試。
-- `tests/runtime_entries.py` 逐一呼叫預設版全部 224 個匯出函式，檢查空控制代碼、錯誤緩衝區、輸出指標和回收回呼。兩份 `*-entries.json` 另列出各自真正引用的函式。`tests/encoder_boundaries.m` 針對 5 個命令協定的 253 組方法驗證錯誤處理與空操作，記錄到 `encoder-boundaries.json`。這些測試不提交 GPU 命令。
+- `tests/runtime_entries.py` 逐一呼叫預設版全部 227 個匯出函式，檢查空控制代碼、錯誤緩衝區、輸出指標和回收回呼。兩份 `*-entries.json` 另列出各自真正引用的函式。`tests/encoder_boundaries.m` 針對 5 個命令協定的 253 組方法驗證錯誤處理與空操作，記錄到 `encoder-boundaries.json`。這些測試不提交 GPU 命令。
 - `--fx-header plugin/fx314.h` 使用獨立的 FX 標頭。這項檢查涵蓋 `fx314` 選配版額外的 `rn_m2v_fx_device`，不能用它推斷預設版已啟用 MetalFX。預設版不載入顯示輸出傳輸庫。`make mtl-m2v-p0` 的產物在主倉庫 `build/Release/m2v-p0/unsigned`。
 - `RN_M2V_COVERAGE=1 make test-m2v` 使用 LLVM 量測主機測試中實際跑過的離屏版 Objective-C 函式。輸出的 `host-coverage/index.html` 可逐個檔案檢查未命中的行和分支。Rust 內部、桌面專用程式碼與實機操作不在此統計內。
 - `device_boundaries.inc` 使用 runtime 的配置統計回報 `currentAllocatedSize`，包含記憶體池保留的空閒區段。裝置端可在 CPU 做像素與圖塊的區域換算。沒有對應後端的物件建立請求會直接拒絕，避免傳回系統父類別的異種資源。
@@ -45,7 +53,7 @@
 - `Cargo.toml` 直接依賴同一個完整 Git commit 下的 `metal2vulkan` 和 `metal2vulkan-runtime`；`metal2vulkan-air` 由上游解析。`Cargo.lock` 也要保留。上游是完整的獨立 checkout，不在 RedNavi BSD 樹中複製或修改 LGPL 程式碼。不要手改 `.upstream/`。
 - `plugin/plugin.m` 做 Metal 物件、參數與錯誤的橋接。`plugin/plugin_ws.m` 的兩種建置共用具型別的方法，不對缺少的 selector 自動回傳零。`plugin/rn_m2v.h` 是與外部 dylib 的 C 介面。`@loader_path` 限定同包 runtime。
 - `src/abi/{pipeline,resources,encoding,commands,events}.rs` 只依賴上游公開 API。AIR 解析、特化、轉譯、資源、編碼和執行交給上游；沒有舊的 AIR v4／手寫 Vulkan 平行路徑。`src/slots.rs` 負責上游要求由消費者分配的資源編號。具名及內建 sampler 共用同一分配池，命令完成前不釋放編號。匯入的 IOSurface / no-copy 記憶體由 runtime 的 release 回呼歸還。
-- IOSurface 是資源，不代表要顯示。編碼、commit、wait 沒有 DCN、顯示租約或 framebuffer 寫入路徑。錯誤保留在 command buffer，失敗時不再提交殘缺畫面。預設離屏版只在列名測試程式中註冊 `RedNaviMTLDevice`。
+- IOSurface 是資源，不代表要顯示。通用探測版不連結 DCN 傳輸庫。錯誤保留在 command buffer，失敗時不再提交殘缺畫面。預設離屏版只在列名測試程式中註冊 `RedNaviMTLDevice`。
 
 ## 重建與離線驗證
 
@@ -79,7 +87,7 @@ bash tools/build-display.sh --sign
 - `RedNaviMTLDriver.bundle` 是 `RN_M2V_DESKTOP` 候選版，要求 RedNaviAccel2 服務和 `RedNaviMetalGate=2`。桌面版接受系統 WindowServer 映像，選用解碼版另接受 Chrome 的 GPU 輔助程序。
 - `plugin/game_client.h` 讓非 root 執行的 `/Applications/Roblox.app/Contents/MacOS/RobloxPlayer` 在 HUD 和 MetalFX 都關閉時使用 Metal。主程式須通過 Apple 簽章、識別碼 `com.roblox.RobloxPlayer` 和團隊 `2CFABCH843` 檢查。選單列及安裝程式不符合這條規則。類別註冊和建立裝置時都檢查停用和拒絕檔案。可將 App 路徑傳給 `tests/game_client.m` 編譯出的測試程式核對簽章，不會啟動遊戲。
 - `plugin/commands.m` 保留 enqueue 次序，在每個 queue 的工作序列中依序提交及等待上游，使用另一條序列執行使用者回呼。`commitAndWaitUntilSubmitted` 等待 IOSurface 發布；`waitUntilCompleted` 在回呼外也等待完成回呼。`plugin/display.m` 對 render store 和 blit 的 IOSurface 目的地去重，完成後以寫入解鎖更新 seed；不把讀取當作寫入。drawable 的三種 present 請求延到成功完成後執行。失敗不呼叫 drawable；多表面發布不是原子交易。
-- 這條路徑依賴 `RedNaviAccel2` 現有的 IOSurface 主機拷貝分支來選擇顯示平面和可見區域，不自行映射顯存、申請 DCN 租約或 flip；不得和另一個直接輸出的 owner 混用。`tests/display.m` 在真實 IOSurface 上模擬 GPU fence 及 drawable，並不驗證實際 GPU、實際像素或螢幕。
+- 預設桌面版依賴 `RedNaviAccel2` 現有的 IOSurface 主機拷貝分支來選擇顯示平面和可見區域，不自行映射顯存、申請 DCN 租約或 flip；不得和另一個直接輸出的 owner 混用。`tests/display.m` 在真實 IOSurface 上模擬 GPU fence 及 drawable，並不驗證實際 GPU、實際像素或螢幕。
 
 ### 0.0.49 桌面合成記憶體與壓力測試
 
