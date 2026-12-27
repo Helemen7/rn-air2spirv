@@ -6,7 +6,7 @@ and its runtime by Anees Iqbal (steelbrain): Metal libraries in, Vulkan work on 
 metal2vulkan is a dependency, unmodified, pinned by commit in `rn-m2rt/Cargo.toml` (`1c0a4de8`, 2026-12-26). To move the pin, change every `rev` there, run `cargo update`, commit `Cargo.lock` and run
 the plug-in's tests again.
 
-The earlier translator, which the old plug-in (`RedNaviMTL/compute.m`) loads as `librn_air2spirv.dylib`, is not in this branch. It stays on `main`, with its own licence notes and credits.
+The earlier translator, which the old plug-in (`RedNaviMTL/compute.m`) loads as `librn_air2spirv.dylib`, is not in this branch. It is on [`legacy`](https://github.com/Helemen7/rn-air2spirv/tree/legacy), with its own licence notes and credits.
 
 ## Build
 
