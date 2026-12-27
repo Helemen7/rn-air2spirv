@@ -224,13 +224,49 @@ static void faults(void) {
     small[1].offset = GUARD + 11;
     small[1].file.offset = 16;
     memset(output, PAD, 128);
-    assert(!execute(small, 2) && stats.submits == 1);
+    assert(!execute(small, 2) && stats.submits == 1 && stats.reads == 1);
     exact(GUARD, 5, 22, 128);
     rn_io_request fence[] = {small[0], {.kind=RN_IO_BARRIER}, small[1]};
-    assert(!execute(fence, 3) && stats.submits == 2);
+    assert(!execute(fence, 3) && stats.submits == 2 && stats.reads == 2);
     rn_io_upload_destroy(&upload);
     rn_io_upload_init(&upload, &device, 1);
+    small[1].file.offset++; // Non-contiguous reads still respect a one-command limit.
     assert(!execute(small, 2) && stats.submits == 2 && stats.peak_stage == MiB);
+}
+
+static void grouping(void) {
+    rn_m2v_buffer b = {.device=&device, .data=output, .length=BYTES};
+    rn_io_request v[3];
+    for (size_t i=0; i<3; ++i) {
+        v[i] = buffer_op(&b, RN_IO_SHARED, 107);
+        v[i].offset += i*107;
+        v[i].file.offset += i*107;
+    }
+    memset(output, PAD, 512);
+    assert(!execute(v, 3) && stats.reads == 1 && v[0].size == 107);
+    assert(b.modified == GUARD && b.modified_len == 321);
+    exact(GUARD, 5, 321, 512);
+    v[2].file.offset++;
+    assert(!execute(v, 3) && stats.reads == 2);
+    assert(!memcmp(output+GUARD+214,file_data+220,107));
+    v[2].file.offset--;
+    v[1].offset++;
+    assert(!execute(v, 3) && stats.reads == 3);
+    v[1].offset--;
+    v[1].file.fd = dup(fd);
+    assert(v[1].file.fd >= 0 && !execute(v, 3) && stats.reads == 3);
+    assert(!close(v[1].file.fd));
+    v[1].file.fd = fd;
+    memset(output, PAD, 512);
+    v[1].target.excluded = true;
+    assert(execute(v, 3) == ENOTSUP && !stats.reads);
+    v[1].target.excluded = false;
+    v[1].target.device = &foreign;
+    assert(execute(v, 3) == EXDEV && !stats.reads);
+    v[1].target.device = &device;
+    v[2].size = SIZE_MAX;
+    assert(execute(v, 3) == ERANGE && !stats.reads);
+    filled(output, 512);
 }
 
 static void textures(void) {
@@ -352,6 +388,7 @@ int main(void) {
     raw_bytes();
     buffers();
     faults();
+    grouping();
     textures();
     rn_io_upload_destroy(&upload);
     io_released(&device);

@@ -61,6 +61,7 @@ static void measure(bench which, int fd, const uint8_t *src, uint8_t *out) {
         if (i >= 0) { times[i] = elapsed; cpu[i] = cost; }
         assert(!memcmp(src,out,SIZE));
         assert(stats.file_bytes == SIZE && stats.peak_stage <= RN_IO_CHUNK*RN_IO_SLOTS);
+        assert(stats.reads == SIZE / RN_IO_CHUNK);
         assert(stats.upload_bytes == (which >= PRIVATE ? SIZE : 0));
         if (i>=0) assert(!stats.allocations);
     }

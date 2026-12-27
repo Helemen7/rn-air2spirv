@@ -29,9 +29,33 @@ typedef struct rn_io_request {
     size_t offset, size;
     rn_io_region region;
     // Scratch values populated only by preflight.
+    size_t run_count, run_size;
     rn_io_layout layout;
     uint8_t *mapped;
 } rn_io_request;
+
+// Collapse sequential asset pages before fstat, mapping checks and pread.
+// Never join raw pointers (adjacency does not imply one C allocation), change
+// file/target identity, cross a barrier or alter the caller's request sizes.
+static inline void rn_io_group(rn_io_request *first, size_t remaining) {
+    first->run_count = 1;
+    first->run_size = first->size;
+    if (first->kind != RN_IO_BUFFER || !first->size) return;
+    while (first->run_count < remaining) {
+        const rn_io_request *next = first + first->run_count;
+        size_t total = first->run_size;
+        if (next->kind != RN_IO_BUFFER || !next->size || next->size > SIZE_MAX - total ||
+            next->file.fd != first->file.fd || next->file.device != first->file.device ||
+            next->target.device != first->target.device || next->target.buffer != first->target.buffer ||
+            next->target.storage != first->target.storage || next->target.length != first->target.length ||
+            next->target.excluded != first->target.excluded ||
+            total > SIZE_MAX - first->offset || next->offset != first->offset + total ||
+            total > UINT64_MAX - first->file.offset || next->file.offset != first->file.offset + total)
+            break;
+        first->run_size += next->size;
+        first->run_count++;
+    }
+}
 
 static inline int rn_io_validate(rn_m2v_device *device, const rn_io_reader *r, rn_io_request *op) {
     if (op->kind == RN_IO_BARRIER) return 0;
@@ -49,15 +73,15 @@ static inline int rn_io_validate(rn_m2v_device *device, const rn_io_reader *r, r
     }
     if (op->kind != RN_IO_BUFFER && op->kind != RN_IO_BYTES) return EINVAL;
     if (op->kind == RN_IO_BUFFER && (!target.buffer ||
-        !rn_io_fits(target.length, op->offset, op->size))) return ERANGE;
-    int rc = rn_io_file_range(op->file.fd, op->file.offset, op->size);
-    if (rc || !op->size) return rc;
+        !rn_io_fits(target.length, op->offset, op->run_size))) return ERANGE;
+    int rc = rn_io_file_range(op->file.fd, op->file.offset, op->run_size);
+    if (rc || !op->run_size) return rc;
     if (op->kind == RN_IO_BUFFER && target.storage == RN_IO_PRIVATE) return 0;
     void *base = op->kind == RN_IO_BUFFER ? rn_m2v_buffer_contents(target.buffer) : op->bytes;
     size_t start = op->kind == RN_IO_BUFFER ? op->offset : 0;
-    if (!base || !rn_io_fits(UINTPTR_MAX - (uintptr_t)base, start, op->size)) return EFAULT;
+    if (!base || !rn_io_fits(UINTPTR_MAX - (uintptr_t)base, start, op->run_size)) return EFAULT;
     op->mapped = (uint8_t *)base + start;
-    if (!r->writable(op->mapped, op->size)) return EFAULT;
+    if (!r->writable(op->mapped, op->run_size)) return EFAULT;
     return 0;
 }
 
@@ -66,13 +90,14 @@ static inline int rn_io_execute(rn_io_upload *u, const rn_io_reader *r, rn_io_re
         return EINVAL;
     u->error[0] = '\0';
     // Invalid late commands (including known EOF) must not modify early targets.
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < n; i += ops[i].run_count) {
         if (rn_io_cancelled(r)) return ECANCELED;
+        rn_io_group(&ops[i], n - i);
         int rc = rn_io_validate(u->device, r, &ops[i]);
         if (rc) return rc;
     }
     int rc = 0;
-    for (size_t i = 0; i < n && !rc; i++) {
+    for (size_t i = 0; i < n && !rc; i += ops[i].run_count) {
         rn_io_request *op = &ops[i];
         rn_io_source f = op->file;
         if (rn_io_cancelled(r)) { rc = ECANCELED; break; }
@@ -86,13 +111,13 @@ static inline int rn_io_execute(rn_io_upload *u, const rn_io_reader *r, rn_io_re
             break;
         case RN_IO_BUFFER:
         case RN_IO_BYTES:
-            if (!op->size) break;
+            if (!op->run_size) break;
             if (op->kind == RN_IO_BUFFER && op->target.storage == RN_IO_PRIVATE) {
-                rc = rn_io_upload_buffer(u, r, f.fd, f.offset, op->target.buffer, op->offset, op->size);
+                rc = rn_io_upload_buffer(u, r, f.fd, f.offset, op->target.buffer, op->offset, op->run_size);
                 break;
             }
             uint64_t before = r->stats->file_bytes;
-            rc = rn_io_read(r, f.fd, f.offset, op->mapped, op->size);
+            rc = rn_io_read(r, f.fd, f.offset, op->mapped, op->run_size);
             size_t modified = r->stats->file_bytes - before;
             if (op->kind == RN_IO_BUFFER && modified)
                 rn_m2v_buffer_did_modify_range(op->target.buffer, op->offset, modified);
