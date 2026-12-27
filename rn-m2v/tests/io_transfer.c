@@ -267,6 +267,18 @@ static void grouping(void) {
     v[2].size = SIZE_MAX;
     assert(execute(v, 3) == ERANGE && !stats.reads);
     filled(output, 512);
+    rn_io_request one = buffer_op(&b,RN_IO_SHARED,1), next = one;
+    one.offset = SIZE_MAX; next.offset = 0; next.file.offset++;
+    assert(!rn_io_contiguous(&one,1,&next));
+    one.offset = 0; next.offset = 1;
+    one.file.offset = UINT64_MAX; next.file.offset = 0;
+    assert(!rn_io_contiguous(&one,1,&next));
+    one.file.offset = 0; next.file.offset = 1; next.size = SIZE_MAX;
+    assert(!rn_io_contiguous(&one,1,&next));
+    next.size = 1;
+    assert(rn_io_contiguous(&one,1,&next));
+    next.kind = RN_IO_BYTES;
+    assert(!rn_io_contiguous(&one,1,&next));
 }
 
 static void events(void) {

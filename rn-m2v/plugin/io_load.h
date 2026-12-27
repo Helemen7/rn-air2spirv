@@ -4,6 +4,15 @@
 #include "io_upload.h"
 #include <time.h>
 
+// The encoder checks Objective-C identity, the executor checks resolved
+// handles. Both must agree on adjacency and never wrap a byte range.
+static inline bool rn_io_contiguous(const rn_io_request *first, size_t total, const rn_io_request *next) {
+    return first->kind == RN_IO_BUFFER && next->kind == RN_IO_BUFFER && total && next->size &&
+        next->size <= SIZE_MAX - total &&
+        total <= SIZE_MAX - first->offset && next->offset == first->offset + total &&
+        total <= UINT64_MAX - first->file.offset && next->file.offset == first->file.offset + total;
+}
+
 // Collapse sequential asset pages before fstat, mapping checks and pread.
 // Never join raw pointers (adjacency does not imply one C allocation), change
 // file/target identity, cross a barrier or alter the caller's request sizes.
@@ -14,13 +23,11 @@ static inline void rn_io_group(rn_io_request *first, size_t remaining) {
     while (first->run_count < remaining) {
         const rn_io_request *next = first + first->run_count;
         size_t total = first->run_size;
-        if (next->kind != RN_IO_BUFFER || !next->size || next->size > SIZE_MAX - total ||
+        if (!rn_io_contiguous(first, total, next) ||
             next->file.fd != first->file.fd || next->file.device != first->file.device ||
             next->target.device != first->target.device || next->target.buffer != first->target.buffer ||
             next->target.storage != first->target.storage || next->target.length != first->target.length ||
-            next->target.excluded != first->target.excluded ||
-            total > SIZE_MAX - first->offset || next->offset != first->offset + total ||
-            total > UINT64_MAX - first->file.offset || next->file.offset != first->file.offset + total)
+            next->target.excluded != first->target.excluded)
             break;
         first->run_size += next->size;
         first->run_count++;

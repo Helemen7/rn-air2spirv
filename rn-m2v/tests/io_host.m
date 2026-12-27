@@ -230,6 +230,26 @@ static void loads(id<MTLDevice> dev, NSURL *url) {
     memcpy(expected+4*32+8,bytes+22,12);
     CHECK(!memcmp(pixels,expected,sizeof(expected)));
 
+    // Adjacent loads bind one range. A barrier, another file handle (even
+    // for the same path) or another buffer must start a different range.
+    c = [q commandBuffer];
+    memset(shared,0xa5,sizeof(shared));
+    for (NSUInteger i=0; i<64; i++)
+        [c loadBuffer:(id)host offset:1+i size:1 sourceHandle:f sourceHandleOffset:80+i];
+    [c addBarrier];
+    [c loadBuffer:(id)host offset:65 size:7 sourceHandle:f sourceHandleOffset:144];
+    [c loadBuffer:(id)host offset:72 size:9 sourceHandle:old sourceHandleOffset:151];
+    [c loadBuffer:(id)priv offset:81 size:8 sourceHandle:old sourceHandleOffset:160];
+    finish(c, MTLIOStatusComplete);
+    CHECK(shared[0] == 0xa5 && shared[81] == 0xa5 && !memcmp(shared+1,bytes+80,80));
+    CHECK(hostBuffer.modified == 72 && hostBuffer.modified_len == 9);
+    CHECK(!memcmp(gpu+81,bytes+160,8));
+    c = [q commandBuffer];
+    for (NSUInteger i=0; i<16; i++)
+        [c loadBuffer:(id)host offset:3+i size:1 sourceHandle:f sourceHandleOffset:i];
+    finish(c, MTLIOStatusComplete);
+    CHECK(hostBuffer.modified == 3 && hostBuffer.modified_len == 16 && !memcmp(shared+3,bytes,16));
+
     ready.device = (id)[RNIOTestDevice new];
     c = [q commandBuffer]; [c signalEvent:ready value:99]; finish(c, MTLIOStatusError);
     CHECK(ready.signaledValue == 77);
