@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// Exercise the actual recorder with object lifetimes and a strict command sink.
+// No shader execution, Metal framework, loader, device, or GPU address access.
+#include "../plugin/metal4_commands.h"
+#include <stdio.h>
+
+#define CHECK(test) do { if (!(test)) { fprintf(stderr, "metal4:%d: %s\n", __LINE__, #test); abort(); } } while (0)
+#define OK(expr) CHECK((expr) == RN4_OK)
+
+static char device, foreign;
+static const rn4_size one = {1, 1, 1};
+typedef struct { atomic_int count; } object;
+static void hold(void *p) { CHECK(atomic_fetch_add(&((object *)p)->count, 1) > 0); }
+static void drop(void *p) { CHECK(atomic_fetch_sub(&((object *)p)->count, 1) > 0); }
+static const rn4_refs refs = { hold, drop };
+
+static void names(void) {
+    rn4_index index = {0};
+    char cells[1001];
+    rn4_name name = { UINT64_MAX, 2, cells, RN4_BUFFER };
+    CHECK(rn4_publish(&index, name) == RN4_RANGE);
+    name.length = 1;
+    OK(rn4_publish(&index, name));
+    CHECK(rn4_lookup(&index, RN4_BUFFER, UINT64_MAX)->cookie == cells);
+    rn4_unpublish(&index, name);
+    for (unsigned n = 0; n < 1000; n++) {
+        unsigned i = (n * 137) % 1000;
+        OK(rn4_publish(&index, (rn4_name){ 16 * i + 16, 12, &cells[i], RN4_BUFFER }));
+    }
+    OK(rn4_publish(&index, (rn4_name){ 16, 1, cells + 2, RN4_TEXTURE }));
+    OK(rn4_publish(&index, (rn4_name){ 16, 1, cells + 3, RN4_SAMPLER }));
+    CHECK(!rn4_lookup(&index, RN4_BUFFER, 0));
+    CHECK(!rn4_lookup(&index, RN4_BUFFER, 15));
+    CHECK(!rn4_lookup(&index, RN4_SAMPLER, 17));
+    CHECK(rn4_lookup(&index, RN4_TEXTURE, 16)->cookie == cells + 2);
+    CHECK(rn4_lookup(&index, RN4_SAMPLER, 16)->cookie == cells + 3);
+    CHECK(rn4_publish(&index, (rn4_name){ 16, 12, cells, RN4_BUFFER }) == RN4_DUPLICATE);
+    CHECK(rn4_publish(&index, (rn4_name){ 12, 8, cells, RN4_BUFFER }) == RN4_DUPLICATE);
+    CHECK(rn4_publish(&index, (rn4_name){ 26, 8, cells, RN4_BUFFER }) == RN4_DUPLICATE);
+    for (unsigned i = 0; i < 1000; i++) {
+        uint64_t base = 16 * i + 16;
+        CHECK(rn4_lookup(&index, RN4_BUFFER, base + 11)->cookie == &cells[i]);
+        CHECK(!rn4_lookup(&index, RN4_BUFFER, base + 12));
+        rn4_name old = *rn4_lookup(&index, RN4_BUFFER, base);
+        rn4_unpublish(&index, old);
+        CHECK(!rn4_lookup(&index, RN4_BUFFER, base));
+        OK(rn4_publish(&index, (rn4_name){ base, 4, &cells[i+1], RN4_BUFFER }));
+        rn4_unpublish(&index, old); // delayed destruction must not remove its successor
+        CHECK(rn4_lookup(&index, RN4_BUFFER, base)->cookie == &cells[i+1]);
+    }
+    rn4_index_destroy(&index);
+}
+
+static void slots(void) {
+    rn4_table t = {0};
+    CHECK(rn4_table_init(&t, &device, refs, 1, 32, 0, 0, false) == RN4_RANGE);
+    CHECK(rn4_table_init(&t, &device, refs, 1, 0, 129, 0, false) == RN4_RANGE);
+    CHECK(rn4_table_init(&t, &device, refs, 1, 0, 0, UINT64_MAX, false) == RN4_RANGE);
+    OK(rn4_table_init(&t, &device, refs, 1, 0, 0, 0, false));
+    CHECK(rn4_set(&t, RN4_BUFFER, 0, 0, false, 0, NULL) == RN4_RANGE);
+    rn4_table_destroy(&t);
+    OK(rn4_table_init(&t, &device, refs, 2, 31, 128, 16, false));
+    object buf = {1}, tex = {1}, samp = {1};
+    rn4_resource b = { &buf, &device, RN4_BUFFER, 0x1000, 32 };
+    rn4_resource x = { &tex, &device, RN4_TEXTURE, UINT64_MAX, 1 };
+    rn4_resource s = { &samp, &device, RN4_SAMPLER, 0x9911, 1 };
+    CHECK(rn4_set(&t, RN4_BUFFER, 30, 0x1000, true, 8, &b) == RN4_UNSUPPORTED);
+    CHECK(rn4_set(&t, RN4_TEXTURE, 127, 1, false, 0, &s) == RN4_FOREIGN);
+    CHECK(rn4_set(&t, RN4_SAMPLER, 16, 0, false, 0, NULL) == RN4_RANGE);
+    CHECK(rn4_set(&t, RN4_TEXTURE, 128, 0, false, 0, NULL) == RN4_RANGE);
+    CHECK(rn4_set(&t, RN4_BUFFER, UINT64_MAX, 0, false, 0, NULL) == RN4_RANGE);
+    CHECK(rn4_set(&t, RN4_SAMPLER, 0, 1, false, 0, &s) == RN4_STALE);
+    OK(rn4_set(&t, RN4_TEXTURE, 127, UINT64_MAX, false, 0, &x));
+    OK(rn4_set(&t, RN4_SAMPLER, 15, 0x9911, false, 0, &s));
+    OK(rn4_set(&t, RN4_BUFFER, 30, 0x101c, false, 0, &b));
+    uint64_t version = t.version;
+    OK(rn4_set(&t, RN4_BUFFER, 30, 0x101c, false, 0, &b));
+    CHECK(rn4_set(&t, RN4_BUFFER, 30, 0x1001, false, 0, &b) == RN4_ALIGNMENT);
+    CHECK(rn4_set(&t, RN4_BUFFER, 30, 0x1020, false, 0, &b) == RN4_RANGE);
+    CHECK(rn4_set(&t, RN4_BUFFER, 30, 0xffc, false, 0, &b) == RN4_RANGE);
+    CHECK(rn4_set(&t, RN4_BUFFER, 30, 0x1004, false, 0, NULL) == RN4_STALE);
+    b.device = &foreign;
+    CHECK(rn4_set(&t, RN4_BUFFER, 30, 0x1004, false, 0, &b) == RN4_FOREIGN);
+    b.device = &device;
+    b.base = UINT64_MAX - 3;
+    CHECK(rn4_set(&t, RN4_BUFFER, 30, b.base, false, 0, &b) == RN4_RANGE);
+    CHECK(t.version == version && t.slots[RN4_BUFFER][30].offset == 28);
+    CHECK(buf.count == 2 && tex.count == 2 && samp.count == 2);
+    OK(rn4_set(&t, RN4_BUFFER, 30, 0, false, 0, NULL));
+    CHECK(!t.slots[RN4_BUFFER][30].object && buf.count == 1);
+    rn4_table_destroy(&t);
+    CHECK(tex.count == 1 && samp.count == 1);
+}
+
+typedef struct {
+    rn4_op ops[256];
+    size_t count, refuse;
+} sink;
+static bool emit(void *context, const rn4_op *op) {
+    sink *s = context;
+    CHECK(s->count < 256);
+    if (s->refuse && s->count + 1 == s->refuse) return false;
+    if (op->object) CHECK(((object *)op->object)->count > 0);
+    s->ops[s->count++] = *op;
+    return true;
+}
+
+static void snapshots(void) {
+    rn4_arena a;
+    rn4_record r = {0};
+    rn4_encoder e;
+    rn4_table t, small;
+    object buf = {1}, next = {1}, tex = {1}, sampler = {1}, pipeline = {1}, fence = {1};
+    rn4_resource b = { &buf, &device, RN4_BUFFER, 0x1000, 64 };
+    rn4_resource x = { &tex, &device, RN4_TEXTURE, 0x8765, 1 };
+    rn4_resource s = { &sampler, &device, RN4_SAMPLER, 0x4321, 1 };
+    OK(rn4_arena_init(&a, &device, refs, RN4_DEFAULT_LIMIT));
+    OK(rn4_table_init(&t, &device, refs, 1, 2, 128, 16, true));
+    OK(rn4_table_init(&small, &device, refs, 2, 1, 0, 0, true));
+    OK(rn4_begin(&r, &a, &device));
+    OK(rn4_compute_begin(&e, &r));
+    CHECK(rn4_dispatch(&e, &t, false, one, one) == RN4_STATE);
+    CHECK(rn4_pipeline(&e, &foreign, &pipeline, 256) == RN4_FOREIGN);
+    OK(rn4_pipeline(&e, &device, &pipeline, 256));
+    OK(rn4_pipeline(&e, &device, &pipeline, 256));
+    CHECK(rn4_dispatch(&e, &t, false, one, (rn4_size){256, 2, 1}) == RN4_RANGE);
+    CHECK(rn4_dispatch(&e, &t, true, (rn4_size){1, 1, UINT64_MAX}, one) == RN4_RANGE);
+    CHECK(rn4_dispatch(&e, &t, false, (rn4_size){1, UINT32_MAX, 1}, (rn4_size){1, 2, 1}) == RN4_RANGE);
+    CHECK(rn4_dispatch(&e, &t, false, one, (rn4_size){0, 1, 1}) == RN4_RANGE);
+    CHECK(rn4_set(&t, RN4_BUFFER, 0, b.base, true, UINT64_MAX-1, &b) == RN4_RANGE);
+    OK(rn4_set(&t, RN4_BUFFER, 0, b.base + 4, true, 16, &b));
+    OK(rn4_set(&t, RN4_TEXTURE, 127, x.base, false, 0, &x));
+    OK(rn4_set(&t, RN4_SAMPLER, 15, s.base, false, 0, &s));
+    OK(rn4_dispatch(&e, &t, false, one, one));
+    OK(rn4_dispatch(&e, &t, true, (rn4_size){17, 2, 1}, (rn4_size){4, 1, 1}));
+    // A plain bind clears an earlier stride. The previous command must keep it.
+    OK(rn4_set(&t, RN4_BUFFER, 0, b.base + 4, false, 0, &b));
+    OK(rn4_dispatch(&e, &t, true, one, one));
+    OK(rn4_set(&small, RN4_BUFFER, 0, b.base + 4, false, 0, &b));
+    OK(rn4_dispatch(&e, &small, true, one, one));
+    CHECK(rn4_dispatch_indirect(&e, &small, &b, 0x1038, one) == RN4_RANGE);
+    CHECK(rn4_dispatch_indirect(&e, &small, &b, 0x1002, one) == RN4_ALIGNMENT);
+    OK(rn4_dispatch_indirect(&e, &small, &b, 0x1034, one));
+    b.object = &next;
+    OK(rn4_set(&small, RN4_BUFFER, 0, b.base + 4, false, 0, &b));
+    OK(rn4_dispatch(&e, &small, false, one, one));
+    OK(rn4_dispatch(&e, NULL, true, one, one));
+    CHECK(rn4_threadgroup_memory(&e, 0, 7, 4096) == RN4_RANGE);
+    OK(rn4_threadgroup_memory(&e, 0, 32, 4096));
+    CHECK(rn4_sync(&e, RN4_WAIT_FENCE, &foreign, &fence) == RN4_FOREIGN);
+    OK(rn4_sync(&e, RN4_UPDATE_FENCE, &device, &fence));
+    OK(rn4_sync(&e, RN4_WAIT_FENCE, &device, &fence));
+    OK(rn4_sync(&e, RN4_BARRIER, &device, NULL));
+    OK(rn4_compute_end(&e));
+    CHECK(rn4_compute_end(&e) == RN4_STATE);
+    OK(rn4_seal(&r));
+    rn4_record *batch[] = { &r };
+    OK(rn4_claim(batch, 1, &device));
+    rn4_table_destroy(&t);
+    rn4_table_destroy(&small);
+    drop(&buf); drop(&tex); drop(&sampler); drop(&pipeline); drop(&next); drop(&fence);
+    sink out = {0};
+    OK(rn4_replay(&r, emit, &out));
+    const rn4_opcode expected[] = { RN4_BEGIN, RN4_PIPELINE, RN4_BIND_BUFFER, RN4_BIND_TEXTURE,
+        RN4_BIND_SAMPLER, RN4_GROUPS, RN4_THREADS, RN4_BIND_BUFFER, RN4_THREADS, RN4_BIND_TEXTURE,
+        RN4_BIND_SAMPLER, RN4_THREADS, RN4_INDIRECT, RN4_BIND_BUFFER, RN4_GROUPS, RN4_BIND_BUFFER,
+        RN4_THREADS, RN4_MEMORY, RN4_UPDATE_FENCE, RN4_WAIT_FENCE, RN4_BARRIER, RN4_END };
+    CHECK(out.count == sizeof(expected)/sizeof(*expected));
+    for (size_t i = 0; i < out.count; i++) CHECK(out.ops[i].code == expected[i]);
+    CHECK(out.ops[2].object == &buf && out.ops[2].bind.offset == 4 && out.ops[2].bind.stride == 16);
+    CHECK(out.ops[3].index == 127 && out.ops[4].index == 15);
+    CHECK(out.ops[6].direct.grid[0] == 17 && out.ops[6].direct.group[0] == 4);
+    CHECK(!out.ops[7].bind.stride && !out.ops[9].object && !out.ops[10].object);
+    CHECK(out.ops[12].indirect.offset == 52 && out.ops[13].object == &next && !out.ops[15].object);
+    OK(rn4_finish(&r, true));
+    CHECK(!buf.count && !next.count && !tex.count && !sampler.count && !pipeline.count && !fence.count);
+    OK(rn4_arena_destroy(&a));
+}
+
+static void make_record(rn4_record *r, rn4_arena *a, object *p, unsigned n) {
+    rn4_encoder e;
+    OK(rn4_begin(r, a, a->device));
+    OK(rn4_compute_begin(&e, r));
+    OK(rn4_pipeline(&e, a->device, p, 64));
+    for (unsigned i = 0; i < n; i++) OK(rn4_dispatch(&e, NULL, false, one, one));
+    OK(rn4_compute_end(&e));
+    OK(rn4_seal(r));
+}
+
+static void lifecycle(void) {
+    rn4_arena a, other;
+    object p = {1};
+    rn4_record r = {0}, r2 = {0}, r3 = {0};
+    rn4_record *batch[] = { &r, &r2 };
+    rn4_encoder e;
+    CHECK(rn4_arena_init(&a, &device, refs, sizeof(rn4_page) - 1) == RN4_RANGE);
+    OK(rn4_arena_init(&a, &device, refs, sizeof(rn4_page) * 2));
+    OK(rn4_arena_init(&other, &foreign, refs, RN4_DEFAULT_LIMIT));
+    CHECK(rn4_begin(&r, &a, &foreign) == RN4_FOREIGN);
+    CHECK(rn4_seal(&r) == RN4_STATE);
+    OK(rn4_begin(&r, &a, &device));
+    CHECK(rn4_begin(&r2, &a, &device) == RN4_BUSY);
+    CHECK(rn4_reset(&a) == RN4_BUSY);
+    CHECK(rn4_claim(batch, 1, &device) == RN4_STATE);
+    OK(rn4_compute_begin(&e, &r));
+    CHECK(rn4_compute_begin(&e, &r) == RN4_STATE);
+    CHECK(rn4_seal(&r) == RN4_STATE);
+    OK(rn4_finish(&r, false));
+    OK(rn4_reset(&a));
+    make_record(&r, &a, &p, 60);
+    CHECK(rn4_reset(&a) == RN4_BUSY);
+    CHECK(rn4_claim(batch, 2, &device) == RN4_STATE);
+    CHECK(r.phase == RN4_SEALED);
+    make_record(&r2, &a, &p, 2);
+    make_record(&r3, &other, &p, 2);
+    CHECK(rn4_claim(NULL, 1, &device) == RN4_RANGE);
+    CHECK(rn4_claim(batch, 0, &device) == RN4_RANGE);
+    CHECK(rn4_claim(batch, SIZE_MAX, &device) == RN4_RANGE);
+    CHECK(rn4_claim((rn4_record *[]){&r, &r}, 2, &device) == RN4_DUPLICATE);
+    CHECK(rn4_claim((rn4_record *[]){&r, &r3}, 2, &device) == RN4_FOREIGN);
+    CHECK(r.phase == RN4_SEALED && r3.phase == RN4_SEALED);
+    OK(rn4_finish(&r3, false));
+    OK(rn4_claim(batch, 2, &device));
+    CHECK(rn4_claim(batch, 2, &device) == RN4_STATE);
+    CHECK(rn4_finish(&r, false) == RN4_STATE && rn4_reset(&a) == RN4_BUSY);
+    sink out = { .refuse = 66 };
+    OK(rn4_replay(&r, emit, &out));
+    CHECK(out.count == 63);
+    CHECK(rn4_replay(&r2, emit, &out) == RN4_BACKEND && out.count == 65);
+    // An unsuccessful batch also owns its objects up to the error callback.
+    OK(rn4_finish(&r, true));
+    CHECK(rn4_reset(&a) == RN4_BUSY && p.count == 2);
+    make_record(&r3, &a, &p, 3);
+    OK(rn4_finish(&r2, true));
+    CHECK(rn4_finish(&r2, true) == RN4_STATE);
+    CHECK(rn4_arena_destroy(&a) == RN4_BUSY);
+    OK(rn4_finish(&r3, false));
+    OK(rn4_reset(&a));
+    CHECK(p.count == 1 && a.allocations == 2 && a.allocated == 2 * sizeof(rn4_page));
+    OK(rn4_begin(&r, &a, &device));
+    OK(rn4_compute_begin(&e, &r));
+    OK(rn4_pipeline(&e, &device, &p, 32));
+    for (unsigned n = 0; n < 2 * RN4_PAGE_OPS - 2; n++)
+        OK(rn4_dispatch(&e, NULL, true, one, one));
+    CHECK(rn4_dispatch(&e, NULL, true, one, one) == RN4_CAPACITY);
+    CHECK(rn4_compute_end(&e) == RN4_CAPACITY && rn4_seal(&r) == RN4_CAPACITY);
+    CHECK(rn4_claim(batch, 1, &device) == RN4_STATE);
+    OK(rn4_finish(&r, false));
+    OK(rn4_reset(&a));
+    for (unsigned n = 0; n < 5000; n++) {
+        make_record(&r, &a, &p, n % 121);
+        OK(rn4_claim(batch, 1, &device));
+        OK(rn4_finish(&r, true));
+        OK(rn4_reset(&a));
+    }
+    CHECK(p.count == 1 && a.allocations == 2 && a.allocated == a.limit);
+    OK(rn4_arena_destroy(&a));
+    OK(rn4_arena_destroy(&other));
+}
+
+int main(void) {
+    names(); slots(); snapshots(); lifecycle();
+    puts("Metal 4 portable: live names, table snapshots, ordered replay, limits and 5000 resets passed");
+    return 0;
+}
