@@ -64,14 +64,6 @@
     scratchBuffer:(MTL4BufferRange)scratchBuffer {
     [self rnUnsupported:_cmd];
 }
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuffer
-    indirectBuffer:(MTLGPUAddress)indirectRangeBuffer {
-    [self rnUnsupported:_cmd];
-}
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
-    withRange:(NSRange)executionRange {
-    [self rnUnsupported:_cmd];
-}
 - (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)granularity
     intoHeap:(id<MTL4CounterHeap>)counterHeap atIndex:(NSUInteger)index {
     [self rnUnsupported:_cmd];

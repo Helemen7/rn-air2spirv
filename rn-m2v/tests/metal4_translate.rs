@@ -5,8 +5,9 @@ use metal2vulkan::{
     device::{Device, DeviceDescription},
     library::Library,
     pipeline::{
-        AccessSet, BufferKind, ComputePipeline, ComputePipelineDescriptor, FunctionDescriptor,
-        SlotClass, SlotInterface, Stage, StageSource, TextureAccess, Window,
+        own_kernel, AccessSet, BufferKind, ComputePipeline, ComputePipelineDescriptor,
+        FunctionDescriptor, KernelVariant, OwnKernel, PushField, PushLoc, SlotClass, SlotInterface,
+        Stage, StageSource, TextureAccess, Window,
     },
     Budget,
 };
@@ -28,7 +29,7 @@ fn profile() -> Device {
     Device::from_queries(desc).expect("offline device description")
 }
 
-fn translate(device: &Device, path: &str, name: &str) -> ComputePipeline {
+fn fixture(path: &str, name: &str) -> FunctionDescriptor {
     let air = match env::var_os("RN_M2V_METAL4_BITCODE_DIR") {
         Some(dir) => fs::read(PathBuf::from(dir).join(format!("{name}.bc"))).expect("read bitcode"),
         None => {
@@ -45,12 +46,20 @@ fn translate(device: &Device, path: &str, name: &str) -> ComputePipeline {
         }
     };
     let library = Library::from_air(&air).expect("decode AIR");
-    let kernel = FunctionDescriptor::new(library.function(name).expect("find kernel"));
+    FunctionDescriptor::new(library.function(name).expect("find kernel"))
+}
+
+fn translate(device: &Device, path: &str, name: &str) -> ComputePipeline {
+    let kernel = fixture(path, name);
     let descriptor = ComputePipelineDescriptor::new(StageSource::Function(kernel));
     let pipeline = device
         .compile_compute_pipeline(&descriptor, &Budget::standard())
         .expect("translate compute pipeline");
-    let words = &pipeline.stage.spirv;
+    validate(&pipeline.stage.spirv, name);
+    pipeline
+}
+
+fn validate(words: &[u32], name: &str) {
     assert_eq!(words[0], 0x0723_0203);
     println!("{name} offline amd-780m-radv: {} SPIR-V words", words.len());
     if let Some(val) = env::var_os("SPIRV_VAL").filter(|v| !v.is_empty()) {
@@ -66,7 +75,6 @@ fn translate(device: &Device, path: &str, name: &str) -> ComputePipeline {
     } else {
         println!("SKIP external SPIR-V validation: SPIRV_VAL unset");
     }
-    pipeline
 }
 
 fn check_buffer(binding: &SlotInterface, access: AccessSet, len: u64) {
@@ -111,8 +119,42 @@ fn sample_interface() {
     println!("sample_rgba: texture 3, sampler 2, buffer 0 W 16 B");
 }
 
+#[cfg_attr(test, test)]
+fn indirect_commands() {
+    // Mirror the pinned runtime's commands_content lowering for this
+    // partition-independent copy, including the record layout push fields.
+    let device = profile();
+    let kernel = fixture("shaders/copy_word.ll", "copy_word");
+    let mut descriptor = ComputePipelineDescriptor::new(StageSource::Function(kernel.clone()));
+    descriptor.support_indirect_command_buffers = true;
+    let mut inputs = descriptor.lowering_inputs();
+    inputs.indirect_records = true;
+    inputs.stated_alignments = true;
+    let variant = inputs.kernel_variant(KernelVariant::PartialThreadgroups);
+    let compiled = device
+        .compile_function(&kernel, &variant, &Budget::standard())
+        .expect("lower kernel reading ICB records");
+    assert!(!compiled.observes_threadgroup_partition());
+    descriptor.kernel = StageSource::Compiled(compiled);
+    let pipeline = device
+        .compile_compute_pipeline(&descriptor, &Budget::standard())
+        .expect("link ICB kernel");
+    let fields = &pipeline.interface.push[0].fields;
+    for wanted in [PushField::IndirectRecords, PushField::IndirectLayout] {
+        assert!(fields
+            .iter()
+            .any(|f| f.field == wanted && matches!(f.loc, PushLoc::Push { .. })));
+    }
+    assert!(!fields.iter().any(|f| f.field == PushField::DispatchRegion));
+    validate(&pipeline.stage.spirv, "copy_word ICB");
+    let ranges =
+        own_kernel(OwnKernel::RangeDispatches, device.profile()).expect("lower range kernel");
+    validate(&ranges, "RangeDispatches");
+}
+
 #[cfg(not(test))]
 fn main() {
     copy_word_interface();
     sample_interface();
+    indirect_commands();
 }

@@ -48,6 +48,11 @@ static char token;
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 64; }
 - (NSUInteger)allocatedSize { return 1; }
 @end
+@interface HostICB : RNM2VIndirectBuffer
+@end
+@implementation HostICB
+- (rn_m2v_icb *)handle { return (void *)&token; }
+@end
 @interface HostFence : RNM2VFence
 @end
 @implementation HostFence
@@ -122,6 +127,10 @@ static char token;
 }
 - (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group { [self rnDispatch:@"threads"]; }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group { [self rnDispatch:@"groups"]; }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)commands withRange:(NSRange)range {
+    CHECK(commands && range.location == 1 && range.length == 2);
+    [_command.trace.ops addObject:@"icb"];
+}
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)from
               toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)to size:(NSUInteger)n {
     CHECK(src && dst && src != dst && !from && to == 8 && n == 4);
@@ -670,6 +679,46 @@ static void runHost(void) {
     INVALID([b writeTimestampIntoHeap:(id)state atIndex:0]);
     INVALID([b endCommandBuffer]);
     [a reset];
+
+    // A referenced PSO must be resident. The eight-byte indirect range
+    // also needs committed residency; the CPU sink never maps that address.
+    HostICB *commandsICB = [HostICB new];
+    commandsICB.device = device;
+    commandsICB.size = 3;
+    commandsICB.states[@1] = state;
+    [b beginCommandBufferWithAllocator:a];
+    sequence = [b computeCommandEncoder];
+    INVALID([sequence executeCommandsInBuffer:commandsICB withRange:NSMakeRange(2,2)]);
+    [b beginCommandBufferWithAllocator:a];
+    sequence = [b computeCommandEncoder];
+    INVALID([sequence executeCommandsInBuffer:commandsICB indirectBuffer:src.gpuAddress+12]);
+    [a reset];
+    for (unsigned mode = 0; mode < 3; mode++) {
+        [trace.ops removeAllObjects];
+        [b beginCommandBufferWithAllocator:a];
+        if (mode) [b useResidencySet:shared];
+        sequence = [b computeCommandEncoder];
+        [sequence setArgumentTable:table];
+        [table setAddress:src.gpuAddress atIndex:0];
+        [sequence executeCommandsInBuffer:commandsICB withRange:NSMakeRange(1,2)];
+        [table setAddress:src.gpuAddress+4 atIndex:0];
+        if (mode == 1)
+            [sequence executeCommandsInBuffer:commandsICB indirectBuffer:src.gpuAddress+8];
+        else [sequence executeCommandsInBuffer:commandsICB withRange:NSMakeRange(1,2)];
+        [sequence endEncoding]; [b endCommandBuffer];
+        NSUInteger before = trace.submitted;
+        [q rnCommit:batch count:1 feedback:^(id<MTL4CommitFeedback> f) {
+            if (!mode) CHECK([f.error.localizedDescription containsString:@"pipeline is not resident"]);
+            else if (mode == 1) CHECK([f.error.localizedDescription containsString:@"range buffer is not resident"]);
+            else CHECK(!f.error);
+            dispatch_semaphore_signal(done);
+        }];
+        awaitSignal(done);
+        CHECK(trace.submitted == before + (mode == 2));
+        if (mode == 2)
+            CHECK([trace.ops isEqual:(@[@"begin", @0, @"icb", @"offset", @4, @"icb", @"end"])]);
+        [a reset];
+    }
 
     // Direct texture transfers reuse the native blit encoder. Invalid format
     // and cross-device sources cancel the whole logical command first.

@@ -320,7 +320,66 @@ static int sample(id<MTLDevice> dev, id<MTLComputePipelineState> pso) {
     return 0;
 }
 
-static id<MTLComputePipelineState> kernel(id<MTLDevice> device, NSString *directory, NSString *name) {
+// Explicit and GPU-selected ranges each run exactly one of three commands.
+// Command 0 would change the first guard if either range were ignored.
+static int indirect(id<MTLDevice> dev, id<MTLComputePipelineState> pso) {
+    CHECK(pso.supportIndirectCommandBuffers);
+    id<MTLBuffer> input = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> output = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> range = [dev newBufferWithLength:12 options:MTLResourceStorageModeShared];
+    CHECK(input.contents && output.contents && range.contents && range.gpuAddress);
+    const uint32_t source[] = {9, 0xc0de5678, 0x76000033, 0};
+    const uint32_t selected[] = {0xbaadbeef, 2, 1};
+    const uint32_t blank[] = {0xdeadbeef, 0, 0, 0xfeedface};
+    memcpy(input.contents, source, sizeof(source));
+    memcpy(output.contents, blank, sizeof(blank));
+    memcpy(range.contents, selected, sizeof(selected));
+
+    MTLIndirectCommandBufferDescriptor *desc = [MTLIndirectCommandBufferDescriptor new];
+    desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+    desc.inheritPipelineState = NO;
+    desc.inheritBuffers = NO;
+    desc.inheritDepthStencilState = desc.inheritDepthBias = desc.inheritDepthClipMode = YES;
+    desc.inheritCullMode = desc.inheritFrontFacingWinding = desc.inheritTriangleFillMode = YES;
+    desc.maxKernelBufferBindCount = 2;
+    id<MTLIndirectCommandBuffer> commands = [dev newIndirectCommandBufferWithDescriptor:desc
+        maxCommandCount:3 options:MTLResourceStorageModePrivate];
+    CHECK(commands);
+    MTLSize one = MTLSizeMake(1,1,1);
+    for (NSUInteger i = 0; i < 3; i++) {
+        id<MTLIndirectComputeCommand> item = [commands indirectComputeCommandAtIndex:i];
+        CHECK(item);
+        [item setComputePipelineState:pso];
+        [item setKernelBuffer:input offset:4*i atIndex:0];
+        [item setKernelBuffer:output offset:4*i atIndex:1];
+        [item concurrentDispatchThreadgroups:one threadsPerThreadgroup:one];
+    }
+    NSError *error = nil;
+    id<MTL4CommandQueue, RNM2V4QueueFeedback> q = (id)[dev newMTL4CommandQueue];
+    id<MTL4CommandAllocator> a = [dev newCommandAllocator];
+    id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+    id<MTLResidencySet> set = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+    CHECK(q && a && cb && set && !error);
+    [set addAllocation:input]; [set addAllocation:output];
+    [set addAllocation:range]; [set addAllocation:pso]; [set commit];
+    [q addResidencySet:set];
+    for (unsigned pass = 0; pass < 2; pass++) {
+        [cb beginCommandBufferWithAllocator:a];
+        id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+        CHECK(e);
+        if (!pass) [e executeCommandsInBuffer:commands withRange:NSMakeRange(1,1)];
+        else [e executeCommandsInBuffer:commands indirectBuffer:range.gpuAddress+4];
+        [e endEncoding]; [cb endCommandBuffer];
+        CHECK(complete(q, &cb, 1));
+        uint32_t expected[] = {blank[0], source[1], pass ? source[2] : 0, blank[3]};
+        CHECK(!memcmp(output.contents, expected, sizeof(expected)));
+        [a reset];
+    }
+    puts("ICB: explicit range 1 and GPU range 2 selected, both guards intact");
+    return 0;
+}
+
+static id<MTLComputePipelineState> kernel(id<MTLDevice> device, NSString *directory, NSString *name, BOOL icb) {
     NSString *path = [directory stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"bc"]];
     NSData *bc = [NSData dataWithContentsOfFile:path];
     if (!bc.length) { NSLog(@"missing fixture %@", path); return nil; }
@@ -328,7 +387,14 @@ static id<MTLComputePipelineState> kernel(id<MTLDevice> device, NSString *direct
     NSError *error = nil;
     id<MTLLibrary> lib = [device newLibraryWithData:data error:&error];
     id<MTLFunction> fn = [lib newFunctionWithName:name];
-    id<MTLComputePipelineState> pso = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+    id<MTLComputePipelineState> pso = nil;
+    if (fn && icb) {
+        MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
+        d.computeFunction = fn;
+        d.supportIndirectCommandBuffers = YES;
+        pso = [device newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone
+            reflection:NULL error:&error];
+    } else if (fn) pso = [device newComputePipelineStateWithFunction:fn error:&error];
     if (!pso) NSLog(@"%@: %@", name, error);
     return pso;
 }
@@ -349,12 +415,15 @@ int main(int argc, char **argv) {
         id<MTLDevice> dev = [[cls alloc] initWithAcceleratorPort:0];
         CHECK(dev);
         NSString *directory = @(argv[3]);
-        id<MTLComputePipelineState> copy = kernel(dev, directory, @"copy_word");
+        id<MTLComputePipelineState> copy = kernel(dev, directory, @"copy_word", NO);
         CHECK(copy);
         if (run(dev, copy, argc == 5)) return 1;
-        id<MTLComputePipelineState> rgba = kernel(dev, directory, @"sample_rgba");
+        id<MTLComputePipelineState> rgba = kernel(dev, directory, @"sample_rgba", NO);
         CHECK(rgba);
         if (sample(dev, rgba)) return 1;
-        return transfers(dev);
+        if (transfers(dev)) return 1;
+        id<MTLComputePipelineState> icb = kernel(dev, directory, @"copy_word", YES);
+        CHECK(icb);
+        return indirect(dev, icb);
     }
 }

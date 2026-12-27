@@ -118,6 +118,8 @@ static bool emit(void *context, const rn4_op *op) {
     CHECK(s->count < 256);
     if (s->refuse && s->count + 1 == s->refuse) return false;
     if (op->object) CHECK(((object *)op->object)->count > 0);
+    object *extra = rn4_second_object(op);
+    if (extra) CHECK(extra->count > 0);
     s->ops[s->count++] = *op;
     return true;
 }
@@ -198,6 +200,66 @@ static void snapshots(void) {
     OK(rn4_finish(&r, true));
     CHECK(!buf.count && !next.count && !tex.count && !sampler.count && !pipeline.count && !fence.count);
     OK(rn4_arena_destroy(&a));
+}
+
+static void execute_ranges(void) {
+    rn4_arena a;
+    rn4_record r = {0};
+    rn4_table t;
+    rn4_encoder e;
+    object icb = {1}, words = {1}, values = {1}, pipeline = {1};
+    rn4_resource bound = { &values, &device, RN4_BUFFER, 0x1000, 32 };
+    rn4_resource range = { &words, &device, RN4_BUFFER, 0x9000, 12 };
+    rn4_icb commands = { &icb, &device, 16 };
+    OK(rn4_arena_init(&a, &device, refs, RN4_DEFAULT_LIMIT));
+    OK(rn4_table_init(&t, &device, refs, 7, 1, 0, 0, false));
+    OK(rn4_set(&t, RN4_BUFFER, 0, bound.base, false, 0, &bound));
+    OK(rn4_begin(&r, &a, &device));
+    OK(rn4_compute_begin(&e, &r));
+    commands.device = &foreign;
+    CHECK(rn4_execute(&e, &t, commands, 4, 12, false, NULL, 0) == RN4_FOREIGN);
+    commands.device = &device;
+    commands.size = UINT64_MAX;
+    CHECK(rn4_execute(&e, &t, commands, 4, 12, false, NULL, 0) == RN4_RANGE);
+    commands.size = 16;
+    CHECK(rn4_execute(&e, &t, commands, UINT64_MAX, 1, false, NULL, 0) == RN4_RANGE);
+    CHECK(rn4_execute(&e, &t, commands, 0, UINT64_MAX, false, NULL, 0) == RN4_RANGE);
+    CHECK(rn4_execute(&e, &t, commands, 5, 12, false, NULL, 0) == RN4_RANGE);
+    CHECK(rn4_execute(&e, &t, commands, 0, 0, false, NULL, 0) == RN4_RANGE);
+    CHECK(rn4_execute(&e, &t, commands, 0, 0, true, NULL, 1) == RN4_STALE);
+    CHECK(rn4_execute(&e, &t, commands, 0, 0, true, &range, range.base+2) == RN4_ALIGNMENT);
+    CHECK(rn4_execute(&e, &t, commands, 0, 0, true, &range, range.base+8) == RN4_RANGE);
+    CHECK(rn4_execute(&e, &t, commands, 0, 1, true, &range, range.base) == RN4_RANGE);
+    range.device = &foreign;
+    CHECK(rn4_execute(&e, &t, commands, 0, 0, true, &range, range.base) == RN4_FOREIGN);
+    range.device = &device;
+    CHECK(!r.count && !e.dispatched && !a.allocated);
+    // A noninheriting ICB can supply its own PSOs. No fake PSO required.
+    OK(rn4_execute(&e, &t, commands, 4, 12, false, NULL, 0));
+    OK(rn4_pipeline(&e, &device, &pipeline, 32));
+    OK(rn4_set(&t, RN4_BUFFER, 0, bound.base+4, false, 0, &bound));
+    OK(rn4_execute(&e, &t, commands, 0, 0, true, &range, range.base+4));
+    OK(rn4_dispatch(&e, &t, true, one, one));
+    CHECK(e.dispatched && !e.blitted);
+    OK(rn4_compute_end(&e));
+    OK(rn4_seal(&r));
+    rn4_table_destroy(&t);
+    drop(&values); drop(&icb); drop(&words); drop(&pipeline);
+    CHECK(values.count == 1 && icb.count == 2 && words.count == 1);
+    OK(rn4_claim((rn4_record *[]){&r}, 1, &device));
+    sink out = {0};
+    OK(rn4_replay(&r, emit, &out));
+    CHECK(out.count == 8 && out.ops[1].code == RN4_BIND_BUFFER);
+    CHECK(out.ops[2].code == RN4_EXECUTE && out.ops[2].object == &icb);
+    CHECK(out.ops[2].icb.first == 4 && out.ops[2].icb.count == 12);
+    CHECK(out.ops[4].code == RN4_BUFFER_OFFSET && out.ops[4].bind.offset == 4);
+    CHECK(out.ops[5].code == RN4_EXECUTE_RANGE && out.ops[5].object == &icb);
+    CHECK(out.ops[5].icb.range == &words && out.ops[5].icb.offset == 4);
+    CHECK(out.ops[6].code == RN4_THREADS && out.ops[7].code == RN4_END);
+    OK(rn4_finish(&r, true));
+    CHECK(!icb.count && !values.count && !words.count && !pipeline.count);
+    OK(rn4_arena_destroy(&a));
+    puts("Metal 4 ICB: explicit and indirect ranges, execute snapshots and retirement passed");
 }
 
 static void fence_order(void) {
@@ -562,7 +624,7 @@ static void dependencies(void) {
 }
 
 int main(void) {
-    names(); slots(); snapshots(); fence_order(); mixed_passes(); texture_transfers(); lifecycle();
+    names(); slots(); snapshots(); execute_ranges(); fence_order(); mixed_passes(); texture_transfers(); lifecycle();
     default_limits(); dependencies();
     puts("Metal 4 portable: live names, table snapshots, ordered replay, limits and 5000 resets passed");
     return 0;

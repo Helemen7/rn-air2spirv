@@ -16,6 +16,12 @@
 
 static MTLSize rn4_size_value(const uint32_t *v) { return MTLSizeMake(v[0], v[1], v[2]); }
 
+static bool rn4_resident_buffer(RNM2V4Replay *replay, RedNaviM2VBuffer *buffer) {
+    if (!rn4_live(buffer, replay->command.queue.device, RN4_BUFFER)) return false;
+    return [replay->resident containsObject:buffer] ||
+           (buffer.heap && [replay->resident containsObject:buffer.heap]);
+}
+
 static bool rn4_lower(void *context, const rn4_op *op) {
     RNM2V4Replay *replay = (__bridge RNM2V4Replay *)context;
     RedNaviM2VCommandBuffer *cmd = replay->command;
@@ -128,14 +134,38 @@ static bool rn4_lower(void *context, const rn4_op *op) {
             break;
         case RN4_INDIRECT: {
             RedNaviM2VBuffer *buffer = object;
-            if (!rn4_live(buffer, device, RN4_BUFFER)) return false;
-            if (![replay->resident containsObject:buffer] &&
-                !(buffer.heap && [replay->resident containsObject:buffer.heap])) {
+            if (!rn4_resident_buffer(replay, buffer)) {
                 [cmd recordFailure:@"Metal 4 indirect dispatch buffer is not resident"];
                 return false;
             }
             [enc dispatchThreadgroupsWithIndirectBuffer:(id)buffer indirectBufferOffset:op->indirect.offset
                                  threadsPerThreadgroup:rn4_size_value(op->indirect.group)];
+            break;
+        }
+        case RN4_EXECUTE: case RN4_EXECUTE_RANGE: {
+            RNM2VIndirectBuffer *icb = object;
+            if (!rn4_indirect_commands(icb, device).object) return false;
+            RedNaviM2VBuffer *range = (__bridge id)op->icb.range;
+            if (range && !rn4_resident_buffer(replay, range)) {
+                [cmd recordFailure:@"Metal 4 command range buffer is not resident"];
+                return false;
+            }
+            // The adapter tracks CPU-bound pipeline wrappers in states.
+            // Hold the same lock as indirect.inc through native capture.
+            // GPU-written references still require caller-supplied residency.
+            @synchronized (icb) {
+                for (NSNumber *slot in icb.states) {
+                    id state = icb.states[slot];
+                    if (![state isKindOfClass:RedNaviM2VComputeState.class] ||
+                        ![replay->resident containsObject:state]) {
+                        [cmd recordFailure:@"Metal 4 indirect compute pipeline is not resident"];
+                        return false;
+                    }
+                }
+                if (range)
+                    [enc executeCommandsInBuffer:icb indirectBuffer:(id)range indirectBufferOffset:op->icb.offset];
+                else [enc executeCommandsInBuffer:icb withRange:NSMakeRange(op->icb.first, op->icb.count)];
+            }
             break;
         }
         case RN4_MEMORY:

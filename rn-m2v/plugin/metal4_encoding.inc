@@ -144,6 +144,12 @@ static rn4_resource rn4_direct_buffer(id<MTLBuffer> buffer, id device) {
     return (rn4_resource){(__bridge void *)buffer, (__bridge const void *)device, RN4_BUFFER, 0, buffer.length};
 }
 
+static rn4_icb rn4_indirect_commands(id<MTLIndirectCommandBuffer> commands, id device) {
+    if (![commands isKindOfClass:RNM2VIndirectBuffer.class] || commands.device != device ||
+        !((RNM2VIndirectBuffer *)commands).handle) return (rn4_icb){0};
+    return (rn4_icb){(__bridge void *)commands, (__bridge const void *)device, commands.size};
+}
+
 static rn4_place rn4_location(NSUInteger level, NSUInteger slice, MTLOrigin origin) {
     return (rn4_place){ level, slice, {origin.x, origin.y, origin.z} };
 }
@@ -235,6 +241,26 @@ static rn4_image rn4_direct_image(id<MTLTexture> texture, id device) {
     @synchronized (_table) {
         result = rn4_dispatch_indirect(&_encoder, _table ? &_table->slots : NULL,
                                       live ? &resource : NULL, address, rn4_dimensions(group));
+    }
+    [self rnCheck:result];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)commands withRange:(NSRange)range {
+    rn4_icb icb = rn4_indirect_commands(commands, _owner.device);
+    rn4_result result;
+    @synchronized (_table) {
+        result = rn4_execute(&_encoder, _table ? &_table->slots : NULL, icb,
+                             range.location, range.length, false, NULL, 0);
+    }
+    [self rnCheck:result];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)commands indirectBuffer:(MTLGPUAddress)address {
+    rn4_icb icb = rn4_indirect_commands(commands, _owner.device);
+    rn4_resource resource = {0};
+    __attribute__((objc_precise_lifetime)) id live = rn4_find(_owner.device, RN4_BUFFER, address, &resource);
+    rn4_result result;
+    @synchronized (_table) {
+        result = rn4_execute(&_encoder, _table ? &_table->slots : NULL, icb,
+                             0, 0, true, live ? &resource : NULL, address);
     }
     [self rnCheck:result];
 }

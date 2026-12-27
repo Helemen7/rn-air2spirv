@@ -10,7 +10,8 @@
 
 typedef enum {
     RN4_BEGIN, RN4_PIPELINE, RN4_BIND_BUFFER, RN4_BUFFER_OFFSET, RN4_BIND_TEXTURE, RN4_BIND_SAMPLER,
-    RN4_GROUPS, RN4_THREADS, RN4_INDIRECT, RN4_MEMORY, RN4_IMAGEBLOCK, RN4_BARRIER,
+    RN4_GROUPS, RN4_THREADS, RN4_INDIRECT, RN4_EXECUTE, RN4_EXECUTE_RANGE,
+    RN4_MEMORY, RN4_IMAGEBLOCK, RN4_BARRIER,
     RN4_UPDATE_FENCE, RN4_WAIT_FENCE, RN4_BLIT_BEGIN, RN4_COPY, RN4_FILL,
     RN4_UPLOAD, RN4_DOWNLOAD, RN4_IMAGE_COPY, RN4_MIPMAP, RN4_END
 } rn4_opcode;
@@ -25,6 +26,7 @@ typedef struct rn4_op {
         rn4_binding bind; // non-owning shadow. Only op.object owns a binding.
         struct { uint32_t grid[3], group[3]; } direct;
         struct { uint64_t offset; uint32_t group[3]; } indirect;
+        struct { void *range; uint64_t offset; uint32_t first, count; } icb;
         struct { void *dest; uint64_t from, to; } copy;
         struct { uint64_t offset; uint8_t value; } fill;
         struct { void *texture; uint32_t offset, row; uint16_t x, y, width, height; } linear;
@@ -40,6 +42,7 @@ _Static_assert(sizeof(rn4_op) <= 40, "do not enlarge the compute command pages")
 
 static inline void *rn4_second_object(const rn4_op *op) {
     switch (op->code) {
+        case RN4_EXECUTE_RANGE: return op->icb.range;
         case RN4_COPY: return op->copy.dest;
         case RN4_IMAGE_COPY: return op->region.dest;
         case RN4_UPLOAD: case RN4_DOWNLOAD: return op->linear.texture;
@@ -418,6 +421,41 @@ static inline rn4_result rn4_dispatch_indirect(rn4_encoder *e, const rn4_table *
     rn4_op op = { .code = RN4_INDIRECT, .object = resolved.object,
                   .indirect = { resolved.offset, { (uint32_t)group.x, (uint32_t)group.y,
                                                     (uint32_t)group.z } } };
+    if (!rn4_append(e->record, op)) return e->record->error;
+    e->dispatched = true;
+    return RN4_OK;
+}
+
+typedef struct {
+    void *object;
+    const void *device;
+    uint64_t size;
+} rn4_icb;
+
+// An ICB may carry its own compute states. The pinned runtime checks the
+// actual runs, inheritance and pipeline flags when replaying it. Snapshot
+// inherited arguments at execute, independently of any earlier dispatch.
+static inline rn4_result rn4_execute(rn4_encoder *e, const rn4_table *table, rn4_icb icb,
+                                     uint64_t first, uint64_t count, bool indirect,
+                                     const rn4_resource *range, uint64_t address) {
+    rn4_result result = rn4_check(e);
+    if (result) return result;
+    const void *device = e->record->arena->device;
+    if (!icb.object || icb.device != device) return RN4_FOREIGN;
+    if (!icb.size || icb.size > UINT32_MAX) return RN4_RANGE;
+    rn4_binding binding = {0};
+    if (indirect) {
+        if (first || count) return RN4_RANGE;
+        // MTLIndirectCommandBufferExecutionRange is two uint32_t fields.
+        result = rn4_resolve(device, RN4_BUFFER, address, 8, range, &binding);
+        if (result) return result;
+    } else if (range || address || !count || count > icb.size || first > icb.size - count) {
+        return RN4_RANGE;
+    }
+    result = rn4_snapshot(e, table);
+    if (result) return result;
+    rn4_op op = { .code = indirect ? RN4_EXECUTE_RANGE : RN4_EXECUTE, .object = icb.object,
+        .icb = { binding.object, binding.offset, (uint32_t)first, (uint32_t)count } };
     if (!rn4_append(e->record, op)) return e->record->error;
     e->dispatched = true;
     return RN4_OK;
