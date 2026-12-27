@@ -4,8 +4,9 @@
 //! requirements enable. A failure is a builder, requirement, or serializer bug.
 
 use super::{assert_spirv_valid, float, int, vec};
+use crate::spirv::builder::ops::arith::RemainderSign;
 use crate::spirv::builder::ops::group::GroupMode;
-use crate::spirv::builder::{FunctionBuilder, ModuleBuilder, ProductForm};
+use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::ids::{FuncId, TypeId, Value};
 use crate::spirv::ir::{
     AtomicOp, BinOp, Constant, Contraction, ConvOp, ExecMode, ExecModel, GlslOp, GroupArith,
@@ -209,8 +210,6 @@ fn binary_operations() {
                     UDiv,
                     SDiv,
                     UMod,
-                    SRem,
-                    SMod,
                     ShiftRightLogical,
                     ShiftRightArithmetic,
                     ShiftLeftLogical,
@@ -239,8 +238,22 @@ fn binary_operations() {
             }
             f.binary(ShiftLeftLogical, *u, *u8v)
                 .expect("mixed-width shift");
+            // The defined signed remainders, on each integer type and with each sign.
+            for (a, b) in [
+                (u, u),
+                (i, i),
+                (uv, uv),
+                (iv, iv),
+                (u64v, u64v),
+                (u16v, u16v),
+            ] {
+                for sign in [RemainderSign::Dividend, RemainderSign::Divisor] {
+                    f.signed_remainder(*a, *b, sign)
+                        .unwrap_or_else(|e| panic!("{sign:?}: {e}"));
+                }
+            }
             for (a, b) in [(u, u), (uv, uv)] {
-                for op in [IAddCarry, ISubBorrow, UMulExtended] {
+                for op in [IAddCarry, UMulExtended] {
                     f.binary(op, *a, *b)
                         .unwrap_or_else(|e| panic!("{op:?}: {e}"));
                 }
@@ -287,23 +300,11 @@ fn binary_operations() {
 
 /// `NoContraction`: every float arithmetic opcode takes it, `spirv-val` accepts the decoration, and
 /// exactly the decorated results carry it; other opcodes refuse it. A multiply rounded on its own
-/// takes the module's [`ProductForm`]: an `OpFMul` decorated `NoContraction` by default, or
-/// `GLSL.std.450 Fma(a, b, -0.0)` decorated `NoContraction`, its addend the `-0.0` of its type,
-/// where the module's SPIR-V reaches Metal through SPIRV-Cross; a product of two values no
-/// constant gives is the `OpFMul` under [`ProductForm::PositiveZeroFactors`] too. An `Fma` built
-/// without the decoration stays undecorated, and no other `GLSL.std.450` instruction takes it.
+/// is an `OpFMul` decorated `NoContraction`. An `Fma` built without the decoration stays
+/// undecorated, and no other `GLSL.std.450` instruction takes it.
 #[test]
 fn no_contraction_decorates_float_arithmetic() {
-    for form in [
-        ProductForm::Multiply,
-        ProductForm::NegativeZeroFma,
-        ProductForm::PositiveZeroFactors,
-    ] {
-        no_contraction_under(form);
-    }
-}
-
-fn no_contraction_under(form: ProductForm) {
+    use crate::pipeline::testing::spirv_insts;
     use crate::spirv::error::{BuildError, OperandRule};
     let mut decorated = Vec::new();
     let mut plain = Vec::new();
@@ -312,7 +313,6 @@ fn no_contraction_under(form: ProductForm) {
     let m = compute(
         |t| vec![t.f32_, t.vec4, t.f16, t.f64_, t.u32_],
         |f, p, _| {
-            f.module().product_form(form);
             let [x, xv, h, d, u] = p else { unreachable!() };
             for a in [x, xv, h, d] {
                 for op in [BinOp::FAdd, BinOp::FSub, BinOp::FDiv, BinOp::FRem] {
@@ -352,24 +352,23 @@ fn no_contraction_under(form: ProductForm) {
     let (mut targets, mut arith) = (Vec::new(), Vec::new());
     let (mut fmas, mut constants) = (Vec::new(), std::collections::BTreeMap::new());
     const GLSL_FMA: u32 = 50;
-    let mut i = 5;
-    while i < words.len() {
-        let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+    for inst in spirv_insts(&words) {
+        let opcode = inst[0] & 0xFFFF;
         if opcode == crate::spv::Op::Decorate as u32
-            && words[i + 2] == crate::spv::Decoration::NoContraction as u32
+            && inst[2] == crate::spv::Decoration::NoContraction as u32
         {
-            targets.push(words[i + 1]);
+            targets.push(inst[1]);
         }
         if opcode == crate::spv::Op::Constant as u32 {
-            constants.insert(words[i + 2], words[i + len - 1]);
+            constants.insert(inst[2], inst[inst.len() - 1]);
         }
         if opcode == crate::spv::Op::ConstantComposite as u32 {
-            if let Some(&w) = constants.get(&words[i + 3]) {
-                constants.insert(words[i + 2], w);
+            if let Some(&w) = constants.get(&inst[3]) {
+                constants.insert(inst[2], w);
             }
         }
-        if opcode == crate::spv::Op::ExtInst as u32 && words[i + 4] == GLSL_FMA {
-            fmas.push((words[i + 2], words[i + 7]));
+        if opcode == crate::spv::Op::ExtInst as u32 && inst[4] == GLSL_FMA {
+            fmas.push((inst[2], inst[7]));
         }
         if [
             crate::spv::Op::FAdd,
@@ -382,58 +381,33 @@ fn no_contraction_under(form: ProductForm) {
         .iter()
         .any(|o| *o as u32 == opcode)
         {
-            arith.push(words[i + 2]);
+            arith.push(inst[2]);
         }
-        i += len;
     }
     assert!(plain_fma.is_some());
     // Results are emitted in order, each operand's group holding its four decorated results,
     // its plain multiply, and (as an `OpFMul`) its multiply without contraction.
-    let group = match form {
-        ProductForm::Multiply | ProductForm::PositiveZeroFactors => 6,
-        ProductForm::NegativeZeroFma => 5,
-    };
-    let products = match form {
-        ProductForm::Multiply | ProductForm::PositiveZeroFactors => fused.len(),
-        ProductForm::NegativeZeroFma => 0,
-    };
-    assert_eq!(
-        arith.len(),
-        decorated.len() + plain.len() + products,
-        "{form:?}"
-    );
+    let group = 6;
+    assert_eq!(arith.len(), decorated.len() + plain.len() + fused.len());
     let plain_ids: Vec<u32> = arith
         .chunks(group)
         .filter_map(|c| c.get(4).copied())
         .collect();
     assert_eq!(plain_ids.len(), plain.len());
-    assert_eq!(targets.len(), decorated.len() + fused.len(), "{form:?}");
-    // Each multiply without contraction is, in the `Fma` form, one `Fma` decorated
-    // `NoContraction` whose addend is `-0.0`: the sign bit alone in its last word (`half`,
-    // `float`, `double`, and a `float` vector). The plain `Fma`, emitted last, is undecorated.
-    let (fused_fmas, plain_fmas) = fmas.split_at(fmas.len() - 1);
-    assert_eq!(fused_fmas.len(), fused.len() - products, "{form:?}");
-    let signs = [0x8000_0000u32, 0x8000_0000, 0x8000, 0x8000_0000];
-    for (&(r, addend), sign) in fused_fmas.iter().zip(signs) {
-        assert!(targets.contains(&r), "%{r} not decorated");
-        assert_eq!(constants.get(&addend), Some(&sign), "%{r}'s addend");
-    }
-    assert!(
-        !targets.contains(&plain_fmas[0].0),
-        "the plain Fma decorated"
-    );
-    if form != ProductForm::NegativeZeroFma {
-        // No `-0.0` addend at all: each multiply is the `OpFMul` after its group's plain one.
-        assert!(!constants
-            .values()
-            .any(|w| [0x8000_0000, 0x8000].contains(w)));
-        for c in arith.chunks(group).filter(|c| c.len() == group) {
-            assert!(targets.contains(&c[5]), "%{} not decorated", c[5]);
-        }
+    assert_eq!(targets.len(), decorated.len() + fused.len());
+    // The one `Fma`, the plain one, is undecorated.
+    assert_eq!(fmas.len(), 1);
+    assert!(!targets.contains(&fmas[0].0), "the plain Fma decorated");
+    // No `-0.0` addend at all: each multiply is the `OpFMul` after its group's plain one.
+    assert!(!constants
+        .values()
+        .any(|w| [0x8000_0000, 0x8000].contains(w)));
+    for c in arith.chunks(group).filter(|c| c.len() == group) {
+        assert!(targets.contains(&c[5]), "%{} not decorated", c[5]);
     }
     for t in &targets {
         assert!(
-            (arith.contains(t) && !plain_ids.contains(t)) || fused_fmas.iter().any(|f| f.0 == *t),
+            arith.contains(t) && !plain_ids.contains(t),
             "%{t} decorated"
         );
     }
@@ -562,8 +536,14 @@ fn device_places() {
             f.atomic(AtomicOp::IAdd, wide, Scope::Device, Semantics::RELAXED, one)
                 .expect("u64 atomic");
             let float = f.device_place(*addr, t.f32_).expect("f32 place");
-            f.atomic(AtomicOp::FAdd, float, Scope::Device, Semantics::RELAXED, *x)
-                .expect("float add");
+            f.atomic(
+                AtomicOp::Exchange,
+                float,
+                Scope::Device,
+                Semantics::RELAXED,
+                *x,
+            )
+            .expect("float exchange");
         },
     );
     assert_spirv_valid(m);
@@ -630,11 +610,11 @@ fn glsl_extended_instructions() {
     let m = compute(
         |t| {
             vec![
-                t.f32_, t.vec4, t.vec3, t.f16, t.f64_, t.i32_, t.u32_, t.ivec4, t.vec2,
+                t.f32_, t.vec4, t.f16, t.f64_, t.i32_, t.u32_, t.ivec4, t.vec2,
             ]
         },
         |f, p, _| {
-            let [x, xv, x3, h, d, i, u, iv, x2] = p else {
+            let [x, xv, h, d, i, u, iv, x2] = p else {
                 unreachable!()
             };
             use GlslOp::*;
@@ -651,9 +631,6 @@ fn glsl_extended_instructions() {
                     Fract,
                     Sqrt,
                     InverseSqrt,
-                    Normalize,
-                    Radians,
-                    Degrees,
                     Sin,
                     Cos,
                     Tan,
@@ -671,20 +648,18 @@ fn glsl_extended_instructions() {
                     Exp2,
                     Log2,
                     Length,
-                    ModfStruct,
                     FrexpStruct,
                 ] {
                     f.glsl(op, &[*a]).unwrap_or_else(|e| panic!("{op:?}: {e}"));
                 }
-                for op in [Atan2, Pow, FMin, FMax, NMin, NMax, Step, Reflect, Distance] {
+                for op in [Atan2, Pow, FMin, FMax, NMin, NMax] {
                     f.glsl(op, &[*a, *a])
                         .unwrap_or_else(|e| panic!("{op:?}: {e}"));
                 }
-                for op in [FClamp, NClamp, FMix, SmoothStep, Fma, FaceForward] {
+                for op in [FClamp, NClamp, FMix, Fma] {
                     f.glsl(op, &[*a, *a, *a])
                         .unwrap_or_else(|e| panic!("{op:?}: {e}"));
                 }
-                f.glsl(Refract, &[*a, *a, *x]).expect("refract");
             }
             for a in [h, d] {
                 for op in [FAbs, Floor, Sqrt, Fract] {
@@ -695,12 +670,9 @@ fn glsl_extended_instructions() {
             }
             f.glsl(Ldexp, &[*x, *i]).expect("ldexp");
             f.glsl(Ldexp, &[*xv, *iv]).expect("ldexp vec");
-            f.glsl(Cross, &[*x3, *x3]).expect("cross");
             for a in [i, iv] {
                 f.glsl(SAbs, &[*a]).expect("sabs");
-                f.glsl(SSign, &[*a]).expect("ssign");
                 f.glsl(FindILsb, &[*a]).expect("findilsb");
-                f.glsl(FindSMsb, &[*a]).expect("findsmsb");
                 f.glsl(SMin, &[*a, *a]).expect("smin");
                 f.glsl(SMax, &[*a, *a]).expect("smax");
                 f.glsl(SClamp, &[*a, *a, *a]).expect("sclamp");
@@ -723,18 +695,6 @@ fn glsl_extended_instructions() {
             ] {
                 f.glsl(op, &[*u]).unwrap_or_else(|e| panic!("{op:?}: {e}"));
             }
-        },
-    );
-    assert_spirv_valid(m);
-}
-
-#[test]
-fn glsl_matrix_instructions() {
-    let m = compute(
-        |t| vec![t.mat4],
-        |f, p, _| {
-            f.glsl(GlslOp::Determinant, &[p[0]]).expect("determinant");
-            f.glsl(GlslOp::MatrixInverse, &[p[0]]).expect("inverse");
         },
     );
     assert_spirv_valid(m);
@@ -763,12 +723,7 @@ fn subgroup_operations() {
             for op in [ShuffleOp::Shuffle, ShuffleOp::Xor] {
                 f.group_shuffle(op, *xv, *u).expect("shuffle");
             }
-            let modes = [
-                GroupMode::Reduce,
-                GroupMode::InclusiveScan,
-                GroupMode::ExclusiveScan,
-                GroupMode::Clustered(4),
-            ];
+            let modes = [GroupMode::Reduce, GroupMode::Clustered(4)];
             for mode in modes {
                 for (op, v) in [
                     (GroupArith::IAdd, u),

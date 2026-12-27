@@ -1,14 +1,15 @@
 //! The AGX lane intrinsics end to end.
 //!
-//! MSL has no spelling for `llvm.agx*`, so the kernels are hand-written AIR (`llvm-as`
-//! assembles them; a missing tool skips visibly). Each runs on the CPU interpreter against
-//! expectations computed here from the device-measured contracts the old engine recorded:
+//! MSL has no spelling for `llvm.agx*`, so the kernels are hand-written AIR (`llvm-as` assembles
+//! them). Each runs on the CPU interpreter against expectations computed here from the contracts
+//! measured on Apple GPUs:
 //!
 //! - `llvm.agx3.edgecheck` over signed and unsigned edge triples (negative lanes, `INT_MAX`
 //!   overflow, a nonzero `low`, count 0 and `u32::MAX`);
 //! - the emask loads and stores in both spaces and every element width, under every mask:
 //!   an inactive lane is never written and reads zero;
 //! - `llvm.agx2.cluster.num` is 0 in every thread;
+//! - `llvm.agx2.shfl` interleaves its operands' bits, on edge and pseudo-random pairs;
 //! - the four `agx2` matrix multiply-adds over the distributed 8x8 tile, in the `Direct` tier
 //!   at 32 lanes and the `Cluster32` tier at 64 lanes, in both scheduling orders, with several
 //!   simdgroups per threadgroup.
@@ -19,45 +20,22 @@
 //! data effect, compiles to the kernel without it. No GPU is used.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::device::subgroup::{self, OpBits, SimdClass, Tier};
-use crate::device::{Device, DeviceDescription, DevicePolicy, DeviceProfile};
-use crate::error::{Error, Feature, LowerFamily, Needs};
+use crate::device::DeviceProfile;
+use crate::error::{Error, Feature, Needs};
 use crate::lower::arith::legal::{f16_to_f64, f64_to_f16};
 use crate::lower::select::Plan;
 use crate::pipeline::artifact::PrecisionNote;
-use crate::pipeline::sym::{Axis, ResourceKind, ResourceSlot, SpecKey, Stage};
+use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, fixtures_dir, link_and_validate, llvm_assemble, profile, typed_module, AssembleError,
+    compile, fixtures_dir, le_bytes, le_words, link_and_validate, llvm_assemble,
+    llvm_assemble_text, moltenvk, typed_module, wave64, HEADER,
 };
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
 use crate::spirv::ir::TypedModule;
 use crate::spirv::testing::committed_profiles;
-
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
-
-fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-agx-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
-}
+use crate::spirv::testing::threadgroup_profiles;
 
 /// A kernel `name` over device buffers `%b0..` (`[[buffer(i)]]`) and `%t`, the thread index in
 /// the threadgroup; `globals` and `decls` go before and after the function.
@@ -90,25 +68,6 @@ fn kernel(name: &str, buffers: u32, globals: &str, body: &str, decls: &str) -> S
     )
 }
 
-fn moltenvk() -> DeviceProfile {
-    profile("moltenvk-m3", DevicePolicy::default()).expect("profile")
-}
-
-/// A wave64-only compute device: the committed RDNA3 description with its subgroup size range
-/// narrowed to 64 (the `Cluster32` tier).
-fn wave64() -> DeviceProfile {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles/amd-rdna3-radv.json");
-    let text = std::fs::read_to_string(&path).expect("read the RDNA3 description");
-    let narrowed = text.replace("\"minSubgroupSize\": 32", "\"minSubgroupSize\": 64");
-    assert_ne!(narrowed, text, "the description names minSubgroupSize");
-    let desc = DeviceDescription::from_khronos_json(&narrowed, None).expect("description");
-    Device::new(desc, DevicePolicy::default())
-        .expect("device")
-        .profile()
-        .clone()
-}
-
 /// Buffers `bufs` (bound at slots 0..) after one workgroup of `local` threads ran `m`, identical
 /// in both scheduling orders.
 fn run_all(
@@ -119,10 +78,7 @@ fn run_all(
     bufs: &[Vec<u8>],
 ) -> Vec<Vec<u8>> {
     let mut spec = BTreeMap::new();
-    for (a, v) in [Axis::X, Axis::Y, Axis::Z].into_iter().zip([local, 1, 1]) {
-        spec.insert(SpecKey::LocalSize(a), u64::from(v));
-    }
-    spec.insert(SpecKey::FlatLocalSize, u64::from(local));
+    spec.extend(crate::pipeline::threadgroup_constants([local, 1, 1]));
     let push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
     let res = Resources {
         buffers: bufs
@@ -141,6 +97,7 @@ fn run_all(
         push,
         spec,
     };
+    let res = super::identity_harness::bind(m, res, &Default::default());
     let mut outs = Vec::new();
     for order in [Order::Forward, Order::Reverse] {
         let cfg = Config {
@@ -153,18 +110,6 @@ fn run_all(
     }
     assert_eq!(outs[0], outs[1], "order independent");
     outs.swap_remove(0)
-}
-
-fn words(b: &[u8]) -> Vec<u32> {
-    b.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
-fn bytes_of(w: &[u32]) -> Vec<u8> {
-    w.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
 fn bit(m: u32, i: u32) -> bool {
@@ -236,9 +181,7 @@ fn edge_triples() -> Vec<(i32, i32, u32)> {
 /// rule and a lane index that overflows `i32`.
 #[test]
 fn edgecheck_matches_the_measured_contract() {
-    let Some(bc) = assemble_text("edge", &edge_kernel()) else {
-        return;
-    };
+    let bc = llvm_assemble_text(&edge_kernel());
     let p = moltenvk();
     let triples = edge_triples();
     let n = triples.len() as u32;
@@ -252,13 +195,13 @@ fn edgecheck_matches_the_measured_contract() {
         &m,
         n,
         SubgroupSize::W32,
-        &[bytes_of(&input), vec![0; n as usize * 4]],
+        &[le_bytes(&input), vec![0; n as usize * 4]],
     );
-    let got = words(&out[1]);
+    let got = le_words(&out[1]);
     for (t, &(b, l, c)) in triples.iter().enumerate() {
         assert_eq!(got[t], edgecheck(b, l, c), "edgecheck({b}, {l}, {c})");
     }
-    // The measured examples of the old engine's note.
+    // Two measured examples.
     assert_eq!(edgecheck(0, 1, 3), 0b1110);
     assert_eq!(edgecheck(-2, 0, 4), 0b1100);
 }
@@ -268,26 +211,38 @@ fn edgecheck_matches_the_measured_contract() {
 const SENTINEL: u8 = 0xA5;
 
 /// A global emask kernel on `<lanes x iN>`: lane-masked load of `in` by `t`'s low mask bits,
-/// then lane-masked store into `out` by the next mask bits.
-fn emask_global_kernel(name: &str, lanes: u32, bits: u32) -> String {
+/// then lane-masked store into `out` by the next mask bits. The two are `b0` and `b1`, or, when
+/// `loaded`, at the addresses `b0` holds.
+fn emask_global_kernel(name: &str, lanes: u32, bits: u32, loaded: bool) -> String {
     let ty = format!("<{lanes} x i{bits}>");
     let tag = format!("v{lanes}i{bits}");
     let shape = (1u32 << lanes) - 1;
     let size = bits / 8;
+    let (pointers, from, to, buffers) = match loaded {
+        true => (
+            "  %in = load ptr addrspace(1), ptr addrspace(1) %b0, align 8\n  \
+             %p1 = getelementptr inbounds i64, ptr addrspace(1) %b0, i64 1\n  \
+             %out = load ptr addrspace(1), ptr addrspace(1) %p1, align 8\n",
+            "%in",
+            "%out",
+            1,
+        ),
+        false => ("", "%b0", "%b1", 2),
+    };
     let body = format!(
-        "  %o32 = mul i32 %t, {lanes}\n  %o = zext i32 %o32 to i64\n  \
-         %p = getelementptr inbounds i{bits}, ptr addrspace(1) %b0, i64 %o\n  \
+        "{pointers}  %o32 = mul i32 %t, {lanes}\n  %o = zext i32 %o32 to i64\n  \
+         %p = getelementptr inbounds i{bits}, ptr addrspace(1) {from}, i64 %o\n  \
          %t16 = trunc i32 %t to i16\n  %lm = and i16 %t16, {shape}\n  \
          %v = tail call {ty} @llvm.agx3.load.with.emask.global.{tag}(ptr addrspace(1) %p, i16 %lm, i16 {shape}, i16 {size})\n  \
          %s0 = lshr i16 %t16, {lanes}\n  %sm = and i16 %s0, {shape}\n  \
-         %q = getelementptr inbounds i{bits}, ptr addrspace(1) %b1, i64 %o\n  \
+         %q = getelementptr inbounds i{bits}, ptr addrspace(1) {to}, i64 %o\n  \
          tail call void @llvm.agx3.store.with.emask.global.{tag}(ptr addrspace(1) %q, {ty} %v, i16 %sm, i16 {shape}, i16 {size})\n"
     );
     let decls = format!(
         "declare {ty} @llvm.agx3.load.with.emask.global.{tag}(ptr addrspace(1), i16, i16, i16)\n\
          declare void @llvm.agx3.store.with.emask.global.{tag}(ptr addrspace(1), {ty}, i16, i16, i16)\n"
     );
-    kernel(name, 2, "", &body, &decls)
+    kernel(name, buffers, "", &body, &decls)
 }
 
 /// A threadgroup emask kernel on `<4 x i8>`: the thread's four bytes of threadgroup memory are
@@ -332,16 +287,29 @@ fn input_bytes(n: usize) -> Vec<u8> {
 /// unchanged.
 #[test]
 fn global_emask_accesses_touch_exactly_their_active_lanes() {
+    global_emasks(false);
+}
+
+/// The same accesses through pointers the kernel loaded from a buffer.
+#[test]
+fn emask_accesses_through_loaded_pointers_touch_exactly_their_active_lanes() {
+    global_emasks(true);
+}
+
+fn global_emasks(loaded: bool) {
     let p = moltenvk();
     for (lanes, bits) in [(4u32, 32u32), (2, 32), (4, 16), (2, 16), (4, 8), (2, 8)] {
         let name = format!("emask_v{lanes}i{bits}");
-        let Some(bc) = assemble_text(&name, &emask_global_kernel(&name, lanes, bits)) else {
-            return;
-        };
+        let bc = llvm_assemble_text(&emask_global_kernel(&name, lanes, bits, loaded));
         let (plan, m) = typed_module(&bc, &name, &p).unwrap_or_else(|e| panic!("{name}: {e}"));
+        // Named by the slot's reach: bound, or at its device address (`.psb`).
+        let reach = match p.binds_kernel_buffers() && !loaded {
+            true => "",
+            false => ".psb",
+        };
         assert_eq!(
             emasks(&plan),
-            [("agx.emask_load", 1), ("agx.emask_store", 1)].map(|(n, u)| (n.to_owned(), u)),
+            ["agx.emask_load", "agx.emask_store"].map(|n| (format!("{n}{reach}"), 1)),
             "{name}"
         );
         let threads = 1u32 << (2 * lanes);
@@ -351,13 +319,13 @@ fn global_emask_accesses_touch_exactly_their_active_lanes() {
         let padded = len.div_ceil(4) * 4;
         let mut input = input_bytes(padded);
         input.truncate(padded);
-        let out = run_all(
-            &plan,
-            &m,
-            threads,
-            SubgroupSize::W32,
-            &[input.clone(), vec![SENTINEL; padded]],
-        );
+        let mut bufs = vec![input.clone(), vec![SENTINEL; padded]];
+        if loaded {
+            let at = super::identity_harness::buffer_address;
+            bufs.insert(0, [at(1), at(2)].map(u64::to_le_bytes).concat());
+        }
+        let out = run_all(&plan, &m, threads, SubgroupSize::W32, &bufs);
+        let written = &out[bufs.len() - 1];
         let shape = (1u32 << lanes) - 1;
         for t in 0..threads {
             let (lm, sm) = (t & shape, (t >> lanes) & shape);
@@ -371,7 +339,7 @@ fn global_emask_accesses_touch_exactly_their_active_lanes() {
                     } else {
                         0
                     };
-                    assert_eq!(out[1][at + b], want, "{name} thread {t} lane {i} byte {b}");
+                    assert_eq!(written[at + b], want, "{name} thread {t} lane {i} byte {b}");
                 }
             }
         }
@@ -382,9 +350,7 @@ fn global_emask_accesses_touch_exactly_their_active_lanes() {
 /// words.
 #[test]
 fn local_emask_accesses_touch_exactly_their_active_lanes() {
-    let Some(bc) = assemble_text("emask_local", &emask_local_kernel()) else {
-        return;
-    };
+    let bc = llvm_assemble_text(&emask_local_kernel());
     let p = moltenvk();
     let (plan, m) = typed_module(&bc, "emask_local", &p).expect("compile");
     // Threadgroup memory is an arena, checked in the shader whatever the buffer encoding: named
@@ -418,7 +384,7 @@ fn local_emask_accesses_touch_exactly_their_active_lanes() {
 }
 
 /// An emask load on one side of a divergent branch, merged by a phi: the per-lane selections nest
-/// inside the structurized branch (the old engine's block-split concern).
+/// inside the structurized branch .
 #[test]
 fn a_divergent_emask_load_merges_through_a_phi() {
     let body = "  %o32 = shl i32 %t, 2\n  %o = zext i32 %o32 to i64\n  \
@@ -438,9 +404,7 @@ fn a_divergent_emask_load_merges_through_a_phi() {
         body,
         "declare <4 x i32> @llvm.agx3.load.with.emask.global.v4i32(ptr addrspace(1), i16, i16, i16)\n",
     );
-    let Some(bc) = assemble_text("emask_branch", &text) else {
-        return;
-    };
+    let bc = llvm_assemble_text(&text);
     let p = moltenvk();
     let a = compile(&bc, "emask_branch", &p).expect("compile");
     link_and_validate(&a, &p).expect("valid");
@@ -451,9 +415,9 @@ fn a_divergent_emask_load_merges_through_a_phi() {
         &m,
         64,
         SubgroupSize::W32,
-        &[bytes_of(&input), vec![0; 1024]],
+        &[le_bytes(&input), vec![0; 1024]],
     );
-    let got = words(&out[1]);
+    let got = le_words(&out[1]);
     for t in 0..64u32 {
         for i in 0..4 {
             let at = (4 * t + i) as usize;
@@ -475,14 +439,7 @@ fn a_divergent_emask_load_merges_through_a_phi() {
 #[test]
 fn the_public_edge_lanes_fixture_runs() {
     let path = fixtures_dir().join("kernel_agx_emask_edge_lanes.ll");
-    let bc = match llvm_assemble(&path) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the fixture: {why}"),
-    };
+    let bc = llvm_assemble(&path);
     let p = moltenvk();
     let (plan, m) = typed_module(&bc, "agx_emask_edge_lanes", &p).expect("compile");
     let input: Vec<u32> = (0..64).map(|i| 1000 + i).collect();
@@ -493,12 +450,12 @@ fn the_public_edge_lanes_fixture_runs() {
         8,
         SubgroupSize::W32,
         &[
-            bytes_of(&input),
-            bytes_of(&[sentinel; 64]),
-            bytes_of(&[5, 0, 0, 0]),
+            le_bytes(&input),
+            le_bytes(&[sentinel; 64]),
+            le_bytes(&[5, 0, 0, 0]),
         ],
     );
-    let got = words(&out[1]);
+    let got = le_words(&out[1]);
     for g in 0..8u32 {
         for i in 0..4 {
             let lane = g as i32 - 2 + i as i32;
@@ -530,14 +487,83 @@ fn cluster_number_is_zero_everywhere() {
         body,
         "declare i32 @llvm.agx2.cluster.num()\n",
     );
-    let Some(bc) = assemble_text("cluster", &text) else {
-        return;
-    };
+    let bc = llvm_assemble_text(&text);
     let p = moltenvk();
     let (plan, m) = typed_module(&bc, "cluster", &p).expect("compile");
     assert_eq!(plan.simd.1, Tier::NoSubgroup, "no subgroup operation");
     let out = run_all(&plan, &m, 64, SubgroupSize::W32, &[vec![0xFF; 256]]);
-    assert!(words(&out[0]).iter().all(|&w| w == 0));
+    assert!(le_words(&out[0]).iter().all(|&w| w == 0));
+}
+
+// ---- shfl ------------------------------------------------------------------------------------
+
+/// Thread `t` interleaves the two halves of word `t` of buffer 0 into word `t` of buffer 1.
+fn shfl_kernel() -> String {
+    let body = "  %t64 = zext i32 %t to i64\n  \
+                %p = getelementptr inbounds i32, ptr addrspace(1) %b0, i64 %t64\n  \
+                %w = load i32, ptr addrspace(1) %p, align 4\n  %a = trunc i32 %w to i16\n  \
+                %h = lshr i32 %w, 16\n  %b = trunc i32 %h to i16\n  \
+                %r = tail call i32 @llvm.agx2.shfl(i16 %a, i16 %b)\n  \
+                %q = getelementptr inbounds i32, ptr addrspace(1) %b1, i64 %t64\n  \
+                store i32 %r, ptr addrspace(1) %q, align 4\n";
+    let decl = "declare i32 @llvm.agx2.shfl(i16, i16) #0\n\
+                attributes #0 = { nounwind speculatable memory(none) }\n";
+    kernel("shfl", 2, "", body, decl)
+}
+
+/// The contract measured on an M3 Max over every pair of operands: bit `2i` of the result is bit
+/// `i` of `a`, and bit `2i + 1` is bit `i` of `b`.
+fn interleave(a: u16, b: u16) -> u32 {
+    (0..16).fold(0, |r, i| {
+        r | (u32::from(a) >> i & 1) << (2 * i) | (u32::from(b) >> i & 1) << (2 * i + 1)
+    })
+}
+
+/// `llvm.agx2.shfl` interleaves its operands' bits on the edge pairs (zeros, ones, each single
+/// bit in either operand and in both, alternating bits) and on pseudo-random pairs, with no
+/// subgroup operation.
+#[test]
+fn shfl_interleaves_the_bits_of_its_operands() {
+    let bc = llvm_assemble_text(&shfl_kernel());
+    let mut pairs = vec![
+        (0u16, 0u16),
+        (0xFFFF, 0xFFFF),
+        (0xFFFF, 0),
+        (0, 0xFFFF),
+        (0xAAAA, 0x5555),
+        (0x5555, 0xAAAA),
+    ];
+    for i in 0..16 {
+        let bit = 1u16 << i;
+        pairs.extend([(bit, 0), (0, bit), (bit, bit), (bit, 1 << (15 - i))]);
+    }
+    let mut x = 0x2545_F491u32;
+    for _ in 0..64 {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        pairs.push((x as u16, (x >> 16) as u16));
+    }
+    let n = pairs.len() as u32;
+    let input: Vec<u32> = pairs
+        .iter()
+        .map(|&(a, b)| u32::from(a) | u32::from(b) << 16)
+        .collect();
+    let p = moltenvk();
+    let (plan, m) = typed_module(&bc, "shfl", &p).expect("compile");
+    assert_eq!(plan.simd.1, Tier::NoSubgroup, "no subgroup operation");
+    assert_eq!(plan.census().get("agx.shfl").map(|c| c.0), Some(1));
+    let out = run_all(
+        &plan,
+        &m,
+        n,
+        SubgroupSize::W32,
+        &[le_bytes(&input), vec![0; n as usize * 4]],
+    );
+    let got = le_words(&out[1]);
+    for (t, &(a, b)) in pairs.iter().enumerate() {
+        assert_eq!(got[t], interleave(a, b), "shfl({a:#06x}, {b:#06x})");
+    }
+    assert_eq!(interleave(0xFFFF, 0), 0x5555_5555);
+    assert_eq!(interleave(0, 1 << 15), 1 << 31);
 }
 
 // ---- matrix multiply-adds --------------------------------------------------------------------
@@ -648,9 +674,7 @@ fn decode(b: &[u8], half: bool) -> Vec<f32> {
 
 fn run_matmads(p: &DeviceProfile, tier: Tier, lanes: SubgroupSize, locals: &[u32]) {
     for (op, half, dim) in MATMADS {
-        let Some(bc) = assemble_text(op, &matmad_kernel(op, half)) else {
-            return;
-        };
+        let bc = llvm_assemble_text(&matmad_kernel(op, half));
         let (plan, m) = typed_module(&bc, op, p).unwrap_or_else(|e| panic!("{op}: {e}"));
         assert_eq!(plan.simd.1, tier, "{op}");
         assert_eq!(
@@ -696,8 +720,7 @@ fn matmads_run_cluster32_at_64_lanes() {
 /// tile's cells are exchanged through workgroup memory.
 #[test]
 fn matmads_run_emulated_at_8_and_16_lanes() {
-    let p =
-        crate::pipeline::testing::profile("lavapipe", DevicePolicy::default()).expect("profile");
+    let p = crate::pipeline::testing::profile("lavapipe").expect("profile");
     for lanes in [SubgroupSize::W8, SubgroupSize::W16] {
         run_matmads(&p, Tier::Emulated, lanes, &[32, 64, 96]);
     }
@@ -709,9 +732,7 @@ fn matmads_run_emulated_at_8_and_16_lanes() {
 fn matmads_record_their_precision() {
     let p = moltenvk();
     for (op, half, _) in MATMADS {
-        let Some(bc) = assemble_text(op, &matmad_kernel(op, half)) else {
-            return;
-        };
+        let bc = llvm_assemble_text(&matmad_kernel(op, half));
         let a = compile(&bc, op, &p).expect("compile");
         assert!(a.precision.contains(&PrecisionNote::ReductionOrder), "{op}");
         assert!(
@@ -730,17 +751,17 @@ fn matmads_record_their_precision() {
 
 /// Every AGX kernel compiles, links, relocates, and passes L3 on every committed profile; a
 /// multiply-add exactly where a cross-lane shuffle class has a compute tier (a subgroup tier, or
-/// emulated simdgroups), and elsewhere it is refused as that tier is. The plan's size estimate
-/// bounds the emitted words.
+/// emulated simdgroups), and elsewhere it is refused as that tier is.
 #[test]
 fn agx_kernels_compile_or_refuse_with_the_tier() {
     let mut kernels = vec![
         ("edge".to_string(), edge_kernel(), false),
         ("emask_local".to_string(), emask_local_kernel(), false),
+        ("shfl".to_string(), shfl_kernel(), false),
     ];
     for (lanes, bits) in [(4u32, 32u32), (2, 16), (4, 8)] {
         let name = format!("emask_v{lanes}i{bits}");
-        let text = emask_global_kernel(&name, lanes, bits);
+        let text = emask_global_kernel(&name, lanes, bits, false);
         kernels.push((name, text, false));
     }
     for (op, half, _) in MATMADS {
@@ -748,13 +769,11 @@ fn agx_kernels_compile_or_refuse_with_the_tier() {
     }
     let mut assembled = Vec::new();
     for (name, text, shuffles) in kernels {
-        let Some(bc) = assemble_text(&name, &text) else {
-            return;
-        };
+        let bc = llvm_assemble_text(&text);
         assembled.push((name, bc, shuffles));
     }
     let (mut ok, mut refused, mut emulated) = (0, 0, 0);
-    for (stem, p) in committed_profiles().expect("profiles") {
+    for (stem, p) in threadgroup_profiles().expect("profiles") {
         let tier = subgroup::tier(
             &SimdClass::CrossLane(OpBits::SHUFFLE),
             Stage::Kernel,
@@ -768,13 +787,6 @@ fn agx_kernels_compile_or_refuse_with_the_tier() {
                     if *shuffles && tier == Ok(Tier::Emulated) {
                         emulated += 1;
                     }
-                    let (plan, _) = typed_module(bc, name, &p).expect("plan");
-                    let words = a.module.words.len() as u64;
-                    assert!(
-                        plan.estimate.words >= words,
-                        "{stem} {name}: estimate {} < emitted {words}",
-                        plan.estimate.words
-                    );
                     ok += 1;
                 }
                 Err(Error::Unsupported(u)) if *shuffles => {
@@ -795,7 +807,7 @@ fn agx_kernels_compile_or_refuse_with_the_tier() {
 /// AGX operations without a modeled contract, and an emask shape mask other than the vector's
 /// (which the backend rejects), are refused as `AgxUnmodeled`. An unmodeled operation with a
 /// pointer operand (a `wide` emask load) is refused one step earlier, by the memory analysis, which
-/// knows no access contract for it.
+/// knows no access contract for it, and under the same feature.
 #[test]
 fn unmodeled_agx_operations_are_refused() {
     let permute = "  %r = tail call i32 @llvm.agx2.lane.permute(i32 %t)\n  \
@@ -829,11 +841,9 @@ fn unmodeled_agx_operations_are_refused() {
     for (name, text, feature) in [
         ("permute", permute, Feature::AgxUnmodeled),
         ("shape", shape, Feature::AgxUnmodeled),
-        ("wide", wide, Feature::Lowering(LowerFamily::Access)),
+        ("wide", wide, Feature::AgxUnmodeled),
     ] {
-        let Some(bc) = assemble_text(name, &text) else {
-            return;
-        };
+        let bc = llvm_assemble_text(&text);
         match compile(&bc, name, &p) {
             Err(Error::Unsupported(u)) => {
                 assert_eq!(u.feature, feature, "{name}");
@@ -877,12 +887,10 @@ fn a_yield_compiles_to_the_same_kernel_without_it() {
     };
     let decl = "declare void @llvm.agx3.yield(i16 noundef zeroext) #0\n\
                 attributes #0 = { convergent nobuiltin nounwind \"no-builtins\" }\n";
-    let (Some(yields), Some(plain)) = (
-        assemble_text("yields", &kernel("k", 2, "", &body(true), decl)),
-        assemble_text("plain", &kernel("k", 2, "", &body(false), "")),
-    ) else {
-        return;
-    };
+    let (yields, plain) = (
+        llvm_assemble_text(&kernel("k", 2, "", &body(true), decl)),
+        llvm_assemble_text(&kernel("k", 2, "", &body(false), "")),
+    );
     let mut compiled = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let with = compile(&yields, "k", &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
@@ -904,7 +912,7 @@ fn a_yield_compiles_to_the_same_kernel_without_it() {
     for t in 0..local {
         let v = t.wrapping_mul(0x9e37_79b1);
         let a = (v.wrapping_add(t)).wrapping_mul(1_664_525u32.wrapping_pow(4));
-        assert_eq!(words(&out[0])[t as usize], v, "b0[{t}]");
-        assert_eq!(words(&out[1])[t as usize], a, "b1[{t}]");
+        assert_eq!(le_words(&out[0])[t as usize], v, "b0[{t}]");
+        assert_eq!(le_words(&out[1])[t as usize], a, "b1[{t}]");
     }
 }

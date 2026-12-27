@@ -12,94 +12,67 @@
 //! - User interface variables (vertex attributes, varyings, color outputs) carry a relocatable
 //!   `Location` keyed by a [`VaryingKey`] whose role the artifact states
 //!   ([`crate::pipeline::stage_io::StageIo`]); link numbers them. Every one is 32-bit: integers are
-//!   declared `uint` (held zero-extended), narrow floats `float` (held widened), but a `half` color
-//!   output on a profile that enables `storageInputOutput16` and `shaderFloat16`, declared with
-//!   16-bit `float` lanes (`StageIo::half_outputs`) and stored by the exact conversion of the
-//!   `half` it holds, so the device receives the `half` the function returns, as Metal's attachment
-//!   does, and blends and converts it as its own `half` output. Only that output needs
-//!   `storageInputOutput16`. A 32-bit integer color output to a signed-integer attachment
-//!   (`LoweringInputs::signed_color_attachments`) is declared `int` and stored by `OpBitcast`; a
-//!   narrower one to such an attachment is `NotImplemented`.
+//!   declared `uint` (held zero-extended), narrow floats `float` (held widened), a `half` color
+//!   output among them. An integer color output to a signed-integer attachment
+//!   (`LoweringInputs::signed_color_attachments`) is declared `int` and stored by `OpBitcast`, a
+//!   narrow one sign-extended.
 //! - Builtins map one to one (`vertex_id` → `VertexIndex`, `[[position]]` → `Position` /
 //!   `FragCoord`, ...), each checked against the profile feature its capability needs. A fragment
 //!   `PrimitiveId`, `Layer`, or `ViewportIndex` input is declared through the first of its
 //!   enabling capabilities the profile enables (`requirements::builtin_enablers`);
 //!   `[[barycentric_coord]]` reads `BaryCoordKHR` or `BaryCoordNoPerspKHR`, a `float` or `float2`
 //!   its leading lanes, a `float3` its first two lanes and `1 - (x + y)` of them as the third,
-//!   Metal's third weight. On a device without `fragmentShaderBarycentric` it reads the first two
-//!   lanes from a `float2` center varying of its perspective (`IoRole::Barycentric`) that the
-//!   pipeline's synthesized geometry stage writes (`link::geometry`), read at the pixel center
-//!   as a center varying is, the same way.
+//!   Metal's third weight. On a device without `fragmentShaderBarycentric` it is refused needing
+//!   the feature.
 //! - On a device that enables neither of `PrimitiveId`'s capabilities (`geometryShader`,
 //!   `tessellationShader`), `[[primitive_id]]` reads a flat `uint` varying (`IoRole::PrimitiveId`)
-//!   that the pipeline's vertex function, compiled under `LoweringInputs::primitive_id_varying`,
-//!   writes at each return as `(VertexIndex - first) / n`, from the draw's base vertex and
-//!   `PushField::VerticesPerPrimitive`. Vulkan's flat inputs take the provoking vertex's
-//!   value ("The output values assigned are those of the provoking vertex of the primitive"), and
-//!   without a geometry, tessellation or mesh stage "the provoking vertex is determined by the
-//!   primitive topology": "the provoking vertex for p_i is v_3i" in a triangle list, "v_2i" in a
-//!   line list, and "v_i" in a strip and of points (the Vulkan specification's flat shading and
-//!   primitive topologies, in a pipeline of the first provoking vertex, Vulkan's default; under
-//!   `VK_EXT_provoking_vertex`'s last vertex a list's primitive `i` reads `(n i + n - 1) / n`, `i`
-//!   too, and a strip's `i` plus its primitives' vertices less one). So each
-//!   fragment reads `i`, its primitive's index among the draw's primitives of its instance, which
-//!   is Metal's `[[primitive_id]]`: restarted in each instance, moved by no vertex start, base
-//!   vertex or base instance, a flat varying taking the first vertex (Metal probes on the M3 Max,
-//!   macOS 27.0.1: lists, strips, lines, points, indirect draws). The varying's `VertexIndex` is a
-//!   draw's own only without indices: an indexed draw's primitives share vertices, so it runs in
-//!   the de-indexed form (`LoweringInputs::primitive_id_indices`), `index count` vertices from 0
-//!   that read their indices at the draw's index address ([`CapturedIndex`]), whose first vertex
-//!   is 0. A vertex function that writes memory is
-//!   refused there (it would run once per index), and so are the draws the binder cannot run
-//!   so (`NotImplemented(PrimitiveId)`). A draw of one of Metal's private primitive types in the
-//!   private list form (`LoweringInputs::private_list`) runs its list's positions from its first
-//!   vertex without indices, each once, as Metal runs them: the same `(VertexIndex - first) / n`
-//!   is its list primitive's index.
-//!   A post-tessellation vertex function emulated on a device without `tessellationShader` writes
-//!   the same varying under that field, from another source: its patch's position in the draw
-//!   (`lower::tessellation::emulated`), which a fragment function compiled under the field reads
-//!   on any device, since Vulkan's `PrimitiveId` would count the tessellator's triangles there.
+//!   that no plain vertex function writes, so a pipeline of the two is refused
+//!   `NotImplemented(PrimitiveId)`. Behind a post-tessellation vertex function every device reads
+//!   it from that varying, which the function, compiled under
+//!   `LoweringInputs::primitive_id_varying`, writes at each return: the patch's position in its
+//!   draw ([`store_primitive_id`]).
 //! - A `bool` varying (a vertex output or a fragment input) is a flat `uint` variable: written as
 //!   1 or 0, read as `!= 0`.
-//! - Vertex amplification: `[[amplification_id]]` is `ViewIndex` (the binder's view mask makes view
-//!   `a` amplification `a`; without multiview both are 0), `[[amplification_count]]` the
+//! - Vertex amplification: `[[amplification_id]]` is `ViewIndex` (the consumer's view mask makes
+//!   view `a` amplification `a`; without multiview both are 0), `[[amplification_count]]` the
 //!   `SpecKey::AmplificationCount` constant (default 1), and a `[[shared]]` output (`air.shared`)
 //!   is stored like any other: each view computes it again. A vertex function that writes
-//!   `[[render_target_array_index]]` is never drawn amplified (the binder refuses a pipeline
-//!   declaring `Layer` at a count above 1), so its `[[amplification_id]]` is 0, not `ViewIndex`:
-//!   SPIRV-Cross gives a vertex function that reads `ViewIndex` a second
-//!   `[[render_target_array_index]]` output, which Metal refuses.
+//!   `[[render_target_array_index]]` is never drawn amplified in views (a multiview pipeline cannot
+//!   declare `Layer`), so its `[[amplification_id]]` is 0, not `ViewIndex`: SPIRV-Cross gives a
+//!   vertex function that reads `ViewIndex` a second `[[render_target_array_index]]` output, which
+//!   Metal refuses.
 //! - A vertex function's `[[render_target_array_index]]` selects a slice only in a render pass of
 //!   at least two layers. The function depends on the pass's length
-//!   (`RuntimeFact::RenderTargetArrayLength`): under `LoweringInputs::dropped_vertex_layer`, the
-//!   variant a pass of at most one layer runs on, no `Layer` is declared (every index renders slice
-//!   0); otherwise the function reads the length from `PushField::RenderTargetArrayLength` and
-//!   stores `Layer` as `index < length ? index : 0`, as Metal renders the pass's first layer for an
-//!   index at or past it (Metal probes on an M4), where Vulkan leaves the layer undefined. Metal's
-//!   fragment function reads the index as written in both, so in both the vertex function writes it
-//!   to a flat `uint` varying (`IoRole::RenderTargetArrayIndex`), which a fragment function
-//!   compiled under `LoweringInputs::render_target_array_index_varying` reads as its
+//!   (`PushField::RenderTargetArrayLength`) and stores `Layer` as `index < length ? index : 0`, as
+//!   Metal renders the pass's first layer for an index at or past it (Metal probes on an M4), where
+//!   Vulkan leaves the layer undefined; in a pass of at most one layer every index renders slice 0.
+//!   Metal's fragment function reads the index as written, so the vertex function also writes it to
+//!   a flat `uint` varying (`IoRole::RenderTargetArrayIndex`), which a fragment function compiled
+//!   under `LoweringInputs::render_target_array_index_varying` reads as its
 //!   `[[render_target_array_index]]`; any other fragment function reads `Layer` (0 when no stage
 //!   writes it).
 //! - A vertex function's `[[viewport_array_index]]` selects a viewport only below the draw's
 //!   viewport count (`setViewports:count:`): Metal draws an index at or past it through viewport 0
 //!   (Metal probes on the M3 Max and an M4), where Vulkan leaves the viewport undefined. The
-//!   function depends on the count (`RuntimeFact::ViewportCount`), which it reads from
-//!   `PushField::ViewportCount`, and stores `ViewportIndex` as `index < count ? index : 0`. Metal's
-//!   fragment function reads the index as written, so the vertex function also writes it to a flat
-//!   `uint` varying (`IoRole::ViewportIndex`), which a fragment function compiled under
-//!   `LoweringInputs::viewport_index_varying` reads as its `[[viewport_array_index]]`; any other
-//!   fragment function reads `ViewportIndex` (0 when no stage writes it).
-//! - Where the device cannot store `Layer` or `ViewportIndex` from a vertex function
-//!   (`shaderOutputLayer`, `shaderOutputViewportIndex`), the function stores the value it would
-//!   store there to a flat `uint` varying instead (`IoRole::SelectedLayer`,
-//!   `IoRole::SelectedViewport`), and the pipeline's synthesized geometry stages store the builtin
-//!   from the primitive's first vertex (`link::geometry`), Metal's rule; that needs
-//!   `geometryShader`, else the function is refused needing either feature. On a device without
-//!   `multiViewport` a draw has one viewport, so every index selects viewport 0 and no
-//!   `ViewportIndex` is stored at all: the raw varying alone. A fragment function that reads an
-//!   index no stage can have written (no varying input names it, and the device declares neither
-//!   builtin) reads 0, Metal's value with no vertex write (`StageIo::zero_indices`).
+//!   function depends on the count (`PushField::ViewportCount`) and stores `ViewportIndex` as
+//!   `index < count ? index : 0`. Metal's fragment function reads the index as written, so the
+//!   vertex function also writes it to a flat `uint` varying (`IoRole::ViewportIndex`), which a
+//!   fragment function compiled under `LoweringInputs::viewport_index_varying` reads as its
+//!   `[[viewport_array_index]]`; any other fragment function reads `ViewportIndex` (0 when no stage
+//!   writes it).
+//! - A vertex function stores `Layer` or `ViewportIndex` as it writes the index, where the device
+//!   stores the builtin from a vertex function (`shaderOutputLayer`, `shaderOutputViewportIndex`);
+//!   on a device without the output it is refused needing it (`plan::index_store`). Metal requires
+//!   the same value at every vertex of a primitive, and Vulkan the same of `Layer` and
+//!   `ViewportIndex` (VUID-VkPipelineShaderStageCreateInfo-stage-02596 and -02597); where a
+//!   function breaks that, Metal gives no answer, and the slice or viewport is the device's choice.
+//!   An index the function declares and never writes (`undef` or `poison` at every return,
+//!   [`returns_undefined`]) has no value in Metal; it is stored as 0, the same at every vertex
+//!   (`PlannedOutput::unwritten`). On a device without `multiViewport` a draw has one viewport, so
+//!   every index selects viewport 0 and no `ViewportIndex` is stored at all: the raw varying alone.
+//!   A fragment function that reads an index no stage can have written (no varying input names it,
+//!   and the device declares neither builtin) reads 0, Metal's value with no vertex write
+//!   (`StageIo::zero_indices`).
 //!
 //! Reading an input ([`param_value`]) loads the variable and brings it to the parameter's lowered
 //! representation: a narrow integer is masked to its width (a signed-integer attribute format
@@ -108,20 +81,13 @@
 //! or a struct with one member per output) apart and stores each part. A vertex function without
 //! a point-size output writes `PointSize = 1.0`; one with it stores a size past Metal's largest
 //! point, 511 pixels, as 511 ([`metal_point_size`]), where a Vulkan device clamps only to its own
-//! `pointSizeRange`. Fragment functions declare `OriginUpperLeft` (Vulkan's only origin; the binder
-//! flips y with a negative viewport) and their depth and stencil modes.
+//! `pointSizeRange`. Fragment functions declare `OriginUpperLeft` (Vulkan's only origin; the
+//! consumer flips y with a negative viewport) and their depth and stencil modes.
 //!
 //! A vertex function's position is decorated `Invariant`, `[[invariant]]` in Metal or not: every
 //! pipeline that draws a vertex function computes its position the same way, so a draw run
 //! through more than one variant of its pipeline (each color group's) rasterizes the same
 //! positions in each.
-//!
-//! A vertex function compiled under `LoweringInputs::region_copies` stores its region's copy at
-//! every return ([`RegionCopy`]): region `first + (DrawIndex / c)·nx + DrawIndex mod c` of the
-//! region table, `[first, c]` its `PushField::RegionBox`, its position through the region's line
-//! and four clip distances after its own, by the emitter a fan-out stage's copies share
-//! (`pipeline::link::fan_out::region_copy`), and 0 as `ViewportIndex`, the recording's one
-//! viewport; those clip distances are `Invariant` too.
 //!
 //! A fragment function compiled for a render pipeline that rasterizes more than one sample
 //! (`LoweringInputs::multisampled`) reads what Metal reads at the pixel center in every invocation
@@ -129,13 +95,11 @@
 //! where the profile has interpolation functions (`sampleRateShading`, and on a portability-subset
 //! device `shaderSampleRateInterpolationFunctions`) whose offset reads from the pixel center
 //! (`VkProperty::InterpolateAtOffsetCentered`), each center-sampled float varying through
-//! `InterpolateAtOffset` at offset 0; where the device reads such a varying at the pixel center
-//! itself, as Metal does (`VkProperty::MetalCenterVaryings`), as it is, and the module requires
-//! that property. Its interface records both, and whether it may read `[[position]]`'s z or w,
-//! which have no such form (`StageIo::{multisampled, varyings_at_pixel, position_depth}`): those
-//! read where Vulkan evaluates them, a sample's under sample shading, and the compile layer notes
-//! `PrecisionNote::MultisamplePosition`; link refuses a center varying a sample-rate invocation
-//! would read elsewhere.
+//! `InterpolateAtOffset` at offset 0. Its interface records both, and whether it may read
+//! `[[position]]`'s z or w, which have no such form (`StageIo::{multisampled, varyings_at_pixel,
+//! position_depth}`): those read where Vulkan evaluates them, a sample's under sample shading, and
+//! the compile layer notes `PrecisionNote::MultisamplePosition`; link refuses a center varying a
+//! sample-rate invocation would read elsewhere.
 //!
 //! A pulled vertex attribute (`VertexFetch::Pulled`) has no interface variable: its value is
 //! fetched from its source buffer once, in the function's first block before any instruction of the
@@ -158,10 +122,9 @@
 //! measured answers.
 //!
 //! Refused as `NotImplemented`: array varyings, an `interpolant` used other than as the operand of
-//! its interpolation functions (one chosen at run time), and a fragment position or barycentric
-//! input sampled other than at the pixel center.
-//! A 64-bit interface value is invalid input. A post-tessellation vertex function's inputs are
-//! `lower::tessellation`'s; its outputs are planned here.
+//! its interpolation functions (one chosen at run time), and a fragment position sampled other than
+//! at the pixel center. A 64-bit interface value is invalid input. A post-tessellation vertex
+//! function's inputs are `lower::tessellation`'s; its outputs are planned here.
 //!
 //! Its hooks into `select` and `lower::emit`: the entry ([`plan_entry`], [`finish`]), stage-IO
 //! parameters ([`select_param`], [`param_value`]), the work before the body ([`emit_entry`]), the
@@ -170,8 +133,10 @@
 
 pub(crate) mod color_write;
 pub(crate) mod extended_color;
+mod extended_unorm_color;
 pub mod fetch;
 mod plan;
+pub mod record;
 pub(crate) mod stage_in;
 pub(crate) mod word_color;
 
@@ -179,29 +144,29 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::air::abi::{Builtin, ParamBinding, ParamRole};
 use crate::air::ir::{ArgIdx, InstId, Value, ValueId};
-use crate::error::{Error, Feature, LowerFamily, Unsupported};
+use crate::error::{Error, StageIoCause, Unsupported};
 use crate::lower::arith::{narrow, ops, FloatFmt, Form, Held};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{Plan, SelectCx};
 use crate::pipeline::stage_io::{IoNumeric, StageIo};
 use crate::pipeline::sym::{PushField, SpecKey, Stage, VaryingKey};
-use crate::spirv::builder::constructs::KillForm;
+use crate::spirv::builder::constructs::{ArmEnd, ArmFn, KillForm};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{GlobalId, TypeId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ConvOp, ExecMode, GlslOp, IoDecor, IoDir, MemAccess, StorageClass,
-    Type as SType, UnOp,
+    BinOp, ConstBits, ConvOp, ExecMode, IoDecor, IoDir, MemAccess, StorageClass, Type as SType,
 };
 
 pub(crate) use plan::{
-    amplification_count_form, finish_merged, note_device_point_size, output_types,
+    draw_bases_enabled, index_form, note_device_point_size, stencil_export_refused,
     view_index_enabled,
 };
-pub use plan::{DrawBase, Link, Place, Shape};
+pub use plan::{Link, Place, Shape};
 
-fn not_lowered() -> Error {
-    Unsupported::not_implemented(Feature::Lowering(LowerFamily::StageIo)).into()
+/// The stage interface's refusal of the structure `cause` names.
+fn refuse(cause: StageIoCause) -> Error {
+    Unsupported::stage_io(cause).into()
 }
 
 /// A Vulkan interface object of the stage.
@@ -216,10 +181,6 @@ pub enum IoObject {
         numeric: IoNumeric,
         components: u8,
         deco: IoDecor,
-        /// Declared with 16-bit `float` lanes: a `half` color output on a device that enables
-        /// `storageInputOutput16` (`plan::half_variable`), stored by the conversion of the `half` it
-        /// holds widened, exact. Every other user variable is 32-bit.
-        half: bool,
     },
     /// A builtin variable.
     Builtin {
@@ -261,42 +222,18 @@ pub enum Source {
     /// A fragment function's stage input its pipeline's linking drops and no vertex output writes
     /// (`LoweringInputs::absent_varyings`): zero of this lowered form, no interface variable.
     Absent(Form),
-    /// A `u32` push field read into an integer of this form: under
-    /// `LoweringInputs::amplification_draws`, `[[amplification_id]]` from
-    /// `PushField::AmplificationId`, and a fragment function's `[[render_target_array_index]]`
-    /// or `[[viewport_array_index]]` whose vertex function writes none from the amplification's
-    /// offset.
-    Pushed { field: PushField, form: Form },
     /// A kernel's `[[grid_origin]]` (`size` false) or `[[grid_size]]` (`size` true): the
     /// stage-in region's, from `PushField::StageInRegion`, projected like a dispatch builtin.
     StageInRegion {
         size: bool,
         projection: crate::lower::dispatch::Projection,
+        form: Form,
     },
-    /// A vertex function's `[[base_vertex]]` or `[[base_instance]]` on a profile without
-    /// `shaderDrawParameters`: the lane of `PushField::BaseVertexInstance` that holds the draw's
-    /// `base`, into an integer of this form.
-    DrawBase { base: DrawBase, form: Form },
-    /// A vertex function's `[[vertex_id]]` in the de-indexed or private list form: the vertex its
-    /// index names ([`CapturedIndex`]), into an integer of this form.
-    CapturedVertex(Form),
-    /// A vertex function's `[[base_vertex]]` in the de-indexed or private list form: the draw's
-    /// base vertex, lane 3 of `PushField::CaptureLayout` (the word before the private list),
-    /// into an integer of this form.
-    CapturedBaseVertex(Form),
-    /// A merged draw's vertex function's `[[vertex_id]]`, `[[instance_id]]`, `[[base_vertex]]` or
-    /// `[[base_instance]]` (`LoweringInputs::merged_draws`): its corner's command's, which the
-    /// entry finds ([`MergedRead`]), into an integer of this form.
-    Merged { value: MergedValue, form: Form },
     /// A `float` or `half` varying the fragment function reads flat because its vertex function
     /// writes it the same at every vertex of a primitive (`LoweringInputs::uniform_varyings`):
     /// the variable, declared `Flat`, read as Metal's interpolation returns such a value
     /// ([`metal_interpolated_constant`]).
     Uniform(Link),
-    /// A fragment function's `[[primitive_id]]` under `LoweringInputs::quad_primitive_ids`:
-    /// Vulkan's `PrimitiveId` (the variable) shifted right by one, the quad of the list's
-    /// triangle, as Metal counts one primitive a quad of its private quads and quad strip.
-    QuadPrimitive(Link),
     /// An `interpolant` (Metal's pull-model interpolation): the variable, which has no value of
     /// its own and which only the interpolation functions read ([`interpolate`]);
     /// `interpolate_at_center` through its pixel-center form where `at_pixel`
@@ -325,6 +262,16 @@ pub enum Returned {
     Struct,
 }
 
+impl Returned {
+    /// Field `field` of the returned value `x`: the value itself where the entry returns no struct.
+    fn field(self, fb: &mut FunctionBuilder<'_>, x: SValue, field: u32) -> BResult<SValue> {
+        match self {
+            Returned::Struct => fb.composite_extract(x, &[field]),
+            Returned::Value | Returned::Void => Ok(x),
+        }
+    }
+}
+
 /// One output the entry stores: the returned value's field that holds it and its interface
 /// object. A gated-off output's field has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -340,39 +287,22 @@ pub struct PlannedOutput {
     /// lanes [`StageIoPlan::rounded`] may round.
     pub color: Option<u32>,
     /// A fragment function's color output, of either dual-source index, to an attachment held
-    /// with its channels rotated (`LoweringInputs::rotated_colors`): its four lanes are stored
+    /// with its channels rotated (`ColorForm::Rotated`): its four lanes are stored
     /// rotated (`metal::format::to_rotated_image`), after their conversion.
     pub rotated: bool,
     /// A [`rotated`](Self::rotated) output to an attachment whose image holds Metal's alpha in
-    /// red (`LoweringInputs::alpha_in_red_colors`): the image's alpha lane holds Metal's alpha
+    /// red (`ColorForm::Rotated::alpha_in_red`): the image's alpha lane holds Metal's alpha
     /// too, not Metal's blue, so alpha to coverage reads Metal's alpha (the image keeps only its
     /// red).
     pub alpha_red: bool,
-    /// A fragment function's first output to a rotated attachment whose blend takes
-    /// `RotatedBlendForm::Premultiplied` (`LoweringInputs::rotated_blends`): after the rotation,
-    /// the image's alpha lane (Metal's blue) holds Metal's blue times Metal's alpha, each clamped
-    /// to `[0, 1]` with a NaN taken as 0, multiplied without contraction.
-    pub premultiplied: bool,
-    /// The `u32` push field added to the part before `below` holds it: under
-    /// `LoweringInputs::amplification_draws`, the amplification's offset added to a vertex
-    /// function's viewport and render target slice indices, in their builtins and raw varyings
-    /// alike.
-    pub offset: Option<PushField>,
+    /// A fragment function's first output to color 0, whose alpha Metal's alpha to one replaces
+    /// before the function converts, rotates or blends it (`LoweringInputs::opaque_color`).
+    pub opaque: bool,
     /// A vertex function's viewport or render target slice index it never writes
     /// ([`returns_undefined`]): the part is 0, the index Metal gives no value, so `Layer` and
     /// `ViewportIndex` hold the same value at every vertex of a primitive, as Vulkan asks
     /// (VUID-VkPipelineShaderStageCreateInfo-stage-02596 and -02597).
     pub unwritten: bool,
-}
-
-/// An output a vertex function compiled under `LoweringInputs::amplification_draws` stores
-/// though it writes no such output of its own: `Layer` or `ViewportIndex` as the amplification's
-/// offset (`offset`), 0 where that is at or past the count push field `below`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AmplifiedOutput {
-    pub link: Link,
-    pub offset: PushField,
-    pub below: PushField,
 }
 
 /// The `ViewportIndex` a vertex function compiled under `LoweringInputs::region_viewports` stores:
@@ -382,18 +312,6 @@ pub struct AmplifiedOutput {
 pub struct RegionViewport {
     pub draw_index: usize,
     pub viewport: usize,
-}
-
-/// The region's copy a vertex function compiled under `LoweringInputs::region_copies` stores
-/// (`plan::region_copy`): interface objects `position`, its `Position` output, `draw_index`, the
-/// `DrawIndex` input, `viewport`, the `ViewportIndex` output it stores 0 to, and `clip`, its
-/// `ClipDistance` object and the first of the four elements it writes after its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RegionCopy {
-    pub position: usize,
-    pub draw_index: usize,
-    pub viewport: usize,
-    pub clip: (usize, u32),
 }
 
 /// The private alpha test a fragment function compiled under `LoweringInputs::alpha_test` runs
@@ -416,40 +334,29 @@ pub struct StageIoPlan {
     /// One per output of the specialized entry, in output order (a gated-off output is not
     /// one); a vertex function's `[[viewport_array_index]]` is two, its `ViewportIndex` and then
     /// the raw varying, and its `[[render_target_array_index]]` two, its `Layer` and then the raw
-    /// varying, or under `dropped_vertex_layer` the raw varying alone.
+    /// varying.
     pub outputs: Vec<PlannedOutput>,
-    /// The outputs a vertex function compiled under `LoweringInputs::amplification_draws` stores
-    /// beyond its own: `Layer` and `ViewportIndex` from the amplification's offsets where it
-    /// writes no such index.
-    pub amplified: Vec<AmplifiedOutput>,
     /// A vertex function compiled under `LoweringInputs::region_viewports` that returns outputs:
     /// its `DrawIndex` input, which it stores to its `ViewportIndex` output at every return.
     pub region_viewport: Option<RegionViewport>,
-    /// A vertex function compiled under `LoweringInputs::region_copies` that returns outputs: the
-    /// region's copy it stores at every return, its position through the region's line and four
-    /// clip distances keeping the region's pixels.
-    pub region_copy: Option<RegionCopy>,
-    /// The color outputs a fragment function compiled under `LoweringInputs::zeroed_colors`
-    /// stores zero to at every return, one per such color.
-    pub zeroed: Vec<Link>,
+    /// A vertex function compiled under `LoweringInputs::indirect_range`: its test of its command
+    /// against the execution range in its first block ([`emit_draw_entry`]), and its `Position`
+    /// object, where it returns one, which an invocation outside the range stores outside every
+    /// clip volume before it returns.
+    pub indirect_range: Option<Option<usize>>,
+    /// A function compiled under `LoweringInputs::indirect_records`: what it reads of its command's
+    /// record ([`record`]).
+    pub record: Option<record::CommandRecord>,
     /// The varying objects a vertex function compiled under `LoweringInputs::widened_varyings`
     /// declares wider than it writes them: [`store`] writes the value's lanes and 0 in every lane
     /// past them.
     pub widened: BTreeSet<usize>,
     /// The shape of the returned value.
     pub returned: Returned,
-    /// A vertex function stores every slice and viewport index it stores to its selected index
-    /// (`IoRole::SelectedLayer`, `IoRole::SelectedViewport`), as it stores one of them there.
-    pub indices_selected: bool,
     /// The `PointSize` object a vertex function without a point-size output writes 1.0 to.
     pub point_size_default: Option<usize>,
     /// The `Position` object of a vertex function, decorated `Invariant`.
     pub invariant: Option<usize>,
-    /// A fragment function of one of its pipeline's color groups, where the pipeline takes more
-    /// than one (`LoweringInputs::color_group`): its `FragDepth`, `SampleMask` and
-    /// `FragStencilRefEXT` outputs are decorated `Invariant`, so every group's variant computes
-    /// them alike (the module docs of `pipeline::compile::color_group`).
-    pub invariant_fragment_outputs: bool,
     /// The entry's execution modes (fragment origin, early tests, depth and stencil modes).
     pub modes: Vec<ExecMode>,
     /// The artifact's stage-IO interface.
@@ -460,32 +367,37 @@ pub struct StageIoPlan {
     /// Whether a kernel's stage-in attribute steps by thread position in the grid, which the
     /// dispatch family then derives (`dispatch::plan_kernel`).
     pub reads_grid_position: bool,
-    /// Whether a kernel reads the stage-in region (`RuntimeFact::StageInRegion`).
-    pub region: bool,
-    /// An upper estimate of the words the interface adds: declarations, one load per use of an
-    /// interface parameter, one fetch per pulled attribute, the output stores, and the roundings of
-    /// color outputs.
-    pub words: u64,
     /// The lanes of each color attachment's output a fragment function rounds itself
-    /// (`color_write`), through an output variable or in the storage form: each by its rule, a
+    /// (`color_write`), through an output variable: each by its rule, a
     /// half-float channel's under `TextureWriteRoundingMode::NearestEven`.
     pub rounded: BTreeMap<u32, [Option<crate::pipeline::lower_inputs::ChannelWrite>; 4]>,
-    /// The measured driver deviations, as their properties, a fragment function's color writes
-    /// rely on: channels that record no device conversion because the device converts them as
-    /// Metal does (`color_write`). The module requires them.
-    pub color_properties: BTreeSet<crate::device::requirements::VkProperty>,
     /// The extended-range color attachments whose `float` or `half` output each return stores
     /// as the raw texel Metal stores (`extended_color::encode`), with the form each is held in
     /// (and, a bfloat one's rounding).
     pub extended: BTreeMap<u32, crate::pipeline::lower_inputs::ExtendedRangeColor>,
+    /// The `BGR10_XR` and `BGRA10_XR` attachments whose `float` or `half` output each return
+    /// stores as the codes' fractions, or the corrected source of their blend
+    /// (`extended_unorm_color::encode`).
+    pub extended_unorm: BTreeMap<u32, crate::pipeline::lower_inputs::ExtendedUnormColor>,
+    /// The attachments of `extended_unorm` whose blend the function computes on the profile
+    /// (`pipeline::extended_blend::takes_shader_blend`), which `extended_unorm_color::encode`
+    /// stores as the code of the blend's result.
+    pub shader_blends: BTreeMap<u32, crate::pipeline::extended_blend::ShaderBlend>,
     /// The word attachments whose `float` or `half` output each return stores as the word Metal
     /// stores (`word_color::encode`), with each word's layout.
     pub words_written: BTreeMap<u32, crate::metal::format::WordAttachment>,
-    /// A vertex function's viewport compensation (`LoweringInputs::viewport_compensation`).
-    pub compensation: Option<Compensation>,
-    /// A fragment function's depth output, which each return gives Metal's answer
-    /// (`clamp_depth`).
-    pub depth_clamp: Option<DepthClamp>,
+    /// A fragment function's depth output, its `FragDepth` object: each return drops a positive
+    /// NaN stored there, as Metal's depth test does (`drop_nan_depth`).
+    pub depth: Option<usize>,
+    /// A vertex function compiled under `LoweringInputs::depth_range_fold` that stores its
+    /// position: the fold each return applies to it (`fold_depth_range`).
+    pub depth_fold: Option<DepthFold>,
+    /// The `Position` object of a vertex function compiled under `LoweringInputs::viewport_fold`:
+    /// each return stores its x and y through the draw's viewport map (`fold_viewport`).
+    pub viewport_fold: Option<usize>,
+    /// Under `LoweringInputs::depth_range_fold`, the function's own `ClipDistance` object and
+    /// how many of its elements the function writes, the fold's two following them.
+    pub own_clip: Option<(usize, u32)>,
     /// The render pipeline's private masks a fragment function applies itself
     /// (`LoweringInputs::sample_mask`), which each return ANDs into the function's own
     /// `[[sample_mask]]` output or stores as it.
@@ -493,232 +405,64 @@ pub struct StageIoPlan {
     /// The render pipeline's private alpha test the fragment function runs at each return
     /// (`LoweringInputs::alpha_test`).
     pub alpha_test: Option<AlphaTest>,
-    /// A fragment function's per-primitive inputs (`StageIo::primitive_inputs`) are flat alone,
-    /// not decorated `PerPrimitiveEXT`: its device does not enable `VK_EXT_mesh_shader`, so the
-    /// pipeline's mesh function is emulated, and its synthesized vertex stage writes a
-    /// primitive's values at every corner of it.
-    pub flat_primitive_inputs: bool,
+    /// A fragment function's `[[stencil]]` output on a device without stencil export
+    /// (`RuntimeFact::StencilBitDraws`): the field of a returned struct (0 for a returned value
+    /// itself) whose bit `PushField::StencilBit` each return tests ([`stencil_bit`]).
+    pub stencil_bits: Option<u32>,
     /// The second outputs a fragment function writes for attachments held with their channels
-    /// rotated (`LoweringInputs::rotated_factors`), each beside its first output there.
+    /// rotated (`HeldColor::factors`), each beside its first output there.
     pub rotated_seconds: Vec<RotatedSecond>,
-    /// A fragment function compiled under `LoweringInputs::multisampled` reads its center
-    /// varyings as they are, as their pixel form, because its device reads them at the pixel
-    /// center as Metal does (`VkProperty::MetalCenterVaryings`): the module requires that
-    /// property.
-    pub center_varyings_by_device: bool,
-    /// A fragment function reads an interpolant at an offset moved by 7/16, because its device's
-    /// `InterpolateAtOffset` reads Metal's offset plus 7/16
-    /// (`VkProperty::InterpolateAtOffsetFromSevenSixteenths`): the module is marked so
-    /// (`ModuleBuilder::offsets_from_seven_sixteenths`) and requires that property in place of
-    /// `VkProperty::InterpolateAtOffsetCentered`.
-    pub offsets_from_seven_sixteenths: bool,
+    /// The alpha planes a fragment function writes for its `RGB10A8_2P_XR10` attachments
+    /// (`ExtendedUnormColor::plane`), each beside its first output there.
+    pub alpha_planes: Vec<AlphaPlane>,
     /// By object, the interpolants a fragment function reads at a run-time sample index where
     /// some of the quad may have left, and the most samples a pipeline of the device may have:
     /// the entry reads each at every sample into its `Private` array
     /// ([`read_interpolants_at_every_sample`]), and each such read takes its element
     /// ([`interpolate_at_every_sample`]).
     pub every_sample: BTreeMap<usize, u32>,
-    /// A fragment function reads a varying the device interpolates and records no
-    /// `PrecisionNote::DeviceInterpolation`, because its device interpolates as Metal does
-    /// (`VkProperty::MetalInterpolation`): the module requires that property.
-    pub interpolation_by_metal: bool,
-    /// A vertex function stores an index that differs among a primitive's vertices to its
-    /// builtin, because its device takes the first vertex's as Metal does
-    /// (`VkProperty::MetalFirstVertexIndices`): the module requires that property.
-    pub first_vertex_indices_by_device: bool,
-    /// A vertex function compiled under `LoweringInputs::window_depth_varying` writes its
-    /// position's window depth to a varying ([`WindowDepth`]).
-    pub window_depth: Option<WindowDepth>,
-    /// A vertex function compiled in the de-indexed or private list form reads its vertex from
-    /// the draw's indices ([`CapturedIndex`]): planned where the function reads it
-    /// (`[[vertex_id]]`, a per-vertex attribute, `[[base_vertex]]` or the primitive ID).
-    pub captured_index: Option<CapturedIndex>,
-    /// A vertex function compiled under `LoweringInputs::merged_draws` finds its corner's command
-    /// at entry ([`MergedRead`]).
-    pub merged: Option<MergedRead>,
-    /// A fragment function compiled under `LoweringInputs::merged_draws` that reads a command's
-    /// buffers reads its command's fragment slot table at entry, from the header at
-    /// `PushField::MergedDrawAddress` and its flat `IoRole::MergedCommand` input, this object
-    /// (`bind::merged_fragment_table`).
-    pub merged_fragment: Option<usize>,
-    /// A vertex function compiled under `LoweringInputs::primitive_id_varying` writes the
-    /// primitive ID of each vertex's primitive to its varying ([`PrimitiveIdStore`]).
-    pub primitive_id: Option<PrimitiveIdStore>,
-}
-
-/// How a vertex function compiled under `LoweringInputs::merged_draws` finds the command its
-/// corner falls in: at entry, before the body, from its `VertexIndex` and `InstanceIndex` (the
-/// input builtins' objects `vertex` and `instance`) and the header at
-/// `PushField::MergedDrawAddress` (`bind::replay`'s `merged.rs`, `bind::merged_vertex`). Its
-/// `[[vertex_id]]`, `[[instance_id]]`, `[[base_vertex]]` and `[[base_instance]]` read the
-/// command's ([`Source::Merged`]), and its `RootTableAddress` is the command's vertex slot table.
-/// It writes the command's index to its flat `IoRole::MergedCommand` output, the object
-/// `command`, wherever it returns its outputs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct MergedRead {
-    pub vertex: usize,
-    pub instance: usize,
-    pub command: usize,
-}
-
-/// Which of a merged draw's command's values a vertex function reads ([`Source::Merged`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MergedValue {
-    Vertex,
-    Instance,
-    BaseVertex,
-    BaseInstance,
-}
-
-/// The words a merged draw's vertex function adds at entry: the two input builtins' variables,
-/// decorations and interface entries and their loads, the header's loads, the corner's 64-bit
-/// arithmetic, the search's loop (its variables, test, halving, load and selection), the
-/// command's draw's loads, the division and remainder, the slot table's address, the index
-/// entry's loads and the index read, and the command's output and its stores.
-pub(super) const MERGED_WORDS: u64 = 900;
-
-/// The words a merged draw's fragment function adds at entry: the command's input, its
-/// decorations and interface entry and its load, and the header's loads and the slot table's
-/// address arithmetic.
-pub(super) const MERGED_FRAGMENT_WORDS: u64 = 150;
-
-/// How a vertex function compiled under `LoweringInputs::primitive_id_varying` writes the
-/// primitive ID a fragment function reads from its varying, at each return, to its
-/// `IoRole::PrimitiveId` varying (`object`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PrimitiveIdStore {
-    /// A plain vertex function, on a device without a fragment `PrimitiveId`:
-    /// `(VertexIndex - first) / n` (`vertex` is the input builtin's object), in wrapping `u32`
-    /// arithmetic, `first` the draw's first vertex ([`FirstVertex`]) and `n`
-    /// `PushField::VerticesPerPrimitive`.
-    Vertex {
-        vertex: usize,
-        first: FirstVertex,
-        object: usize,
-    },
-    /// A post-tessellation vertex function, on every device: Metal's patch index, the patch input
-    /// the control stage writes (`lower::tessellation`), the same at every vertex the tessellator
-    /// makes of the patch, so each fragment of each of its triangles reads it.
-    Patch { object: usize },
-}
-
-/// Where a vertex function's primitive ID reads its draw's first vertex, Vulkan's base vertex of
-/// a draw without indices (its `firstVertex`, in an indirect draw's arguments too).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FirstVertex {
-    /// The `BaseVertex` builtin, stage-IO object `index` (`shaderDrawParameters`).
-    Builtin { index: usize },
-    /// Lane 0 of `PushField::BaseVertexInstance`, which the binder writes for each draw (an
-    /// indirect one's from its arguments read on the CPU).
-    Push,
-    /// Vertex 0: the de-indexed form draws an indexed draw's indices as `index count` vertices
-    /// from 0 (`LoweringInputs::primitive_id_indices`).
-    Zero,
-}
-
-/// The words a vertex function's primitive ID adds: its output variable, decorations and
-/// interface entry, the vertex index's and base vertex's inputs, their loads, the push loads and
-/// an extract, the subtraction, the division and the store.
-const PRIMITIVE_ID_WORDS: u64 = 56;
-
-/// How a vertex function compiled under `LoweringInputs::window_depth_varying` writes its
-/// window depth: at each return, the `z / w` of the value it stores to its `Position` object
-/// (`position`, after any compensation or clamp) to its `IoRole::WindowDepth` varying
-/// (`object`), for a fragment function that computes each sample's depth from it
-/// (`lower::fragment`'s `depth_test`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct WindowDepth {
-    pub position: usize,
-    pub object: usize,
-}
-
-/// The words a vertex function's window depth adds: its variable, decorations and interface
-/// entry, two extracts, the division, and the store.
-const WINDOW_DEPTH_WORDS: u64 = 40;
-
-/// How a vertex function compiled in the primitive ID's de-indexed form
-/// (`LoweringInputs::primitive_id_indices`) reads its vertex: its stream position
-/// `p = VertexIndex` (`vertex` is the input builtin's object; the draw starts at vertex 0) names
-/// the raw index of type `ty` at `PushField::CaptureIndexAddress + p · size`, read once at entry
-/// (`u16`: from the aligned word that holds it, shifted by its address's bit 1), and the vertex is
-/// the raw index plus the layout's base vertex (lane 3 of `PushField::CaptureLayout`), wrapping
-/// as `u32`s. The draw is a list or points: a strip, which Metal restarts at the all-ones index,
-/// does not run so (`bind::graphics`).
-///
-/// In the private list form (`LoweringInputs::private_list`, `first` is the draw's first vertex)
-/// the draw runs its list from `first` without indices: the raw index, a `u32`, lies at
-/// `PushField::CaptureIndexAddress + 4 · VertexIndex` all the same, Metal's base vertex at
-/// `PushField::CaptureIndexAddress + 4 · (first - 1)`, the word before the list (read once at
-/// entry), which the vertex adds in place of the layout's; nothing restarts, and no layout is
-/// read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CapturedIndex {
-    pub vertex: usize,
-    pub ty: crate::metal::IndexType,
-    pub first: Option<FirstVertex>,
-}
-
-/// The words a vertex function's index read adds: its input builtin's variable, decorations and
-/// interface entry, its load, the layout's extract, the 64-bit address arithmetic, the device
-/// place (its block and pointer types, conversion and access chain), the load, a `u16`'s
-/// alignment and shift, and the base vertex's extract and add (at most 224, a `u16` read's).
-pub(super) const CAPTURED_INDEX_WORDS: u64 = 400;
-
-/// Plan an emulated post-tessellation vertex function's primitive ID output under
-/// `LoweringInputs::primitive_id_varying`: the index of its object, the flat `uint` varying of
-/// `IoRole::PrimitiveId` to which its entry wrapper writes its patch's position in the draw
-/// (`lower::tessellation`).
-pub fn primitive_id_varying(sp: &mut StageIoPlan) -> Result<usize, Error> {
-    plan::primitive_id(sp, IoDir::Output)
-}
-
-/// Plan the fragment's window-depth input for a fragment function that computes each sample's
-/// depth for its in-shader depth test: the index of its object, a no-perspective `float` varying of
-/// `IoRole::WindowDepth`.
-pub fn window_depth_input(cx: &mut SelectCx<'_>) -> Result<usize, Error> {
-    let sp = &mut cx.families.stage_io;
-    sp.words = sp.words.saturating_add(WINDOW_DEPTH_WORDS);
-    plan::window_depth(sp, IoDir::Input)
+    /// The `IoRole::PrimitiveId` varying's object, to which a post-tessellation vertex function
+    /// compiled under `LoweringInputs::primitive_id_varying` writes the patch's position in its
+    /// draw at each return ([`store_primitive_id`]).
+    pub primitive_id: Option<usize>,
 }
 
 /// The second output (`[[color(n), index(1)]]`) a fragment function writes for an attachment held
-/// with its channels rotated (`LoweringInputs::rotated_factors`): beside its first output there,
+/// with its channels rotated (`HeldColor::factors`): beside its first output there,
 /// the returned value's field `field` (0 for a returned value itself), whose channels or
 /// constants `lanes` copies into the image's channels, in the object of `link` and its form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RotatedSecond {
     pub field: u32,
+    /// The first output's alpha is one ([`PlannedOutput::opaque`]).
+    pub opaque: bool,
     pub link: Link,
     pub lanes: [crate::pipeline::lower_inputs::FactorLane; 4],
 }
 
-/// How a fragment function's returns store its depth output as Metal does (`clamp_depth`): its
-/// `FragDepth` object, and whether they clamp it to `[0, 1]`, where Vulkan no longer does
-/// (`VK_EXT_depth_range_unrestricted`). Every return kills a positive NaN where it can. Under
-/// `range` (`LoweringInputs::depth_clamp_range`) they clamp it to `[0, 1]` on every profile and
-/// then to the draw's range, a negative NaN storing 0.
+/// The output a fragment function writes to an `RGB10A8_2P_XR10` attachment's alpha plane, a color
+/// attachment of its own at Vulkan's place `e.plane` (`ExtendedUnormColor::plane`): beside its
+/// first output there, the returned value's field `field` (0 for a returned value itself), whose
+/// alpha `extended_unorm_color::plane_value` stores in every lane of the object of `link`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DepthClamp {
-    pub object: usize,
-    pub clamps: bool,
-    pub range: bool,
+pub struct AlphaPlane {
+    pub field: u32,
+    /// The first output's alpha is one ([`PlannedOutput::opaque`]).
+    pub opaque: bool,
+    pub form: crate::lower::arith::Form,
+    pub link: Link,
+    pub e: crate::pipeline::lower_inputs::ExtendedUnormColor,
 }
 
-/// How a vertex function compiled under `LoweringInputs::viewport_compensation` stores its
-/// position: its `Position` object, whose value it compensates by
-/// `PushField::ViewportCompensation` before storing it, and, where it compensates the depth, its
-/// `ClipDistance` object and the first of the two elements it writes there after its own. Under
-/// Metal's guard band for points, `guard` names the object and the first of the four elements it
-/// writes after those. Under `mirrors` it negates `x` where the viewport it selects is mirrored
-/// (`PushField::ViewportMirrors`). Under `vertex_clamp`, which only a compensated depth takes, it
-/// clamps that depth by `PushField::VertexDepthClamp`.
+/// How a vertex function compiled under `LoweringInputs::depth_range_fold` stores its position
+/// (`fold_depth_range`): its `Position` object, whose z each return stores as
+/// `znear * w + (zfar - znear) * z` (`PushField::DepthRangeFold`), and its `ClipDistance` object,
+/// whose elements `first` and `first + 1` it stores `z` and `w - z` to, of the z it returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Compensation {
+pub struct DepthFold {
     pub position: usize,
-    pub clip: Option<(usize, u32)>,
-    pub guard: Option<(usize, u32)>,
-    pub mirrors: bool,
-    pub vertex_clamp: bool,
+    pub clip: usize,
+    pub first: u32,
 }
 
 impl StageIoPlan {
@@ -740,11 +484,10 @@ pub struct Declared {
     pub globals: Vec<GlobalId>,
     /// By object, the `Private` array a sample-qualified varying of a function looping over its
     /// covered samples is read into at every sample before the loop, where the driver's
-    /// interpolation needs the whole quad ([`read_at_every_sample`]).
+    /// interpolation needs the whole quad ([`read_at_every_sample`]), or an interpolant read at a
+    /// run-time sample index where some of the quad may have left is read into at the entry
+    /// ([`read_interpolants_at_every_sample`]).
     pub at_samples: BTreeMap<usize, GlobalId>,
-    /// The region table a vertex function that stores its region's copy reads
-    /// ([`StageIoPlan::region_copy`]).
-    pub region_table: Option<GlobalId>,
 }
 
 /// Plan the entry's stage interface: its outputs and execution modes. A kernel has none (and a
@@ -755,7 +498,10 @@ pub fn plan_entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         // An object or mesh function returns nothing; a mesh function's outputs are its mesh
         // handle's.
         Stage::Kernel | Stage::Object | Stage::Mesh if cx.entry.ep.outputs.is_empty() => Ok(()),
-        Stage::Kernel | Stage::Object | Stage::Mesh => Err(not_lowered()),
+        // The AIR ABI refuses an output of these stages (`AbiError::SignatureMismatch`).
+        Stage::Kernel | Stage::Object | Stage::Mesh => {
+            Err(cx.invariant("an output of a kernel, object or mesh function"))
+        }
         Stage::Vertex | Stage::Fragment => plan::entry(cx),
     }
 }
@@ -779,7 +525,11 @@ pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error
             ParamRole::Builtin(Builtin::AmplificationId | Builtin::AmplificationCount),
             Stage::Mesh,
         ) => plan::param(cx, b),
-        (_, Stage::Kernel | Stage::Object | Stage::Mesh) => Err(not_lowered()),
+        // Their other builtins are `lower::dispatch`'s, and the AIR ABI refuses a vertex, fragment
+        // or patch input in them (`AbiError::UnknownKey`).
+        (_, Stage::Kernel | Stage::Object | Stage::Mesh) => Err(cx.invariant(
+            "a stage input or builtin of a kernel, object or mesh function routed to stage IO",
+        )),
         _ => plan::param(cx, b),
     }
 }
@@ -793,12 +543,7 @@ pub fn select_return(cx: &mut SelectCx<'_>, _at: InstId, v: Option<Value>) -> Re
         None if void => Ok(()),
         None => Err(cx.invariant("an entry with outputs returns no value")),
         Some(_) if void => Err(cx.invariant("an entry without outputs returns a value")),
-        Some(_)
-            if cx.families.stage_io.outputs.is_empty()
-                && !crate::lower::fragment::writes_outside_interface(cx) =>
-        {
-            Ok(())
-        }
+        Some(_) if cx.families.stage_io.outputs.is_empty() => Ok(()),
         Some(v) => {
             let ty = cx
                 .value_ty(v)
@@ -839,6 +584,19 @@ enum Member {
     Undefined,
 }
 
+/// Whether entry `e`'s function returns a struct.
+fn returns_struct(e: &crate::air::Entry) -> bool {
+    use crate::air::ir::Type;
+    let types = e.module.types();
+    e.module
+        .func(e.func)
+        .and_then(|f| match types.get(f.ty) {
+            Some(Type::Function { ret, .. }) => types.get(*ret),
+            _ => None,
+        })
+        .is_some_and(|t| matches!(t, Type::Struct { .. }))
+}
+
 /// Whether entry `e` returns at least one value and every value it returns holds output field
 /// `field` as `holds` accepts ([`returned_member`]; `None` where its insertions or its constant
 /// do not state it).
@@ -847,19 +605,14 @@ fn returns_every(
     field: u32,
     holds: impl Fn(Option<Member>) -> bool,
 ) -> bool {
-    use crate::air::ir::{InstKind, Type};
+    use crate::air::ir::InstKind;
     let Some(func) = e.module.func(e.func) else {
         return false;
     };
     let Some(body) = func.body.as_ref() else {
         return false;
     };
-    let returns_struct = match e.module.types().get(func.ty) {
-        Some(Type::Function { ret, .. }) => {
-            matches!(e.module.types().get(*ret), Some(Type::Struct { .. }))
-        }
-        _ => false,
-    };
+    let returns_struct = returns_struct(e);
     let mut returns = 0;
     for inst in body.insts.values() {
         let InstKind::Ret(returned) = &inst.kind else {
@@ -924,6 +677,54 @@ fn returned_member(
     None
 }
 
+/// Returns whether `e` is a vertex function with a body and at least one user varying output
+/// that [`uniform_varyings`] may need to analyze.
+pub(crate) fn has_uniform_varying_candidates(e: &crate::air::Entry) -> bool {
+    use crate::air::abi::{OutputRole, Stage as AirStage};
+
+    matches!(e.ep.stage, AirStage::Vertex { .. })
+        && e.module
+            .func(e.func)
+            .and_then(|f| f.body.as_ref())
+            .is_some()
+        && e.ep
+            .outputs
+            .iter()
+            .any(|o| matches!(o.role, OutputRole::VertexOutput(_)))
+}
+
+/// Returns the parameter indices of `e`'s vertex inputs fetched at `PerInstance` or `Constant`
+/// step under `inputs` (either fixed-function or pulled).
+pub(crate) fn uniform_varyings_stepped(
+    e: &crate::air::Entry,
+    inputs: &crate::lower::select::LowerInputs,
+) -> Vec<u32> {
+    use crate::air::abi::AbiInt;
+    use crate::metal::VertexStepFunction as Step;
+    use crate::pipeline::lower_inputs::VertexFetch;
+
+    e.ep.params
+        .iter()
+        .filter(|b| match &b.role {
+            ParamRole::VertexInput { location } => match location.index {
+                AbiInt::Const(index) => match inputs
+                    .vertex_fetch
+                    .as_ref()
+                    .and_then(|p| p.attributes.get(&index))
+                {
+                    Some(VertexFetch::Pulled { step_function, .. }) => {
+                        matches!(step_function, Step::PerInstance | Step::Constant)
+                    }
+                    _ => inputs.instanced_attributes.contains(&index),
+                },
+                AbiInt::Global(_) => false,
+            },
+            _ => false,
+        })
+        .map(|b| b.param)
+        .collect()
+}
+
 /// The user varyings vertex function `e`, compiled under `inputs`, writes the same value at every
 /// vertex of a primitive (`StageIo::uniform_outputs`), sorted. At each return, in a block every
 /// vertex of a primitive reaches alike, the varying's field of the returned value is uniform
@@ -937,11 +738,9 @@ pub(crate) fn uniform_varyings(
     inputs: &crate::lower::select::LowerInputs,
     m: &mut crate::budget::Meter,
 ) -> Result<BTreeSet<VaryingKey>, Error> {
-    use crate::air::abi::{AbiInt, OutputRole, Stage as AirStage};
-    use crate::air::ir::{InstKind, Type};
+    use crate::air::abi::{OutputRole, Stage as AirStage};
+    use crate::air::ir::InstKind;
     use crate::lower::simd::uniform::Uniformity;
-    use crate::metal::VertexStepFunction as Step;
-    use crate::pipeline::lower_inputs::VertexFetch;
 
     let mut out = BTreeSet::new();
     if !matches!(e.ep.stage, AirStage::Vertex { .. }) {
@@ -964,33 +763,8 @@ pub(crate) fn uniform_varyings(
     }
     // The attributes the vertices of one instance read alike: pulled at a per-instance or
     // constant step, or fetched in fixed function from a layout stepped per instance.
-    let stepped: Vec<u32> =
-        e.ep.params
-            .iter()
-            .filter(|b| match &b.role {
-                ParamRole::VertexInput { location } => match location.index {
-                    AbiInt::Const(index) => match inputs
-                        .vertex_fetch
-                        .as_ref()
-                        .and_then(|p| p.attributes.get(&index))
-                    {
-                        Some(VertexFetch::Pulled { step_function, .. }) => {
-                            matches!(step_function, Step::PerInstance | Step::Constant)
-                        }
-                        _ => inputs.instanced_attributes.contains(&index),
-                    },
-                    AbiInt::Global(_) => false,
-                },
-                _ => false,
-            })
-            .map(|b| b.param)
-            .collect();
-    let returns_struct = func
-        .and_then(|f| match e.module.types().get(f.ty) {
-            Some(Type::Function { ret, .. }) => e.module.types().get(*ret),
-            _ => None,
-        })
-        .is_some_and(|t| matches!(t, Type::Struct { .. }));
+    let stepped = uniform_varyings_stepped(e, inputs);
+    let returns_struct = returns_struct(e);
     let mut returns = Vec::new();
     for (b, block) in body.blocks.iter() {
         for id in block.inst_ids() {
@@ -1059,22 +833,9 @@ pub(crate) fn uniform_varyings(
 }
 
 /// Complete the stage-IO plan once every instruction and parameter is selected: the per-stage
-/// interface limits and the size estimate.
+/// interface limits.
 pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     plan::finish(cx)
-}
-
-/// The words the stage interface adds to the size estimate.
-pub fn estimate_words(plan: &StageIoPlan) -> u64 {
-    plan.words
-}
-
-/// Count `words` of the fragment family's part of the stage interface (input attachments and
-/// the discard predicate's kill at each return) in the interface's size estimate. Called from
-/// `fragment::finish`, after [`finish`] computed this family's own words.
-pub fn add_interface_words(cx: &mut SelectCx<'_>, words: u64) {
-    let sp = &mut cx.families.stage_io;
-    sp.words = sp.words.saturating_add(words);
 }
 
 /// Plan the fragment's `FragCoord` input for a family that reads the invocation's pixel (the
@@ -1103,45 +864,12 @@ pub fn sample_id(cx: &mut SelectCx<'_>) -> usize {
     )
 }
 
-/// Plan the fragment's `FrontFacing` input for a family that reads the fragment's face (the
-/// shader-side stencil): the index of its object, shared with a `[[front_facing]]` input.
-pub fn front_facing(cx: &mut SelectCx<'_>) -> usize {
-    plan::builtin(
-        &mut cx.families.stage_io,
-        crate::spv::BuiltIn::FrontFacing,
-        IoDir::Input,
-        Shape::Bool,
-        crate::pipeline::stage_io::StageBuiltin::FrontFacing,
-    )
-}
-
-/// Plan the fragment's `SampleMask` input and output for the shader-side stencil's multisampled
-/// form: the indexes of their objects, the input shared with a `[[sample_mask]]` input. The form
-/// reads the invocation's own coverage, which is not Metal's `[[sample_mask]]` (the pixel's
-/// coverage), so the stage interface states only the output, which the module writes.
-pub fn sample_masks(cx: &mut SelectCx<'_>) -> (usize, usize) {
-    let sp = &mut cx.families.stage_io;
-    let covered = plan::builtin_object(
-        sp,
-        crate::spv::BuiltIn::SampleMask,
-        IoDir::Input,
-        Shape::U32Array(1),
-    );
-    let kept = plan::builtin(
-        sp,
-        crate::spv::BuiltIn::SampleMask,
-        IoDir::Output,
-        Shape::U32Array(1),
-        crate::pipeline::stage_io::StageBuiltin::SampleMaskOut,
-    );
-    (covered, kept)
-}
-
-/// The form of an output of AIR type `ty` that must be a 32-bit integer scalar, as a stencil or
-/// sample-mask output must, for a family that writes it outside the stage interface (the
-/// shader-side stencil).
-pub fn int_scalar_output(cx: &SelectCx<'_>, ty: crate::air::ir::TypeId) -> Result<Form, Error> {
-    plan::int_scalar_form(cx, ty)
+/// Plan the fragment's `Layer` input for a family that reads the layer the invocation renders
+/// (framebuffer fetch of an arrayed attachment): the index of its object, shared with a
+/// `[[render_target_array_index]]` input. `None` where the profile cannot declare it
+/// (`shaderOutputLayer`, `geometryShader`): no vertex function of such a device names a layer.
+pub fn layer(cx: &mut SelectCx<'_>) -> Option<usize> {
+    plan::layer(cx)
 }
 
 /// The global [`declare`] declared for planned object `i`.
@@ -1164,8 +892,7 @@ fn pointer(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, link: &Link) -> BR
     match link.place {
         Place::Whole | Place::Weights { .. } => Ok(base),
         Place::Element0 | Place::Spread(_) => {
-            let zero = fb.u32_const(0)?;
-            let zero = fb.module().const_value(zero)?;
+            let zero = fb.u32_value(0)?;
             fb.access_chain(base, &[zero])
         }
     }
@@ -1205,7 +932,7 @@ fn uint_lanes(form: Form) -> Form {
 /// `x`, a value loaded through `link`, as the lowered representation of its form: a narrow
 /// integer masked to its width, a narrow float rounded to its format, a `bool` carried as `uint`
 /// compared with 0, a `bool` builtin read into an integer as 1 or 0, the weights of a
-/// [`Place::Weights`] read.
+/// [`Place::Weights`] read, a variable declared `int` read as its bits by `OpBitcast`.
 fn to_lowered(
     cx: &EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -1223,6 +950,28 @@ fn to_lowered(
         let zero = ops::splat(fb, form, 0)?;
         return fb.select(x, one, zero);
     }
+    // A variable declared `int` (a signed format's fixed-function attribute): its bits, held
+    // unsigned.
+    let x = if let Some(IoObject::User {
+        numeric: IoNumeric::Sint,
+        components,
+        ..
+    }) = cx.plan.families.stage_io.objects.get(link.object)
+    {
+        let components = *components;
+        let elem = io_elem(fb.module(), IoNumeric::Uint)?;
+        let ty = if components == 1 {
+            elem
+        } else {
+            fb.module().ty(SType::Vector {
+                elem,
+                len: components,
+            })?
+        };
+        fb.convert(ConvOp::Bitcast, x, ty)?
+    } else {
+        x
+    };
     let x = ops::mask(fb, form, x)?;
     narrow::round(fb, form, x)
 }
@@ -1230,12 +979,8 @@ fn to_lowered(
 /// The value `x` loaded through `link` holds at its place: the leading barycentric weights, or
 /// the whole.
 fn placed(fb: &mut FunctionBuilder<'_>, link: &Link, x: SValue) -> BResult<SValue> {
-    let Place::Weights { lanes, rotated } = link.place else {
+    let Place::Weights { lanes } = link.place else {
         return Ok(x);
-    };
-    let x = match rotated {
-        true => rotated_weights(fb, x)?,
-        false => x,
     };
     Ok(match lanes {
         1 => fb.composite_extract(x, &[0])?,
@@ -1257,11 +1002,11 @@ fn one_less_sum(fb: &mut FunctionBuilder<'_>, x: SValue, y: SValue) -> BResult<S
     fb.binary_no_contraction(BinOp::FSub, one, sum)
 }
 
-/// The three barycentric weights of `x`, a `float3` (`BaryCoordKHR`) or `float2`
-/// (`IoRole::Barycentric`, or [`rotated_weights`]') whose first two lanes are the first two
-/// weights: those, and `1 - (x + y)` as the third, Metal's (`plan::input_builtin`).
+/// The three barycentric weights of `x`, a `float3` (`BaryCoordKHR`) whose first two lanes are the
+/// first two weights: those, and
+/// `1 - (x + y)` as the third, Metal's (`plan::input_builtin`).
 fn weights(fb: &mut FunctionBuilder<'_>, x: SValue) -> BResult<SValue> {
-    let f32_ty = fb.module().ty(SType::Float { width: 32 })?;
+    let f32_ty = fb.f32_ty()?;
     let ty = fb.module().ty(SType::Vector {
         elem: f32_ty,
         len: 3,
@@ -1270,25 +1015,6 @@ fn weights(fb: &mut FunctionBuilder<'_>, x: SValue) -> BResult<SValue> {
     let second = fb.composite_extract(x, &[1])?;
     let third = one_less_sum(fb, first, second)?;
     fb.composite_construct(ty, &[first, second, third])
-}
-
-/// Metal's first two barycentric weights of a triangle drawn with Metal's last vertex first,
-/// `(c, a, b)` for Metal's `(a, b, c)` (`Place::Weights`'s `rotated`), of `x`, whose first two
-/// lanes `(x, y)` are the drawn triangle's first two weights: `(y, 1 - (x + y))`. The first is
-/// Metal's bit for bit, since Metal interpolates a rotated triangle alike, and the second its own
-/// rounding of Metal's, as the third weight [`weights`] computes from them is (Metal probes on the
-/// Apple M3 Max, macOS 27.0.1, 200 triangles: 67,821 of 67,821 pixels' first weight, 9,150 the
-/// first two, the rest within `2^-15` of Metal's; 61,548, 9,877 and `2^-17` without perspective).
-fn rotated_weights(fb: &mut FunctionBuilder<'_>, x: SValue) -> BResult<SValue> {
-    let f32_ty = fb.module().ty(SType::Float { width: 32 })?;
-    let ty = fb.module().ty(SType::Vector {
-        elem: f32_ty,
-        len: 2,
-    })?;
-    let first = fb.composite_extract(x, &[0])?;
-    let second = fb.composite_extract(x, &[1])?;
-    let third = one_less_sum(fb, first, second)?;
-    fb.composite_construct(ty, &[second, third])
 }
 
 /// `x`, the `f32` lanes (of a `float` or `half` form `form`) of a varying the fragment function
@@ -1330,47 +1056,75 @@ fn metal_interpolated_constant(
     fb.convert(ConvOp::Bitcast, r, ft)
 }
 
-/// Find what the invocation draws, before any entry hook reads a slot table or an index: the
-/// de-indexed or private list form's raw index (and the private list form's base vertex), and a
-/// merged draw's command, whose slot table is the stage's `RootTableAddress`
-/// (`EmitCx::load_push_field`). The access family's entry hook (`access::dynamic::emit_entry`)
-/// reads a wide buffer parameter's root entry from that table, so this runs before it. A merged
-/// vertex's search is a loop: the hooks after it emit in its merge block, which dominates every
-/// block of the body.
+/// Find what the invocation draws, before any entry hook reads an index: whether its command lies
+/// in the execution range.
 pub fn emit_draw_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
-    // The de-indexed or private list form's raw index, read once in the first block, where it
-    // dominates every use, and the private list form's base vertex.
-    if let Some(c) = cx.plan.families.stage_io.captured_index {
-        cx.captured_index(fb)?;
-        if c.first.is_some() {
-            cx.listed_base(fb)?;
-        }
+    record::store_command(cx, fb)?;
+    // An invocation of a command outside the execution range draws nothing, before anything
+    // else the function reads or writes.
+    if let Some(position) = cx.plan.families.stage_io.indirect_range {
+        indirect_range(cx, fb, position)?;
     }
-    // A merged draw's vertex finds its corner's command before the body, which every read of the
-    // command's values and slot table follows.
-    if let Some(m) = cx.plan.families.stage_io.merged {
-        let header = cx.push_field(fb, PushField::MergedDrawAddress)?;
-        let mut index = [None; 2];
-        for (x, object) in index.iter_mut().zip([m.vertex, m.instance]) {
-            let g = global(cx, object)?;
+    record::command_builtins(cx, fb)
+}
+
+/// The execution range test of a vertex function compiled under `LoweringInputs::indirect_range`:
+/// the range's location and length, two `u32`s at `PushField::IndirectRange`, and where the
+/// command (`PushField::IndirectSequence` plus `PushField::IndirectBase`, or the one whose record
+/// the function reads, [`record`]) less the location is the
+/// length or more, in `u32`, the
+/// invocation stores `(2, 2, 2, 1)` as its `Position` object `position`, outside every clip volume
+/// (`x > w`), the same at every vertex of the command, and returns. A command outside the range
+/// draws no primitive and runs none of the body.
+fn indirect_range(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    position: Option<usize>,
+) -> BResult<()> {
+    let range = cx.push_field(fb, PushField::IndirectRange)?;
+    let command = match cx.plan.families.stage_io.record {
+        Some(_) => record::command(cx, fb)?,
+        None => {
+            let sequence = cx.push_field(fb, PushField::IndirectSequence)?;
+            let base = cx.push_field(fb, PushField::IndirectBase)?;
+            fb.binary(BinOp::IAdd, sequence, base)?
+        }
+    };
+    let u32_ = fb.uint_ty(32)?;
+    let read = MemAccess {
+        aligned: Some(4),
+        ..MemAccess::default()
+    };
+    let at = fb.device_place_read_only(range, u32_)?;
+    let location = fb.load(at, read)?;
+    let four = fb.u64_value(4)?;
+    let next = fb.binary(BinOp::IAdd, range, four)?;
+    let at = fb.device_place_read_only(next, u32_)?;
+    let length = fb.load(at, read)?;
+    let into = fb.binary(BinOp::ISub, command, location)?;
+    let outside = fb.binary(BinOp::UGreaterThanEqual, into, length)?;
+    let position = match position {
+        Some(object) => Some(global(cx, object)?),
+        None => None,
+    };
+    let leave: ArmFn<'_, ()> = Box::new(move |fb, _| {
+        if let Some(g) = position {
+            let f32_ = fb.f32_ty()?;
+            let mut lanes = [None; 4];
+            for (lane, x) in lanes.iter_mut().zip([2.0f32, 2.0, 2.0, 1.0]) {
+                let c = fb.module().scalar_const(f32_, u64::from(x.to_bits()))?;
+                *lane = Some(fb.module().const_value(c)?);
+            }
+            let vec4 = fb.module().ty(SType::Vector { elem: f32_, len: 4 })?;
+            let lanes: Vec<SValue> = lanes.into_iter().flatten().collect();
+            let v = fb.composite_construct(vec4, &lanes)?;
             let p = fb.module().global_value(g)?;
-            *x = Some(fb.load(p, MemAccess::default())?);
+            fb.store(p, v, MemAccess::default())?;
         }
-        let [Some(vertex), Some(instance)] = index else {
-            return Err(cx.fail("a merged draw's vertex without its index builtins"));
-        };
-        cx.merged_draw = Some(crate::bind::merged_vertex(fb, header, (vertex, instance))?);
-    }
-    // A merged draw's fragment function finds its command's fragment slot table before the body,
-    // at the command its vertex wrote, which every read of the command's buffers follows.
-    if let Some(object) = cx.plan.families.stage_io.merged_fragment {
-        let header = cx.push_field(fb, PushField::MergedDrawAddress)?;
-        let g = global(cx, object)?;
-        let p = fb.module().global_value(g)?;
-        let command = fb.load(p, MemAccess::default())?;
-        let table = crate::bind::merged_fragment_table(fb, header, command)?;
-        cx.merged_fragment_table = Some(table);
-    }
+        fb.ret(None)?;
+        Ok(ArmEnd::Exits)
+    });
+    fb.if_(&mut (), outside, leave, None)?;
     Ok(())
 }
 
@@ -1396,14 +1150,8 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
             | Source::AmplificationCount(_)
             | Source::Unamplified(_)
             | Source::Absent(_)
-            | Source::Pushed { .. }
-            | Source::DrawBase { .. }
             | Source::StageInRegion { .. }
-            | Source::CapturedVertex(_)
-            | Source::CapturedBaseVertex(_)
-            | Source::Merged { .. }
             | Source::Uniform(_)
-            | Source::QuadPrimitive(_)
             | Source::Interpolant { .. } => None,
         })
         .collect();
@@ -1443,46 +1191,13 @@ pub fn param_value(
         Some(Source::AtLoopSample(link)) => return at_loop_sample(cx, fb, &link),
         Some(Source::AmplificationCount(form)) => return amplification_count(fb, form),
         Some(Source::Unamplified(_)) => return unamplified_id(fb),
-        Some(Source::Absent(form)) => {
-            return match crate::lower::arith::legal::zero(&form.demote()) {
-                Some(k) => match crate::lower::arith::legal::materialize(fb, &k)? {
-                    Some(x) => Ok(x),
-                    None => Err(cx.fail("an absent input's zero does not materialize")),
-                },
-                None => Err(cx.fail("an absent input of a type without a zero")),
-            };
-        }
-        Some(Source::Pushed { field, form }) => {
-            let x = cx.push_field(fb, field)?;
-            return ops::mask(fb, form, x);
-        }
-        Some(Source::DrawBase { base, form }) => {
-            let v = cx.push_field(fb, PushField::BaseVertexInstance)?;
-            let x = fb.composite_extract(v, &[base.lane()])?;
-            return ops::mask(fb, form, x);
-        }
-        Some(Source::CapturedVertex(form)) => {
-            let x = captured_vertex(cx, fb)?;
-            return ops::mask(fb, form, x);
-        }
-        Some(Source::CapturedBaseVertex(form)) => {
-            let x = captured_base_vertex(cx, fb)?;
-            return ops::mask(fb, form, x);
-        }
-        Some(Source::Merged { value, form }) => {
-            let Some(m) = cx.merged_draw else {
-                return Err(cx.fail("a merged draw's value read before its entry found it"));
-            };
-            let x = match value {
-                MergedValue::Vertex => m.vertex,
-                MergedValue::Instance => m.instance,
-                MergedValue::BaseVertex => m.base_vertex,
-                MergedValue::BaseInstance => m.base_instance,
-            };
-            return ops::mask(fb, form, x);
-        }
-        Some(Source::StageInRegion { size, projection }) => {
-            return stage_in::region_value(cx, fb, size, projection)
+        Some(Source::Absent(form)) => return absent_zero(cx, fb, form, "input"),
+        Some(Source::StageInRegion {
+            size,
+            projection,
+            form,
+        }) => {
+            return stage_in::region_value(cx, fb, size, (projection, form));
         }
         Some(Source::Pulled(_)) => {
             return Err(cx.fail(format!(
@@ -1497,13 +1212,6 @@ pub fn param_value(
             let x = metal_interpolated_constant(fb, link.form, x)?;
             return narrow::round(fb, link.form, x);
         }
-        Some(Source::QuadPrimitive(link)) => {
-            let p = pointer(cx, fb, &link)?;
-            let x = fb.load(p, MemAccess::default())?;
-            let one = crate::memory::leaf::k32(fb, 1)?;
-            let x = fb.binary(BinOp::ShiftRightLogical, x, one)?;
-            return to_lowered(cx, fb, &link, x);
-        }
         Some(Source::Interpolant { .. }) => {
             return Err(cx.fail(format!(
                 "interpolant {} read other than by an interpolation function",
@@ -1512,6 +1220,9 @@ pub fn param_value(
         }
         None => return Err(cx.fail(format!("parameter {} has no stage-IO value", b.param))),
     };
+    if let Some(x) = record::builtin_value(cx, fb, link.object)? {
+        return to_lowered(cx, fb, &link, x);
+    }
     let x = match link.place {
         Place::Element0 if is_coverage_input(cx, link.object) => coverage_in(cx, fb, link.object)?,
         _ => {
@@ -1544,8 +1255,7 @@ pub fn coverage_in(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, i: usize) 
     }
     let g = global(cx, i)?;
     let base = fb.module().global_value(g)?;
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
+    let zero = fb.u32_value(0)?;
     let word = fb.access_chain(base, &[zero])?;
     fb.load(word, MemAccess::default())
 }
@@ -1603,26 +1313,43 @@ pub enum InterpolantAt {
     /// `interpolate_at_sample(index)`: `InterpolateAtSample` at `index & (n - 1)`, `n` the
     /// pipeline's sample count (`SpecKey::SampleCount`, a power of two), the sample Metal reads
     /// for any index (Metal probes on the Apple M3 Max, macOS 27.0.1: at 1, 2 and 4 samples every
-    /// index to 16, 100, `2^31 - 1` and `2^32 - 1` read sample `index mod n`), where Vulkan leaves
-    /// the position of a sample the pipeline lacks undefined.
+    /// index to 16, 100, `2^31 - 1` and `2^32 - 1` read sample `index mod n`; on an AMD Radeon Pro
+    /// 5300M, macOS 26.7.1, at 1, 2, 4 and 8 samples, indices 0 to 9, 15, 16, 100, `2^31 - 1` and
+    /// `2^32 - 1` read sample `index mod n`), where Vulkan leaves the position of a sample the
+    /// pipeline lacks undefined.
     Sample(ValueId),
-    /// `interpolate_at_offset(offset)`: `InterpolateAtOffset` at `offset - origin`, Metal's offset
-    /// from the pixel's upper-left corner moved to the device's origin, clamped to `[min, max]`,
-    /// the device's `[minInterpolationOffset, maxInterpolationOffset]` (each the `f32`'s bits; a
-    /// NaN to `min`), as Vulkan requires (`PrecisionNote::DeviceInterpolationOffset`).
-    Offset {
-        offset: ValueId,
-        origin: u32,
-        min: u32,
-        max: u32,
-    },
+    /// `interpolate_at_offset(offset)`: `InterpolateAtOffset` at `offset`, Metal's offset from the
+    /// pixel's upper-left corner, moved to the device's origin ([`CENTER_ORIGIN`]) and clamped to
+    /// `[min, max]`, the device's `[minInterpolationOffset, maxInterpolationOffset]` (each the
+    /// `f32`'s bits; a NaN to `min`), as Vulkan requires
+    /// (`PrecisionNote::DeviceInterpolationOffset`).
+    Offset { offset: ValueId, min: u32, max: u32 },
 }
+
+/// Metal's offset origin in the coordinates of `InterpolateAtOffset` on a device that reads from
+/// the pixel center: `(0.5, 0.5)` from the corner.
+const CENTER_ORIGIN: f32 = 0.5;
 
 /// One interpolation function's read of the interpolant parameter `param`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InterpolantRead {
     pub param: u32,
     pub at: InterpolantAt,
+}
+
+/// The zero of form `form` an absent `what` reads ([`Source::Absent`]).
+fn absent_zero(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    form: Form,
+    what: &str,
+) -> BResult<SValue> {
+    use crate::lower::arith::legal;
+    let Some(k) = legal::zero(&form.demote()) else {
+        return Err(cx.fail(format!("an absent {what} of a type without a zero")));
+    };
+    legal::materialize(fb, &k)?
+        .ok_or_else(|| cx.fail(format!("an absent {what}'s zero does not materialize")))
 }
 
 /// The value interpolation function `read` returns, in its lowered representation (the
@@ -1645,15 +1372,7 @@ pub fn interpolate(
         .map(|p| p.source);
     let (link, at_pixel) = match planned {
         Some(Source::Interpolant { link, at_pixel }) => (link, at_pixel),
-        Some(Source::Absent(form)) => {
-            return match crate::lower::arith::legal::zero(&form.demote()) {
-                Some(k) => match crate::lower::arith::legal::materialize(fb, &k)? {
-                    Some(x) => Ok(x),
-                    None => Err(cx.fail("an absent interpolant's zero does not materialize")),
-                },
-                None => Err(cx.fail("an absent interpolant of a type without a zero")),
-            };
-        }
+        Some(Source::Absent(form)) => return absent_zero(cx, fb, form, "interpolant"),
         _ => {
             return Err(cx.fail(format!(
                 "parameter {} is interpolated but no interpolant",
@@ -1677,26 +1396,13 @@ pub fn interpolate(
         }
         InterpolantAt::Sample(index) => {
             let i = cx.operand(fb, index)?;
-            let u32_ = fb.module().ty(SType::Int {
-                width: 32,
-                signed: false,
-            })?;
-            let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
-            let count = fb.module().const_value(count)?;
-            let one = crate::memory::leaf::k32(fb, 1)?;
-            let mask = fb.binary(BinOp::ISub, count, one)?;
-            let s = fb.binary(BinOp::BitwiseAnd, i, mask)?;
+            let s = sample_below_count(fb, i)?;
             let p = pointer(cx, fb, &link)?;
             fb.glsl(GlslOp::InterpolateAtSample, &[p, s])?
         }
-        InterpolantAt::Offset {
-            offset,
-            origin,
-            min,
-            max,
-        } => {
+        InterpolantAt::Offset { offset, min, max } => {
             let o = cx.operand(fb, offset)?;
-            let origin = ops::splat(fb, f32x2, u64::from(origin))?;
+            let origin = ops::splat(fb, f32x2, u64::from(CENTER_ORIGIN.to_bits()))?;
             let moved = fb.binary(BinOp::FSub, o, origin)?;
             let min = ops::splat(fb, f32x2, u64::from(min))?;
             let max = ops::splat(fb, f32x2, u64::from(max))?;
@@ -1750,12 +1456,66 @@ fn at_loop_sample(
     to_lowered(cx, fb, link, x)
 }
 
-/// Read each sample-qualified varying of a function looping over its covered samples into its
+/// The sample count of the pipeline (`SpecKey::SampleCount`), a `u32`.
+fn sample_count(fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+    let u32_ = fb.uint_ty(32)?;
+    let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
+    fb.module().const_value(count)
+}
+
+/// Sample index `index` (a `u32`) held below the pipeline's sample count `n`, a power of two:
+/// `index & (n - 1)`.
+fn sample_below_count(fb: &mut FunctionBuilder<'_>, index: SValue) -> BResult<SValue> {
+    let count = sample_count(fb)?;
+    let one = fb.u32_value(1)?;
+    let mask = fb.binary(BinOp::ISub, count, one)?;
+    fb.binary(BinOp::BitwiseAnd, index, mask)
+}
+
+/// Read input `var` at each sample `k` from 0 to `n` less one into element `k` of `array`, each
+/// `k` but 0 under `count > k`. Where `end_first`, sample 0's read ends its block in an `OpBranch`
+/// to the block of the first test.
+fn store_every_sample(
+    fb: &mut FunctionBuilder<'_>,
+    (var, array): (SValue, SValue),
+    (count, n): (SValue, u32),
+    end_first: bool,
+) -> BResult<()> {
+    for k in 0..n {
+        let at = fb.u32_value(k)?;
+        let read = move |fb: &mut FunctionBuilder<'_>| -> BResult<()> {
+            let x = fb.glsl(crate::spirv::ir::GlslOp::InterpolateAtSample, &[var, at])?;
+            let element = fb.access_chain(array, &[at])?;
+            fb.store(element, x, MemAccess::default())
+        };
+        if k == 0 {
+            read(fb)?;
+            if end_first && n > 1 {
+                fb.branch_to_new_block()?;
+            }
+            continue;
+        }
+        let has = fb.binary(BinOp::UGreaterThan, count, at)?;
+        fb.if_(
+            &mut (),
+            has,
+            Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                read(fb)?;
+                Ok(ArmEnd::FallThrough(Vec::new()))
+            }),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+/// Read each sample-qualified varying of a function looping over its covered samples, and each
+/// interpolant it reads at a sample ([`StageIoPlan::every_sample`]), into its
 /// array ([`Declared::at_samples`]) at every sample before the loop, in the open block of the
-/// entry `fb` builds, where the driver's interpolation needs the whole quad
-/// (`DriverWorkaround::InterpolationNeedsTheWholeQuad`): the helper invocations of a partly covered
-/// quad leave the loop at once, and there that driver's interpolation at a sample reads garbage, so
-/// the reads come first, where every invocation of the quad runs. Sample `k` is read by the
+/// entry `fb` builds, on every device: the helper invocations of a partly covered quad leave the
+/// loop at once, and a device's interpolation at a sample may read the quad's other invocations
+/// (RADV's reads garbage where they have left), so the reads come first, where every invocation of
+/// the quad runs. Sample `k` is read by the
 /// constant `k`, for `k` from 0 to the most samples a pipeline of the device may have less one,
 /// each `k` but 0 under `SampleCount > k`, the pipeline's count, so no read names a sample the
 /// pipeline lacks; that condition is the same in every invocation.
@@ -1764,8 +1524,6 @@ pub fn read_at_every_sample(
     plan: &Plan,
     decls: &crate::lower::emit::FamilyDecls,
 ) -> Result<(), Error> {
-    use crate::spirv::builder::constructs::ArmEnd;
-    use crate::spirv::ir::GlslOp;
     let Some(n) = plan
         .families
         .fragment
@@ -1778,44 +1536,16 @@ pub fn read_at_every_sample(
     if declared.at_samples.is_empty() {
         return Ok(());
     }
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
-    let count = fb.module().const_value(count)?;
+    let count = sample_count(fb)?;
     for (&object, &array) in &declared.at_samples {
         let Some(var) = declared.globals.get(object).copied() else {
-            return Err(Error::Internal(crate::error::InternalError::new(
-                crate::error::InternalKind::Invariant,
+            return Err(crate::error::invariant(
                 "a varying read at every sample without its variable",
-            )));
+            ));
         };
         let var = fb.module().global_value(var)?;
         let array = fb.module().global_value(array)?;
-        for k in 0..n {
-            let at = fb.u32_const(k)?;
-            let at = fb.module().const_value(at)?;
-            let read = move |fb: &mut FunctionBuilder<'_>| -> BResult<()> {
-                let x = fb.glsl(GlslOp::InterpolateAtSample, &[var, at])?;
-                let element = fb.access_chain(array, &[at])?;
-                fb.store(element, x, MemAccess::default())
-            };
-            if k == 0 {
-                read(fb)?;
-                continue;
-            }
-            let has = fb.binary(BinOp::UGreaterThan, count, at)?;
-            fb.if_(
-                &mut (),
-                has,
-                Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
-                    read(fb)?;
-                    Ok(ArmEnd::FallThrough(Vec::new()))
-                }),
-                None,
-            )?;
-        }
+        store_every_sample(fb, (var, array), (count, n), false)?;
     }
     Ok(())
 }
@@ -1823,27 +1553,27 @@ pub fn read_at_every_sample(
 /// Read each interpolant a fragment function reads at a run-time sample index where some of the
 /// quad may have left ([`StageIoPlan::every_sample`]) into its array ([`Declared::at_samples`])
 /// at every sample, in the function's first block before any instruction of the body, where every
-/// invocation of the quad runs. Sample 0's read ends its block in an `OpBranch` to the block of
-/// the first test, so no read shares a block with a conditional branch
-/// ([`crate::lower::fragment::end_entry`]).
+/// invocation of the quad runs, on every device: a device's interpolation at a sample may read the
+/// quad's other invocations (RADV's are not the input's where some have left). Sample `k` is read
+/// by the constant `k`, for `k` from 0 to the most samples a pipeline of the device may have less
+/// one, each `k` but 0 under `SampleCount > k`, the pipeline's count, so a pipeline reads its own
+/// samples alone. Sample 0's read ends its block in an `OpBranch` to the block of the first test,
+/// so no read shares a block with a conditional branch ([`crate::lower::fragment::end_entry`]).
 pub fn read_interpolants_at_every_sample(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
 ) -> BResult<()> {
-    use crate::spirv::builder::constructs::ArmEnd;
-    use crate::spirv::ir::GlslOp;
+    // A looping function's are read before the loop ([`read_at_every_sample`]).
+    if crate::lower::fragment::loops(cx.plan) {
+        return Ok(());
+    }
     let every: Vec<(usize, u32)> = (cx.plan.families.stage_io.every_sample.iter())
         .map(|(&object, &n)| (object, n))
         .collect();
     if every.is_empty() {
         return Ok(());
     }
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
-    let count = fb.module().const_value(count)?;
+    let count = sample_count(fb)?;
     for (object, n) in every {
         let Some(array) = cx.decl.families.stage_io.at_samples.get(&object).copied() else {
             return Err(cx.fail(format!("interpolant {object} has no array of its samples")));
@@ -1851,32 +1581,7 @@ pub fn read_interpolants_at_every_sample(
         let var = global(cx, object)?;
         let var = fb.module().global_value(var)?;
         let array = fb.module().global_value(array)?;
-        for k in 0..n {
-            let at = fb.u32_const(k)?;
-            let at = fb.module().const_value(at)?;
-            let read = move |fb: &mut FunctionBuilder<'_>| -> BResult<()> {
-                let x = fb.glsl(GlslOp::InterpolateAtSample, &[var, at])?;
-                let element = fb.access_chain(array, &[at])?;
-                fb.store(element, x, MemAccess::default())
-            };
-            if k == 0 {
-                read(fb)?;
-                if n > 1 {
-                    fb.branch_to_new_block()?;
-                }
-                continue;
-            }
-            let has = fb.binary(BinOp::UGreaterThan, count, at)?;
-            fb.if_(
-                &mut (),
-                has,
-                Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
-                    read(fb)?;
-                    Ok(ArmEnd::FallThrough(Vec::new()))
-                }),
-                None,
-            )?;
-        }
+        store_every_sample(fb, (var, array), (count, n), true)?;
     }
     Ok(())
 }
@@ -1900,22 +1605,21 @@ pub fn interpolate_at_every_sample(
             read.param
         )));
     };
-    let Some(array) = cx.decl.families.stage_io.at_samples.get(&link.object).copied() else {
+    let Some(array) = cx
+        .decl
+        .families
+        .stage_io
+        .at_samples
+        .get(&link.object)
+        .copied()
+    else {
         return Err(cx.fail(format!(
             "interpolant {} has no array of its samples",
             link.object
         )));
     };
     let i = cx.operand(fb, index)?;
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
-    let count = fb.module().const_value(count)?;
-    let one = crate::memory::leaf::k32(fb, 1)?;
-    let mask = fb.binary(BinOp::ISub, count, one)?;
-    let s = fb.binary(BinOp::BitwiseAnd, i, mask)?;
+    let s = sample_below_count(fb, i)?;
     let array = fb.module().global_value(array)?;
     let element = fb.access_chain(array, &[s])?;
     let x = fb.load(element, MemAccess::default())?;
@@ -1923,14 +1627,11 @@ pub fn interpolate_at_every_sample(
 }
 
 /// `[[amplification_count]]` into an integer of `form`: the `SpecKey::AmplificationCount`
-/// specialization constant, default 1 (Metal's count without amplification), which the binder sets
-/// to the encoder's count. The count is at most 8 (Metal's largest), so a `ushort` holds it; the
-/// mask keeps the narrow representation whatever the value.
+/// specialization constant, default 1 (Metal's count without amplification), which the consumer
+/// sets to the encoder's count. The count is at most 8 (Metal's largest), so a `ushort` holds it;
+/// the mask keeps the narrow representation whatever the value.
 pub(crate) fn amplification_count(fb: &mut FunctionBuilder<'_>, form: Form) -> BResult<SValue> {
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = fb.uint_ty(32)?;
     let c = fb
         .module()
         .spec(SpecKey::AmplificationCount, u32_, ConstBits(1))?;
@@ -1941,28 +1642,8 @@ pub(crate) fn amplification_count(fb: &mut FunctionBuilder<'_>, form: Form) -> B
 /// `[[amplification_id]]` of a vertex function that is never drawn amplified: 0, in the 32-bit
 /// container of every amplification id form (no mask needed).
 fn unamplified_id(fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty: u32_,
-        bits: ConstBits(0),
-    })?;
-    fb.module().const_value(c)
-}
-
-/// The `u32` constant `x`.
-fn u32_constant(fb: &mut FunctionBuilder<'_>, x: u32) -> BResult<SValue> {
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty: u32_,
-        bits: ConstBits(u64::from(x)),
-    })?;
-    fb.module().const_value(c)
+    let u32_ = fb.uint_ty(32)?;
+    fb.scalar_value(u32_, 0)
 }
 
 /// The render pipeline's private masks a fragment function applies itself
@@ -1987,7 +1668,7 @@ fn private_mask_value(
     m: PrivateMask,
 ) -> BResult<SValue> {
     let Some(coord) = m.coord else {
-        return u32_constant(fb, m.masks[0]);
+        return fb.u32_value(m.masks[0]);
     };
     if m.masks.iter().any(|&mask| mask > 0xff) {
         return Err(cx.fail("a per-pixel private mask past 8 samples"));
@@ -1997,10 +1678,7 @@ fn private_mask_value(
         .iter()
         .enumerate()
         .fold(0u32, |packed, (i, &mask)| packed | mask << (8 * i));
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = fb.uint_ty(32)?;
     let g = global(cx, coord)?;
     let p = fb.module().global_value(g)?;
     let frag = fb.load(p, MemAccess::default())?;
@@ -2010,16 +1688,16 @@ fn private_mask_value(
     let fy = fb.composite_extract(frag, &[1])?;
     let x = fb.convert(ConvOp::ConvertFToU, fx, u32_)?;
     let y = fb.convert(ConvOp::ConvertFToU, fy, u32_)?;
-    let one = u32_constant(fb, 1)?;
+    let one = fb.u32_value(1)?;
     let x = fb.binary(BinOp::BitwiseAnd, x, one)?;
     let y = fb.binary(BinOp::BitwiseAnd, y, one)?;
     let y = fb.binary(BinOp::ShiftLeftLogical, y, one)?;
     let place = fb.binary(BinOp::BitwiseOr, x, y)?;
-    let three = u32_constant(fb, 3)?;
+    let three = fb.u32_value(3)?;
     let shift = fb.binary(BinOp::ShiftLeftLogical, place, three)?;
-    let packed = u32_constant(fb, packed)?;
+    let packed = fb.u32_value(packed)?;
     let mask = fb.binary(BinOp::ShiftRightLogical, packed, shift)?;
-    let byte = u32_constant(fb, 0xff)?;
+    let byte = fb.u32_value(0xff)?;
     fb.binary(BinOp::BitwiseAnd, mask, byte)
 }
 
@@ -2035,10 +1713,11 @@ pub fn emit_return(
     let plan = &cx.plan.families.stage_io;
     let (outputs, returned, point) = (plan.outputs.clone(), plan.returned, plan.point_size_default);
     let seconds = plan.rotated_seconds.clone();
-    let compensation = plan.compensation;
-    let region_copy = plan.region_copy;
-    let depth_clamp = plan.depth_clamp;
-    let window_depth = plan.window_depth;
+    let planes = plan.alpha_planes.clone();
+    let depth = plan.depth;
+    let depth_fold = plan.depth_fold;
+    let viewport_fold = plan.viewport_fold;
+    let stencil_bits = plan.stencil_bits;
     let primitive_id = plan.primitive_id;
     // The private masks: the pixel's ANDed into the function's own `[[sample_mask]]` output
     // where this return stores one, else stored as that output.
@@ -2048,6 +1727,12 @@ pub fn emit_return(
     if let (Some(v), Some(test)) = (v, plan.alpha_test) {
         let x = cx.operand(fb, v)?;
         alpha_test(cx, fb, test, x, returned)?;
+    }
+    // The stencil output's bit, before any output is stored: a fragment the draw does not keep
+    // is killed.
+    if let (Some(v), Some(field)) = (v, stencil_bits) {
+        let x = cx.operand(fb, v)?;
+        stencil_bit(cx, fb, field, x, returned)?;
     }
     match (v, returned) {
         (None, Returned::Void) => {}
@@ -2059,40 +1744,46 @@ pub fn emit_return(
         (Some(_), _) if outputs.is_empty() => {}
         (Some(v), _) => {
             let x = cx.operand(fb, v)?;
-            // The viewport the function selects, which a compensation of mirrors reads.
-            let selected = match compensation.filter(|c| c.mirrors) {
-                Some(_) => Some(selected_viewport(cx, fb, x, returned, &outputs)?),
+            // The function's point size, which its position reads too.
+            let size = outputs
+                .iter()
+                .find(|o| point_size_object(&cx.plan.families.stage_io.objects, o.link.object));
+            let size = match size {
+                Some(o) => Some(output_part(cx, fb, x, returned, o)?),
                 None => None,
             };
             for o in &outputs {
                 let part = output_part(cx, fb, x, returned, o)?;
                 let part =
                     match point_size_object(&cx.plan.families.stage_io.objects, o.link.object) {
-                        true => metal_point_size(fb, part)?,
+                        true => vertex_point_size(fb, part)?,
                         false => part,
                     };
-                let part = match compensation.filter(|c| c.position == o.link.object) {
-                    Some(c) => compensate(cx, fb, c, part, selected)?,
-                    None => part,
-                };
-                let part = match region_copy.filter(|r| r.position == o.link.object) {
-                    Some(r) => store_region_copy(cx, fb, r, part)?,
-                    None => part,
-                };
-                let part = match depth_clamp.filter(|d| d.object == o.link.object) {
-                    Some(d) => {
-                        let kill = nan_drop(cx)?;
-                        let range = match d.range {
-                            true => Some(cx.push_field(fb, PushField::DepthClampRange)?),
-                            false => None,
-                        };
-                        clamp_depth(fb, part, kill, d.clamps || d.range, range)?
+                if depth == Some(o.link.object) {
+                    if let Some(drop) = nan_drop(cx)? {
+                        drop_nan_depth(fb, part, drop)?;
                     }
+                }
+                let part = match depth_fold.filter(|f| f.position == o.link.object) {
+                    Some(f) => fold_depth_range(cx, fb, part, f)?,
                     None => part,
                 };
-                if let Some(w) = window_depth.filter(|w| w.position == o.link.object) {
-                    store_window_depth(cx, fb, w, part)?;
-                }
+                let part = match viewport_fold == Some(o.link.object) {
+                    true => fold_viewport(cx, fb, part)?,
+                    false => part,
+                };
+                let object = cx.plan.families.stage_io.objects.get(o.link.object);
+                let part = match (size, object) {
+                    (
+                        Some(size),
+                        Some(IoObject::Builtin {
+                            builtin: crate::spv::BuiltIn::Position,
+                            dir: IoDir::Output,
+                            ..
+                        }),
+                    ) => sized_position(fb, part, size)?,
+                    _ => part,
+                };
                 let part = match private_mask.filter(|m| m.object == o.link.object) {
                     Some(m) => {
                         masked = true;
@@ -2104,12 +1795,22 @@ pub fn emit_return(
                 store(cx, fb, &o.link, part)?;
             }
             for s in &seconds {
-                let first = match returned {
-                    Returned::Struct => fb.composite_extract(x, &[s.field])?,
-                    Returned::Value | Returned::Void => x,
+                let first = returned.field(fb, x, s.field)?;
+                let first = match s.opaque {
+                    true => opaque(fb, s.link.form, first)?,
+                    false => first,
                 };
                 let second = rotated_second(fb, s, first)?;
                 store(cx, fb, &s.link, second)?;
+            }
+            for plane in &planes {
+                let first = returned.field(fb, x, plane.field)?;
+                let first = match plane.opaque {
+                    true => opaque(fb, plane.form, first)?,
+                    false => first,
+                };
+                let alpha = extended_unorm_color::plane_value(fb, plane.e, plane.form, first)?;
+                store(cx, fb, &plane.link, alpha)?;
             }
         }
     }
@@ -2117,13 +1818,7 @@ pub fn emit_return(
         let link = Link {
             object: m.object,
             place: Place::Element0,
-            form: Form {
-                held: Held::Int {
-                    bits: 32,
-                    container: 32,
-                },
-                lanes: 1,
-            },
+            form: fetch::u32_scalar(),
         };
         let mask = private_mask_value(cx, fb, m)?;
         store(cx, fb, &link, mask)?;
@@ -2133,62 +1828,21 @@ pub fn emit_return(
     if let (Some(_), Some(p)) = (v, primitive_id) {
         store_primitive_id(cx, fb, p)?;
     }
-    // A merged draw's command, wherever the function returns its outputs.
-    if let (Some(_), Some(m)) = (v, cx.plan.families.stage_io.merged) {
-        let Some(draw) = cx.merged_draw else {
-            return Err(cx.fail("a merged draw's vertex returned before its entry found it"));
-        };
-        let link = Link {
-            object: m.command,
-            place: Place::Whole,
-            form: Form {
-                held: Held::Int {
-                    bits: 32,
-                    container: 32,
-                },
-                lanes: 1,
-            },
-        };
-        store(cx, fb, &link, draw.command)?;
-    }
-    // The indices a draw of one amplification stores though the function writes none.
-    let amplified = cx.plan.families.stage_io.amplified.clone();
-    for o in &amplified {
-        let part = cx.push_field(fb, o.offset)?;
-        let part = below_count(cx, fb, part, o.below)?;
-        store(cx, fb, &o.link, part)?;
-    }
     // A rate-mapped pass's region drawn among others: its draw's index selects its viewport.
     if let (Some(_), Some(r)) = (v, cx.plan.families.stage_io.region_viewport) {
-        let index = fetch::load_builtin(cx, fb, r.draw_index)?;
+        let index = fetch::load_raw_builtin(cx, fb, r.draw_index)?;
         let link = Link {
             object: r.viewport,
             place: Place::Whole,
-            form: Form {
-                held: Held::Int {
-                    bits: 32,
-                    container: 32,
-                },
-                lanes: 1,
-            },
+            form: fetch::u32_scalar(),
         };
         store(cx, fb, &link, index)?;
-    }
-    // The pass's colors the pipeline lacks, which plain Metal zeroes where the draw covers them.
-    let zeroed = cx.plan.families.stage_io.zeroed.clone();
-    for link in &zeroed {
-        let zero = ops::splat(fb, link.form, 0)?;
-        store(cx, fb, link, zero)?;
     }
     if let Some(i) = point {
         let g = global(cx, i)?;
         let p = fb.module().global_value(g)?;
-        let f32_ = fb.module().ty(SType::Float { width: 32 })?;
-        let one = fb.module().constant(Constant::Scalar {
-            ty: f32_,
-            bits: ConstBits(u64::from(1.0f32.to_bits())),
-        })?;
-        let one = fb.module().const_value(one)?;
+        let f32_ = fb.f32_ty()?;
+        let one = fb.scalar_value(f32_, u64::from(1.0f32.to_bits()))?;
         fb.store(p, one, MemAccess::default())?;
     }
     Ok(())
@@ -2218,16 +1872,12 @@ fn point_size_object(objects: &[IoObject], object: usize) -> bool {
 /// zero, a negative or a NaN, which fails the ordered comparison. Vulkan's points take a
 /// `PointSize` greater than zero alone ("The value written to PointSize must be greater than
 /// zero"), and 1.0 is the size every device draws, the one a function without `[[point_size]]`
-/// writes. Metal's answer for a zero, a negative or a NaN size is undocumented and unmeasured.
+/// writes. A vertex function's point of such a size draws nothing all the same
+/// ([`sized_position`]).
 pub(crate) fn metal_point_size(fb: &mut FunctionBuilder<'_>, size: SValue) -> BResult<SValue> {
-    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
-    let mut float = |value: f32| -> BResult<SValue> {
-        let constant = fb.module().constant(Constant::Scalar {
-            ty: f32_,
-            bits: ConstBits(u64::from(value.to_bits())),
-        })?;
-        fb.module().const_value(constant)
-    };
+    let f32_ = fb.f32_ty()?;
+    let mut float =
+        |value: f32| -> BResult<SValue> { fb.scalar_value(f32_, u64::from(value.to_bits())) };
     let limit = float(METAL_POINT_SIZE_LIMIT)?;
     let zero = float(0.0)?;
     let one = float(1.0)?;
@@ -2237,245 +1887,81 @@ pub(crate) fn metal_point_size(fb: &mut FunctionBuilder<'_>, size: SValue) -> BR
     fb.select(positive, held, one)
 }
 
-/// The words [`metal_point_size`] adds to a store: the two comparisons, the two selects and the
-/// three constants.
-pub(crate) const POINT_SIZE_WORDS: u64 = 7;
-
-/// Store the window depth `z / w` of position `position`, as the vertex function stores it, to
-/// its varying ([`WindowDepth`]): the division of the measured form, unfused.
-fn store_window_depth(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    w: WindowDepth,
-    position: SValue,
-) -> BResult<()> {
-    let z = fb.composite_extract(position, &[2])?;
-    let clip_w = fb.composite_extract(position, &[3])?;
-    let depth = fb.binary(BinOp::FDiv, z, clip_w)?;
-    let link = Link {
-        object: w.object,
-        place: Place::Whole,
-        form: Form {
-            held: Held::Float(crate::lower::arith::FloatFmt::F32),
-            lanes: 1,
-        },
-    };
-    store(cx, fb, &link, depth)
+/// The point size a vertex function stores of its `[[point_size]]` `size`: [`metal_point_size`]'s
+/// for a pipeline that draws points, and 1.0 for one that draws a triangle's vertices as points
+/// (`VK_POLYGON_MODE_POINT`), which Vulkan sizes by the same output and Metal draws one pixel wide
+/// whatever the function writes (an Apple M3 Max). `SpecKey::PolygonPoints` names the second; a
+/// function that states 1.0 needs neither.
+fn vertex_point_size(fb: &mut FunctionBuilder<'_>, size: SValue) -> BResult<SValue> {
+    let stored = metal_point_size(fb, size)?;
+    let stated = fb.member_source(size).unwrap_or(size);
+    let one = u64::from(1.0f32.to_bits());
+    if fb.const_scalar(stated)? == Some(one) {
+        return Ok(stored);
+    }
+    let f32_ = fb.f32_ty()?;
+    let one = fb.scalar_value(f32_, one)?;
+    let bool_ = fb.module().ty(SType::Bool)?;
+    let polygons = (fb.module()).spec(SpecKey::PolygonPoints, bool_, ConstBits(0))?;
+    let polygons = fb.module().const_value(polygons)?;
+    fb.select(polygons, one, stored)
 }
 
-/// Store the primitive ID of the primitive the vertex provokes to its varying
-/// ([`PrimitiveIdStore`]): `(VertexIndex - first) / n`, `n` from
-/// `PushField::VerticesPerPrimitive`, or a post-tessellation function's patch index.
+/// The clip-space x of a point that draws nothing ([`sized_position`]), at a w of 1: outside the
+/// clip volume, where Vulkan discards a point (`VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES`), and,
+/// where a device clips points by the function's own clip distances alone, 65536 widths of the
+/// viewport past its left edge, outside every render area.
+const NO_PLACE: f32 = 131072.0;
+
+/// The `float4` position a vertex function stores beside the point size `size` (an `f32`), as
+/// Metal places a point of it: `position` itself where `size` is greater than 0, and where it is
+/// not, a place outside every viewport, so the point draws nothing, as an Apple M3 Max draws one
+/// of size 0. A negative or a NaN size draws nothing too; what the M3 Max draws for those does not
+/// follow the point's place, and Metal documents neither.
+///
+/// Only a pipeline that draws points moves a vertex (`SpecKey::PointClass`): the module does not
+/// know its topology, and the same function's lines and triangles have no size. The function's
+/// other outputs and its writes to memory keep their values.
+fn sized_position(fb: &mut FunctionBuilder<'_>, position: SValue, size: SValue) -> BResult<SValue> {
+    // The function's own value of the member, where the returned struct shows it.
+    let size = fb.member_source(size).unwrap_or(size);
+    let stated = fb.const_scalar(size)?;
+    if stated.is_some_and(|bits| f32::from_bits(bits as u32) > 0.0) {
+        return Ok(position);
+    }
+    let f32_ = fb.f32_ty()?;
+    let mut float =
+        |value: f32| -> BResult<SValue> { fb.scalar_value(f32_, u64::from(value.to_bits())) };
+    let (far, zero, one) = (float(NO_PLACE)?, float(0.0)?, float(1.0)?);
+    let float4 = fb.value_ty(position)?;
+    let away = fb.composite_construct(float4, &[far, zero, zero, one])?;
+    let positive = fb.binary(BinOp::FOrdGreaterThan, size, zero)?;
+    let placed = fb.select(positive, position, away)?;
+    let bool_ = fb.module().ty(SType::Bool)?;
+    let points = (fb.module()).spec(SpecKey::PointClass, bool_, ConstBits(0))?;
+    let points = fb.module().const_value(points)?;
+    fb.select(points, placed, position)
+}
+
+/// Store the patch's position in its draw, the patch input the control stage writes
+/// (`lower::tessellation`), to the primitive ID's varying `object`: the same at every vertex the
+/// tessellator makes of the patch, so each fragment of each of its triangles reads it.
 fn store_primitive_id(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
-    p: PrimitiveIdStore,
+    object: usize,
 ) -> BResult<()> {
-    let link = |object| Link {
+    let link = Link {
         object,
         place: Place::Whole,
-        form: Form {
-            held: Held::Int {
-                bits: 32,
-                container: 32,
-            },
-            lanes: 1,
-        },
+        form: fetch::u32_scalar(),
     };
-    let (vertex, first, object) = match p {
-        PrimitiveIdStore::Vertex {
-            vertex,
-            first,
-            object,
-        } => (vertex, first, object),
-        PrimitiveIdStore::Patch { object } => {
-            let id = crate::lower::tessellation::patch_index(cx, fb)?;
-            return store(cx, fb, &link(object), id);
-        }
-    };
-    let first = match first {
-        FirstVertex::Builtin { index } => Some(fetch::load_builtin(cx, fb, index)?),
-        FirstVertex::Push => {
-            let bases = cx.push_field(fb, PushField::BaseVertexInstance)?;
-            Some(fb.composite_extract(bases, &[0])?)
-        }
-        FirstVertex::Zero => None,
-    };
-    let per_primitive = cx.push_field(fb, PushField::VerticesPerPrimitive)?;
-    let vertex = fetch::load_builtin(cx, fb, vertex)?;
-    let position = match first {
-        Some(first) => fb.binary(BinOp::ISub, vertex, first)?,
-        None => vertex,
-    };
-    let id = fb.binary(BinOp::UDiv, position, per_primitive)?;
-    store(cx, fb, &link(object), id)
+    let id = crate::lower::tessellation::patch_position(cx, fb)?;
+    store(cx, fb, &link, id)
 }
 
-/// The raw index a de-indexed or private list form's vertex reads ([`CapturedIndex`]), loaded in
-/// the open block: `PushField::CaptureIndexAddress + p · size` with `p = VertexIndex` (the
-/// de-indexed draw starts at vertex 0), in 64 bits. A `u32` index is read where it lies (the address is a
-/// multiple of 4); a `u16` one from the aligned word that holds it, shifted right by 16 where its
-/// address's bit 1 is set, and masked to 16 bits. [`EmitCx::captured_index`] reads it once where
-/// it dominates.
-pub(crate) fn read_captured_index(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-) -> BResult<SValue> {
-    let Some(c) = cx.plan.families.stage_io.captured_index else {
-        return Err(cx.fail("an index read without its plan"));
-    };
-    let u64_ = fb.module().ty(SType::Int {
-        width: 64,
-        signed: false,
-    })?;
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let k64 = |fb: &mut FunctionBuilder<'_>, x: u64| -> BResult<SValue> {
-        let k = fb.module().constant(Constant::Scalar {
-            ty: u64_,
-            bits: ConstBits(x),
-        })?;
-        fb.module().const_value(k)
-    };
-    let k32 = |fb: &mut FunctionBuilder<'_>, x: u32| crate::memory::leaf::k32(fb, x);
-    let g = global(cx, c.vertex)?;
-    let p = fb.module().global_value(g)?;
-    let vertex = fb.load(p, MemAccess::default())?;
-    let position = fb.convert(ConvOp::UConvert, vertex, u64_)?;
-    let size = match c.ty {
-        crate::metal::IndexType::UInt16 => 2,
-        crate::metal::IndexType::UInt32 => 4,
-    };
-    let size = k64(fb, size)?;
-    let offset = fb.binary(BinOp::IMul, position, size)?;
-    let base = cx.push_field(fb, PushField::CaptureIndexAddress)?;
-    let at = fb.binary(BinOp::IAdd, base, offset)?;
-    let aligned = MemAccess {
-        aligned: Some(4),
-        ..MemAccess::default()
-    };
-    match c.ty {
-        crate::metal::IndexType::UInt32 => {
-            let place = fb.device_place(at, u32_)?;
-            fb.load(place, aligned)
-        }
-        crate::metal::IndexType::UInt16 => {
-            let mask = k64(fb, !3)?;
-            let word_at = fb.binary(BinOp::BitwiseAnd, at, mask)?;
-            let place = fb.device_place(word_at, u32_)?;
-            let word = fb.load(place, aligned)?;
-            // Bit 1 of the address selects the word's high half: a shift of 0 or 16.
-            let low = fb.convert(ConvOp::UConvert, at, u32_)?;
-            let two = k32(fb, 2)?;
-            let half = fb.binary(BinOp::BitwiseAnd, low, two)?;
-            let three = k32(fb, 3)?;
-            let shift = fb.binary(BinOp::ShiftLeftLogical, half, three)?;
-            let shifted = fb.binary(BinOp::ShiftRightLogical, word, shift)?;
-            let bits = k32(fb, 0xffff)?;
-            fb.binary(BinOp::BitwiseAnd, shifted, bits)
-        }
-    }
-}
-
-/// The vertex a de-indexed or private list form's function runs ([`CapturedIndex`]): its raw
-/// index plus the base vertex ([`captured_base_vertex`]), wrapping as `u32`s.
-pub(super) fn captured_vertex(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-) -> BResult<SValue> {
-    let raw = cx.captured_index(fb)?;
-    let base = captured_base_vertex(cx, fb)?;
-    fb.binary(BinOp::IAdd, raw, base)
-}
-
-/// The base vertex of a form that reads its draw's indices ([`CapturedIndex`]): the layout's
-/// (lane 3 of `PushField::CaptureLayout`), or the private list form's word before its list.
-fn captured_base_vertex(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
-    match cx
-        .plan
-        .families
-        .stage_io
-        .captured_index
-        .and_then(|c| c.first)
-    {
-        Some(_) => cx.listed_base(fb),
-        None => {
-            let layout = cx.push_field(fb, PushField::CaptureLayout)?;
-            fb.composite_extract(layout, &[0, 3])
-        }
-    }
-}
-
-/// The private list form's base vertex ([`CapturedIndex`]), loaded in the open block: the `u32`
-/// at `PushField::CaptureIndexAddress + 4 · (first - 1)`, the word before the list's first
-/// index, `first` the draw's first vertex, in 64 bits. [`EmitCx::listed_base`] reads it once
-/// where it dominates.
-pub(crate) fn read_listed_base(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-) -> BResult<SValue> {
-    let Some(first) = cx
-        .plan
-        .families
-        .stage_io
-        .captured_index
-        .and_then(|c| c.first)
-    else {
-        return Err(cx.fail("a list's base vertex read without its plan"));
-    };
-    let first = load_first_vertex(cx, fb, first)?;
-    let u64_ = fb.module().ty(SType::Int {
-        width: 64,
-        signed: false,
-    })?;
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let k64 = |fb: &mut FunctionBuilder<'_>, x: u64| -> BResult<SValue> {
-        let k = fb.module().constant(Constant::Scalar {
-            ty: u64_,
-            bits: ConstBits(x),
-        })?;
-        fb.module().const_value(k)
-    };
-    let first = fb.convert(ConvOp::UConvert, first, u64_)?;
-    let four = k64(fb, 4)?;
-    let offset = fb.binary(BinOp::IMul, first, four)?;
-    let offset = fb.binary(BinOp::ISub, offset, four)?;
-    let base = cx.push_field(fb, PushField::CaptureIndexAddress)?;
-    let at = fb.binary(BinOp::IAdd, base, offset)?;
-    let place = fb.device_place(at, u32_)?;
-    fb.load(
-        place,
-        MemAccess {
-            aligned: Some(4),
-            ..MemAccess::default()
-        },
-    )
-}
-
-/// The draw's first vertex, read where `first` says ([`FirstVertex`]): `None` for
-/// [`FirstVertex::Zero`].
-fn load_first_vertex(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    first: FirstVertex,
-) -> BResult<SValue> {
-    match first {
-        FirstVertex::Builtin { index } => fetch::load_builtin(cx, fb, index),
-        FirstVertex::Push => {
-            let bases = cx.push_field(fb, PushField::BaseVertexInstance)?;
-            fb.composite_extract(bases, &[0])
-        }
-        FirstVertex::Zero => crate::memory::leaf::k32(fb, 0),
-    }
-}
-
-/// Output `o`'s part of the returned value `x`, as it is stored: its field, the amplification's
-/// offset added, held below its count, and a color's rounding.
+/// Output `o`'s part of the returned value `x`, as it is stored: its field, held below its
+/// count, and a color's rounding.
 fn output_part(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -2490,158 +1976,90 @@ fn output_part(
             let x = fb.composite_extract(x, &[o.field])?;
             ops::member_to_bools(fb, x, o.link.form.lanes)?
         }
-        Returned::Struct => fb.composite_extract(x, &[o.field])?,
-        Returned::Value | Returned::Void => x,
-    };
-    let part = match o.offset {
-        Some(offset) => {
-            let offset = cx.push_field(fb, offset)?;
-            fb.binary(BinOp::IAdd, part, offset)?
+        // A scalar colour inserted in a returned struct can go straight to the store.
+        // A later insert of another field leaves that value unchanged. Keep the extract
+        // where no dominating source supplies the whole member.
+        Returned::Struct if o.color.is_some() && o.link.form.lanes == 1 => {
+            let field = fb.composite_extract(x, &[o.field])?;
+            fb.member_source(field).unwrap_or(field)
         }
-        None => part,
+        returned => returned.field(fb, x, o.field)?,
     };
     let part = match o.below {
         Some(count) => below_count(cx, fb, part, count)?,
         None => part,
     };
+    // A rotated output's alpha is replaced as its channels rotate, below.
+    let form = o.link.form;
+    let part = match o.opaque && !o.rotated {
+        true => opaque(fb, form, part)?,
+        false => part,
+    };
     let part = match o.color {
-        // An extended-range attachment's blend the function computes over its input attachment.
-        Some(color) if cx.plan.families.fragment.input_blends.contains_key(&color) => {
-            input_blended(cx, fb, (x, returned), color, (o.link.form, part))?
-        }
-        // An attachment held with its channels rotated whose blend the function computes over its
-        // input attachment, in Metal's order: the rotation below takes it into the image's.
-        Some(color)
-            if cx
-                .plan
-                .families
-                .fragment
-                .rotated_blends
-                .contains_key(&color) =>
-        {
-            let plan = cx.plan;
-            let Some(rb) = plan.families.fragment.rotated_blends.get(&color) else {
-                return Err(
-                    cx.fail("a rotated input blend of an attachment the plan does not name")
-                );
-            };
-            let v = crate::lower::fragment::rotated_input_texel(
-                cx,
-                fb,
-                (color, rb),
-                (o.link.form, part),
-            )?;
-            color_write::round(cx, fb, color, o.link.form, v)?
-        }
-        // The pipeline's private logic operation over the attachment's input attachment.
-        Some(color) if cx.plan.families.fragment.logic_inputs.contains_key(&color) => {
-            let v =
-                crate::lower::fragment::logic_input_operated(cx, fb, color, (o.link.form, part))?;
-            color_write::round(cx, fb, color, o.link.form, v)?
-        }
         Some(color) => match (
             cx.plan.families.stage_io.words_written.get(&color).copied(),
             cx.plan.families.stage_io.extended.get(&color).copied(),
+            cx.plan
+                .families
+                .stage_io
+                .extended_unorm
+                .get(&color)
+                .copied(),
         ) {
-            (Some(w), _) => {
-                let word = word_color::encode(fb, w, (o.link.form, part))?;
-                // A write of some of the word's channels over the attachment's input attachment.
-                match cx.plan.families.fragment.word_merges.get(&color).copied() {
-                    Some(kept) => {
-                        crate::lower::fragment::word_input_merge(cx, fb, color, kept, word)?
-                    }
-                    None => word,
-                }
-            }
-            // The output's `half`, which the instance's shadow of the attachment holds
-            // (`lower::fragment`'s `input_shadow`), and its encode.
-            (None, Some(e)) if crate::lower::fragment::input_shadow(cx, color).is_some() => {
-                let v = extended_color::held(fb, e.form, o.link.form, part)?;
-                crate::lower::fragment::input_shadow_store(cx, fb, color, v)?;
-                let texel = crate::lower::arith::extended_range::encode(fb, e.form, v)?;
-                extended_color::raw_components(fb, e.form, texel)?
-            }
-            (None, Some(e)) => extended_color::encode(fb, e, o.link.form, part)?,
-            (None, None) => color_write::round(cx, fb, color, o.link.form, part)?,
+            (Some(w), _, _) => word_color::encode(fb, w, (form, part))?,
+            (None, Some(e), _) => extended_color::encode(fb, e, form, part)?,
+            (None, None, Some(e)) => extended_unorm_color::encode(cx, fb, color, e, form, part)?,
+            (None, None, None) => color_write::round(cx, fb, color, form, part)?,
         },
         None => part,
     };
     // Metal's red, green, blue and alpha, held as the image's green, blue, alpha and red; an
-    // image holding Metal's alpha in red takes that alpha in its alpha lane as well.
+    // image holding Metal's alpha in red takes that alpha in its alpha lane as well. Under alpha to
+    // one the image's red takes one, and that alpha lane the function's alpha, which alpha to
+    // coverage reads.
+    let (red, alpha) = match o.opaque {
+        true => (ops::splat(fb, form, one_bits(form))?, 4),
+        false => (part, 3),
+    };
     let part = match (o.rotated, o.alpha_red) {
-        (true, false) => fb.vector_shuffle(part, part, &[3, 0, 1, 2])?,
-        (true, true) => fb.vector_shuffle(part, part, &[3, 0, 1, 3])?,
+        (true, false) => fb.vector_shuffle(part, red, &[alpha, 0, 1, 2])?,
+        (true, true) => fb.vector_shuffle(part, red, &[alpha, 0, 1, 3])?,
         (false, _) => part,
     };
-    match o.premultiplied {
-        true => premultiplied_blue(fb, o.link.form, part),
-        false => Ok(part),
+    Ok(part)
+}
+
+/// The bits [`ops::splat`] takes for 1 in a floating-point `form`.
+fn one_bits(form: Form) -> u64 {
+    match form.float_fmt() {
+        Some(crate::lower::arith::FloatFmt::F64) => 1.0f64.to_bits(),
+        _ => u64::from(1.0f32.to_bits()),
     }
 }
 
-/// The raw components a write of first output `part` (of `form`) to extended-range attachment
-/// `color` stores, whose blend the function computes over the attachment's input attachment
-/// (`lower::fragment`'s `input_blend`), the second source read from the returned value `x` (of
-/// shape `returned`) where the blend reads it.
-fn input_blended(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    (x, returned): (SValue, Returned),
-    color: u32,
-    (form, part): (Form, SValue),
-) -> BResult<SValue> {
-    let plan = cx.plan;
-    let Some(ib) = plan.families.fragment.input_blends.get(&color) else {
-        return Err(cx.fail("an input blend of an attachment the plan does not name"));
-    };
-    let second = match (ib.second, returned) {
-        (Some((field, form)), Returned::Struct) => Some((form, fb.composite_extract(x, &[field])?)),
-        (Some(_), _) => return Err(cx.fail("a second output outside a returned structure")),
-        (None, _) => None,
-    };
-    let texel =
-        crate::lower::fragment::input_blend_texel(cx, fb, (color, ib), (form, part), second)?;
-    extended_color::raw_components(fb, ib.form, texel)
-}
-
-/// The rotated first output `part`, of float form `form`, with its alpha lane (Metal's blue)
-/// premultiplied by its red lane (Metal's alpha) (`PlannedOutput::premultiplied`): each clamped
-/// to `[0, 1]` with a NaN taken as 0, as Metal's blend clamps its source, and their product not
-/// contracted, which Apple's blend then adds as its own `s * a`
-/// (`RotatedBlendForm::Premultiplied`).
-fn premultiplied_blue(fb: &mut FunctionBuilder<'_>, form: Form, part: SValue) -> BResult<SValue> {
-    let one = Form { lanes: 1, ..form };
-    let zero = ops::fsplat(fb, one, 0.0)?;
-    let unit = ops::fsplat(fb, one, 1.0)?;
-    let saturated = |fb: &mut FunctionBuilder<'_>, lane: u32| -> BResult<SValue> {
-        let v = fb.composite_extract(part, &[lane])?;
-        let is_nan = fb.unary(UnOp::IsNan, v)?;
-        let v = fb.select(is_nan, zero, v)?;
-        fb.glsl(GlslOp::NClamp, &[v, zero, unit])
-    };
-    let blue = saturated(fb, 3)?;
-    let alpha = saturated(fb, 0)?;
-    let product = fb.binary_no_contraction(BinOp::FMul, blue, alpha)?;
-    fb.composite_insert(product, part, &[3])
+/// The color output `x` of `form` with Metal's alpha to one applied. An output of fewer lanes than
+/// four returns no alpha: the formats that take one fill it with one as they store
+/// (`extended_color::four_lanes`).
+fn opaque(fb: &mut FunctionBuilder<'_>, form: Form, x: SValue) -> BResult<SValue> {
+    if form.lanes != 4 {
+        return Ok(x);
+    }
+    let ones = ops::splat(fb, form, one_bits(form))?;
+    fb.vector_shuffle(x, ones, &[0, 1, 2, 7])
 }
 
 /// The second output `s` holds beside the first output `first`, as the function returns it
-/// (`LoweringInputs::rotated_factors`): each channel of the image a copy of one of `first`'s
+/// (`HeldColor::factors`): each channel of the image a copy of one of `first`'s
 /// channels, or `0` or `1`, so the blend's `SRC1` factors read the values Metal's factors read.
 fn rotated_second(
     fb: &mut FunctionBuilder<'_>,
     s: &RotatedSecond,
     first: SValue,
 ) -> BResult<SValue> {
-    use crate::lower::arith::FloatFmt;
     use crate::pipeline::lower_inputs::FactorLane;
-    let one = match s.link.form.float_fmt() {
-        Some(FloatFmt::F64) => 1.0f64.to_bits(),
-        _ => u64::from(1.0f32.to_bits()),
-    };
     // `(0, 1, 0, 0)`, whose first two lanes the shuffle below reads as 4 and 5.
     let zero = ops::splat(fb, s.link.form, 0)?;
-    let ones = ops::splat(fb, s.link.form, one)?;
+    let ones = ops::splat(fb, s.link.form, one_bits(s.link.form))?;
     let constants = fb.vector_shuffle(zero, ones, &[0, 4, 0, 0])?;
     let lanes = s.lanes.map(|l| match l {
         FactorLane::Zero => 4,
@@ -2651,252 +2069,14 @@ fn rotated_second(
     fb.vector_shuffle(first, constants, &lanes)
 }
 
-/// The viewport a vertex function returning `x` selects, as Vulkan reads it: the `ViewportIndex`
-/// it stores (`output_part`) or the `IoRole::SelectedViewport` varying the synthesized geometry
-/// stages store it from, else the one an amplification stores (`StageIoPlan::amplified`), else
-/// the first.
-fn selected_viewport(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    x: SValue,
-    returned: Returned,
-    outputs: &[PlannedOutput],
-) -> BResult<SValue> {
-    let sp = &cx.plan.families.stage_io;
-    // The `ViewportIndex` the function stores, or the varying the synthesized geometry stages
-    // store it from (`IoRole::SelectedViewport`): either holds the index below the count.
-    let selected_key = crate::pipeline::sym::VaryingKey::selected_viewport();
-    let is_index = |o: &IoObject| match o {
-        IoObject::Builtin {
-            builtin: crate::spv::BuiltIn::ViewportIndex,
-            dir: IoDir::Output,
-            ..
-        } => true,
-        IoObject::User {
-            key,
-            dir: IoDir::Output,
-            ..
-        } => *key == selected_key,
-        _ => false,
-    };
-    let object = sp.objects.iter().position(is_index);
-    let amplified = sp
-        .amplified
-        .iter()
-        .find(|a| Some(a.link.object) == object)
-        .copied();
-    if let Some(o) = outputs.iter().find(|o| Some(o.link.object) == object) {
-        return output_part(cx, fb, x, returned, o);
-    }
-    match amplified {
-        Some(a) => {
-            let offset = cx.push_field(fb, a.offset)?;
-            below_count(cx, fb, offset, a.below)
-        }
-        None => {
-            let zero = fb.u32_const(0)?;
-            fb.module().const_value(zero)
-        }
-    }
-}
-
-/// `position`, a vertex function's `float4` position, compensated for the draw's viewport by
-/// `PushField::ViewportCompensation`'s `[sx, a, b, clip]`
-/// (`LoweringInputs::viewport_compensation`): `(sx x, y, a w + b z, w)`, or `(sx x, y, z, w)` where
-/// only `x` is compensated. Where the depth is, the two clip distances `c.clip` names are stored
-/// too: `z` and `w - z` where `clip` is 1, which clip at Metal's near and far planes as the Vulkan
-/// viewport's no longer do, and 1 where it is 0 (depth clamp mode, which clips at neither). Under
-/// the point guard band (`c.guard`) `x` and `y` are scaled by `PushField::PointGuard`'s `[gx, gy]`
-/// too, and the four clip distances `c.guard` names are stored: `1.5 w - x`, `1.5 w + x`, `1.5 w -
-/// y` and `1.5 w + y` of the function's own `x` and `y`, which cull a point where Metal does. Under
-/// `c.mirrors` `x` is negated too where the `selected` viewport's bit of
-/// `PushField::ViewportMirrors` is set. Under `c.vertex_clamp` the compensated depth is clamped to
-/// `[lo w, hi w]` of `PushField::VertexDepthClamp`'s `[lo, hi]` where `w` is positive, as Metal
-/// clamps each vertex's depth before the interpolation; a NaN depth takes the bound.
-fn compensate(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    c: Compensation,
-    position: SValue,
-    selected: Option<SValue>,
-) -> BResult<SValue> {
-    let field = cx.push_field(fb, PushField::ViewportCompensation)?;
-    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
-    let lane = |fb: &mut FunctionBuilder<'_>, i: u32| -> BResult<SValue> {
-        let bits = fb.composite_extract(field, &[0, i])?;
-        fb.convert(ConvOp::Bitcast, bits, f32_)
-    };
-    let x = fb.composite_extract(position, &[0])?;
-    let y = fb.composite_extract(position, &[1])?;
-    let z = fb.composite_extract(position, &[2])?;
-    let w = fb.composite_extract(position, &[3])?;
-    let sx = lane(fb, 0)?;
-    let sxx = fb.binary(BinOp::FMul, sx, x)?;
-    // Mirrored and unmirrored viewports in one draw: `x` negated where the selected viewport's
-    // bit is set.
-    let sxx = match selected.filter(|_| c.mirrors) {
-        None => sxx,
-        Some(index) => {
-            let mirrors = cx.push_field(fb, PushField::ViewportMirrors)?;
-            let bits = fb.binary(BinOp::ShiftRightLogical, mirrors, index)?;
-            let one = fb.u32_const(1)?;
-            let one = fb.module().const_value(one)?;
-            let bit = fb.binary(BinOp::BitwiseAnd, bits, one)?;
-            let zero = fb.u32_const(0)?;
-            let zero = fb.module().const_value(zero)?;
-            let mirrored = fb.binary(BinOp::INotEqual, bit, zero)?;
-            let negated = fb.unary(UnOp::FNegate, sxx)?;
-            fb.select(mirrored, negated, sxx)?
-        }
-    };
-    let f32_const = |fb: &mut FunctionBuilder<'_>, v: f32| -> BResult<SValue> {
-        let k = fb.module().constant(Constant::Scalar {
-            ty: f32_,
-            bits: ConstBits(u64::from(v.to_bits())),
-        })?;
-        fb.module().const_value(k)
-    };
-    // Metal's guard band for points: the position scaled into the widened Vulkan viewports,
-    // and the four planes at `1.5 w` of the function's own `x` and `y`.
-    let (sxx, y_out) = match c.guard {
-        None => (sxx, y),
-        Some((object, first)) => {
-            let guard = cx.push_field(fb, PushField::PointGuard)?;
-            let scale = |fb: &mut FunctionBuilder<'_>, i: u32| -> BResult<SValue> {
-                let bits = fb.composite_extract(guard, &[i])?;
-                fb.convert(ConvOp::Bitcast, bits, f32_)
-            };
-            let (gx, gy) = (scale(fb, 0)?, scale(fb, 1)?);
-            let band = f32_const(fb, 1.5)?;
-            let band = fb.binary(BinOp::FMul, band, w)?;
-            let g = global(cx, object)?;
-            let base = fb.module().global_value(g)?;
-            let mut k = first;
-            for v in [x, y] {
-                for op in [BinOp::FSub, BinOp::FAdd] {
-                    let d = fb.binary(op, band, v)?;
-                    let kc = fb.u32_const(k)?;
-                    let kc = fb.module().const_value(kc)?;
-                    let p = fb.access_chain(base, &[kc])?;
-                    fb.store(p, d, MemAccess::default())?;
-                    k += 1;
-                }
-            }
-            (
-                fb.binary(BinOp::FMul, gx, sxx)?,
-                fb.binary(BinOp::FMul, gy, y)?,
-            )
-        }
-    };
-    let depth = match c.clip {
-        None => z,
-        Some((object, first)) => {
-            let (a, b, clip) = (lane(fb, 1)?, lane(fb, 2)?, lane(fb, 3)?);
-            let aw = fb.binary(BinOp::FMul, a, w)?;
-            let bz = fb.binary(BinOp::FMul, b, z)?;
-            let depth = fb.binary(BinOp::FAdd, aw, bz)?;
-            let (half, one) = (f32_const(fb, 0.5)?, f32_const(fb, 1.0)?);
-            let clips = fb.binary(BinOp::FOrdGreaterThan, clip, half)?;
-            let far = fb.binary(BinOp::FSub, w, z)?;
-            let g = global(cx, object)?;
-            let base = fb.module().global_value(g)?;
-            for (k, distance) in [(first, z), (first + 1, far)] {
-                let d = fb.select(clips, distance, one)?;
-                let kc = fb.u32_const(k)?;
-                let kc = fb.module().const_value(kc)?;
-                let p = fb.access_chain(base, &[kc])?;
-                fb.store(p, d, MemAccess::default())?;
-            }
-            // Metal clamps each vertex's depth before the interpolation: `z / w` to the draw's
-            // `[lo, hi]` where `w` is positive.
-            match c.vertex_clamp {
-                false => depth,
-                true => {
-                    let range = cx.push_field(fb, PushField::VertexDepthClamp)?;
-                    let bound = |fb: &mut FunctionBuilder<'_>, i: u32| -> BResult<SValue> {
-                        let bits = fb.composite_extract(range, &[i])?;
-                        let v = fb.convert(ConvOp::Bitcast, bits, f32_)?;
-                        fb.binary(BinOp::FMul, v, w)
-                    };
-                    let (low, high) = (bound(fb, 0)?, bound(fb, 1)?);
-                    let raised = fb.glsl(GlslOp::NMax, &[depth, low])?;
-                    let clamped = fb.glsl(GlslOp::NMin, &[raised, high])?;
-                    let zero = f32_const(fb, 0.0)?;
-                    let positive = fb.binary(BinOp::FOrdGreaterThan, w, zero)?;
-                    fb.select(positive, clamped, depth)?
-                }
-            }
-        }
-    };
-    let vec4 = fb.module().ty(SType::Vector { elem: f32_, len: 4 })?;
-    fb.composite_construct(vec4, &[sxx, y_out, depth, w])
-}
-
-/// `position`, a vertex function's `float4` position, as its region's copy (`r`,
-/// `LoweringInputs::region_copies`): region `first + (DrawIndex / c)·nx + DrawIndex mod c` of the
-/// region table, in the table's order, `[first, c]` its `PushField::RegionBox` and `nx` the
-/// table's segments of x (a draw of the box's rows of `c` regions in order), its position through
-/// the region's line and its four clip distances stored after the function's own, by the emitter
-/// a fan-out stage's copies share (`pipeline::link::fan_out::region_copy`), and 0 stored as
-/// `ViewportIndex`, the recording's one viewport (the routes' agreement is checked with these
-/// outputs, `ViewportIndex` among them: `bind::fan_out`, **One route per pass**). The clip
-/// distances alone keep the copy to its region's pixels, as a fan-out stage's copies' do: the
-/// recording's scissor is its box's.
-fn store_region_copy(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    r: RegionCopy,
-    position: SValue,
-) -> BResult<SValue> {
-    use crate::pipeline::link::fan_out;
-    let Some(table) = cx.decl.families.stage_io.region_table else {
-        return Err(cx.fail("a region's copy without its region table"));
-    };
-    let boxed = cx.push_field(fb, PushField::RegionBox)?;
-    let first = fb.composite_extract(boxed, &[0])?;
-    let columns = fb.composite_extract(boxed, &[1])?;
-    let draw = fetch::load_builtin(cx, fb, r.draw_index)?;
-    let segments = fan_out::box_segments(fb, table, [first, columns], draw)?;
-    // Viewport 0, the recording's one.
-    let link = Link {
-        object: r.viewport,
-        place: Place::Whole,
-        form: Form {
-            held: Held::Int {
-                bits: 32,
-                container: 32,
-            },
-            lanes: 1,
-        },
-    };
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
-    store(cx, fb, &link, zero)?;
-    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
-    let vec4 = fb.module().ty(SType::Vector { elem: f32_, len: 4 })?;
-    let terms = fan_out::region_terms(fb, (table, f32_), segments)?;
-    let (moved, distances) = fan_out::region_copy(fb, &terms, position, vec4)?;
-    let (object, first) = r.clip;
-    let g = global(cx, object)?;
-    let base = fb.module().global_value(g)?;
-    for (k, d) in (first..).zip(distances) {
-        let kc = fb.u32_const(k)?;
-        let kc = fb.module().const_value(kc)?;
-        let p = fb.access_chain(base, &[kc])?;
-        fb.store(p, d, MemAccess::default())?;
-    }
-    Ok(moved)
-}
-
-/// How a return drops a positive NaN depth, which fails Metal's depth test (`clamp_depth`).
+/// How a return drops a positive NaN depth, which fails Metal's depth test (`drop_nan_depth`).
 #[derive(Clone, Copy, Debug)]
 enum NanDrop {
     /// Kill the invocation there (`FragmentPlan::return_kill`).
     Kill(KillForm),
-    /// Inside an interlocked body, record it in the `discarded` predicate: the storage form's
-    /// color stores and the other writes at the return skip it, and the entry kills it after the
-    /// critical section, so a color stored in the shader is dropped as Vulkan's tests would drop an
-    /// output.
+    /// Inside an interlocked body, record it in the `discarded` predicate: the writes at the
+    /// return skip it, and the entry kills it after the critical section, as Vulkan's tests would
+    /// drop an output.
     Record(GlobalId),
 }
 
@@ -2906,7 +2086,7 @@ enum NanDrop {
 /// taken as 0, and converted to an 8-bit unorm code from the exact product with 255 rounded to
 /// nearest, as Metal stores an 8-bit unorm channel, whatever the attachment's format; the codes
 /// are compared, and a fragment whose comparison fails writes nothing and counts no visibility.
-/// The reference's code is `PushField::AlphaTestReference`, which the binder converts
+/// The reference's code is `PushField::AlphaTestReference`, which the consumer converts
 /// (`bind::alpha_test_code`); `Never` kills every fragment and reads no reference. Inside an
 /// interlocked body the failure is recorded in the `discarded` predicate, as a NaN depth's is
 /// ([`nan_drop`]).
@@ -2924,27 +2104,17 @@ fn alpha_test(
     let fails = match test.function {
         F::Never => {
             let bool_ = fb.module().ty(SType::Bool)?;
-            let k = fb.module().constant(Constant::Scalar {
-                ty: bool_,
-                bits: ConstBits(1),
-            })?;
-            fb.module().const_value(k)?
+            fb.scalar_value(bool_, 1)?
         }
         function => {
-            let color = match returned {
-                Returned::Struct => fb.composite_extract(x, &[test.field])?,
-                Returned::Value | Returned::Void => x,
-            };
+            let color = returned.field(fb, x, test.field)?;
             let alpha = fb.composite_extract(color, &[3])?;
             let scalar = Form {
                 held: Held::Float(FloatFmt::F32),
                 lanes: 1,
             };
             let code = crate::lower::arith::color_write::unorm8_code(fb, scalar, alpha)?;
-            let u32_ = fb.module().ty(SType::Int {
-                width: 32,
-                signed: false,
-            })?;
+            let u32_ = fb.uint_ty(32)?;
             let code = fb.convert(ConvOp::ConvertFToU, code, u32_)?;
             let reference = cx.push_field(fb, PushField::AlphaTestReference)?;
             let op = match function {
@@ -2970,6 +2140,38 @@ fn alpha_test(
     }
 }
 
+/// A fragment function's `[[stencil]]` output on a device without stencil export
+/// (`RuntimeFact::StencilBitDraws`), field `field` of the returned `x`: where the draw's
+/// `PushField::StencilBit` `k` is below 8 and bit `k` of the output is 0, the fragment is killed,
+/// and at 8 or more every fragment is kept. The shift takes `k`'s low 3 bits, so no shift reaches
+/// the value's width.
+fn stencil_bit(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    field: u32,
+    x: SValue,
+    returned: Returned,
+) -> BResult<()> {
+    let Some(form) = cx.plan.families.fragment.return_kill() else {
+        return Err(
+            cx.fail("a stencil output drawn by bits in a function whose returns cannot kill")
+        );
+    };
+    let value = returned.field(fb, x, field)?;
+    let bit = cx.push_field(fb, PushField::StencilBit)?;
+    let low = fb.u32_value(7)?;
+    let shift = fb.binary(BinOp::BitwiseAnd, bit, low)?;
+    let shifted = fb.binary(BinOp::ShiftRightLogical, value, shift)?;
+    let one = fb.u32_value(1)?;
+    let held = fb.binary(BinOp::BitwiseAnd, shifted, one)?;
+    let zero = fb.u32_value(0)?;
+    let lacks = fb.binary(BinOp::IEqual, held, zero)?;
+    let eight = fb.u32_value(8)?;
+    let tested = fb.binary(BinOp::ULessThan, bit, eight)?;
+    let kill = fb.binary(BinOp::LogicalAnd, tested, lacks)?;
+    crate::lower::fragment::kill_if(fb, kill, form)
+}
+
 /// How the entry's returns drop a positive NaN depth, or `None` in a function looping over its
 /// covered samples, where a kill would drop every sample's outputs.
 fn nan_drop(cx: &mut EmitCx<'_>) -> BResult<Option<NanDrop>> {
@@ -2986,103 +2188,110 @@ fn nan_drop(cx: &mut EmitCx<'_>) -> BResult<Option<NanDrop>> {
     }
 }
 
-/// `depth`, a fragment function's depth output, as Metal stores it through any viewport (Metal
-/// probes, an M3 Max and an M4 alike): a value with the sign bit set (a negative value, -0, a
-/// negative denormal, -inf, a negative NaN) as +0, one past 1 up to +inf as 1, and any other (`[0,
-/// 1]`'s values, a positive denormal kept) unchanged. Compared by its bits, so a device that
-/// flushes denormals keeps a positive one and makes -0 and a negative one +0 alike. A positive NaN
-/// fails Metal's depth test, `Always` included: neither depth nor color is written and no sample
-/// counts; the invocation is dropped by `kill` ([`nan_drop`]), which drops the same, though Metal
+/// Drop the invocation where `depth`, a fragment function's depth output, is a positive NaN, by
+/// `drop` ([`nan_drop`]). Metal stores a depth through any viewport by its bits (Metal probes, an
+/// M3 Max and an M4 alike): a value with the sign bit set (a negative value, -0, a negative
+/// denormal, -inf, a negative NaN) as +0, one past 1 up to +inf as 1, and any other unchanged.
+/// Nothing here clamps a depth, and Vulkan clamps one only under depth clamp, to the viewport's
+/// depth range. Without it "If zf is not in the range [zmin, zmax], then zf is undefined following
+/// this step" ("Depth Clamping and Range Adjustment"), the range the viewport's, so a depth past
+/// it is the device's; only `depthClampZeroOne`, which no profile enables, states Metal's clamp to
+/// `[0, 1]`. A positive NaN fails Metal's depth test, `Always` included:
+/// neither depth nor color is written and no sample counts, which the drop gives too, though Metal
 /// also runs the stencil's depth-fail operation. The drop is capability on every profile: no device
-/// has a defined form, since Vulkan leaves a NaN depth undefined after its clamp and range step,
-/// with or without depth clamp ("Depth Clamping and Range Adjustment": "If zf is not in the range
-/// [zmin, zmax], then zf is undefined following this step", and a NaN lies in no range; only
-/// `depthClampZeroOne`, which no profile enables, keeps a float depth unchanged), and a device
-/// that clamps the depth itself stores a NaN as anything (ANV: 0, its color written). In a
-/// function looping over its covered samples the value passes unchanged. The selects run only where the plan `clamps`,
-/// the device storing the value unclamped; elsewhere its own clamp gives Metal's answers.
-///
-/// Under `range`, `PushField::DepthClampRange`'s `[low, high]`, the value is then clamped to the
-/// draw's depth clamp range, as Metal's clamp mode stores it, but a negative NaN stores 0 (a Metal
-/// probe, an M3 Max and an M4 alike: 0 through a range of `[0.25, 0.5]`), which the draw's Vulkan
-/// clamp, holding 0, keeps.
-fn clamp_depth(
-    fb: &mut FunctionBuilder<'_>,
-    depth: SValue,
-    kill: Option<NanDrop>,
-    clamps: bool,
-    range: Option<SValue>,
-) -> BResult<SValue> {
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
-    let u = |fb: &mut FunctionBuilder<'_>, v: u32| -> BResult<SValue> {
-        let k = fb.u32_const(v)?;
-        fb.module().const_value(k)
-    };
-    let f = |fb: &mut FunctionBuilder<'_>, v: f32| -> BResult<SValue> {
-        let k = fb.module().constant(Constant::Scalar {
-            ty: f32_,
-            bits: ConstBits(u64::from(v.to_bits())),
-        })?;
-        fb.module().const_value(k)
-    };
+/// has a defined form, since a NaN lies in no range and a clamp of one is not stated either, and a
+/// device that clamps the depth itself stores a NaN as anything (ANV: 0, its color written).
+fn drop_nan_depth(fb: &mut FunctionBuilder<'_>, depth: SValue, drop: NanDrop) -> BResult<()> {
+    let u32_ = fb.uint_ty(32)?;
     let bits = fb.convert(ConvOp::Bitcast, depth, u32_)?;
-    let sign = u(fb, 0x8000_0000)?;
-    let one_bits = u(fb, 1.0f32.to_bits())?;
-    let inf_bits = u(fb, f32::INFINITY.to_bits())?;
-    if let Some(drop) = kill {
-        let past_inf = fb.binary(BinOp::UGreaterThan, bits, inf_bits)?;
-        let positive = fb.binary(BinOp::ULessThan, bits, sign)?;
-        let nan = fb.binary(BinOp::LogicalAnd, past_inf, positive)?;
-        match drop {
-            NanDrop::Kill(form) => crate::lower::fragment::kill_if(fb, nan, form)?,
-            NanDrop::Record(discarded) => {
-                let p = fb.module().global_value(discarded)?;
-                let was = fb.load(p, MemAccess::default())?;
-                let now = fb.binary(BinOp::LogicalOr, was, nan)?;
-                fb.store(p, now, MemAccess::default())?;
-            }
+    let sign = fb.u32_value(0x8000_0000)?;
+    let inf = fb.u32_value(f32::INFINITY.to_bits())?;
+    let past_inf = fb.binary(BinOp::UGreaterThan, bits, inf)?;
+    let positive = fb.binary(BinOp::ULessThan, bits, sign)?;
+    let nan = fb.binary(BinOp::LogicalAnd, past_inf, positive)?;
+    match drop {
+        NanDrop::Kill(form) => crate::lower::fragment::kill_if(fb, nan, form),
+        NanDrop::Record(discarded) => {
+            let p = fb.module().global_value(discarded)?;
+            let was = fb.load(p, MemAccess::default())?;
+            let now = fb.binary(BinOp::LogicalOr, was, nan)?;
+            fb.store(p, now, MemAccess::default())
         }
     }
-    if !clamps {
-        return Ok(depth);
-    }
-    let negative = fb.binary(BinOp::UGreaterThanEqual, bits, sign)?;
-    let past_one = fb.binary(BinOp::UGreaterThan, bits, one_bits)?;
-    let at_most_inf = fb.binary(BinOp::ULessThanEqual, bits, inf_bits)?;
-    let over = fb.binary(BinOp::LogicalAnd, past_one, at_most_inf)?;
-    let zero = f(fb, 0.0)?;
-    let one = f(fb, 1.0)?;
-    let high = fb.select(over, one, depth)?;
-    let clamped = fb.select(negative, zero, high)?;
-    let Some(range) = range else {
-        return Ok(clamped);
-    };
-    let bound = |fb: &mut FunctionBuilder<'_>, i: u32| -> BResult<SValue> {
+}
+
+/// The position `position` (a `float4`) of a vertex function compiled under
+/// `LoweringInputs::depth_range_fold`, its z folded through the draw's viewport depth range
+/// (`DepthFold`): `znear * w + (zfar - znear) * z`, `[znear, zfar - znear]` the bits of
+/// `PushField::DepthRangeFold`, so a viewport of depths `[0, 1]` maps it to Metal's window z,
+/// `znear + z / w * (zfar - znear)`. It stores `z` and `w - z`, of the z the function returned,
+/// to the fold's two clip distances, which clip the draw to Metal's `0 <= z <= w` where the
+/// consumer's depth clamping leaves z unclipped. The arithmetic is the device's
+/// (`PrecisionNote::DeviceArithmetic`).
+fn fold_depth_range(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    position: SValue,
+    fold: DepthFold,
+) -> BResult<SValue> {
+    let f32_ = fb.f32_ty()?;
+    let range = cx.push_field(fb, PushField::DepthRangeFold)?;
+    let word = |fb: &mut FunctionBuilder<'_>, i: u32| -> BResult<SValue> {
         let bits = fb.composite_extract(range, &[i])?;
         fb.convert(ConvOp::Bitcast, bits, f32_)
     };
-    let (low, high) = (bound(fb, 0)?, bound(fb, 1)?);
-    let below = fb.binary(BinOp::FOrdLessThan, clamped, low)?;
-    let raised = fb.select(below, low, clamped)?;
-    let above = fb.binary(BinOp::FOrdGreaterThan, raised, high)?;
-    let ranged = fb.select(above, high, raised)?;
-    // A negative NaN's bits lie above -inf's.
-    let negative_inf = u(fb, f32::NEG_INFINITY.to_bits())?;
-    let negative_nan = fb.binary(BinOp::UGreaterThan, bits, negative_inf)?;
-    fb.select(negative_nan, zero, ranged)
+    let (near, span) = (word(fb, 0)?, word(fb, 1)?);
+    let z = fb.composite_extract(position, &[2])?;
+    let w = fb.composite_extract(position, &[3])?;
+    let at_near = fb.binary(BinOp::FMul, near, w)?;
+    let across = fb.binary(BinOp::FMul, span, z)?;
+    let folded = fb.binary(BinOp::FAdd, at_near, across)?;
+    let g = global(cx, fold.clip)?;
+    let base = fb.module().global_value(g)?;
+    let below_w = fb.binary(BinOp::FSub, w, z)?;
+    for (k, distance) in [(fold.first, z), (fold.first + 1, below_w)] {
+        let at = fb.u32_value(k)?;
+        let p = fb.access_chain(base, &[at])?;
+        fb.store(p, distance, MemAccess::default())?;
+    }
+    fb.composite_insert(folded, position, &[2])
+}
+
+/// The position `position` (a `float4`) of a vertex function compiled under
+/// `LoweringInputs::viewport_fold`, its x and y through the map of the draw's viewport:
+/// `sx * x + tx * w` and `sy * y + ty * w`, `[sx, tx, sy, ty]` the bits of
+/// `PushField::ViewportFold`. The arithmetic is the device's (`PrecisionNote::DeviceArithmetic`).
+fn fold_viewport(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    position: SValue,
+) -> BResult<SValue> {
+    let f32_ = fb.f32_ty()?;
+    let map = cx.push_field(fb, PushField::ViewportFold)?;
+    let w = fb.composite_extract(position, &[3])?;
+    let mut folded = position;
+    for axis in 0..2 {
+        let mut word = |i: u32| -> BResult<SValue> {
+            let bits = fb.composite_extract(map, &[0, i])?;
+            fb.convert(ConvOp::Bitcast, bits, f32_)
+        };
+        let (scale, offset) = (word(2 * axis)?, word(2 * axis + 1)?);
+        let at = fb.composite_extract(position, &[axis])?;
+        let scaled = fb.binary(BinOp::FMul, scale, at)?;
+        let moved = fb.binary(BinOp::FMul, offset, w)?;
+        let sum = fb.binary(BinOp::FAdd, scaled, moved)?;
+        folded = fb.composite_insert(sum, folded, &[axis])?;
+    }
+    Ok(folded)
 }
 
 /// A vertex function's index `index` (an integer held zero-extended in its 32-bit container)
 /// where it is below the `u32` count push field `count`, and 0 where it is not:
 ///
 /// - the viewport index below the draw's viewport count (`PushField::ViewportCount`), as Metal
-///   draws an index at or past it through viewport 0. A count of 0, which the binder writes for an
-///   encoder whose viewports were never set, keeps every index 0, as Metal's one default viewport
-///   does;
+///   draws an index at or past it through viewport 0. A count of 0, which the consumer writes for
+///   an encoder whose viewports were never set, keeps every index 0, as Metal's one default
+///   viewport does;
 /// - the render target slice index below the pass's `renderTargetArrayLength`
 ///   (`PushField::RenderTargetArrayLength`), as Metal renders the pass's first layer for an index
 ///   at or past it. Only a pass of at least two layers runs the variant that reads it.
@@ -3094,21 +2303,15 @@ fn below_count(
 ) -> BResult<SValue> {
     let count = cx.push_field(fb, count)?;
     let below = fb.binary(BinOp::ULessThan, index, count)?;
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
+    let zero = fb.u32_value(0)?;
     fb.select(below, index, zero)
 }
 
-/// The element type of a user variable of class `numeric`: 32-bit, but a 16-bit `float` where
-/// `half` (`IoObject::User::half`).
-fn io_elem(mb: &mut ModuleBuilder, numeric: IoNumeric, half: bool) -> BResult<TypeId> {
+/// The element type of a user variable of class `numeric`: 32-bit.
+fn io_elem(mb: &mut ModuleBuilder, numeric: IoNumeric) -> BResult<TypeId> {
     match numeric {
-        IoNumeric::Float if half => mb.ty(SType::Float { width: 16 }),
-        IoNumeric::Float => mb.ty(SType::Float { width: 32 }),
-        IoNumeric::Uint => mb.ty(SType::Int {
-            width: 32,
-            signed: false,
-        }),
+        IoNumeric::Float => mb.f32_ty(),
+        IoNumeric::Uint => mb.uint_ty(32),
         IoNumeric::Sint => mb.ty(SType::Int {
             width: 32,
             signed: true,
@@ -3117,29 +2320,10 @@ fn io_elem(mb: &mut ModuleBuilder, numeric: IoNumeric, half: bool) -> BResult<Ty
 }
 
 /// Store output part `x` (in its lowered representation, which is the interface type, except a
-/// `bool`, carried as `uint` 1 or 0, a 32-bit integer declared `int`, whose bits are stored by
-/// `OpBitcast`, and a `half` declared 16-bit, stored by `OpFConvert` of the `f32` holding it,
-/// whose value is a `half`, so the conversion is exact) through `link`.
+/// `bool`, carried as `uint` 1 or 0, and an integer declared `int`, whose bits are stored by
+/// `OpBitcast`, a narrow one's sign-extended) through `link`.
 fn store(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, link: &Link, x: SValue) -> BResult<()> {
-    let x = if let Some(IoObject::User {
-        numeric: IoNumeric::Float,
-        components,
-        half: true,
-        ..
-    }) = cx.plan.families.stage_io.objects.get(link.object)
-    {
-        let components = *components;
-        let elem = io_elem(fb.module(), IoNumeric::Float, true)?;
-        let ty = if components == 1 {
-            elem
-        } else {
-            fb.module().ty(SType::Vector {
-                elem,
-                len: components,
-            })?
-        };
-        fb.convert(ConvOp::FConvert, x, ty)?
-    } else if bool_as_uint(cx, link) {
+    let x = if bool_as_uint(cx, link) {
         let one = ops::splat(fb, uint_lanes(link.form), 1)?;
         let zero = ops::splat(fb, uint_lanes(link.form), 0)?;
         fb.select(x, one, zero)?
@@ -3150,7 +2334,7 @@ fn store(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, link: &Link, x: SVal
     }) = cx.plan.families.stage_io.objects.get(link.object)
     {
         let components = *components;
-        let elem = io_elem(fb.module(), IoNumeric::Sint, false)?;
+        let elem = io_elem(fb.module(), IoNumeric::Sint)?;
         let ty = if components == 1 {
             elem
         } else {
@@ -3159,7 +2343,16 @@ fn store(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, link: &Link, x: SVal
                 len: components,
             })?
         };
-        fb.convert(ConvOp::Bitcast, x, ty)?
+        let narrow = u64::from(32u8.saturating_sub(link.form.bits()));
+        if narrow == 0 {
+            fb.convert(ConvOp::Bitcast, x, ty)?
+        } else {
+            // Held zero-extended: its sign bit to the top, and back down.
+            let by = ops::splat(fb, uint_lanes(link.form), narrow)?;
+            let up = fb.binary(BinOp::ShiftLeftLogical, x, by)?;
+            let up = fb.convert(ConvOp::Bitcast, up, ty)?;
+            fb.binary(BinOp::ShiftRightArithmetic, up, by)?
+        }
     } else {
         x
     };
@@ -3170,19 +2363,14 @@ fn store(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, link: &Link, x: SVal
         Some(&IoObject::User {
             numeric,
             components,
-            half,
             ..
-        }) if sp.widened.contains(&link.object) => Some((numeric, components, half)),
+        }) if sp.widened.contains(&link.object) => Some((numeric, components)),
         _ => None,
     };
     let x = match widened {
-        Some((numeric, components, half)) if components > link.form.lanes => {
-            let elem = io_elem(fb.module(), numeric, half)?;
-            let zero = fb.module().constant(Constant::Scalar {
-                ty: elem,
-                bits: ConstBits(0),
-            })?;
-            let zero = fb.module().const_value(zero)?;
+        Some((numeric, components)) if components > link.form.lanes => {
+            let elem = io_elem(fb.module(), numeric)?;
+            let zero = fb.scalar_value(elem, 0)?;
             let ty = fb.module().ty(SType::Vector {
                 elem,
                 len: components,
@@ -3205,8 +2393,7 @@ fn store(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, link: &Link, x: SVal
             let base = fb.module().global_value(g)?;
             for k in 0..n {
                 let e = fb.composite_extract(x, &[k])?;
-                let kc = fb.u32_const(k)?;
-                let kc = fb.module().const_value(kc)?;
+                let kc = fb.u32_value(k)?;
                 let p = fb.access_chain(base, &[kc])?;
                 fb.store(p, e, MemAccess::default())?;
             }
@@ -3223,9 +2410,6 @@ pub fn declare(
 ) -> BResult<Declared> {
     let sp = &plan.families.stage_io;
     let mut d = Declared::default();
-    if sp.offsets_from_seven_sixteenths {
-        mb.offsets_from_seven_sixteenths();
-    }
     // The sample-qualified varyings a looping entry reads at every sample before the loop, and
     // how many samples.
     let before_loop = plan
@@ -3249,9 +2433,8 @@ pub fn declare(
                 numeric,
                 components,
                 deco,
-                half,
             } => {
-                let elem = io_elem(mb, *numeric, *half)?;
+                let elem = io_elem(mb, *numeric)?;
                 let ty = if *components == 1 {
                     elem
                 } else {
@@ -3265,14 +2448,8 @@ pub fn declare(
                     _ => sp.every_sample.get(&i).copied(),
                 };
                 if let Some(n) = at_every_sample {
-                    let u32_ = mb.ty(SType::Int {
-                        width: 32,
-                        signed: false,
-                    })?;
-                    let len = mb.constant(Constant::Scalar {
-                        ty: u32_,
-                        bits: ConstBits(u64::from(n)),
-                    })?;
+                    let u32_ = mb.uint_ty(32)?;
+                    let len = mb.scalar_const(u32_, u64::from(n))?;
                     let array = mb.ty(SType::Array {
                         elem: ty,
                         len,
@@ -3282,11 +2459,8 @@ pub fn declare(
                         .insert(i, mb.plain_global(StorageClass::Private, array, None)?);
                 }
                 let g = mb.io(key.clone(), *dir, ty, *deco)?;
-                // An input of a key the mesh function writes per primitive, flat alone behind an
-                // emulated mesh function.
-                if *dir == IoDir::Input
-                    && !sp.flat_primitive_inputs
-                    && sp.interface.primitive_inputs.binary_search(key).is_ok()
+                // An input of a key the mesh function writes per primitive.
+                if *dir == IoDir::Input && sp.interface.primitive_inputs.binary_search(key).is_ok()
                 {
                     mb.per_primitive(g)?;
                 }
@@ -3310,27 +2484,6 @@ pub fn declare(
     }
     if let Some(g) = sp.invariant.and_then(|i| d.globals.get(i)) {
         mb.invariant(*g)?;
-    }
-    // A region's copy: its clip distances computed alike in every pipeline that draws the
-    // function's region copies, as a fan-out stage's are, and the table it reads.
-    if let Some(r) = sp.region_copy {
-        if let Some(g) = d.globals.get(r.clip.0) {
-            mb.invariant(*g)?;
-        }
-        d.region_table = Some(crate::pipeline::link::fan_out::declare_table(mb)?);
-    }
-    if sp.invariant_fragment_outputs {
-        use crate::spv::BuiltIn as B;
-        for (o, g) in sp.objects.iter().zip(&d.globals) {
-            if let IoObject::Builtin {
-                builtin: B::FragDepth | B::SampleMask | B::FragStencilRefEXT,
-                dir: IoDir::Output,
-                ..
-            } = o
-            {
-                mb.invariant(*g)?;
-            }
-        }
     }
     modes.extend(sp.modes.iter().copied());
     Ok(d)

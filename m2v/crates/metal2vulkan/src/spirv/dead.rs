@@ -21,9 +21,15 @@
 //!
 //! A constant nothing reads leaves too: its declaration is dropped when it is [`removable_const`]
 //! and no live instruction, phi, terminator, live composite constant, or variable initializer reads
-//! it, and no instruction, array type, or execution mode names it as a constant operand. Such
-//! constants are what the removed instructions read, and the constants a lowering made for a
-//! sequence it then did not need.
+//! it, no instruction or execution mode names it as a constant operand, and no array type that
+//! stays takes it as its length. Such constants are what the removed instructions read, and the
+//! constants a lowering made for a sequence it then did not need.
+//!
+//! A type nothing that stays refers to leaves last ([`unread_types`]), of any kind: a scalar, a
+//! struct or a pointer type the removed values alone had, as a vector or a function type. What
+//! the module requires of the device is derived again from the types that stay, so a capability
+//! only a removed type needed leaves with it: a 64-bit integer type the lowering declared for a
+//! base no access read takes its `Int64` along.
 //!
 //! Work is linear in the module's instructions and declarations (each value is removed at most
 //! once, each removal walks its own operands, and each function's body is read once for its
@@ -31,36 +37,17 @@
 //! charged to its ledger.
 
 use crate::budget::Meter;
-use crate::error::{Error, InternalError, InternalKind};
+use crate::error::{invariant, Error};
 use crate::spirv::ids::{BlockId, ConstId, FuncId, TypeId, Value};
 use crate::spirv::ir::{
     ConstDef, ConstKind, Constant, Decl, GlslOp, Inst, InstAt, Merge, Terminator, Type, TypedModule,
 };
 
-fn invariant(detail: impl Into<String>) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
-}
-
 /// Whether `inst` may be removed when nothing reads its result: it computes the result from its
 /// operands and has no other effect.
 pub fn removable(inst: &Inst) -> bool {
     match inst {
-        Inst::Unary { .. }
-        | Inst::Binary { .. }
-        | Inst::Select { .. }
-        | Inst::BitFieldInsert { .. }
-        | Inst::BitFieldExtract { .. }
-        | Inst::Fma { .. }
-        | Inst::Convert { .. }
-        | Inst::CompositeConstruct { .. }
-        | Inst::CompositeExtract { .. }
-        | Inst::CompositeInsert { .. }
-        | Inst::VectorExtractDynamic { .. }
-        | Inst::VectorInsertDynamic { .. }
-        | Inst::VectorShuffle { .. }
-        | Inst::Undef
-        | Inst::AccessChain { .. }
-        | Inst::ArrayLength { .. } => true,
+        Inst::Undef | Inst::AccessChain { .. } | Inst::ArrayLength { .. } => true,
         Inst::Glsl { op, .. } => !matches!(
             op,
             GlslOp::InterpolateAtCentroid
@@ -68,7 +55,7 @@ pub fn removable(inst: &Inst) -> bool {
                 | GlslOp::InterpolateAtOffset
         ),
         Inst::Load { access, .. } => !access.volatile && access.make_visible.is_none(),
-        _ => false,
+        _ => inst.is_computation(),
     }
 }
 
@@ -189,7 +176,7 @@ pub fn pure_functions(m: &TypedModule) -> Vec<bool> {
 /// null. Specialization constants and the workgroup size always stay. A plain constant is read only
 /// where [`remove_dead_keeping`] counts its readers: an SSA operand, a composite's or
 /// specialization operation's part, a variable's initializer, an instruction's constant operand
-/// ([`Inst::for_each_const`]), or an array type's length.
+/// ([`Inst::for_each_const`]), or the length of an array type that stays.
 pub fn removable_const(def: &ConstDef) -> bool {
     matches!(def.kind, ConstKind::Plain(_))
 }
@@ -203,20 +190,12 @@ pub struct DeadReport {
     pub phis: u32,
     /// Constant declarations removed.
     pub consts: u32,
-    /// Vector and function type declarations removed.
+    /// Type declarations removed.
     pub types: u32,
     /// Instructions replaced by copies of offered values.
     pub copies: u32,
     /// Functions removed because no call left in the module reaches them.
     pub funcs: u32,
-}
-
-/// Charge `n` elements of `T` to the ledger.
-fn charge<T>(meter: &mut Meter, ledger: &mut usize, n: usize) -> Result<(), Error> {
-    let bytes = n.saturating_mul(std::mem::size_of::<T>());
-    meter.charge(bytes)?;
-    *ledger = ledger.saturating_add(bytes);
-    Ok(())
 }
 
 /// Where a removable result is defined.
@@ -236,15 +215,15 @@ enum Def {
     },
 }
 
-/// Remove every dead removable instruction, dead phi, and dead removable constant of `m`, then
-/// re-derive its interface and requirements. On error `m` is unchanged.
+/// Remove every dead removable instruction, dead phi, and dead removable constant of `m`. On error
+/// `m` is unchanged.
 #[cfg(test)]
 pub fn remove_dead(m: &mut TypedModule, meter: &mut Meter) -> Result<DeadReport, Error> {
     remove_dead_keeping(m, &[], meter)
 }
 
-/// Remove every dead removable instruction, dead phi, and dead removable constant of `m`, then
-/// re-derive its interface and requirements, after weighing `offers`: each group's instructions
+/// Remove every dead removable instruction, dead phi, and dead removable constant of `m`, after
+/// weighing `offers`: each group's instructions
 /// become copies of their offered values when what that frees outweighs what it keeps alive, in
 /// words. On error `m` is unchanged.
 pub fn remove_dead_keeping(
@@ -290,7 +269,7 @@ pub struct Offer {
     pub to: Value,
 }
 
-/// The dead instructions, phis (block, index), and constants of a module, the instructions
+/// The dead instructions, phis (block, index), constants and types of a module, the instructions
 /// that become copies of offered values, and the functions no call reaches. The instructions,
 /// phis, and copies are all in functions that stay.
 struct Dead {
@@ -313,13 +292,13 @@ fn plan(
 ) -> Result<Dead, Error> {
     // Which functions are pure: read once, one state and at most one stack entry each.
     let nf = m.functions().len();
-    charge::<(bool, [usize; 4])>(meter, ledger, nf)?;
+    meter.hold::<(bool, [usize; 4])>(ledger, nf)?;
     meter.tick(u32::try_from(m.blocks().len()).unwrap_or(u32::MAX))?;
     let pure = pure_functions(m);
     let n = m.values().len();
-    charge::<u32>(meter, ledger, n)?;
+    meter.hold::<u32>(ledger, n)?;
     let mut uses = vec![0u32; n];
-    charge::<Def>(meter, ledger, n)?;
+    meter.hold::<Def>(ledger, n)?;
     let mut defs = vec![Def::None; n];
     let count = |uses: &mut Vec<u32>, v: Value| {
         if let Some(u) = uses.get_mut(v.index()) {
@@ -396,7 +375,7 @@ fn plan(
     }
     // An array type's length is read only where the type stays, which is known last: a length
     // nothing else reads leaves here, and comes back where its type stays (`unread_types`).
-    charge::<bool>(meter, ledger, n)?;
+    meter.hold::<bool>(ledger, n)?;
     let live = defs.iter().map(|d| *d != Def::None).collect();
     let mut sim = Sim {
         m,
@@ -416,7 +395,7 @@ fn plan(
         }
     }
     // The functions no call that stays reaches leave, and so does what only they read.
-    charge::<bool>(meter, ledger, nf)?;
+    meter.hold::<bool>(ledger, nf)?;
     let gone = sim.unreached(meter, ledger)?;
     sim.release(&gone, meter)?;
     let copies = sim.weigh(offers, meter, ledger)?;
@@ -438,18 +417,18 @@ fn plan(
             Def::None => {}
             Def::Inst(at) | Def::Copy { at, .. } => {
                 if !in_gone(at.block) {
-                    charge::<InstAt>(meter, ledger, 1)?;
+                    meter.hold::<InstAt>(ledger, 1)?;
                     insts.push(at);
                 }
             }
             Def::Phi { block, index } => {
                 if !in_gone(block) {
-                    charge::<(BlockId, usize)>(meter, ledger, 1)?;
+                    meter.hold::<(BlockId, usize)>(ledger, 1)?;
                     phis.push((block, index));
                 }
             }
             Def::Const(c) => {
-                charge::<ConstId>(meter, ledger, 1)?;
+                meter.hold::<ConstId>(ledger, 1)?;
                 consts.push(c);
             }
         }
@@ -458,7 +437,7 @@ fn plan(
     let mut funcs = Vec::new();
     for (fi, g) in gone.iter().enumerate() {
         if *g {
-            charge::<FuncId>(meter, ledger, 1)?;
+            meter.hold::<FuncId>(ledger, 1)?;
             funcs.push(FuncId::new(
                 u32::try_from(fi).map_err(|_| invariant("function count"))?,
             ));
@@ -488,7 +467,7 @@ fn unread_types(
 ) -> Result<Vec<TypeId>, Error> {
     let m = sim.m;
     let n = m.types().len();
-    charge::<bool>(meter, ledger, n)?;
+    meter.hold::<bool>(ledger, n)?;
     let mut used = vec![false; n];
     let mut stack: Vec<TypeId> = Vec::new();
     let mut mark = |t: TypeId, stack: &mut Vec<TypeId>| {
@@ -544,14 +523,14 @@ fn unread_types(
             }
         }
     }
-    charge::<TypeId>(meter, ledger, n)?;
+    meter.hold::<TypeId>(ledger, n)?;
     while let Some(t) = stack.pop() {
         meter.tick(1)?;
         match m.types().get(t)? {
             Type::Array { elem, len, .. } => {
                 mark(*elem, &mut stack);
                 mark(m.consts().get(*len)?.ty, &mut stack);
-                charge::<Value>(meter, ledger, 1)?;
+                meter.hold::<Value>(ledger, 1)?;
                 lengths.push(m.const_value(*len)?);
             }
             Type::Vector { elem, .. } | Type::RuntimeArray { elem, .. } => mark(*elem, &mut stack),
@@ -583,7 +562,7 @@ fn unread_types(
     for d in m.decls() {
         if let Decl::Type(t) = d {
             if !used.get(t.index()).copied().unwrap_or(true) {
-                charge::<TypeId>(meter, ledger, 1)?;
+                meter.hold::<TypeId>(ledger, 1)?;
                 out.push(*t);
             }
         }
@@ -764,7 +743,7 @@ impl Sim<'_> {
         let m = self.m;
         let nf = m.functions().len();
         let mut reached = vec![false; nf];
-        charge::<FuncId>(meter, ledger, nf)?;
+        meter.hold::<FuncId>(ledger, nf)?;
         let mut stack = vec![m.entry().func];
         if let Some(r) = reached.get_mut(m.entry().func.index()) {
             *r = true;
@@ -910,7 +889,7 @@ impl Sim<'_> {
         ledger: &mut usize,
     ) -> Result<Vec<(InstAt, Value)>, Error> {
         let mut order: Vec<&Offer> = offers.iter().collect();
-        charge::<&Offer>(meter, ledger, order.len())?;
+        meter.hold::<&Offer>(ledger, order.len())?;
         order.sort_by_key(|o| std::cmp::Reverse(o.group));
         let mut kept: Vec<(Value, InstAt, Value)> = Vec::new();
         // The undo log and the work stack, charged as they grow.
@@ -1009,7 +988,7 @@ impl Sim<'_> {
                     }
                 }
             } else {
-                charge::<(Value, InstAt, Value)>(meter, ledger, made.len())?;
+                meter.hold::<(Value, InstAt, Value)>(ledger, made.len())?;
                 kept.extend(made);
             }
             let now = self
@@ -1022,12 +1001,12 @@ impl Sim<'_> {
                         .saturating_mul(std::mem::size_of::<Value>()),
                 );
             if now > held {
-                charge::<u8>(meter, ledger, now - held)?;
+                meter.hold::<u8>(ledger, now - held)?;
                 held = now;
             }
             self.log.clear();
         }
-        charge::<(InstAt, Value)>(meter, ledger, kept.len())?;
+        meter.hold::<(InstAt, Value)>(ledger, kept.len())?;
         Ok(kept
             .into_iter()
             .filter(|(from, _, _)| self.live(*from))
@@ -1039,6 +1018,7 @@ impl Sim<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::requirements::{SpirvCapability, VkFeature};
     use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
     use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
     use crate::spirv::error::BResult;
@@ -1059,10 +1039,7 @@ mod tests {
     }
 
     fn buffer(b: &mut ModuleBuilder) -> BResult<GlobalId> {
-        let u32_ = b.ty(Type::Int {
-            width: 32,
-            signed: false,
-        })?;
+        let u32_ = b.uint_ty(32)?;
         let rta = b.ty(Type::RuntimeArray {
             elem: u32_,
             stride: Some(4),
@@ -1076,8 +1053,7 @@ mod tests {
     }
 
     fn k(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<Value> {
-        let c = fb.u32_const(v)?;
-        fb.module().const_value(c)
+        fb.u32_value(v)
     }
 
     fn word(fb: &mut FunctionBuilder<'_>, buf: GlobalId, i: u32) -> BResult<Value> {
@@ -1092,10 +1068,7 @@ mod tests {
         let mut b = ModuleBuilder::new();
         let buf = buffer(&mut b)?;
         let void = b.ty(Type::Void)?;
-        let u32_ = b.ty(Type::Int {
-            width: 32,
-            signed: false,
-        })?;
+        let u32_ = b.uint_ty(32)?;
         let mut fb = b.function(void)?;
         let p0 = word(&mut fb, buf, 0)?;
         let w0 = fb.load(p0, MemAccess::default())?;
@@ -1173,25 +1146,18 @@ mod tests {
     /// A kernel whose live code reads a `float` constant `a` (also a part of an unused vector
     /// constant) and a private variable initialized with constant vector `init`, and whose dead
     /// code reads `float` constant `b`; it also declares an unused null vector, an unused
-    /// integer, an array type whose length `len` nothing else reads, and a barrier whose scope
-    /// and semantics are constant operands. Stores `a + w0` (as bits) to word 1 and the
+    /// integer, an array type nothing has whose length `len` nothing else reads, a private
+    /// variable of an array type whose length `kept_len` nothing else reads, and a barrier whose
+    /// scope and semantics are constant operands. Stores `a + w0` (as bits) to word 1 and the
     /// variable's lane 1 to word 2.
     fn constants_kernel() -> BResult<(TypedModule, [Value; 8])> {
         let mut b = ModuleBuilder::new();
         let buf = buffer(&mut b)?;
         let void = b.ty(Type::Void)?;
-        let u32_ = b.ty(Type::Int {
-            width: 32,
-            signed: false,
-        })?;
-        let f32_ = b.ty(Type::Float { width: 32 })?;
+        let u32_ = b.uint_ty(32)?;
+        let f32_ = b.f32_ty()?;
         let v2 = b.ty(Type::Vector { elem: f32_, len: 2 })?;
-        let scalar = |b: &mut ModuleBuilder, x: f32| {
-            b.constant(Constant::Scalar {
-                ty: f32_,
-                bits: crate::spirv::ir::ConstBits(u64::from(x.to_bits())),
-            })
-        };
+        let scalar = |b: &mut ModuleBuilder, x: f32| b.scalar_const(f32_, u64::from(x.to_bits()));
         let (ka, kb, kc) = (
             scalar(&mut b, 1.5)?,
             scalar(&mut b, 2.5)?,
@@ -1206,23 +1172,14 @@ mod tests {
             parts: [kc, kc].into(),
         })?;
         let null = b.constant(Constant::Null { ty: v2 })?;
-        let int = b.constant(Constant::Scalar {
-            ty: u32_,
-            bits: crate::spirv::ir::ConstBits(77),
-        })?;
-        let len = b.constant(Constant::Scalar {
-            ty: u32_,
-            bits: crate::spirv::ir::ConstBits(5),
-        })?;
+        let int = b.scalar_const(u32_, 77)?;
+        let len = b.scalar_const(u32_, 5)?;
         b.ty(Type::Array {
             elem: u32_,
             len,
             stride: None,
         })?;
-        let kept_len = b.constant(Constant::Scalar {
-            ty: u32_,
-            bits: crate::spirv::ir::ConstBits(4),
-        })?;
+        let kept_len = b.scalar_const(u32_, 4)?;
         let kept_array = b.ty(Type::Array {
             elem: u32_,
             len: kept_len,
@@ -1272,10 +1229,11 @@ mod tests {
         Ok((b.finalize()?, values))
     }
 
-    /// The `float` constant only dead code read, the unused vector constant, the unused null, and
-    /// the unused integer leave the declarations; the `float` constant live code reads, the
-    /// initializer and its part, the array length, and the barrier's scope and semantics stay; and
-    /// the module is valid and computes what it computed.
+    /// The `float` constant only dead code read, the unused vector constant, the unused null, the
+    /// unused integer, and the array type nothing has with its length leave the declarations; the
+    /// `float` constant live code reads, the initializer and its part, the length of the array
+    /// type the variable has, and the barrier's scope and semantics stay; and the module is valid
+    /// and computes what it computed.
     #[test]
     fn dead_constants_leave_and_read_ones_stay() {
         let (mut m, [a, b, unused_vec, init, null, int, len, kept_len]) =
@@ -1333,6 +1291,7 @@ mod tests {
         let bytes = out.buffers.first().expect("buffer");
         assert_eq!(bytes.get(4..8), Some(&3.5f32.to_bits().to_le_bytes()[..]));
         assert_eq!(bytes.get(8..12), Some(&3.5f32.to_bits().to_le_bytes()[..]));
+        m.rederive().expect("the edited module's records");
         crate::spirv::serialize::serialize(m).expect("serialize");
     }
 
@@ -1344,10 +1303,7 @@ mod tests {
         let mut b = ModuleBuilder::new();
         let buf = buffer(&mut b)?;
         let void = b.ty(Type::Void)?;
-        let u32_ = b.ty(Type::Int {
-            width: 32,
-            signed: false,
-        })?;
+        let u32_ = b.uint_ty(32)?;
         let mut fb = b.function(void)?;
         let p0 = word(&mut fb, buf, 0)?;
         let w0 = fb.load(p0, MemAccess::default())?;
@@ -1372,7 +1328,7 @@ mod tests {
         fb.offer(group, from, to);
         let u2 = fb.module().ty(Type::Vector { elem: u32_, len: 2 })?;
         fb.composite_construct(u2, &[w0, w0])?;
-        // A declared pointer type no value has keeps the vector type it points to.
+        // A declared pointer type no value has, and the vector type only it points to.
         let u3 = fb.module().ty(Type::Vector { elem: u32_, len: 3 })?;
         fb.module().ty(Type::Pointer {
             class: StorageClass::Private,
@@ -1394,8 +1350,8 @@ mod tests {
     /// An offer is taken when what it frees outweighs what it keeps alive (the long chain becomes a
     /// copy of the short value) and declined otherwise (the short value stays, the long chain
     /// leaves); either way the module is valid, stores `w0`, and serializes, the vector type only
-    /// dead code used leaves while the one a declared pointer type names stays, and a second pass
-    /// changes nothing.
+    /// dead code used leaves, and so do the pointer type no value has and the vector type only it
+    /// names, and a second pass changes nothing.
     #[test]
     fn offers_are_weighed_in_words() {
         for take in [true, false] {
@@ -1432,6 +1388,7 @@ mod tests {
             let out = run(&m, &Config::default(), res).expect("run");
             let bytes = out.buffers.first().expect("buffer");
             assert_eq!(bytes.get(4..8), Some(&41u32.to_le_bytes()[..]), "{take}");
+            m.rederive().expect("the edited module's records");
             crate::spirv::serialize::serialize(m.clone()).expect("serialize");
             let mut meter = Meter::new(&crate::budget::Budget::default());
             let again = remove_dead_keeping(&mut m, &[], &mut meter).expect("dce");
@@ -1472,12 +1429,8 @@ mod tests {
 
     /// A float constant `x` in the module of `fb`, as a value.
     fn kf(fb: &mut FunctionBuilder<'_>, x: f32) -> BResult<Value> {
-        let f32_ = fb.module().ty(Type::Float { width: 32 })?;
-        let c = fb.module().constant(Constant::Scalar {
-            ty: f32_,
-            bits: crate::spirv::ir::ConstBits(u64::from(x.to_bits())),
-        })?;
-        fb.module().const_value(c)
+        let f32_ = fb.f32_ty()?;
+        fb.scalar_value(f32_, u64::from(x.to_bits()))
     }
 
     /// A kernel over two pure routines, `r(x) = x * 2` and `s(x, y) = r(x) + y + 3`: it calls
@@ -1487,11 +1440,8 @@ mod tests {
         let mut b = ModuleBuilder::new();
         let buf = buffer(&mut b)?;
         let void = b.ty(Type::Void)?;
-        let u32_ = b.ty(Type::Int {
-            width: 32,
-            signed: false,
-        })?;
-        let f32_ = b.ty(Type::Float { width: 32 })?;
+        let u32_ = b.uint_ty(32)?;
+        let f32_ = b.f32_ty()?;
         let mut fb = b.function(f32_)?;
         let x = fb.param(f32_)?;
         let two = kf(&mut fb, 2.0)?;
@@ -1533,8 +1483,9 @@ mod tests {
     /// A call of a pure function that nothing reads leaves, and its function leaves once no call
     /// that stays reaches it, with the constants and the function type only it read. With `r` still
     /// called, `s` leaves with `3.0` and its two-parameter function type; with every call of `r`
-    /// inside `s`, both leave with `2.0` and both function types. The module stays valid, computes
-    /// what it computed, and a second pass finds nothing.
+    /// inside `s`, both leave with `2.0`, both function types, and the `float` type no value
+    /// that stays has. The module stays valid, computes what it computed, and a second pass finds
+    /// nothing.
     #[test]
     fn a_dead_call_of_a_pure_routine_leaves_with_its_routine() {
         // Without `r`'s call, the call of `s` also left the bitcast it read with nothing to read,
@@ -1584,11 +1535,95 @@ mod tests {
             let bytes = out.buffers.first().expect("buffer");
             let want = if live_r { 3.0f32 } else { 1.5 };
             assert_eq!(bytes.get(4..8), Some(&want.to_bits().to_le_bytes()[..]));
+            m.rederive().expect("the edited module's records");
             crate::spirv::serialize::serialize(m.clone()).expect("serialize");
             let again = remove_dead(&mut m, &mut Meter::new(&crate::budget::Budget::default()))
                 .expect("dce");
             assert_eq!(again, DeadReport::default());
         }
+    }
+
+    /// A kernel that widens word 0 to a 64-bit integer and pairs word 0 with itself in a
+    /// `{ uint, uint }` struct, and reads neither (what a slot's direct base and address leave
+    /// when no access reads them), then stores word 0 to word 1. The 64-bit integer type and the
+    /// struct type are the dead values' alone.
+    fn wide_base_kernel() -> BResult<TypedModule> {
+        let mut b = ModuleBuilder::new();
+        let buf = buffer(&mut b)?;
+        let void = b.ty(Type::Void)?;
+        let u32_ = b.uint_ty(32)?;
+        let u64_ = b.uint_ty(64)?;
+        let pair = b.ty(Type::Struct {
+            members: [u32_, u32_].into(),
+            layout: None,
+        })?;
+        let mut fb = b.function(void)?;
+        let p0 = word(&mut fb, buf, 0)?;
+        let w0 = fb.load(p0, MemAccess::default())?;
+        fb.convert(crate::spirv::ir::ConvOp::UConvert, w0, u64_)?;
+        fb.composite_construct(pair, &[w0, w0])?;
+        let p1 = word(&mut fb, buf, 1)?;
+        fb.store(p1, w0, MemAccess::default())?;
+        fb.ret(None)?;
+        let id = fb.finish()?;
+        b.entry(
+            ExecModel::GLCompute,
+            id,
+            vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
+        )?;
+        b.finalize()
+    }
+
+    /// The 64-bit integer type and the `{ uint, uint }` struct type only dead values had leave
+    /// with them, and with the 64-bit type the module's `Int64` capability and `shaderInt64`
+    /// feature: what a module requires is derived from the types it still declares. The module
+    /// stays valid, computes what it computed, serializes with no `Int64`, and a second pass
+    /// finds nothing.
+    #[test]
+    fn a_type_only_dead_values_had_leaves_with_its_capability() {
+        let int64 = SpirvCapability::of(crate::spv::Capability::Int64);
+        let mut m = wide_base_kernel().expect("build");
+        assert!(m.requirements.spirv_capabilities.contains(&int64));
+        let report =
+            remove_dead(&mut m, &mut Meter::new(&crate::budget::Budget::default())).expect("dce");
+        assert_eq!((report.insts, report.types), (2, 2), "{report:?}");
+        let wide = (m.decls().iter()).any(|d| {
+            matches!(d, Decl::Type(t) if matches!(
+                m.types().get(*t),
+                Ok(Type::Int { width: 64, .. } | Type::Struct { layout: None, .. })
+            ))
+        });
+        assert!(
+            !wide,
+            "the 64-bit integer or the struct type stays declared"
+        );
+        m.rederive().expect("the edited module's records");
+        assert!(!m.requirements.spirv_capabilities.contains(&int64));
+        assert!(!m.requirements.features.contains(&VkFeature::ShaderInt64));
+        let profile = committed_profiles()
+            .expect("profiles")
+            .into_iter()
+            .find(|(s, _)| s == "moltenvk-m3")
+            .expect("moltenvk-m3")
+            .1;
+        assert_valid(m.clone(), &profile);
+        let res = Resources {
+            buffers: vec![Buffer {
+                slot: Some(slot(0)),
+                address: None,
+                bytes: [9u32, 0].iter().flat_map(|w| w.to_le_bytes()).collect(),
+            }],
+            push: Vec::new(),
+            spec: Default::default(),
+        };
+        let out = run(&m, &Config::default(), res).expect("run");
+        let bytes = out.buffers.first().expect("buffer");
+        assert_eq!(bytes.get(4..8), Some(&9u32.to_le_bytes()[..]));
+        let serialized = crate::spirv::serialize::serialize(m.clone()).expect("serialize");
+        assert!(!serialized.requirements.spirv_capabilities.contains(&int64));
+        let again =
+            remove_dead(&mut m, &mut Meter::new(&crate::budget::Budget::default())).expect("dce");
+        assert_eq!(again, DeadReport::default());
     }
 
     /// A call of a function that stores stays though nothing reads its result, and so does a call
@@ -1599,12 +1634,7 @@ mod tests {
         let mut b = ModuleBuilder::new();
         let buf = buffer(&mut b).expect("buffer");
         let void = b.ty(Type::Void).expect("void");
-        let u32_ = b
-            .ty(Type::Int {
-                width: 32,
-                signed: false,
-            })
-            .expect("u32");
+        let u32_ = b.uint_ty(32).expect("u32");
         let build = |b: &mut ModuleBuilder| -> BResult<()> {
             let mut fb = b.function(u32_)?;
             let x = fb.param(u32_)?;

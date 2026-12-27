@@ -42,7 +42,7 @@
 //! array order, the names, nor the functions' hashes, and differed between two M4 minis for the
 //! same program (sid15 to sid18). So the module numbers them in linking's order and records
 //! [`PrecisionNote::LinkedSamplerNumbering`](crate::pipeline::PrecisionNote::LinkedSamplerNumbering)
-//! (the runtime announces it once), as it does where a linked function may bring samplers the
+//! (the runtime's state records it), as it does where a linked function may bring samplers the
 //! groups lack (`Entry::unnumbered_linked_samplers`: an unimported function a table can hold
 //! could not be planned), and where a dynamic library's symbol, a binary function, or a
 //! function-pointer group's function brings them, whose numbering was not measured.
@@ -108,13 +108,12 @@ pub(super) fn samplers(e: &air::Entry, unmeasured: bool) -> (Vec<NumberedSampler
 mod tests {
     use crate::air::abi::SamplerState;
     use crate::budget::SPIRV_WORDS;
-    use crate::device::DevicePolicy;
     use crate::library::{FunctionConstantValue, FunctionConstantValues};
     use crate::lower::select::LowerInputs;
     use crate::metal::DataType;
     use crate::pipeline::compile::{compile_bitcode, EntryRef};
     use crate::pipeline::interface::NumberedSampler;
-    use crate::pipeline::testing::{llvm_assemble, meter, profile, AssembleError};
+    use crate::pipeline::testing::{llvm_assemble_text, meter, profile};
 
     /// The words of a constexpr sampler clamped to its edge on every axis, of minification and
     /// magnification `filter` (0 nearest, 1 linear) and mip filter `mip` (0 none, 2 linear).
@@ -279,34 +278,16 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
         )
     }
 
-    /// What a pipeline state numbers for kernel `k` of `ops` (with `states` listed), compiled
-    /// on lavapipe with the function constant `on`; `None` without `llvm-as`.
-    fn numbered(name: &str, ops: &[Op], states: &[&str], on: bool) -> Option<Vec<NumberedSampler>> {
+    /// What a pipeline state numbers for kernel `k` of `ops` (with `states` listed), compiled on
+    /// lavapipe with the function constant `on`.
+    fn numbered(name: &str, ops: &[Op], states: &[&str], on: bool) -> Vec<NumberedSampler> {
         let text = text(ops, states);
-        let dir = std::env::temp_dir().join(format!(
-            "m2v-numbered-{}-{:?}-{}",
-            std::process::id(),
-            std::thread::current().id(),
-            name.replace(' ', "-")
-        ));
-        std::fs::create_dir_all(&dir).expect("scratch");
-        let ll = dir.join("k.ll");
-        std::fs::write(&ll, &text).expect("write");
-        let bc = llvm_assemble(&ll);
-        let _ = std::fs::remove_dir_all(&dir);
-        let bc = match bc {
-            Ok(b) => b,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return None;
-            }
-            Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-        };
+        let bc = llvm_assemble_text(&text);
         let values = FunctionConstantValues::defaults().with_index(
             0,
             FunctionConstantValue::new(DataType::Bool, [u8::from(on)]),
         );
-        let p = profile("lavapipe", DevicePolicy::default()).expect("profile");
+        let p = profile("lavapipe").expect("profile");
         let a = compile_bitcode(
             &bc,
             EntryRef::Name("k"),
@@ -317,7 +298,7 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
             SPIRV_WORDS,
         )
         .unwrap_or_else(|e| panic!("{name}: {e}\n{text}"));
-        Some(a.interface.numbered_samplers.clone())
+        a.interface.numbered_samplers.clone()
     }
 
     /// The constexpr samplers come in the reverse of the order the module lists them, whatever
@@ -360,9 +341,7 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
             ("level query", &[Op::Lod("u")], &["u"], vec![constexpr("u")]),
         ];
         for (name, ops, states, expected) in cases {
-            let Some(got) = numbered(name, ops, states, false) else {
-                return;
-            };
+            let got = numbered(name, ops, states, false);
             assert_eq!(got, expected, "{name}");
         }
     }
@@ -387,9 +366,7 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
             ),
         ];
         for (name, ops, states, expected) in cases {
-            let Some(got) = numbered(name, ops, states, false) else {
-                return;
-            };
+            let got = numbered(name, ops, states, false);
             assert_eq!(got, expected, "{name}");
         }
     }
@@ -401,13 +378,9 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
             (true, vec![NumberedSampler::Read], vec![constexpr("t")]),
             (false, vec![], vec![]),
         ] {
-            let Some(got) = numbered("gated read", &[Op::GatedRead], &[], on) else {
-                return;
-            };
+            let got = numbered("gated read", &[Op::GatedRead], &[], on);
             assert_eq!(got, read, "gated read, on = {on}");
-            let Some(got) = numbered("gated sample", &[Op::GatedSample("t")], &["t"], on) else {
-                return;
-            };
+            let got = numbered("gated sample", &[Op::GatedSample("t")], &["t"], on);
             assert_eq!(got, sample, "gated sample, on = {on}");
         }
     }

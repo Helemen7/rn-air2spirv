@@ -7,9 +7,12 @@
 //!   owned fixture `engine/stage_io_tail`'s `tail_vertex_bool` returns such a struct.
 //! - Only the entry reads the `SampleMask` input: where the entry wraps the body (an interlock; the
 //!   loop over the covered samples), the body reads the entry's copy. SPIRV-Cross declares the
-//!   input a scalar in the entry and passes it to a function as an array. The owned fixtures
-//!   `engine/msf_fetch_ms`'s `msf_fetch_mask_in` (the interlocked storage form of a framebuffer
-//!   fetch) and `engine/rt6_attachmentless`'s `rt6_mark_coverage` (the loop) read it.
+//!   input a scalar in the entry and passes it to a function as an array. The owned fixture
+//!   `engine/coverage_loop`'s `cov_loop_record` (the loop) reads it.
+//! - No `OpSelect` chooses between two arrays. SPIRV-Cross writes one as an MSL conditional whose
+//!   arms are its own array type and the push block's native array, which Metal refuses. The
+//!   dispatch region of the owned fixture `engine/sampling_tail`'s `gather_dynamic_offset` is an
+//!   array the push block's tail folds into (`lower::push::fold_never_pushed`).
 //!
 //! And one form that keeps MoltenVK's pipeline creation within the ceiling: SPIRV-Cross
 //! force-inlines every function it writes, so Metal's back end compiles a routine once per call. A
@@ -18,53 +21,41 @@
 //!
 //! On macOS each MoltenVK profile's module is also converted with `spirv-cross` under MoltenVK's
 //! options and compiled with `xcrun metal`, as MoltenVK's pipeline creation does
-//! (`moltenvk_msl_compile`); a missing tool skips visibly. `llvm-as` assembles the fixtures. No
-//! GPU is used.
+//! (`moltenvk_msl_compile`). No GPU is used.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
-use crate::device::{Device, DeviceDescription, DevicePolicy, VkProperty};
+use crate::device::{Device, DeviceDescription};
 use crate::error::Error;
 use crate::library::Library;
-use crate::metal::PixelFormat;
 use crate::pipeline::testing::{
     engine_dir, link_standalone, llvm_assemble, moltenvk_msl_compile, AssembleError,
 };
-use crate::pipeline::{
-    ColorAttachmentDescriptor, ComputePipelineDescriptor, FramebufferFetchInputs,
-    FunctionDescriptor, LoweringInputs, RenderPipelineDescriptor, StageSource,
-};
-use crate::spirv::testing::{check_words_valid, is_moltenvk_capture};
+use crate::pipeline::{FunctionDescriptor, LoweringInputs, RenderPipelineDescriptor, StageSource};
+use crate::spirv::testing::check_words_valid;
 use crate::Budget;
 
-const OP_ENTRY_POINT: u32 = 15;
-const OP_TYPE_BOOL: u32 = 20;
-const OP_TYPE_FLOAT: u32 = 22;
-const OP_TYPE_VECTOR: u32 = 23;
-const OP_TYPE_STRUCT: u32 = 30;
-const OP_VARIABLE: u32 = 59;
-const OP_DECORATE: u32 = 71;
-const OP_FUNCTION: u32 = 54;
-const OP_FUNCTION_END: u32 = 56;
+const OP_ENTRY_POINT: u32 = crate::spv::Op::EntryPoint as u32;
+const OP_TYPE_BOOL: u32 = crate::spv::Op::TypeBool as u32;
+const OP_TYPE_VECTOR: u32 = crate::spv::Op::TypeVector as u32;
+const OP_TYPE_ARRAY: u32 = crate::spv::Op::TypeArray as u32;
+const OP_TYPE_STRUCT: u32 = crate::spv::Op::TypeStruct as u32;
+const OP_VARIABLE: u32 = crate::spv::Op::Variable as u32;
+const OP_DECORATE: u32 = crate::spv::Op::Decorate as u32;
+const OP_FUNCTION: u32 = crate::spv::Op::Function as u32;
+const OP_FUNCTION_END: u32 = crate::spv::Op::FunctionEnd as u32;
 const DECORATION_BUILTIN: u32 = 11;
 const BUILTIN_SAMPLE_MASK: u32 = 20;
 const STORAGE_INPUT: u32 = 1;
+const OP_SELECT: u32 = crate::spv::Op::Select as u32;
 
-fn library(name: &str) -> Option<Library> {
-    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-        Ok(b) => Some(Library::from_air(&b).expect("library")),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}.ll: {why}"),
-    }
+fn library(name: &str) -> Library {
+    Library::from_air(&llvm_assemble(&engine_dir().join(format!("{name}.ll")))).expect("library")
 }
 
 /// Every committed profile, by stem.
 fn devices() -> Vec<(String, Device)> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../metal2vulkan-validation/profiles");
+    let dir = metal2vulkan_devtools::profiles_dir();
     let mut out: Vec<(String, Device)> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         .map(|e| e.expect("profile directory entry").path())
@@ -73,7 +64,7 @@ fn devices() -> Vec<(String, Device)> {
             let stem = p.file_stem().expect("stem").to_string_lossy().into_owned();
             let text = std::fs::read_to_string(&p).expect("profile");
             let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-            let dev = Device::new(desc, DevicePolicy::default()).expect("device");
+            let dev = Device::from_queries(desc).expect("device");
             (stem, dev)
         })
         .collect();
@@ -117,6 +108,20 @@ fn structs_with_bool_vectors(words: &[u32]) -> Vec<u32> {
         .filter(|(op, o)| *op == OP_TYPE_STRUCT && o[1..].iter().any(|m| vectors.contains(m)))
         .filter_map(|(_, o)| o.first().copied())
         .collect()
+}
+
+/// How many values `words` selects between two arrays.
+fn selected_arrays(words: &[u32]) -> usize {
+    let insts = instructions(words);
+    let arrays: BTreeSet<u32> = insts
+        .iter()
+        .filter(|(op, _)| *op == OP_TYPE_ARRAY)
+        .filter_map(|(_, o)| o.first().copied())
+        .collect();
+    insts
+        .iter()
+        .filter(|(op, o)| *op == OP_SELECT && o.first().is_some_and(|ty| arrays.contains(ty)))
+        .count()
 }
 
 /// Whether a function other than the entry point names the `SampleMask` input variable.
@@ -176,9 +181,7 @@ fn compiles_as_moltenvk_msl(stem: &str, words: &[u32], what: &str) {
 /// as MoltenVK's MSL.
 #[test]
 fn a_bool_vector_member_is_held_as_words() {
-    let Some(lib) = library("stage_io_tail") else {
-        return;
-    };
+    let lib = library("stage_io_tail");
     for (stem, dev) in devices() {
         let f = FunctionDescriptor::new(lib.function("tail_vertex_bool").expect("vertex"));
         let c = match dev.compile_function(&f, &LoweringInputs::new(), &Budget::standard()) {
@@ -203,66 +206,21 @@ fn a_bool_vector_member_is_held_as_words() {
     }
 }
 
-/// `msf_fetch_mask_in` reads `[[sample_mask]]` beside a framebuffer fetch. Wherever it compiles to
-/// the interlocked storage form (the entry calls the body inside the critical section), at one and
-/// four samples, only the entry reads the `SampleMask` input; every module passes L3 and, on macOS,
-/// compiles as MoltenVK's MSL.
-#[test]
-fn only_the_entry_reads_the_coverage_of_an_interlocked_body() {
-    let Some(lib) = library("msf_fetch_ms") else {
-        return;
-    };
-    let mut wrapped = 0;
-    for (stem, dev) in devices() {
-        for samples in [1u32, 4] {
-            let what = format!("{stem} msf_fetch_mask_in at {samples}");
-            let colors = vec![Some(ColorAttachmentDescriptor::new(
-                PixelFormat::RGBA32Float,
-            ))];
-            let mut inputs = LoweringInputs::new();
-            inputs.framebuffer_fetch =
-                Some(FramebufferFetchInputs::of(0..1, &colors, false, false, 1));
-            inputs.multisampled = samples > 1;
-            let f = FunctionDescriptor::new(lib.function("msf_fetch_mask_in").expect("fragment"));
-            let c = match dev.compile_function(&f, &inputs, &Budget::standard()) {
-                Ok(c) => c,
-                Err(Error::Unsupported(_) | Error::NeedsInput(_)) => continue,
-                Err(e) => panic!("{what}: {e}"),
-            };
-            let words = link_standalone(c.artifact(), dev.profile())
-                .unwrap_or_else(|e| panic!("{what}: link: {e}"))
-                .1;
-            let functions = instructions(&words)
-                .iter()
-                .filter(|(op, _)| *op == OP_FUNCTION)
-                .count();
-            wrapped += usize::from(functions > 1);
-            assert!(!sample_mask_input_outside_entry(&words), "{what}");
-            check_words_valid(&words, &c.artifact().requirements, dev.profile())
-                .unwrap_or_else(|e| panic!("{what}: L3: {e}"));
-            compiles_as_moltenvk_msl(&stem, &words, &what);
-        }
-    }
-    assert!(wrapped >= 2, "{wrapped} interlocked modules");
-}
-
-/// The loop over the covered samples of `rt6_mark_coverage` at four samples reads the coverage in
+/// The loop over the covered samples of `cov_loop_record` at four samples reads the coverage in
 /// the entry, and the body reads the entry's copy, on every profile where it compiles; on macOS the
 /// MoltenVK profiles' modules compile as MoltenVK's MSL.
 #[test]
 fn only_the_entry_reads_the_coverage_of_a_looped_body() {
-    let Some(lib) = library("rt6_attachmentless") else {
-        return;
-    };
+    let lib = library("coverage_loop");
     let mut looped = 0;
     for (stem, dev) in devices() {
-        let what = format!("{stem} rt6_mark_coverage at 4");
+        let what = format!("{stem} cov_loop_record at 4");
         let vertex = StageSource::Function(FunctionDescriptor::new(
-            lib.function("rt6_cover").expect("vertex"),
+            lib.function("cov_cover").expect("vertex"),
         ));
         let mut d = RenderPipelineDescriptor::new(vertex);
         d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
-            lib.function("rt6_mark_coverage").expect("fragment"),
+            lib.function("cov_loop_record").expect("fragment"),
         )));
         d.raster_sample_count = 4;
         let p = match dev.compile_render_pipeline(&d, &Budget::standard()) {
@@ -283,61 +241,32 @@ fn only_the_entry_reads_the_coverage_of_a_looped_body() {
     assert!(looped >= 2, "{looped} looped modules");
 }
 
-/// `fmx_fma_precise` computes a `half` `fma` and a `half` `a * b + c` (`llvm.fmuladd`, which Metal
-/// fuses) beside their `float` forms. On a MoltenVK capture each `half` one is the device's 16-bit
-/// `Fma`, inline: the module defines no function but its entry, declares a 16-bit float, and
-/// requires `VkProperty::MetalHalfFma`; on macOS it compiles as MoltenVK's MSL. A profile that
-/// rounds a `half` under the 16-bit float controls (`QuantizeForm::Controlled`: ANV and RADV) with
-/// `shaderFmaFloat16` takes `OpFmaKHR` on 16 bits (`fma::Route::F16Khr`), inline and under no note.
-/// Every other committed profile takes the device's `float`
-/// `Fma` rounded to `half`, inline too, under `PrecisionNote::NativeFma`; it holds a 16-bit float
-/// only where it rounds a `half` through the device's conversion, measured
-/// (`QuantizeForm::Converted`) or under the float controls.
+/// `gather_dynamic_offset` reads its dispatch region, an array, from a push block whose tail folds
+/// into it on the floor's profiles: on every profile its module selects no array, passes L3, and on
+/// macOS compiles as MoltenVK's MSL.
 #[test]
-fn a_half_fused_multiply_add_is_inline_on_moltenvk() {
-    let Some(lib) = library("fmx_fma_precise") else {
-        return;
-    };
-    let mut inline = 0;
+fn no_module_selects_between_arrays() {
+    let lib = library("sampling_tail");
+    let mut compiled = 0;
     for (stem, dev) in devices() {
-        let what = format!("{stem} fmx_fma_precise");
-        let f = FunctionDescriptor::new(lib.function("fmx_fma_precise").expect("kernel"));
-        let d = ComputePipelineDescriptor::new(StageSource::Function(f));
-        let p = match dev.compile_compute_pipeline(&d, &Budget::standard()) {
-            Ok(p) => p,
+        let kernel = lib.function("gather_dynamic_offset").expect("kernel");
+        let f = FunctionDescriptor::new(kernel);
+        let c = match dev.compile_function(&f, &LoweringInputs::new(), &Budget::standard()) {
+            Ok(c) => c,
             Err(Error::Unsupported(u)) => {
-                eprintln!("{what}: refused {u:?}");
+                eprintln!("{stem}: refused {u:?}");
                 continue;
             }
-            Err(e) => panic!("{what}: {e}"),
+            Err(e) => panic!("{stem}: {e}"),
         };
-        let words = &p.stage.spirv;
-        let insts = instructions(words);
-        let functions = insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count();
-        let f16 = insts
-            .iter()
-            .any(|(op, o)| *op == OP_TYPE_FLOAT && o.get(1) == Some(&16));
-        let requires = p
-            .requirements
-            .properties
-            .contains(&VkProperty::MetalHalfFma);
-        let moltenvk = is_moltenvk_capture(&stem);
-        let converts = matches!(
-            crate::lower::arith::narrow::quantize_form(dev.profile()),
-            crate::spirv::builder::QuantizeForm::Converted
-                | crate::spirv::builder::QuantizeForm::Controlled
-        );
-        assert_eq!((requires, f16), (moltenvk, moltenvk || converts), "{what}");
-        assert_eq!(functions, 1, "{what}: only the entry");
-        let native = p
-            .stage
-            .precision_notes
-            .contains(&crate::pipeline::PrecisionNote::NativeFma);
-        let khr16 = crate::lower::arith::fma::half_route(dev.profile())
-            == crate::lower::arith::fma::Route::F16Khr;
-        assert_eq!(native, !moltenvk && !khr16, "{what}");
-        inline += usize::from(moltenvk);
-        compiles_as_moltenvk_msl(&stem, words, &what);
+        let words = link_standalone(c.artifact(), dev.profile())
+            .unwrap_or_else(|e| panic!("{stem}: link: {e}"))
+            .1;
+        compiled += 1;
+        assert_eq!(selected_arrays(&words), 0, "{stem}");
+        check_words_valid(&words, &c.artifact().requirements, dev.profile())
+            .unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
+        compiles_as_moltenvk_msl(&stem, &words, &format!("{stem} gather_dynamic_offset"));
     }
-    assert_eq!(inline, 1, "the MoltenVK capture");
+    assert!(compiled >= 2, "{compiled} modules");
 }

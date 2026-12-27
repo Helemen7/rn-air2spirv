@@ -2,9 +2,11 @@
 //!
 //! The owned fixture `engine/gsm2_quad_ops` (Apple's compiler's AIR of our own MSL) goes
 //! through the whole pipeline and its kernels run on the CPU interpreter in every kernel tier: the
-//! `Direct` tier at 32 lanes on `moltenvk-m3`, the `Cluster32` tier at 64 lanes on a wave64-only
-//! device, and the `Emulated` tier on `lavapipe` at 8, 16, 32 and 64 lanes, in both scheduling
-//! orders. Every word is checked against Metal's answers as measured on the M3 Max and the M4:
+//! `Direct` tier at 32 lanes on `moltenvk-m3`, the `Direct` tier with no pinned size at the sizes
+//! the device gives on `lavapipe` (8 lanes) and an Intel profile (8, 16 and 32 lanes), the
+//! `Cluster32` tier at 64 lanes on a wave64-only device, and the emulated-simdgroups variant on
+//! `lavapipe` at 8, 16, 32 and 64 lanes, in both scheduling orders. Every word is checked against
+//! Metal's answers as measured on the M3 Max and the M4:
 //! - a quad is four aligned lanes; quad lane `q` of thread `t` is `t & 3`;
 //! - a quad fill is the simdgroup fill within the quad for a modulo of 2 or 4, the only moduli
 //!   the cases use (the others: `tests::engine_fill_moduli`); rotate up by `d` reads quad lane
@@ -21,19 +23,19 @@
 //! The float inputs are 1, -1, 2, -2, 0.5 and -0.5, so every sum and product of any association
 //! order is exact; integer products wrap. Fills and rotations run over full quads, the rest also
 //! over a threadgroup of 42, whose last quad holds two threads. No GPU is used.
-//!
-//! `llvm-as` assembles the fixture; a missing tool skips visibly.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::device::subgroup::Tier;
-use crate::device::{DevicePolicy, DeviceProfile};
+use crate::device::DeviceProfile;
 use crate::lower::arith::legal::f64_to_f16;
 use crate::lower::select::Plan;
-use crate::pipeline::sym::{Axis, ResourceKind, ResourceSlot, SpecKey, Stage};
-use crate::pipeline::testing::{engine_dir, llvm_assemble, profile, typed_module, AssembleError};
-use crate::pipeline::PrecisionNote;
+use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::testing::{
+    engine_dir, le_bytes, llvm_assemble, profile, typed_module_with, wave64,
+};
+use crate::pipeline::{LoweringInputs, PrecisionNote};
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
 use crate::spirv::ir::TypedModule;
 
@@ -118,10 +120,6 @@ fn f32s(v: &[f64]) -> Vec<u8> {
     v.iter().flat_map(|&x| (x as f32).to_le_bytes()).collect()
 }
 
-fn u32s(v: &[u32]) -> Vec<u8> {
-    v.iter().flat_map(|w| w.to_le_bytes()).collect()
-}
-
 /// Whether thread `t` takes `quad_ops_divergent`'s arm: quad `k` runs the lanes of mask `k mod 16`.
 fn masked(t: u32) -> bool {
     (((t / 4) % 16) >> (t & 3)) & 1 == 1
@@ -158,7 +156,7 @@ fn expected(entry: &str, local: u32, dm: &[u32; 8]) -> Vec<u8> {
             "quad_typed_fills" => {
                 let half = |v: f64| u32::from(f64_to_f16(v));
                 let ix = |u: u32| xi(u) as i32;
-                out.extend(u32s(&[
+                out.extend(le_bytes(&[
                     fill(t, true, dm[0], dm[1], ix, |u| ix(u) + 1000) as u32,
                     fill(t, false, 1, 4, |u| ix(u) as i16, |_| 7) as i32 as u32,
                     half(fill(t, true, 2, 4, |u| f64::from(ix(u)), |_| -1.0))
@@ -166,7 +164,7 @@ fn expected(entry: &str, local: u32, dm: &[u32; 8]) -> Vec<u8> {
                     u32::from(fill(t, false, 1, 2, |u| xi(u) as u8, |_| 9)),
                 ]));
             }
-            "quad_bitwise" => out.extend(u32s(&[
+            "quad_bitwise" => out.extend(le_bytes(&[
                 g.clone().fold(!0, |a, u| a & xi(u)),
                 g.clone().fold(0, |a, u| a | xi(u)),
                 g.clone().fold(0, |a, u| a ^ xi(u)),
@@ -196,7 +194,7 @@ fn expected(entry: &str, local: u32, dm: &[u32; 8]) -> Vec<u8> {
                     out.extend(f64_to_f16(v).to_le_bytes());
                 }
             }
-            "quad_int_scans" => out.extend(u32s(&[
+            "quad_int_scans" => out.extend(le_bytes(&[
                 iprod(g.clone(), xi),
                 isum(b..t + 1, xi),
                 isum(b..t, xi),
@@ -215,7 +213,7 @@ fn expected(entry: &str, local: u32, dm: &[u32; 8]) -> Vec<u8> {
                         fsum((b..t).filter(|&u| masked(u)), xf),
                         fprod((b..t + 1).filter(|&u| masked(u)), xf),
                     ]));
-                    out.extend(u32s(&[
+                    out.extend(le_bytes(&[
                         on().fold(0, |a, u| a | (u << 8)) | 0x4000_0000,
                         on().fold(0, |a, u| a ^ u) | 0x4000_0000,
                     ]));
@@ -225,7 +223,7 @@ fn expected(entry: &str, local: u32, dm: &[u32; 8]) -> Vec<u8> {
             }
             "quad_first_in_a_speculated_arm" => {
                 let on = |u: &u32| !u.is_multiple_of(3);
-                out.extend(u32s(&[if on(&t) {
+                out.extend(le_bytes(&[if on(&t) {
                     g.clone().next().expect("the calling lane's quad") * 10 + 1
                 } else {
                     7777
@@ -264,7 +262,7 @@ fn run_entry(
     let bytes = [
         input(entry, local),
         vec![0xAB; expected(entry, local, dm).len()],
-        u32s(dm),
+        le_bytes(dm),
     ];
     run_buffers(entry, plan, m, local, lanes, bytes)
 }
@@ -280,10 +278,7 @@ fn run_buffers(
     bytes: [Vec<u8>; 3],
 ) -> Vec<u8> {
     let mut spec = BTreeMap::new();
-    for (a, v) in [Axis::X, Axis::Y, Axis::Z].into_iter().zip([local, 1, 1]) {
-        spec.insert(SpecKey::LocalSize(a), u64::from(v));
-    }
-    spec.insert(SpecKey::FlatLocalSize, u64::from(local));
+    spec.extend(crate::pipeline::threadgroup_constants([local, 1, 1]));
     let res = Resources {
         buffers: bytes
             .into_iter()
@@ -301,6 +296,7 @@ fn run_buffers(
         push: vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)],
         spec,
     };
+    let res = super::identity_harness::bind(m, res, &Default::default());
     let mut outs = Vec::new();
     for order in [Order::Forward, Order::Reverse] {
         let cfg = Config {
@@ -330,28 +326,35 @@ const KERNELS: [(&str, &[u32], &[[u32; 8]]); 9] = [
     ("quad_first_in_a_speculated_arm", &[64], &[DM_A]),
 ];
 
-/// The fixture's bitcode, or `None` (reported) where `llvm-as` is missing.
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("gsm2_quad_ops.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the fixture: {why}"),
-    }
+/// The fixture's bitcode.
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("gsm2_quad_ops.ll"))
 }
 
-/// Every kernel of the fixture under `p`, planned in `tier`, at each of `widths`, and
-/// [`reductions_in_metal_s_order`].
-fn run_kernels(p: &DeviceProfile, tier: Tier, widths: &[SubgroupSize]) {
-    let Some(bc) = fixture() else {
-        return;
-    };
-    reductions_in_metal_s_order(&bc, p, tier, widths);
+/// Every kernel of the fixture under `p` and lowering inputs `inputs`, planned in `tier`, at
+/// each of `widths` (a module that pins 32 lanes at 32 alone), and
+/// [`reductions_in_metal_s_order`]. Returns how many kernels took their quads from the subgroup at
+/// the size the device gives (a varying size).
+fn run_kernels(
+    p: &DeviceProfile,
+    inputs: &LoweringInputs,
+    tier: Tier,
+    widths: &[SubgroupSize],
+) -> usize {
+    let bc = fixture();
+    reductions_in_metal_s_order(&bc, p, inputs, tier, widths);
+    let mut varying = 0;
     for (entry, locals, pairs) in KERNELS {
-        let (plan, m) = typed_module(&bc, entry, p).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        let (plan, m) =
+            typed_module_with(&bc, entry, p, inputs).unwrap_or_else(|e| panic!("{entry}: {e}"));
         assert_eq!(plan.simd.1, tier, "{entry}");
+        varying += usize::from(plan.subgroup.varying);
+        let pinned = [SubgroupSize::W32];
+        let widths = if plan.subgroup.size == Some(32) {
+            &pinned[..]
+        } else {
+            widths
+        };
         for &lanes in widths {
             for &local in locals {
                 for dm in pairs {
@@ -365,6 +368,7 @@ fn run_kernels(p: &DeviceProfile, tier: Tier, widths: &[SubgroupSize]) {
             }
         }
     }
+    varying
 }
 
 /// Thread `t`'s input of [`reductions_in_metal_s_order`]: each quad holds `1, 2^24, 1, -2^24`,
@@ -388,9 +392,16 @@ fn tree(xs: [Option<f32>; 4], op: fn(f32, f32) -> f32) -> f32 {
 /// [`ordered`] inputs, over full quads and a threadgroup of 42 whose last quad holds two threads:
 /// Metal's `(x0 + x1) + (x2 + x3)` (measured), bit for bit; so the module records no
 /// `ReductionOrder`.
-fn reductions_in_metal_s_order(bc: &[u8], p: &DeviceProfile, tier: Tier, widths: &[SubgroupSize]) {
+fn reductions_in_metal_s_order(
+    bc: &[u8],
+    p: &DeviceProfile,
+    inputs: &LoweringInputs,
+    tier: Tier,
+    widths: &[SubgroupSize],
+) {
     let entry = "quad_float_scans";
-    let (plan, m) = typed_module(bc, entry, p).unwrap_or_else(|e| panic!("{entry}: {e}"));
+    let (plan, m) =
+        typed_module_with(bc, entry, p, inputs).unwrap_or_else(|e| panic!("{entry}: {e}"));
     assert_eq!(plan.simd.1, tier, "{entry}");
     assert!(
         !plan.precision.contains(&PrecisionNote::ReductionOrder),
@@ -400,7 +411,7 @@ fn reductions_in_metal_s_order(bc: &[u8], p: &DeviceProfile, tier: Tier, widths:
     for &lanes in widths {
         for local in [64, 42] {
             let input = (0..local).flat_map(|t| ordered(t).to_le_bytes()).collect();
-            let bytes = [input, vec![0xAB; 32 * local as usize], u32s(&DM_A)];
+            let bytes = [input, vec![0xAB; 32 * local as usize], le_bytes(&DM_A)];
             let got = run_buffers(entry, &plan, &m, local, lanes, bytes);
             for t in 0..local {
                 let xs = std::array::from_fn(|j| {
@@ -426,26 +437,57 @@ fn reductions_in_metal_s_order(bc: &[u8], p: &DeviceProfile, tier: Tier, widths:
 
 #[test]
 fn quad_operations_run_direct_at_32_lanes() {
-    let p = profile("moltenvk-m3", DevicePolicy::default()).expect("profile");
-    run_kernels(&p, Tier::Direct, &[SubgroupSize::W32]);
+    let p = profile("moltenvk-m3").expect("profile");
+    run_kernels(
+        &p,
+        &LoweringInputs::new(),
+        Tier::Direct,
+        &[SubgroupSize::W32],
+    );
 }
 
 /// Each 64-lane subgroup holds two Metal simdgroups; a quad is four aligned lanes in either.
 #[test]
 fn quad_operations_run_cluster32_at_64_lanes() {
     run_kernels(
-        &super::engine_simd::wave64(),
+        &wave64(),
+        &LoweringInputs::new(),
         Tier::Cluster32,
         &[SubgroupSize::W64],
     );
 }
 
-/// `lavapipe` cannot pin 32 lanes: the quads are emulated through workgroup memory.
+/// Every kernel of the fixture is quad-only: where the kernel stage's narrowest subgroup is below
+/// 32 lanes (`lavapipe`'s 8; the Intel profiles' 8 to 32) it takes its quads from the subgroup at
+/// the size the device gives, the `Direct` tier with no pinned size, and one module computes
+/// Metal's answers at every size the device may run. A kernel that pins 32 lanes runs at 32 alone.
+#[test]
+fn quad_operations_run_direct_at_the_size_the_device_gives() {
+    use SubgroupSize::{W16, W32, W8};
+    for (stem, widths) in [
+        ("lavapipe", &[W8][..]),
+        ("intel-irisxe-rplp-anv", &[W8, W16, W32][..]),
+    ] {
+        let p = profile(stem).expect("profile");
+        let varying = run_kernels(&p, &LoweringInputs::new(), Tier::Direct, widths);
+        println!(
+            "{stem}: {varying} of {} kernels at the size the device gives",
+            KERNELS.len()
+        );
+        assert!(varying > 0, "{stem}");
+    }
+}
+
+/// A threadgroup that is not a multiple of `lavapipe`'s 8 lanes runs the emulated-simdgroups
+/// variant: the quads are emulated through workgroup memory.
 #[test]
 fn quad_operations_run_emulated_at_every_width() {
-    let p = profile("lavapipe", DevicePolicy::default()).expect("profile");
+    let p = profile("lavapipe").expect("profile");
+    let mut inputs = LoweringInputs::new();
+    inputs.emulated_simdgroups = true;
     run_kernels(
         &p,
+        &inputs,
         Tier::Emulated,
         &[
             SubgroupSize::W8,

@@ -4,6 +4,7 @@ use super::families::{tys, Tys};
 use super::{assert_spirv_valid, compute, cval, finish_compute, int, key, slot, vec};
 use crate::device::requirements::SpirvCapability;
 use crate::pipeline::sym::ResourceKind;
+use crate::pipeline::testing::spirv_insts;
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::ids::{GlobalId, TypeId, Value};
 use crate::spirv::ir::{
@@ -47,7 +48,7 @@ pub(super) fn image_ty(b: &mut ModuleBuilder, sampled_type: TypeId, i: Img) -> T
 
 pub(super) fn texture(b: &mut ModuleBuilder, index: u32, ty: TypeId) -> GlobalId {
     b.resource(
-        slot(ResourceKind::Texture, index),
+        slot(crate::spirv::testing::heap_image(), index),
         StorageClass::UniformConstant,
         ty,
     )
@@ -57,7 +58,7 @@ pub(super) fn texture(b: &mut ModuleBuilder, index: u32, ty: TypeId) -> GlobalId
 pub(super) fn sampler(b: &mut ModuleBuilder, index: u32) -> GlobalId {
     let ty = b.ty(Type::Sampler).expect("sampler");
     b.resource(
-        slot(ResourceKind::Sampler, index),
+        slot(crate::spirv::testing::heap_sampler(), index),
         StorageClass::UniformConstant,
         ty,
     )
@@ -281,126 +282,6 @@ fn sampling_in_fragment() {
     assert_spirv_valid(b.finalize().expect("finalize"));
 }
 
-/// The sparse form of every access (sample with and without `Dref`, implicit and explicit LOD,
-/// gather, dref gather, fetch, storage read) and `OpImageSparseTexelsResident` of its code validate
-/// and declare `SparseResidency`, which the registry gates on `shaderResourceResidency`; a sparse
-/// fetch of a texel buffer and a residency test of a value that is no `u32` code are refused.
-#[test]
-fn sparse_accesses_and_residency() {
-    let mut b = ModuleBuilder::new();
-    let t = tys(&mut b);
-    let smp = sampler(&mut b, 0);
-    let kinds = [
-        SAMPLED_2D,
-        Img {
-            depth: true,
-            ..SAMPLED_2D
-        },
-        Img {
-            usage: ImageUsage::Storage,
-            format: ImageFormat::Rgba32f,
-            ..SAMPLED_2D
-        },
-        Img {
-            dim: Dim::Buffer,
-            ..SAMPLED_2D
-        },
-    ];
-    let g: Vec<GlobalId> = kinds
-        .iter()
-        .enumerate()
-        .map(|(i, k)| {
-            let ty = image_ty(&mut b, t.f32_, *k);
-            texture(&mut b, i as u32, ty)
-        })
-        .collect();
-    let out = b
-        .io(key("color"), IoDir::Output, t.vec4, IoDecor::default())
-        .expect("output");
-    let mut f = b.function(t.void).expect("main");
-    let x = fvec(&mut f, &t, 1);
-    let c2 = fvec(&mut f, &t, 2);
-    let i2 = ivec(&mut f, 2, 0);
-    let zero = cval(&mut f, t.i32_, 0);
-    let none = ImageOperands::default();
-    let lod = ImageOperands {
-        lod: Some(x),
-        ..none
-    };
-    let s = load_global(&mut f, smp);
-    let mut results = Vec::new();
-    let img = load_global(&mut f, g[0]);
-    let si = f.sampled_image(img, s).expect("sampled image");
-    results.push(
-        f.sparse_sample(si, c2, None, &none)
-            .expect("sparse implicit"),
-    );
-    results.push(
-        f.sparse_sample(si, c2, None, &lod)
-            .expect("sparse explicit"),
-    );
-    results.push(f.sparse_gather(si, c2, 1, &none).expect("sparse gather"));
-    let level = ImageOperands {
-        lod: Some(zero),
-        ..none
-    };
-    results.push(f.sparse_fetch(img, i2, &level).expect("sparse fetch"));
-    let img = load_global(&mut f, g[1]);
-    let si = f.sampled_image(img, s).expect("sampled image");
-    results.push(
-        f.sparse_sample(si, c2, Some(x), &none)
-            .expect("sparse dref"),
-    );
-    results.push(
-        f.sparse_sample(si, c2, Some(x), &lod)
-            .expect("sparse dref explicit"),
-    );
-    results.push(
-        f.sparse_dref_gather(si, c2, x, &none)
-            .expect("sparse dref gather"),
-    );
-    let img = load_global(&mut f, g[2]);
-    results.push(
-        f.sparse_read(img, i2, &none, TexelMemory::PRIVATE)
-            .expect("sparse read"),
-    );
-    let img = load_global(&mut f, g[3]);
-    assert!(f.sparse_fetch(img, zero, &none).is_err(), "texel buffer");
-    assert!(f.texels_resident(x).is_err(), "a float code");
-    let mut all = None;
-    for r in &results {
-        let code = f.composite_extract(*r, &[0]).expect("code");
-        let resident = f.texels_resident(code).expect("resident");
-        all = Some(match all {
-            None => resident,
-            Some(a) => f
-                .binary(crate::spirv::ir::BinOp::LogicalAnd, a, resident)
-                .expect("and"),
-        });
-    }
-    let texel = f.composite_extract(results[0], &[1]).expect("texel");
-    let null = f
-        .module()
-        .constant(crate::spirv::ir::Constant::Null { ty: t.vec4 })
-        .expect("null");
-    let null = f.module().const_value(null).expect("null value");
-    let v = f.select(all.expect("codes"), texel, null).expect("select");
-    let po = f.module().global_value(out).expect("out");
-    f.store(po, v, MemAccess::default()).expect("store");
-    f.ret(None).expect("ret");
-    let main = f.finish().expect("finish");
-    b.entry(ExecModel::Fragment, main, vec![]).expect("entry");
-    let m = b.finalize().expect("finalize");
-    let req = &m.requirements;
-    assert!(req.spirv_capabilities.contains(&SpirvCapability::of(
-        crate::spv::Capability::SparseResidency
-    )));
-    assert!(req
-        .features
-        .contains(&crate::device::requirements::VkFeature::ShaderResourceResidency));
-    assert_spirv_valid(m);
-}
-
 #[test]
 fn fetch_read_write_and_queries() {
     let mut b = ModuleBuilder::new();
@@ -572,8 +453,6 @@ fn image_atomics() {
         let tp = f.image_texel_pointer(pf, c2, zero).expect("texel pointer");
         f.atomic(AtomicOp::Exchange, tp, Scope::Device, r, x)
             .expect("float exchange");
-        f.atomic(AtomicOp::FAdd, tp, Scope::Device, r, x)
-            .expect("float add");
     });
     assert_spirv_valid(finish_compute(b, main));
 }
@@ -634,7 +513,8 @@ fn non_uniform_descriptor_array_elements() {
         ),
     );
     let single_ty = image_ty(&mut b, t.f32_, SAMPLED_2D);
-    let single = texture(&mut b, 0, single_ty);
+    // Beside the sampled array, which is the class's symbol at index 0.
+    let single = texture(&mut b, 1, single_ty);
     let main = compute(&mut b, |f| {
         let h = super::gid_x(f);
         let coord = ivec(f, 2, 0);
@@ -692,25 +572,22 @@ fn non_uniform_descriptor_array_elements() {
     }
     let words = assert_spirv_valid(m);
     // `OpDecorate %x NonUniform` (decoration 5300): two access chains and two loads.
-    let mut i = 5;
     let mut decorated = 0;
-    while i < words.len() {
-        let n = (words[i] >> 16) as usize;
-        if words[i] & 0xFFFF == crate::spv::Op::Decorate as u32
-            && words.get(i + 2) == Some(&(crate::spv::Decoration::NonUniform as u32))
+    for inst in spirv_insts(&words) {
+        if inst[0] & 0xFFFF == crate::spv::Op::Decorate as u32
+            && inst.get(2) == Some(&(crate::spv::Decoration::NonUniform as u32))
         {
             decorated += 1;
         }
-        i += n.max(1);
     }
     assert_eq!(decorated, 4);
 }
 
 /// A non-uniform element reaches the instruction consuming it decorated through every value that
-/// carries it (VUID-RuntimeSpirv-NonUniform-06274): the chain, its loaded image, a sampled image
-/// of that image and the sampled image's `OpImage`, and an image texel pointer an atomic uses.
-/// The builder refuses the uses that would carry one undecorated (a call argument, a composite
-/// part).
+/// carries it (VUID-RuntimeSpirv-None-10148 and VUID-RuntimeSpirv-subgroupSize-10149): the chain,
+/// its loaded image, a sampled image of that image and the sampled image's `OpImage`, and an image
+/// texel pointer an atomic uses. The builder refuses the uses that would carry one undecorated (a
+/// call argument, a composite part).
 #[test]
 fn non_uniform_elements_are_decorated_through_what_carries_them() {
     use crate::pipeline::sym::{HandleClass, ImageAccess, ImageDim, ImageHandleClass};
@@ -805,16 +682,13 @@ fn non_uniform_elements_are_decorated_through_what_carries_them() {
     let want: std::collections::BTreeSet<Value> = carried.into_iter().collect();
     assert_eq!(m.non_uniform, want);
     let words = assert_spirv_valid(m);
-    let mut i = 5;
     let mut decorated = 0;
-    while i < words.len() {
-        let n = (words[i] >> 16) as usize;
-        if words[i] & 0xFFFF == crate::spv::Op::Decorate as u32
-            && words.get(i + 2) == Some(&(crate::spv::Decoration::NonUniform as u32))
+    for inst in spirv_insts(&words) {
+        if inst[0] & 0xFFFF == crate::spv::Op::Decorate as u32
+            && inst.get(2) == Some(&(crate::spv::Decoration::NonUniform as u32))
         {
             decorated += 1;
         }
-        i += n.max(1);
     }
     assert_eq!(decorated, 6);
 
@@ -865,8 +739,8 @@ fn non_uniform_elements_are_decorated_through_what_carries_them() {
     });
 }
 
-/// A non-uniform element of a storage-buffer array of blocks (the function-table heap): the
-/// element's chain and the chain into it are decorated `NonUniform`, and the load, the store, and
+/// A non-uniform element of a descriptor array of storage-buffer blocks: the element's chain and
+/// the chain into it are decorated `NonUniform`, and the load, the store, and
 /// `OpArrayLength` read through them; a word loaded from it is data, undecorated, which a `select`
 /// may take. The module requires `ShaderNonUniform` and storage-buffer non-uniform indexing (not
 /// its dynamic one), and `spirv-val` accepts it.
@@ -939,16 +813,13 @@ fn non_uniform_storage_buffer_elements() {
         .features
         .contains(&VkFeature::ShaderStorageBufferArrayNonUniformIndexing));
     let words = assert_spirv_valid(m);
-    let mut i = 5;
     let mut decorated = 0;
-    while i < words.len() {
-        let n = (words[i] >> 16) as usize;
-        if words[i] & 0xFFFF == crate::spv::Op::Decorate as u32
-            && words.get(i + 2) == Some(&(crate::spv::Decoration::NonUniform as u32))
+    for inst in spirv_insts(&words) {
+        if inst[0] & 0xFFFF == crate::spv::Op::Decorate as u32
+            && inst.get(2) == Some(&(crate::spv::Decoration::NonUniform as u32))
         {
             decorated += 1;
         }
-        i += n.max(1);
     }
     assert_eq!(decorated, 2);
 }

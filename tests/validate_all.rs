@@ -18,18 +18,16 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 fn spirv_val_path() -> String {
-    if let Ok(p) = std::env::var("RN_SPIRV_VAL") {
-        if !p.is_empty() {
-            return p;
+    for name in ["RN_SPIRV_VAL", "SPIRV_VAL"] {
+        if let Ok(path) = std::env::var(name) {
+            if !path.is_empty() {
+                return path;
+            }
         }
     }
-    for cand in [
-        "/Users/darren/RedNavi/build/Release/vk/spirv-val",
-        "/Users/Shared/rednavi-air/vk-upstream64/spirv-val",
-    ] {
-        if Path::new(cand).is_file() {
-            return cand.to_string();
-        }
+    let shared = "/Users/Shared/rednavi-air/vk-upstream64/spirv-val";
+    if Path::new(shared).is_file() {
+        return shared.to_string();
     }
     "spirv-val".to_string()
 }
@@ -89,6 +87,7 @@ fn io_locations(words: &[u32]) -> (BTreeSet<u32>, BTreeSet<u32>) {
 }
 
 #[test]
+#[ignore = "requires /System/Library metallibs"]
 fn validate_all_system_metallibs() {
     let mut total_ok = 0usize;
     let mut total_val_fail = 0usize;
@@ -150,6 +149,7 @@ fn validate_all_system_metallibs() {
 }
 
 #[test]
+#[ignore = "requires /System/Library metallibs"]
 fn validate_windowserver_render_pairs() {
     let cd = std::fs::read("/System/Library/Frameworks/CoreDisplay.framework/Versions/A/Resources/default.metallib").unwrap();
     let sl = std::fs::read("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/SkyLightShaders.air64.metallib").unwrap();
@@ -345,8 +345,9 @@ fn has_opcode(words: &[u32], opcode: u32) -> bool {
 }
 
 #[test]
+#[ignore = "requires /System/Library metallibs"]
 fn validate_vulkan13_wave32_ubo_and_rba2() {
-    assert_eq!(rn_air_abi_version(), 3, "expected ABI version 3");
+    assert_eq!(rn_air_abi_version(), 4, "expected ABI version 4");
 
     // 1. Check SkyLight + QuartzCore for UBO lowering (kind == 10) and zero software OpArrayLength (op 68).
     let mut ubo_bindings = 0usize;

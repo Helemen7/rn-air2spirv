@@ -11,9 +11,10 @@ use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopCtx, LoopSpec};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::ids::{BlockId, FuncId, GlobalId, TypeId, Value};
 use crate::spirv::ir::{
-    natural_layout, AtomicOp, BinOp, Block, ConstBits, Constant, ConvOp, DerivOp, ExecMode,
-    ExecModel, Inst, InstNode, IoDir, LayoutRule, MemAccess, Merge, Scope, Semantics, StorageClass,
-    Terminator, Type, TypedModule, UnOp, ValueDef, ValueOrigin,
+    natural_layout, AtomicOp, BinOp, Block, ConstBits, Constant, ConvOp, DerivOp, Dim, ExecMode,
+    ExecModel, ImageOperands, ImageType, ImageUsage, Inst, InstNode, IoDir, LayoutRule, MemAccess,
+    Merge, Scope, Semantics, StorageClass, Terminator, Type, TypedModule, UnOp, ValueDef,
+    ValueOrigin,
 };
 use crate::spirv::testing::{assert_valid, committed_profiles};
 
@@ -747,7 +748,7 @@ fn the_subgroup_facts_stand_only_with_their_requirement() {
         size: Some(32),
         full_subgroups: true,
         local_size_multiple: 32,
-        metal_vertex_simdgroups: false,
+        varying: false,
     };
     let k = kernel_with(Some(pinned));
     let r = &k.m.requirements;
@@ -955,7 +956,12 @@ fn workgroup_initialized() -> TypedModule {
 fn workgroup_initializers_need_zero_initialize_workgroup_memory() {
     let m = workgroup_initialized();
     structure(&m).expect("structurally valid");
-    let floor = profile("vk12-floor");
+    // The runtime's floor without the feature, which the floor requires: a device below it.
+    let floor = crate::pipeline::testing::profile_without(
+        "runtime-floor",
+        &[VkFeature::ShaderZeroInitializeWorkgroupMemory],
+    )
+    .expect("profile");
     assert!(!floor
         .fields()
         .enabled
@@ -982,6 +988,48 @@ fn workgroup_initializers_need_zero_initialize_workgroup_memory() {
     for (stem, p) in with {
         assert_eq!(check(&m, &p, &mut meter()).map(|_| ()), Ok(()), "{stem}");
         assert_valid(workgroup_initialized(), &p);
+    }
+}
+
+/// A `Workgroup` initializer other than `OpConstantNull` breaks a rule on every profile, one with
+/// `shaderZeroInitializeWorkgroupMemory` too (`VUID-StandaloneSpirv-OpVariable-04734`).
+#[test]
+fn a_workgroup_initializer_is_only_a_null() {
+    let m = compute(|f, t| {
+        let one = f
+            .module()
+            .constant(Constant::Scalar {
+                ty: t.u32_,
+                bits: ConstBits(1),
+            })
+            .expect("one");
+        let g = f
+            .module()
+            .plain_global(StorageClass::Workgroup, t.u32_, Some(one))
+            .expect("workgroup");
+        let p = f.module().global_value(g).expect("global");
+        f.load(p, MemAccess::default()).expect("load")
+    });
+    structure(&m).expect("structurally valid");
+    let with: Vec<_> = committed_profiles()
+        .expect("profiles")
+        .into_iter()
+        .filter(|(_, p)| {
+            p.fields()
+                .enabled
+                .features
+                .contains(&VkFeature::ShaderZeroInitializeWorkgroupMemory)
+        })
+        .collect();
+    assert!(!with.is_empty());
+    for (stem, p) in with {
+        assert_eq!(
+            check(&m, &p, &mut meter()),
+            Err(VerifyError::Rule(Violation::WorkgroupInitializer(
+                GlobalId::new(1)
+            ))),
+            "{stem}"
+        );
     }
 }
 
@@ -1089,4 +1137,90 @@ fn an_atomic_on_a_converted_address_is_not_a_place() {
         violation(&m),
         Violation::AtomicNotPlace { ptr: bare, block }
     );
+}
+
+// ---- Non-uniform results ----
+
+/// A kernel that fetches a texel of element `out[0]` of a runtime array of images, reached through a
+/// non-uniform access chain.
+fn heap_fetch() -> TypedModule {
+    let mut b = ModuleBuilder::new();
+    let t = tys(&mut b);
+    let out = ssbo(&mut b, t.u32_);
+    let image = b
+        .ty(Type::Image(ImageType {
+            sampled_type: t.u32_,
+            dim: Dim::D2,
+            depth: false,
+            arrayed: false,
+            multisampled: false,
+            usage: ImageUsage::Sampled,
+            format: crate::spv::ImageFormat::Unknown,
+        }))
+        .expect("image type");
+    let array = b
+        .ty(Type::RuntimeArray {
+            elem: image,
+            stride: None,
+        })
+        .expect("image array type");
+    let slot = ResourceSlot {
+        stage: Stage::Kernel,
+        kind: crate::spirv::testing::heap_image(),
+        index: 0,
+    };
+    let images = (b.resource(slot, StorageClass::UniformConstant, array)).expect("images");
+    let uvec2 = b
+        .ty(Type::Vector {
+            elem: t.u32_,
+            len: 2,
+        })
+        .expect("uvec2");
+    let mut f = b.function(t.void).expect("main");
+    let zero = konst(&mut f, t.u32_, 0);
+    let word = {
+        let p = f.module().global_value(out).expect("out");
+        let p = f.access_chain(p, &[zero, zero]).expect("word");
+        f.load(p, MemAccess::default()).expect("element")
+    };
+    let p = f.module().global_value(images).expect("images");
+    let p = f.access_chain_non_uniform(p, word).expect("chain");
+    let img = f.load(p, MemAccess::default()).expect("image");
+    let at = f.composite_construct(uvec2, &[zero, zero]).expect("texel");
+    let ops = ImageOperands {
+        lod: Some(zero),
+        ..ImageOperands::default()
+    };
+    let texel = f.fetch(img, at, &ops).expect("fetch");
+    let v = f.composite_extract(texel, &[0]).expect("lane");
+    store_at(&mut f, out, t, zero, v);
+    f.ret(None).expect("ret");
+    let main = f.finish().expect("main");
+    b.entry(
+        ExecModel::GLCompute,
+        main,
+        vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
+    )
+    .expect("entry");
+    b.finalize().expect("finalize")
+}
+
+/// Every result that carries a non-uniform descriptor element is in the set the serializer
+/// decorates `NonUniform` from: the module passes as built, and is refused with the mark of any
+/// one of them gone.
+#[test]
+fn a_result_that_carries_a_non_uniform_element_is_marked() {
+    let m = heap_fetch();
+    structure(&m).expect("the module as built");
+    let marked: Vec<Value> = m.non_uniform.iter().copied().collect();
+    assert_eq!(marked.len(), 2, "the access chain and the image");
+    for value in marked {
+        let mut m = m.clone();
+        m.non_uniform.remove(&value);
+        let broken = violation(&m);
+        assert!(
+            matches!(broken, Violation::NonUniformUnmarked { value: v, .. } if v == value),
+            "{value:?}: {broken:?}"
+        );
+    }
 }

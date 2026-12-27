@@ -17,11 +17,12 @@
 //! cannot express.
 
 use m2v::Budget;
-use m2v::device::{
-    ContainmentPolicy, Device, DevicePolicy, DeviceProfile, GuestIsolation,
-};
+use m2v::device::Device;
 use m2v::library::{DynamicLibrary, Library};
-use m2v::pipeline::{EntryDescriptor, EntryRef, LinkedSource, LoweringInputs, SlotInterface, SlotRef};
+use m2v::pipeline::{
+    ColorAttachmentDescriptor, EntryDescriptor, EntryRef, LinkedSource, LoweringInputs,
+    RenderPipelineDescriptor, SlotInterface, SlotRef, StageSource,
+};
 use m2v_air::abi::{
     AddressMode, BorderColor, CompareFunction, Filter, MipFilter, Reduction, SamplerState,
 };
@@ -46,9 +47,13 @@ const RN_AIR_FRAGMENT: c_int = 2;
 
 // The kinds of a resource of RedNaviMTL/rn_air.h.
 const RN_AIR_BUFFER: u32 = 0;
+#[allow(dead_code)]
 const RN_AIR_TEXTURE: u32 = 1;
+#[allow(dead_code)]
 const RN_AIR_STORAGE_IMAGE: u32 = 2;
+#[allow(dead_code)]
 const RN_AIR_SAMPLER: u32 = 3;
+#[allow(dead_code)]
 const RN_AIR_STATIC_SAMPLER: u32 = 4;
 const RN_AIR_COLOR_INPUT: u32 = 6;
 const RN_AIR_THREADGROUP_BUFFER: u32 = 7;
@@ -141,7 +146,7 @@ pub struct rn_air_storage_mips {
     pub push_offset: u32,
 }
 
-/// What a compute module needs beyond its SPIR-V (rn_air.h): its constant blob and its mip-chain arrays.
+/// Per-stage resources (rn_air.h). Graphics uses the same ABI with no mip chains.
 #[repr(C)]
 pub struct rn_air_compute_resources {
     pub data: *mut c_void,
@@ -201,52 +206,9 @@ impl TranslationPermit {
 }
 static TRANSLATION_SLOT: Condvar = Condvar::new();
 
-/// The translation device, built once from the RADV ICD's own answers (vkdesc.rs): a device
-/// description that is the GPU's, not a guess. `None` where no ICD is reachable — every
-/// translation then fails with that reason rather than a wrong module.
-fn process_requires_containment() -> bool {
-    if std::env::var("RN_AIR_FORCE_CONTAINMENT").as_deref() == Ok("1")
-        || std::env::var("RN_AIR_UNSAFE_NO_CONTAINMENT").as_deref() == Ok("0")
-    {
-        return true;
-    }
-    if std::env::var("RN_AIR_UNSAFE_NO_CONTAINMENT").as_deref() == Ok("1") {
-        return false;
-    }
-    // Keep shader bounds containment enabled for untrusted browser/web renderer processes
-    // while letting trusted native macOS apps and games emit uncontained RDNA 3 code.
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(_) => return true,
-    };
-    let name = exe
-        .file_name()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_default();
-    name.contains("WebContent")
-        || name.contains("Helper (Renderer)")
-        || name.contains("Helper (GPU)")
-        || name.contains("Chromium")
-        || name.contains("Electron")
-}
-
+/// The translation device, built once from live Vulkan queries via `vkdesc::device()`.
 fn device() -> Option<&'static Device> {
-    static DEVICE: OnceLock<Option<Device>> = OnceLock::new();
-    DEVICE
-        .get_or_init(|| {
-            let description = vkdesc::describe()?;
-            let mut policy = DevicePolicy::default();
-            if !process_requires_containment() {
-                policy.containment = ContainmentPolicy::UnsafeOff;
-                policy.isolation = GuestIsolation::Off;
-            }
-            Device::new(description, policy).ok()
-        })
-        .as_ref()
-}
-
-fn profile() -> Option<&'static DeviceProfile> {
-    Some(device()?.profile())
+    vkdesc::device()
 }
 impl Drop for TranslationPermit {
     fn drop(&mut self) {
@@ -441,7 +403,7 @@ pub unsafe extern "C" fn rn_air_translate_render_pair(
         vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
         fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
         rs, &[], &[], &[], &[], vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
-        err, errlen,
+        std::ptr::null_mut(), err, errlen,
     )
 }
 
@@ -511,6 +473,53 @@ pub unsafe extern "C" fn rn_air_translate_render_linked_v1(
     err: *mut c_char,
     errlen: usize,
 ) -> c_int {
+    rn_air_translate_render_resources_v1(
+        vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
+        fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
+        rs, vs_links, vs_nlinks, fs_links, fs_nlinks,
+        vs_libraries, vs_nlibraries, fs_libraries, fs_nlibraries,
+        vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
+        std::ptr::null_mut(), err, errlen,
+    )
+}
+
+/// `out` points to two stage resources (vertex, fragment), or is null for legacy callers.
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate_render_resources_v1(
+    vs_bitcode: *const c_void,
+    vs_bytes: usize,
+    vs_entry: *const c_char,
+    vs_consts: *const rn_air_const,
+    vs_nconsts: u32,
+    fs_bitcode: *const c_void,
+    fs_bytes: usize,
+    fs_entry: *const c_char,
+    fs_consts: *const rn_air_const,
+    fs_nconsts: u32,
+    rs: *const rn_air_render_state,
+    vs_links: *const rn_air_linked_function,
+    vs_nlinks: u32,
+    fs_links: *const rn_air_linked_function,
+    fs_nlinks: u32,
+    vs_libraries: *const rn_air_dynamic_library,
+    vs_nlibraries: u32,
+    fs_libraries: *const rn_air_dynamic_library,
+    fs_nlibraries: u32,
+    vs_info: *mut rn_air_kernel_info,
+    vs_spirv: *mut *mut u32,
+    vs_spirv_bytes: *mut usize,
+    fs_info: *mut rn_air_kernel_info,
+    fs_spirv: *mut *mut u32,
+    fs_spirv_bytes: *mut usize,
+    out: *mut rn_air_compute_resources,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    if !out.is_null() { std::ptr::write_bytes(out, 0, 2); }
+    if !vs_spirv.is_null() { *vs_spirv = std::ptr::null_mut(); }
+    if !fs_spirv.is_null() { *fs_spirv = std::ptr::null_mut(); }
+    if !vs_spirv_bytes.is_null() { *vs_spirv_bytes = 0; }
+    if !fs_spirv_bytes.is_null() { *fs_spirv_bytes = 0; }
     if (vs_nlinks != 0 && vs_links.is_null()) || (fs_nlinks != 0 && fs_links.is_null()) {
         set_error(err, errlen, "invalid linked function list");
         return 1;
@@ -525,18 +534,47 @@ pub unsafe extern "C" fn rn_air_translate_render_linked_v1(
         Err(reason) => { set_error(err, errlen, &reason); return 1; }
     };
     if fs_bitcode.is_null() && fs_bytes == 0 && fragment.is_empty() && f_links.is_empty() {
-        return translate_answer(
-            RN_AIR_VERTEX, vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
-            std::ptr::null(), 0, std::ptr::null(), vs_info, vs_spirv, vs_spirv_bytes,
-            err, errlen, std::ptr::null_mut(), v_links, &vertex,
-        );
+        if vs_bitcode.is_null()
+            || vs_bytes == 0
+            || vs_info.is_null()
+            || vs_spirv.is_null()
+            || vs_spirv_bytes.is_null()
+        {
+            set_error(err, errlen, "invalid argument");
+            return 1;
+        }
+        let _permit = TranslationPermit::acquire();
+        return match translate_render_vertex_only(
+            vs_bitcode,
+            vs_bytes,
+            vs_entry,
+            vs_consts,
+            vs_nconsts,
+            rs,
+            v_links,
+            &vertex,
+            out.as_mut(),
+        ) {
+            Ok((vw, vr)) => {
+                fill_info(vs_info, &vr);
+                let vb = vw.into_boxed_slice();
+                let vlen = vb.len() * 4;
+                *vs_spirv = Box::into_raw(vb) as *mut u32;
+                *vs_spirv_bytes = vlen;
+                0
+            }
+            Err(reason) => {
+                set_error(err, errlen, &reason);
+                1
+            }
+        };
     }
     render_pair_answer(
         vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
         fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
         rs, v_links, f_links, &vertex, &fragment,
         vs_info, vs_spirv, vs_spirv_bytes, fs_info, fs_spirv, fs_spirv_bytes,
-        err, errlen,
+        out, err, errlen,
     )
 }
 
@@ -571,6 +609,64 @@ pub unsafe extern "C" fn rn_air_function_table_handles_v1(
     0
 }
 
+thread_local! {
+    static THREAD_VERTEX_DESC: std::cell::RefCell<Option<m2v::pipeline::VertexDescriptor>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn take_thread_vertex_desc() -> Option<m2v::pipeline::VertexDescriptor> {
+    THREAD_VERTEX_DESC.with(|cell| cell.borrow_mut().take())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_set_thread_vertex_desc_v1(
+    nvattr: u32,
+    vattrs: *const pipelines::rn_air_vattr_desc,
+    nvlayout: u32,
+    vlayouts: *const pipelines::rn_air_vlayout_desc,
+) -> c_int {
+    if nvattr == 0 && nvlayout == 0 {
+        THREAD_VERTEX_DESC.with(|cell| *cell.borrow_mut() = None);
+        return 0;
+    }
+    if nvattr > 31 || nvlayout > 31 || (nvattr > 0 && vattrs.is_null()) || (nvlayout > 0 && vlayouts.is_null()) {
+        THREAD_VERTEX_DESC.with(|cell| *cell.borrow_mut() = None);
+        return 1;
+    }
+    let mut vd = m2v::pipeline::VertexDescriptor::new();
+    if nvattr > 0 {
+        for a in std::slice::from_raw_parts(vattrs, nvattr as usize) {
+            let Ok(fmt) = enum_of::<m2v::metal::VertexFormat>(a.format, "vertex format", a.index as usize) else {
+                THREAD_VERTEX_DESC.with(|cell| *cell.borrow_mut() = None);
+                return 1;
+            };
+            vd.attributes.insert(
+                a.index,
+                m2v::pipeline::VertexAttributeDescriptor::new(fmt, a.offset, a.buffer_index),
+            );
+        }
+    }
+    if nvlayout > 0 {
+        for l in std::slice::from_raw_parts(vlayouts, nvlayout as usize) {
+            let stride = if l.stride == u32::MAX { None } else { Some(l.stride) };
+            let mut ld = m2v::pipeline::VertexBufferLayoutDescriptor::new(stride);
+            let Ok(step) = enum_of::<m2v::metal::VertexStepFunction>(
+                l.step_function,
+                "vertex step function",
+                l.buffer_index as usize,
+            ) else {
+                THREAD_VERTEX_DESC.with(|cell| *cell.borrow_mut() = None);
+                return 1;
+            };
+            ld.step_function = step;
+            ld.step_rate = l.step_rate;
+            vd.layouts.insert(l.buffer_index, ld);
+        }
+    }
+    THREAD_VERTEX_DESC.with(|cell| *cell.borrow_mut() = Some(vd));
+    0
+}
+
 unsafe fn render_pair_answer(
     vs_bitcode: *const c_void,
     vs_bytes: usize,
@@ -593,6 +689,7 @@ unsafe fn render_pair_answer(
     fs_info: *mut rn_air_kernel_info,
     fs_spirv: *mut *mut u32,
     fs_spirv_bytes: *mut usize,
+    out: *mut rn_air_compute_resources,
     err: *mut c_char,
     errlen: usize,
 ) -> c_int {
@@ -619,7 +716,7 @@ unsafe fn render_pair_answer(
     match translate_render_pair(
         vs_bitcode, vs_bytes, vs_entry, vs_consts, vs_nconsts,
         fs_bitcode, fs_bytes, fs_entry, fs_consts, fs_nconsts,
-        rs, vs_links, fs_links, vs_libraries, fs_libraries,
+        rs, vs_links, fs_links, vs_libraries, fs_libraries, out.cast::<[rn_air_compute_resources; 2]>().as_mut(),
     ) {
         Ok(((vw, vr), (fw, fr))) => {
             fill_info(vs_info, &vr);
@@ -672,6 +769,25 @@ pub unsafe extern "C" fn rn_air_translate(
         &[],
         &[],
     )
+}
+
+/// Optional graphics ABI. The returned buffer is owned by the caller (libc free).
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_translate_graphics_stage_v1(
+    stage: c_int, bitcode: *const c_void, bytes: usize, entry: *const c_char,
+    consts: *const rn_air_const, nconsts: u32, rs: *const rn_air_render_state,
+    info: *mut rn_air_kernel_info, spirv: *mut *mut u32, spirv_bytes: *mut usize,
+    out: *mut rn_air_compute_resources, err: *mut c_char, errlen: usize,
+) -> c_int {
+    if !out.is_null() { std::ptr::write_bytes(out, 0, 1); }
+    if !spirv.is_null() { *spirv = std::ptr::null_mut(); }
+    if !spirv_bytes.is_null() { *spirv_bytes = 0; }
+    if out.is_null() || !matches!(stage, RN_AIR_VERTEX | RN_AIR_FRAGMENT) {
+        set_error(err, errlen, "invalid graphics stage or missing resource output");
+        return 1;
+    }
+    translate_answer(stage, bitcode, bytes, entry, consts, nconsts, std::ptr::null(), 0,
+        rs, info, spirv, spirv_bytes, err, errlen, out, &[], &[])
 }
 
 /// rn_air_translate_stage_tg for a compute function whose module reads its pipeline constant blob or
@@ -888,12 +1004,34 @@ pub extern "C" fn rn_air_cache_only_supported() -> c_int {
     1
 }
 
-/// The ABI this shell answers. Version 3 extends the native metal2vulkan 0.2.0 shell with
-/// Vulkan 1.3 lowering, uniform-buffer descriptors (`RN_AIR_UNIFORM_BUFFER = 10`), and
-/// subgroup-size requirements (`required_subgroup_size`, `requires_full_subgroups`).
+/// The ABI this shell answers. Version 4 adopts `metal2vulkan` (`eee796c78`) identity-domain
+/// binding natively: Set 0 per-pipeline buffers/acceleration structures, Set 1 seven-array
+/// identity heap (`gpuResourceID = index | (word << 32)`), optional Set 2 second-plane array,
+/// and optional Set 3 input attachments, plus full identity-domain push-field reflection.
 #[no_mangle]
 pub extern "C" fn rn_air_abi_version() -> c_int {
-    3
+    4
+}
+
+/// Report the vendored translator's `SEMANTICS_VERSION` and `ARTIFACT_FORMAT_VERSION` so caches
+/// and diagnostic tools can distinguish semantic upgrades cleanly.
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_semantics_version_v1(
+    out_semantics: *mut u32,
+    out_artifact_format: *mut u32,
+) {
+    if !out_semantics.is_null() {
+        *out_semantics = m2v::cache::SEMANTICS_VERSION;
+    }
+    if !out_artifact_format.is_null() {
+        *out_artifact_format = m2v::cache::ARTIFACT_FORMAT_VERSION;
+    }
+}
+
+/// Bitmask of `RN_AIR_VK_*` capabilities supported by the live Vulkan physical device.
+#[no_mangle]
+pub extern "C" fn rn_air_supported_vk_features_v1() -> u32 {
+    vkdesc::supported_flags()
 }
 
 /// Hand in the plug-in's already-open Vulkan instance, physical device, and
@@ -994,6 +1132,8 @@ struct Reflection {
     set: u32,
     /// OpExecutionMode LocalSize of a kernel entry, when declared.
     local_size: [u32; 3],
+    /// Specialization constant IDs for workgroup local size X/Y/Z.
+    local_size_spec_ids: [u32; 3],
     /// Bytes of push-constant ranges the module declares.
     push_bytes: u32,
     /// The fragment's color outputs: how many and at which locations.
@@ -1038,97 +1178,137 @@ fn translate(
     } else {
         unsafe { CStr::from_ptr(entry) }.to_string_lossy().into_owned()
     };
-    let Some(profile) = profile() else {
+    let Some(dev) = device() else {
         return Err(
             "no Vulkan device description: the RADV ICD was not found (set RN_AIR_VK_ICD)"
                 .to_string(),
         );
     };
+    let profile = dev.profile();
     let code = unsafe { std::slice::from_raw_parts(bitcode as *const u8, bytes) };
+    let want_sidecar = !blob.is_null();
+    if stage == RN_AIR_KERNEL {
+        let src = build_stage_source_from_raw(code, &name, consts, nconsts, links, libraries)?;
+        let cpd = m2v::pipeline::ComputePipelineDescriptor::new(src);
+        let pipe = dev
+            .compile_compute_pipeline(&cpd, &Budget::standard())
+            .map_err(|e| format!("{name}: {e}"))?;
+        check_layout_supported(&pipe.layout)?;
+        let mut words = pipe.stage.spirv.to_vec();
+        let tg_bindings = specialize_tg_from_layout(
+            &mut words,
+            &pipe.stage.specialization,
+            tgs,
+            profile.limits().max_compute_shared_memory_size,
+        )
+        .map_err(|e| format!("{name}: {e}"))?;
+        let push_list: Vec<_> = pipe.interface.push.iter().collect();
+        let (mut reflection, _) =
+            pipelines::reflect_unified_pipeline(&pipe.layout, &pipe.interface.slots, &push_list, false)?;
+        let spec_ids = pipelines::extract_local_spec_ids(&pipe.stage.specialization);
+        for axis in 0..3 {
+            if spec_ids[axis] != u32::MAX {
+                reflection.local_size_spec_ids[axis] = spec_ids[axis];
+            }
+        }
+        for binding in tg_bindings {
+            let known = reflection
+                .bindings
+                .iter()
+                .any(|b| b.kind == RN_AIR_THREADGROUP_BUFFER && b.metal_index == binding.metal_index);
+            if !known {
+                reflection.bindings.push(binding);
+            }
+        }
+        scan_local_size(&words, &mut reflection.local_size);
+        let static_bytes = pipe.metal_info.static_threadgroup_memory_length.saturating_add(15) & !15;
+        reflection.kernel_facts = Some([
+            u32::try_from(static_bytes).unwrap_or(u32::MAX),
+            pipe.metal_info.max_total_threads_per_threadgroup,
+        ]);
+        reflection.required_subgroup_size = pipe.stage.required_subgroup_size.unwrap_or(0);
+        reflection.requires_full_subgroups = pipe
+            .stage
+            .stage_flags
+            .contains(m2v::vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+        reflection.check_binding_count(&name)?;
+        if want_sidecar {
+            let resources = stage_module_resources(&name, &pipe.stage)?;
+            unsafe { std::ptr::write(blob, resources) };
+        }
+        return Ok((words, reflection));
+    }
     let mut descriptor = EntryDescriptor::new(code, EntryRef::Name(&name));
     descriptor.constants = function_constants(code, consts, nconsts)?;
     descriptor.dynamic_libraries = libraries;
     let linked = links.iter().map(linked_definition).collect::<Result<Vec<_>, _>>()?;
     descriptor.linked = make_linked_sources(&linked);
-    let mut inputs = lowering_inputs(profile, &descriptor, stage, rs)?;
-    inputs.direct_storage_buffers = true;
-    let (compiled, _report) =
-        profile.compile_entry(&descriptor, &inputs, &Budget::standard());
+    let inputs = lowering_inputs(profile, &descriptor, stage, rs)?;
+    let (compiled, _report) = profile.compile_entry(&descriptor, &inputs, &Budget::standard());
     let function = compiled.map_err(|e| format!("{name}: {e}"))?;
-    let mut module = profile
-        .link_standalone_direct(&function)
+    let module = profile
+        .link_standalone(&function)
         .map_err(|e| format!("{name}: link: {e}"))?;
-    let tg_bindings = if stage == RN_AIR_KERNEL {
-        specialize_tg(&mut module, tgs, profile.limits().max_compute_shared_memory_size)
-            .map_err(|e| format!("{name}: {e}"))?
-    } else {
-        Vec::new()
-    };
-    // The plug-in binds one descriptor set per stage (0 compute/vertex, 1 fragment), Set 2 for
-    // the device-global bindless descriptor heap (m2v's Set 1), and Set 3 for fragment input
-    // attachments.
-    let stage_set = if stage == RN_AIR_FRAGMENT { 1 } else { 0 };
-    let want_sidecar = stage == RN_AIR_KERNEL && !blob.is_null();
-    check_layout_supported(&module.layout, stage, want_sidecar)?;
-    let (decorations, uses_heap) =
-        bindless::remap_sets_and_heap(&mut module.words, stage_set, &module.layout)
-            .map_err(|e| format!("{name}: {e}"))?;
-    let mut reflection = reflect(&function, &module, stage, &decorations, uses_heap, want_sidecar);
-    for binding in tg_bindings {
-        let known = reflection
-            .bindings
-            .iter()
-            .any(|b| b.kind == RN_AIR_THREADGROUP_BUFFER && b.metal_index == binding.metal_index);
-        if !known {
-            reflection.bindings.push(binding);
-        }
-    }
+    check_layout_supported(&module.layout)?;
+    let decorations = scan_spirv_decorations(&module.words);
+    let reflection = reflect(&function, &module, stage, &decorations, want_sidecar);
     reflection.check_binding_count(&name)?;
     if want_sidecar {
-        let number = constant_blob_binding(&module.layout).map_err(|e| format!("{name}: {e}"))?;
-        let data = function.constant_blob().filter(|d| !d.is_empty());
-        let mips = storage_mip_arrays(&module.layout, &function, reflection.push_bytes)
-            .map_err(|e| format!("{name}: {e}"))?;
-        let copy = match (data, number) {
-            (None, None) => None,
-            (Some(data), Some(number)) => {
-                if data.len() > 64usize << 20 {
-                    return Err(format!("{name}: the constant blob is {} bytes, over 64 MiB", data.len()));
-                }
-                if reflection.bindings.len() >= RN_AIR_MAX_BINDINGS {
-                    return Err(format!("{name}: no room in the bindings for the constant blob"));
-                }
-                Some((data, number))
-            }
-            (Some(_), None) => {
-                return Err(format!("{name}: reads a constant blob the module does not bind"));
-            }
-            (None, Some(_)) => {
-                return Err(format!("{name}: binds a constant blob the function does not read"));
-            }
-        };
-        let mut resources: rn_air_compute_resources = unsafe { std::mem::zeroed() };
-        resources.mip_count = mips.len() as u32;
-        for (slot, mip) in resources.mips.iter_mut().zip(&mips) {
-            *slot = rn_air_storage_mips {
-                binding: mip.binding,
-                count: mip.count,
-                push_offset: mip.push_offset,
-            };
-        }
-        if let Some((data, number)) = copy {
-            let bytes = unsafe { libc::malloc(data.len()) } as *mut u8;
-            if bytes.is_null() {
-                return Err(format!("{name}: out of memory for the constant blob"));
-            }
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), bytes, data.len()) };
-            resources.data = bytes as *mut c_void;
-            resources.size = data.len();
-            resources.binding = number;
-        }
+        let resources = stage_resources(&name, &function, &reflection)?;
         unsafe { std::ptr::write(blob, resources) };
     }
     Ok((module.words, reflection))
+}
+
+fn stage_resources(
+    name: &str,
+    function: &m2v::library::CompiledFunction,
+    _reflection: &Reflection,
+) -> Result<rn_air_compute_resources, String> {
+    let data = function.constant_blob().filter(|d| !d.is_empty());
+    let mut resources: rn_air_compute_resources = unsafe { std::mem::zeroed() };
+    if let Some(data) = data {
+        if data.len() > 64usize << 20 {
+            return Err(format!(
+                "{name}: the constant data blob is {} bytes, over 64 MiB",
+                data.len()
+            ));
+        }
+        let bytes = unsafe { libc::malloc(data.len()) } as *mut u8;
+        if bytes.is_null() {
+            return Err(format!("{name}: out of memory for the constant data blob"));
+        }
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), bytes, data.len()) };
+        resources.data = bytes as *mut c_void;
+        resources.size = data.len();
+        resources.binding = 0; // Identity-domain delivers constant_data via PushField::ConstantDataAddress.
+    }
+    Ok(resources)
+}
+
+fn stage_module_resources(
+    name: &str,
+    stage: &m2v::pipeline::StageModule,
+) -> Result<rn_air_compute_resources, String> {
+    let data = stage.constant_data.as_deref().filter(|d| !d.is_empty());
+    let mut resources: rn_air_compute_resources = unsafe { std::mem::zeroed() };
+    if let Some(data) = data {
+        if data.len() > 64usize << 20 {
+            return Err(format!(
+                "{name}: the constant data blob is {} bytes, over 64 MiB",
+                data.len()
+            ));
+        }
+        let bytes = unsafe { libc::malloc(data.len()) } as *mut u8;
+        if bytes.is_null() {
+            return Err(format!("{name}: out of memory for the constant data blob"));
+        }
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), bytes, data.len()) };
+        resources.data = bytes as *mut c_void;
+        resources.size = data.len();
+        resources.binding = 0;
+    }
+    Ok(resources)
 }
 
 struct LinkedDefinition<'a> {
@@ -1185,104 +1365,8 @@ fn linked_definition(link: &rn_air_linked_function) -> Result<LinkedDefinition<'
     })
 }
 
-/// A storage image array the module binds as a mip chain: its descriptor binding, its element count, the push-constant
-/// offset of the level count the module reads for it, and the Metal slot whose level count that is.
-struct MipArray {
-    binding: u32,
-    count: u32,
-    push_offset: u32,
-    slot: m2v::pipeline::SlotRef,
-}
-
-/// The storage image arrays of a compute module and the push constants they read: each array needs its level count
-/// (`PushField::TextureLevels` of its slot) in the 32..=124 window, and the module's only push fields are its
-/// `DispatchRegion` at offset 0 and those level counts. A module without arrays has none to check.
-fn storage_mip_arrays(
-    layout: &m2v::pipeline::PipelineLayout,
-    function: &m2v::library::CompiledFunction,
-    push_bytes: u32,
-) -> Result<Vec<MipArray>, String> {
-    use m2v::pipeline::{BindingSource as B, PushField, PushLoc};
-    let mut arrays = Vec::new();
-    for set in &layout.sets {
-        if set.set != 0 {
-            continue;
-        }
-        for binding in &set.bindings {
-            let B::Texture(slot) = binding.source else {
-                continue;
-            };
-            if binding.ty != m2v::vk::DescriptorType::STORAGE_IMAGE || binding.count < 2 {
-                continue;
-            }
-            if arrays.len() >= RN_AIR_MAX_BINDINGS || binding.count > RN_AIR_MAX_BINDINGS as u32 {
-                return Err(format!(
-                    "binding {} is an array of {} storage images, more than the plug-in can bind",
-                    binding.binding, binding.count
-                ));
-            }
-            let levels: Vec<_> = function
-                .push_placement()
-                .fields
-                .iter()
-                .filter(|f| f.field == PushField::TextureLevels(slot))
-                .collect();
-            let [field] = levels.as_slice() else {
-                return Err(format!(
-                    "binding {} is an array of {} storage images with no level count in the push constants",
-                    binding.binding, binding.count
-                ));
-            };
-            let PushLoc::Push { offset } = field.loc else {
-                return Err(format!(
-                    "the level count of binding {} is in the argument table, which the plug-in does not fill",
-                    binding.binding
-                ));
-            };
-            if field.size != 4 || offset < 32 || offset % 4 != 0 || offset > 124 || offset + 4 > push_bytes {
-                return Err(format!(
-                    "the level count of binding {} at push offset {offset} does not fit the push block of {push_bytes} bytes",
-                    binding.binding
-                ));
-            }
-            arrays.push(MipArray {
-                binding: binding.binding,
-                count: binding.count,
-                push_offset: offset,
-                slot,
-            });
-        }
-    }
-    if arrays.is_empty() {
-        return Ok(arrays);
-    }
-    let fields = &function.push_placement().fields;
-    let grid = fields.iter().any(|f| {
-        f.field == PushField::DispatchRegion
-            && matches!(f.loc, PushLoc::Push { offset } if offset % 4 == 0 && offset + 32 <= push_bytes)
-            && f.size == 32
-    });
-    if !grid {
-        return Err("a mip-chain module reads no DispatchRegion in the push block".to_string());
-    }
-    for field in fields {
-        match &field.field {
-            PushField::DispatchRegion
-                if matches!(field.loc, PushLoc::Push { offset } if offset % 4 == 0 && offset + 32 <= push_bytes)
-                    && field.size == 32 => {}
-            PushField::TextureLevels(slot) if arrays.iter().any(|a| a.slot == *slot) => {}
-            PushField::RootTableAddress
-            | PushField::ExecutionStatusAddress
-            | PushField::SlotBindOffset(_)
-            | PushField::SlotGuestBase(_)
-            | PushField::StageInRegion
-            | PushField::InstanceCount(_)
-            | PushField::StageInStride(_) => {}
-            other => return Err(format!("the push constant {other:?} is not handled for a mip-chain module")),
-        }
-    }
-    Ok(arrays)
-}
+    // Identity-domain mode exposes storage image mip levels via PushField::TextureLevelBase
+    // and constant data via PushField::ConstantDataAddress; no synthetic descriptor binding exists.
 
 /// The threadgroup lengths of a kernel: the requests (rn_air_tg) for its declared `TgLength` slots, each rounded up to 16 bytes (Metal's
 /// alignment) and zero where no length was requested. `declared` is (slot index, SpecId). A request for an undeclared slot, a second
@@ -1320,19 +1404,20 @@ fn tg_lengths(declared: &[(u32, u32)], tgs: &[rn_air_tg], limit: u32) -> Result<
     Ok(out)
 }
 
-/// Bakes the threadgroup lengths of a kernel's `TgLength` specializations (`module.spec_ids`) into its SPIR-V, and returns the
-/// threadgroup arguments they make (kind 7, no descriptor). Other specialization keys are left to the pipeline.
-fn specialize_tg(
-    module: &mut m2v::pipeline::StandaloneModule,
+/// Bakes the threadgroup lengths of a kernel's `TgLength` specializations from
+/// `SpecializationLayout` into its SPIR-V, returning kind-7 bindings.
+fn specialize_tg_from_layout(
+    words: &mut Vec<u32>,
+    spec: &m2v::pipeline::SpecializationLayout,
     tgs: &[rn_air_tg],
     limit: u32,
 ) -> Result<Vec<rn_air_binding>, String> {
     use m2v::pipeline::SpecKey;
-    let declared: Vec<(u32, u32)> = module
-        .spec_ids
+    let declared: Vec<(u32, u32)> = spec
+        .constants
         .iter()
-        .filter_map(|(key, &id)| match key {
-            SpecKey::TgLength(index) => Some((*index, id)),
+        .filter_map(|c| match c.key {
+            SpecKey::TgLength(index) => Some((index, c.id)),
             _ => None,
         })
         .collect();
@@ -1341,8 +1426,8 @@ fn specialize_tg(
     }
     let lengths = tg_lengths(&declared, tgs, limit)?;
     let mut bindings = Vec::with_capacity(lengths.len());
-    for (index, spec, rounded) in lengths {
-        bake_spec_constant(&mut module.words, spec, rounded)?;
+    for (index, spec_id, rounded) in lengths {
+        bake_spec_constant(words, spec_id, rounded)?;
         bindings.push(rn_air_binding {
             metal_index: index,
             binding: 0,
@@ -1428,25 +1513,47 @@ fn bake_spec_constant(words: &mut Vec<u32>, spec_id: u32, value: u32) -> Result<
     Ok(())
 }
 
-/// The binding of the module's constant blob, the one descriptor of its kernel's ConstantBlob
-/// source. More than one is refused.
-fn constant_blob_binding(layout: &m2v::pipeline::PipelineLayout) -> Result<Option<u32>, String> {
-    use m2v::pipeline::{BindingSource as B, Stage, SyntheticBinding};
-    let mut found = None;
-    for set in &layout.sets {
-        for binding in &set.bindings {
-            if let B::Synthetic {
-                stage: Stage::Kernel,
-                binding: SyntheticBinding::ConstantBlob,
-            } = binding.source
-            {
-                if found.replace(binding.binding).is_some() {
-                    return Err("the module binds more than one constant blob".to_string());
-                }
+fn build_stage_source_from_raw(
+    code: &[u8],
+    entry: &str,
+    consts: *const rn_air_const,
+    nconsts: u32,
+    links: &[rn_air_linked_function],
+    libraries: &[DynamicLibrary],
+) -> Result<StageSource, String> {
+    let lib = Library::from_air(code).map_err(|e| format!("stage {entry}: {e}"))?;
+    let func = lib.function(entry).map_err(|e| format!("stage {entry}: {e}"))?;
+    let mut fd = m2v::pipeline::FunctionDescriptor::new(func);
+    fd.specialized = nconsts != 0;
+    fd.constants = function_constants(code, consts, nconsts)?;
+    if !links.is_empty() {
+        let mut lf = m2v::pipeline::LinkedFunctions::new();
+        for raw in links {
+            let def = linked_definition(raw)?;
+            let llib = Library::from_air(def.code).map_err(|e| format!("linked {}: {e}", def.name))?;
+            let lfunc = llib.function(def.name).map_err(|e| format!("linked {}: {e}", def.name))?;
+            let mut item = m2v::pipeline::LinkedFunction::new(lfunc);
+            item.constants = def.constants;
+            item.specialized = def.specialized;
+            if let Some(alias) = def.alias {
+                item.specialized_name = Some(alias.to_string());
+            }
+            if def.is_private {
+                lf.private_functions.push(item);
+            } else if def.is_binary {
+                lf.binary_functions.push(item);
+            } else {
+                lf.functions.push(item);
             }
         }
+        fd.linked = lf;
     }
-    Ok(found)
+    if !libraries.is_empty() {
+        let mut dl = m2v::pipeline::DynamicLibraries::new();
+        dl.preloaded = libraries.to_vec();
+        fd.libraries = dl;
+    }
+    Ok(StageSource::Function(fd))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1466,6 +1573,7 @@ fn translate_render_pair(
     fs_links: &[rn_air_linked_function],
     vs_libraries: &[DynamicLibrary],
     fs_libraries: &[DynamicLibrary],
+    out: Option<&mut [rn_air_compute_resources; 2]>,
 ) -> Result<((Vec<u32>, Reflection), (Vec<u32>, Reflection)), String> {
     let vs_name = if vs_entry.is_null() {
         String::new()
@@ -1477,7 +1585,7 @@ fn translate_render_pair(
     } else {
         unsafe { CStr::from_ptr(fs_entry) }.to_string_lossy().into_owned()
     };
-    let Some(profile) = profile() else {
+    let Some(dev) = device() else {
         return Err(
             "no Vulkan device description: the RADV ICD was not found (set RN_AIR_VK_ICD)"
                 .to_string(),
@@ -1485,63 +1593,158 @@ fn translate_render_pair(
     };
     let vs_code = unsafe { std::slice::from_raw_parts(vs_bitcode as *const u8, vs_bytes) };
     let fs_code = unsafe { std::slice::from_raw_parts(fs_bitcode as *const u8, fs_bytes) };
-    let vs_linked_defs = vs_links.iter().map(linked_definition).collect::<Result<Vec<_>, _>>()?;
-    let fs_linked_defs = fs_links.iter().map(linked_definition).collect::<Result<Vec<_>, _>>()?;
 
-    let mut vs_desc = EntryDescriptor::new(vs_code, EntryRef::Name(&vs_name));
-    vs_desc.constants = function_constants(vs_code, vs_consts, vs_nconsts)?;
-    vs_desc.linked = make_linked_sources(&vs_linked_defs);
-    vs_desc.dynamic_libraries = vs_libraries;
-    let mut vs_inputs = LoweringInputs::new();
-    vs_inputs.direct_storage_buffers = true;
-    let (vs_compiled, _) = profile.compile_entry(&vs_desc, &vs_inputs, &Budget::standard());
-    let vs_fn = vs_compiled.map_err(|e| format!("vertex {vs_name}: {e}"))?;
-
-    let mut fs_desc = EntryDescriptor::new(fs_code, EntryRef::Name(&fs_name));
-    fs_desc.constants = function_constants(fs_code, fs_consts, fs_nconsts)?;
-    fs_desc.linked = make_linked_sources(&fs_linked_defs);
-    fs_desc.dynamic_libraries = fs_libraries;
-    let (fs_compiled, _) = if rs.is_null() {
-        profile.compile_fragment_for_vertex(&fs_desc, &vs_fn, None, true, &Budget::standard())
-    } else {
-        let (attachments, rounding, depth_or_stencil, sample_count, rasterization_enabled, alpha_to_coverage, call_depth) =
+    let vs_src = build_stage_source_from_raw(vs_code, &vs_name, vs_consts, vs_nconsts, vs_links, vs_libraries)?;
+    let fs_src = build_stage_source_from_raw(fs_code, &fs_name, fs_consts, fs_nconsts, fs_links, fs_libraries)?;
+    let mut rpd = RenderPipelineDescriptor::new(vs_src);
+    rpd.fragment = Some(fs_src);
+    rpd.vertex_descriptor = take_thread_vertex_desc();
+    let has_vd = rpd.vertex_descriptor.is_some();
+    if !rs.is_null() {
+        let (attachments, rounding, _ds, sample_count, rasterization_enabled, alpha_to_coverage, call_depth) =
             parse_render_state(rs)?;
-        let pass = m2v::pipeline::FragmentPass::standalone(
-            &attachments,
-            depth_or_stencil,
-            sample_count,
-            rasterization_enabled,
-            alpha_to_coverage,
-            1,
-            call_depth,
-            rounding,
-        );
-        profile.compile_fragment_for_vertex(
-            &fs_desc,
-            &vs_fn,
-            Some(&pass),
-            true,
-            &Budget::standard(),
-        )
-    };
-    let fs_fn = fs_compiled.map_err(|e| format!("fragment {fs_name}: {e}"))?;
-
-    let mut pair = profile
-        .link_render_pair(&vs_fn, &fs_fn)
-        .map_err(|e| format!("{vs_name}+{fs_name}: link: {e}"))?;
-    check_layout_supported(&pair.vertex.layout, RN_AIR_VERTEX, false)
-        .map_err(|e| format!("vertex {vs_name}: {e}"))?;
-    check_layout_supported(&pair.fragment.layout, RN_AIR_FRAGMENT, false)
-        .map_err(|e| format!("fragment {fs_name}: {e}"))?;
-    let (v_dec, v_heap) = bindless::remap_sets_and_heap(&mut pair.vertex.words, 0, &pair.vertex.layout)
-        .map_err(|e| format!("vertex {vs_name}: {e}"))?;
-    let (f_dec, f_heap) = bindless::remap_sets_and_heap(&mut pair.fragment.words, 1, &pair.fragment.layout)
-        .map_err(|e| format!("fragment {fs_name}: {e}"))?;
-    let v_refl = reflect(&vs_fn, &pair.vertex, RN_AIR_VERTEX, &v_dec, v_heap, false);
-    let f_refl = reflect(&fs_fn, &pair.fragment, RN_AIR_FRAGMENT, &f_dec, f_heap, false);
+        rpd.color_attachments = attachments;
+        rpd.texture_write_rounding_mode = rounding;
+        rpd.raster_sample_count = sample_count.max(1);
+        rpd.rasterization_enabled = rasterization_enabled;
+        rpd.alpha_to_coverage = alpha_to_coverage;
+        rpd.max_vertex_call_stack_depth = call_depth.max(1);
+        rpd.max_fragment_call_stack_depth = call_depth.max(1);
+    }
+    let pipe = dev
+        .compile_render_pipeline(&rpd, &Budget::standard())
+        .map_err(|e| format!("{vs_name}+{fs_name}: {e}"))?;
+    check_layout_supported(&pipe.layout)?;
+    let vs_stage = pipe
+        .stages
+        .iter()
+        .find(|s| s.stage == m2v::vk::ShaderStage::VERTEX)
+        .ok_or_else(|| format!("{vs_name}+{fs_name}: missing vertex stage"))?;
+    let fs_stage = pipe
+        .stages
+        .iter()
+        .find(|s| s.stage == m2v::vk::ShaderStage::FRAGMENT)
+        .ok_or_else(|| format!("{vs_name}+{fs_name}: missing fragment stage"))?;
+    let v_words = vs_stage.spirv.to_vec();
+    let f_words = fs_stage.spirv.to_vec();
+    let v_dec = scan_spirv_decorations(&v_words);
+    let f_dec = scan_spirv_decorations(&f_words);
+    let push_list_v: Vec<_> = pipe
+        .interface
+        .push
+        .iter()
+        .filter(|p| p.stage == m2v::pipeline::Stage::Vertex)
+        .collect();
+    let push_list_f: Vec<_> = pipe
+        .interface
+        .push
+        .iter()
+        .filter(|p| p.stage == m2v::pipeline::Stage::Fragment)
+        .collect();
+    let (mut v_refl, _) =
+        pipelines::reflect_unified_pipeline(&pipe.layout, &pipe.interface.slots, &push_list_v, true)?;
+    let (mut f_refl, _) =
+        pipelines::reflect_unified_pipeline(&pipe.layout, &pipe.interface.slots, &push_list_f, true)?;
+    bindless::reflect_vertex_input(&pipe.vertex_input, has_vd, &mut v_refl.bindings);
+    let (_, uses_vi, uses_ii) = scan_stage_io(&v_dec, false);
+    let (rts, _, _) = scan_stage_io(&f_dec, true);
+    v_refl.set = 0;
+    v_refl.uses_vertex_index = uses_vi;
+    v_refl.uses_instance_index = uses_ii;
+    v_refl.required_subgroup_size = vs_stage.required_subgroup_size.unwrap_or(0);
+    v_refl.requires_full_subgroups = vs_stage
+        .stage_flags
+        .contains(m2v::vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+    f_refl.set = 0;
+    f_refl.render_targets = rts;
+    f_refl.required_subgroup_size = fs_stage.required_subgroup_size.unwrap_or(0);
+    f_refl.requires_full_subgroups = fs_stage
+        .stage_flags
+        .contains(m2v::vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
     v_refl.check_binding_count(&vs_name)?;
     f_refl.check_binding_count(&fs_name)?;
-    Ok(((pair.vertex.words, v_refl), (pair.fragment.words, f_refl)))
+    if let Some(out) = out {
+        let vertex = stage_module_resources(&vs_name, vs_stage)?;
+        let fragment = stage_module_resources(&fs_name, fs_stage).map_err(|e| {
+            unsafe { libc::free(vertex.data) };
+            e
+        })?;
+        *out = [vertex, fragment];
+    }
+    Ok(((v_words, v_refl), (f_words, f_refl)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_render_vertex_only(
+    vs_bitcode: *const c_void,
+    vs_bytes: usize,
+    vs_entry: *const c_char,
+    vs_consts: *const rn_air_const,
+    vs_nconsts: u32,
+    rs: *const rn_air_render_state,
+    vs_links: &[rn_air_linked_function],
+    vs_libraries: &[DynamicLibrary],
+    out: Option<&mut rn_air_compute_resources>,
+) -> Result<(Vec<u32>, Reflection), String> {
+    let vs_name = if vs_entry.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(vs_entry) }.to_string_lossy().into_owned()
+    };
+    let Some(dev) = device() else {
+        return Err(
+            "no Vulkan device description: the RADV ICD was not found (set RN_AIR_VK_ICD)"
+                .to_string(),
+        );
+    };
+    let vs_code = unsafe { std::slice::from_raw_parts(vs_bitcode as *const u8, vs_bytes) };
+    let vs_src = build_stage_source_from_raw(vs_code, &vs_name, vs_consts, vs_nconsts, vs_links, vs_libraries)?;
+    let mut rpd = RenderPipelineDescriptor::new(vs_src);
+    rpd.vertex_descriptor = take_thread_vertex_desc();
+    let has_vd = rpd.vertex_descriptor.is_some();
+    if !rs.is_null() {
+        let (attachments, rounding, _ds, sample_count, rasterization_enabled, alpha_to_coverage, call_depth) =
+            parse_render_state(rs)?;
+        rpd.color_attachments = attachments;
+        rpd.texture_write_rounding_mode = rounding;
+        rpd.raster_sample_count = sample_count.max(1);
+        rpd.rasterization_enabled = rasterization_enabled;
+        rpd.alpha_to_coverage = alpha_to_coverage;
+        rpd.max_vertex_call_stack_depth = call_depth.max(1);
+    }
+    let pipe = dev
+        .compile_render_pipeline(&rpd, &Budget::standard())
+        .map_err(|e| format!("{vs_name}: {e}"))?;
+    check_layout_supported(&pipe.layout)?;
+    let vs_stage = pipe
+        .stages
+        .iter()
+        .find(|s| s.stage == m2v::vk::ShaderStage::VERTEX)
+        .ok_or_else(|| format!("{vs_name}: missing vertex stage"))?;
+    let v_words = vs_stage.spirv.to_vec();
+    let v_dec = scan_spirv_decorations(&v_words);
+    let push_list_v: Vec<_> = pipe
+        .interface
+        .push
+        .iter()
+        .filter(|p| p.stage == m2v::pipeline::Stage::Vertex)
+        .collect();
+    let (mut v_refl, _) =
+        pipelines::reflect_unified_pipeline(&pipe.layout, &pipe.interface.slots, &push_list_v, true)?;
+    bindless::reflect_vertex_input(&pipe.vertex_input, has_vd, &mut v_refl.bindings);
+    let (_, uses_vi, uses_ii) = scan_stage_io(&v_dec, false);
+    v_refl.set = 0;
+    v_refl.uses_vertex_index = uses_vi;
+    v_refl.uses_instance_index = uses_ii;
+    v_refl.required_subgroup_size = vs_stage.required_subgroup_size.unwrap_or(0);
+    v_refl.requires_full_subgroups = vs_stage
+        .stage_flags
+        .contains(m2v::vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+    v_refl.check_binding_count(&vs_name)?;
+    if let Some(out) = out {
+        *out = stage_module_resources(&vs_name, vs_stage)?;
+    }
+    Ok((v_words, v_refl))
 }
 
 fn parse_render_state(
@@ -1572,17 +1775,22 @@ fn parse_render_state(
             if pf == m2v::metal::PixelFormat::Invalid {
                 continue;
             }
-            attachments[i] = Some(m2v::pipeline::ColorAttachmentDescriptor::of_metal(
-                pf,
-                a.blending_enabled != 0,
-                enum_of::<m2v::metal::BlendFactor>(a.src_rgb, "source RGB blend factor", i)?,
-                enum_of::<m2v::metal::BlendFactor>(a.dst_rgb, "destination RGB blend factor", i)?,
-                enum_of::<m2v::metal::BlendOperation>(a.op_rgb, "RGB blend operation", i)?,
-                enum_of::<m2v::metal::BlendFactor>(a.src_a, "source alpha blend factor", i)?,
-                enum_of::<m2v::metal::BlendFactor>(a.dst_a, "destination alpha blend factor", i)?,
-                enum_of::<m2v::metal::BlendOperation>(a.op_a, "alpha blend operation", i)?,
-                color_write_mask(a.write_mask)?,
-            ));
+            let mut ca = ColorAttachmentDescriptor::new(pf);
+            ca.blending_enabled = a.blending_enabled != 0;
+            ca.source_rgb_blend_factor =
+                enum_of::<m2v::metal::BlendFactor>(a.src_rgb, "source RGB blend factor", i)?;
+            ca.destination_rgb_blend_factor =
+                enum_of::<m2v::metal::BlendFactor>(a.dst_rgb, "destination RGB blend factor", i)?;
+            ca.rgb_blend_operation =
+                enum_of::<m2v::metal::BlendOperation>(a.op_rgb, "RGB blend operation", i)?;
+            ca.source_alpha_blend_factor =
+                enum_of::<m2v::metal::BlendFactor>(a.src_a, "source alpha blend factor", i)?;
+            ca.destination_alpha_blend_factor =
+                enum_of::<m2v::metal::BlendFactor>(a.dst_a, "destination alpha blend factor", i)?;
+            ca.alpha_blend_operation =
+                enum_of::<m2v::metal::BlendOperation>(a.op_a, "alpha blend operation", i)?;
+            ca.write_mask = color_write_mask(a.write_mask)?;
+            attachments[i] = Some(ca);
         }
     }
     let rounding =
@@ -1610,31 +1818,51 @@ fn lowering_inputs(
     stage: c_int,
     rs: *const rn_air_render_state,
 ) -> Result<LoweringInputs, String> {
-    if rs.is_null() || stage != RN_AIR_FRAGMENT {
+    if rs.is_null() {
+        return Ok(LoweringInputs::new());
+    }
+    if stage == RN_AIR_VERTEX {
+        return profile
+            .vertex_entry_inputs(descriptor, None, &Budget::standard())
+            .map_err(|e| format!("vertex inputs: {e}"));
+    }
+    if stage != RN_AIR_FRAGMENT {
         return Ok(LoweringInputs::new());
     }
     let (
         attachments,
         rounding,
-        depth_or_stencil,
+        _depth_or_stencil,
         sample_count,
-        rasterization_enabled,
-        alpha_to_coverage,
+        _rasterization_enabled,
+        _alpha_to_coverage,
         call_depth,
     ) = parse_render_state(rs)?;
-    let pass = m2v::pipeline::FragmentPass::standalone(
-        &attachments,
-        depth_or_stencil,
-        sample_count,
-        rasterization_enabled,
-        alpha_to_coverage,
-        1,
-        call_depth,
-        rounding,
-    );
-    profile
-        .fragment_entry_inputs(descriptor, &pass, &Budget::standard())
-        .map_err(|e| format!("render state: {e}"))
+    let mut inputs = LoweringInputs::new();
+    inputs.max_call_stack_depth = Some(call_depth.max(1));
+    inputs.multisampled = sample_count > 1;
+    inputs.texture_write_rounding = rounding;
+    for (i, att) in attachments.iter().enumerate() {
+        let Some(ca) = att else {
+            inputs.unattached_colors.insert(i as u32);
+            continue;
+        };
+        if matches!(
+            ca.pixel_format,
+            m2v::metal::PixelFormat::R8Sint
+                | m2v::metal::PixelFormat::RG8Sint
+                | m2v::metal::PixelFormat::RGBA8Sint
+                | m2v::metal::PixelFormat::R16Sint
+                | m2v::metal::PixelFormat::RG16Sint
+                | m2v::metal::PixelFormat::RGBA16Sint
+                | m2v::metal::PixelFormat::R32Sint
+                | m2v::metal::PixelFormat::RG32Sint
+                | m2v::metal::PixelFormat::RGBA32Sint
+        ) {
+            inputs.signed_color_attachments.insert(i as u32);
+        }
+    }
+    Ok(inputs)
 }
 
 fn enum_of<T>(raw: u32, what: &str, attachment: usize) -> Result<T, String>
@@ -1811,101 +2039,75 @@ fn data_type_named(name: &str) -> Option<m2v::metal::DataType> {
     })
 }
 
-/// Check that the linked module's descriptor layout and push constants fit RedNaviMTL's runtime
-/// model: per-stage Set 0 (remapped to 0/1/3), canonical Set 2 bindless descriptor heap (m2v Set 1),
-/// synthetic runtime tables, and <= 128-byte push constant ranges on any stage.
-fn check_layout_supported(
-    layout: &m2v::pipeline::PipelineLayout,
-    _stage: c_int,
-    allow_sidecar: bool,
-) -> Result<(), String> {
-    use m2v::pipeline::{BindingSource as B, Stage, SyntheticBinding as S};
+/// Scan-time SPIR-V storage class and BuiltIn constants.
+const BUILT_IN_VERTEX_INDEX: u32 = 42;
+const BUILT_IN_INSTANCE_INDEX: u32 = 43;
+const STORAGE_CLASS_INPUT: u32 = 1;
+const STORAGE_CLASS_OUTPUT: u32 = 3;
+
+/// Check that the linked module's descriptor layout and push constants match `metal2vulkan`'s
+/// native identity-domain layout: Set 0 per-pipeline buffers/accel, Set 1 seven-array identity
+/// heap, optional Set 2 second-plane array, optional Set 3 input attachments, and push constant
+/// ranges within the active device's push window (capped at 256 bytes to match `rn_vk.c`).
+fn check_layout_supported(layout: &m2v::pipeline::PipelineLayout) -> Result<(), String> {
+    use m2v::pipeline::BindingSource as B;
+    let max_push = device()
+        .map(|d| d.profile().push_window().min(256))
+        .unwrap_or(128)
+        .max(128);
     for range in &layout.push_constants {
-        if range.offset.saturating_add(range.size) > 128 {
+        if range.offset.saturating_add(range.size) > max_push {
             return Err(format!(
-                "push constant range {}..{} exceeds 128-byte Vulkan guarantee",
+                "push constant range {}..{} exceeds {max_push}-byte push window",
                 range.offset,
                 range.offset.saturating_add(range.size)
             ));
         }
     }
     for set in &layout.sets {
-        if set.set == 1 {
-            for binding in &set.bindings {
-                let B::Heap(class) = binding.source else {
-                    return Err(format!(
-                        "set 1 binding {} is not a bindless heap array ({binding:?})",
-                        binding.binding
-                    ));
-                };
-                if bindless::canonical_heap_binding(class).is_none() {
-                    return Err(format!(
-                        "set 1 binding {} uses an unsupported heap class ({class:?})",
-                        binding.binding
-                    ));
+        match set.set {
+            0 => {
+                for binding in &set.bindings {
+                    if binding.count == 0 {
+                        return Err(format!(
+                            "set 0 binding {} uses an unsized descriptor array",
+                            binding.binding
+                        ));
+                    }
+                    match binding.source {
+                        B::Buffer(_) | B::AccelerationStructure { .. } => {}
+                        _ => {
+                            return Err(format!(
+                                "set 0 binding {} uses an unexpected source ({binding:?})",
+                                binding.binding
+                            ));
+                        }
+                    }
                 }
             }
-            continue;
-        }
-        if set.set != 0 {
-            return Err(format!(
-                "descriptor set {} is not supported by the plug-in",
-                set.set
-            ));
-        }
-        for binding in &set.bindings {
-            if binding.count == 0 {
-                return Err(format!(
-                    "binding {} uses an unsized descriptor array; the plug-in requires a fixed descriptor count",
-                    binding.binding
-                ));
-            }
-            if binding.count > 1 && binding.ty == m2v::vk::DescriptorType::STORAGE_IMAGE && !allow_sidecar {
-                return Err(format!(
-                    "binding {} is an array of storage images, which the plug-in binds only as a compute mip chain",
-                    binding.binding
-                ));
-            }
-            let unsupported = match binding.source {
-                B::Buffer(_)
-                | B::Texture(_)
-                | B::Sampler(_)
-                | B::SeparateTexture { .. }
-                | B::SeparateSampler { .. }
-                | B::HeapSampler { .. }
-                | B::InputAttachment(_)
-                | B::AccelerationStructure { .. }
-                | B::TileAttachment(_) => false,
-                B::Synthetic {
-                    binding:
-                        S::HandleTable
-                        | S::SamplerTable
-                        | S::RootTable
-                        | S::FunctionTableDirectory
-                        | S::ExecutionStatus
-                        | S::TessellationFactors
-                        | S::PatchIndices
-                        | S::ControlPointIndices
-                        | S::Imageblock
-                        | S::ShadowStencil
-                        | S::TileMemory,
-                    ..
-                } => false,
-                B::Synthetic {
-                    stage: Stage::Kernel,
-                    binding: S::ConstantBlob,
-                } if allow_sidecar
-                    && binding.count == 1
-                    && binding.ty == m2v::vk::DescriptorType::STORAGE_BUFFER =>
-                {
-                    false
+            1 | 2 => {
+                for binding in &set.bindings {
+                    if !matches!(binding.source, B::IdentityArray) {
+                        return Err(format!(
+                            "set {} binding {} is not an identity array ({binding:?})",
+                            set.set, binding.binding
+                        ));
+                    }
                 }
-                _ => true,
-            };
-            if unsupported {
+            }
+            3 => {
+                for binding in &set.bindings {
+                    if !matches!(binding.source, B::InputAttachment(_)) {
+                        return Err(format!(
+                            "set 3 binding {} is not an input attachment ({binding:?})",
+                            binding.binding
+                        ));
+                    }
+                }
+            }
+            other => {
                 return Err(format!(
-                    "binding {} uses a resource class the plug-in cannot bind ({binding:?})",
-                    binding.binding
+                    "descriptor set {other} is not supported by the identity-domain ABI"
                 ));
             }
         }
@@ -1913,18 +2115,46 @@ fn check_layout_supported(
     Ok(())
 }
 
-// SPIR-V Decoration enumerants the remap and the scan name.
-const BUILT_IN_VERTEX_INDEX: u32 = 42;
-const BUILT_IN_INSTANCE_INDEX: u32 = 43;
-const STORAGE_CLASS_INPUT: u32 = 1;
-const STORAGE_CLASS_OUTPUT: u32 = 3;
+/// Scan a SPIR-V module's OpDecorate / OpVariable instructions without rewriting any set IDs.
+fn scan_spirv_decorations(words: &[u32]) -> Decorations {
+    let mut locations = BTreeMap::new();
+    let mut builtins = BTreeMap::new();
+    let mut storage = BTreeMap::new();
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xffff;
+        if wc == 0 || i + wc > words.len() {
+            break;
+        }
+        match op {
+            59 if wc >= 4 => {
+                // OpVariable: result_type, result_id, storage_class
+                storage.insert(words[i + 2], words[i + 3]);
+            }
+            71 if wc >= 4 => {
+                // OpDecorate: target, decoration, literal
+                let target = words[i + 1];
+                let dec = words[i + 2];
+                if dec == 30 {
+                    locations.insert(target, words[i + 3]);
+                } else if dec == 11 {
+                    builtins.insert(target, words[i + 3]);
+                }
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    Decorations {
+        locations,
+        builtins,
+        storage,
+    }
+}
 
-/// One OpDecorate's target and what it decorates, collected for the set remap and the scan.
+/// One OpDecorate's target and what it decorates, collected for stage-I/O reflection.
 pub(crate) struct Decorations {
-    /// Variable id -> (word index of its DescriptorSet literal, the set it had).
-    pub(crate) set_literal_at: BTreeMap<u32, (usize, u32)>,
-    /// Variable ids carrying an InputAttachmentIndex decoration.
-    pub(crate) input_attachments: std::collections::BTreeSet<u32>,
     /// Variable id -> Location literal.
     pub(crate) locations: BTreeMap<u32, u32>,
     /// Variable id -> BuiltIn literal.
@@ -1960,41 +2190,36 @@ fn scan_stage_io(d: &Decorations, fragment: bool) -> (Vec<u32>, bool, bool) {
     (render_targets, uses_vertex_index, uses_instance_index)
 }
 
-/// The kernel-info view of a compiled function and its linked module.
+/// The kernel-info view of a compiled function and its linked standalone module.
 fn reflect(
     function: &m2v::library::CompiledFunction,
     module: &m2v::pipeline::StandaloneModule,
     stage: c_int,
     decorations: &Decorations,
-    uses_heap: bool,
-    want_sidecar: bool,
+    _want_sidecar: bool,
 ) -> Reflection {
     let mut bindings = Vec::new();
-    // Reflect set 0 (per-stage descriptors + synthetic tables). Set 1 (m2v's handle heap) is
-    // remapped to RedNaviMTL's fixed canonical Set 2 layout and signalled with RN_AIR_HEAP_MARKER.
+    // Reflect set 0 (buffers/acceleration structures) and set 3 (input attachments).
+    // Set 1 (identity heap) and set 2 (second planes) are signalled by RN_AIR_HEAP_MARKER.
     for descriptor_set in &module.layout.sets {
-        if descriptor_set.set != 0 {
+        if descriptor_set.set != 0 && descriptor_set.set != bindless::RN_INPUT_ATTACHMENT_SET {
             continue;
         }
         for binding in &descriptor_set.bindings {
             reflect_binding(binding, function.slots(), &mut bindings);
         }
     }
-    reflect_threadgroup(function, &mut bindings);
-    if uses_heap {
+    let set_mask = bindless::layout_set_mask(&module.layout);
+    if (set_mask & !1u32) != 0 {
         bindings.push(rn_air_binding {
-            metal_index: bindless::RN_VK_HEAP_SET,
-            binding: bindless::RN_HEAP_BINDING_COUNT,
+            metal_index: bindless::RN_IDENTITY_SET,
+            binding: set_mask,
             kind: bindless::RN_AIR_HEAP_MARKER,
+            dim: bindless::RN_IDENTITY_BINDING_COUNT,
             ..Default::default()
         });
     }
-    bindless::reflect_push_fields(
-        function,
-        stage == RN_AIR_KERNEL,
-        stage == RN_AIR_KERNEL && want_sidecar,
-        &mut bindings,
-    );
+    bindless::reflect_push_fields(function.push_placement(), &mut bindings);
     let mut local_size = [0u32; 3];
     scan_local_size(&module.words, &mut local_size);
     let push_bytes = module
@@ -2008,8 +2233,9 @@ fn reflect(
         scan_stage_io(decorations, stage == RN_AIR_FRAGMENT);
     Reflection {
         bindings,
-        set: if stage == RN_AIR_FRAGMENT { 1 } else { 0 },
+        set: 0,
         local_size,
+        local_size_spec_ids: [0, 1, 2],
         push_bytes,
         render_targets,
         uses_vertex_index,
@@ -2020,19 +2246,13 @@ fn reflect(
     }
 }
 
-/// The static threadgroup bytes as Metal reports them (rounded up to 16, its threadgroup
-/// memory's granularity) and the least of the function's thread caps: its
-/// `[[max_total_threads_per_threadgroup(n)]]` and the product of a required work-group size.
+/// The static threadgroup bytes as Metal reports them (rounded up to 16) and the required
+/// work-group thread cap (if declared).
 fn kernel_facts(function: &m2v::library::CompiledFunction) -> [u32; 2] {
     let static_bytes = function.static_threadgroup_bytes().saturating_add(15) & !15;
-    let required = function
+    let cap = function
         .required_work_group_size()
-        .map(|[x, y, z]| x.saturating_mul(y).saturating_mul(z));
-    let cap = [function.max_total_threads_attribute(), required]
-        .into_iter()
-        .flatten()
-        .filter(|&n| n > 0)
-        .min()
+        .map(|[x, y, z]| x.saturating_mul(y).saturating_mul(z))
         .unwrap_or(0);
     [u32::try_from(static_bytes).unwrap_or(u32::MAX), cap]
 }
@@ -2041,9 +2261,7 @@ fn kernel_facts(function: &m2v::library::CompiledFunction) -> [u32; 2] {
 /// `render_target_locations` carry [`Reflection::kernel_facts`].
 const RN_AIR_KERNEL_FACTS: u32 = 0x4b46_4143;
 
-/// One layout binding as the plug-in's rn_air_binding entries. A sampled texture and its
-/// sampler arrive as two bindings (the separate form this build always lowers to), matching
-/// the plug-in's one-descriptor-per-binding model.
+/// One layout binding as the plug-in's rn_air_binding entry under the identity-domain model.
 fn reflect_binding(
     binding: &m2v::pipeline::DescriptorBinding,
     slots: &BTreeMap<SlotRef, SlotInterface>,
@@ -2061,7 +2279,9 @@ fn reflect_binding(
             };
             b.metal_index = slot.index;
             b.kind = match buf.kind {
-                m2v::pipeline::BufferKind::VisibleFunctionTable => bindless::RN_AIR_VISIBLE_FUNC_TABLE,
+                m2v::pipeline::BufferKind::VisibleFunctionTable => {
+                    bindless::RN_AIR_VISIBLE_FUNC_TABLE
+                }
                 m2v::pipeline::BufferKind::IntersectionFunctionTable => {
                     bindless::RN_AIR_INTERSECTION_FUNC_TABLE
                 }
@@ -2070,49 +2290,6 @@ fn reflect_binding(
             };
             b.writable = u32::from(buf.access.write);
         }
-        B::Texture(slot) => {
-            let Some(SlotInterface::Texture(tex)) = slots.get(&slot) else {
-                return;
-            };
-            // A read/write texture is a storage image; anything else sampled goes through the
-            // separate form and does not reach here.
-            b.metal_index = slot.index;
-            b.kind = if tex.access.write {
-                RN_AIR_STORAGE_IMAGE
-            } else {
-                RN_AIR_TEXTURE
-            };
-            b.dim = texture_dim(tex.texture_type);
-            b.writable = u32::from(tex.access.write);
-        }
-        B::Sampler(slot) => {
-            let Some(SlotInterface::Sampler(_)) = slots.get(&slot) else {
-                return;
-            };
-            b.metal_index = slot.index;
-            b.kind = RN_AIR_SAMPLER;
-        }
-        B::SeparateTexture { texture, .. } => {
-            let Some(SlotInterface::Texture(tex)) = slots.get(&texture) else {
-                return;
-            };
-            b.metal_index = texture.index;
-            b.kind = RN_AIR_TEXTURE;
-            b.dim = texture_dim(tex.texture_type);
-        }
-        B::SeparateSampler { sampler, .. } | B::HeapSampler { sampler, .. } => match sampler.sampler {
-            m2v::pipeline::SamplerRef::Slot(index) => {
-                b.metal_index = index;
-                b.kind = RN_AIR_SAMPLER;
-            }
-            m2v::pipeline::SamplerRef::Constexpr(words) => {
-                b.kind = RN_AIR_STATIC_SAMPLER;
-                if let Some(s) = SamplerState::from_words(words) {
-                    fill_sampler(&mut b, &s, sampler.unnormalized);
-                }
-            }
-            _ => return, // a sampler reference kind this build does not know
-        },
         B::InputAttachment(color) => {
             b.metal_index = color;
             b.kind = RN_AIR_COLOR_INPUT;
@@ -2126,75 +2303,9 @@ fn reflect_binding(
                 _ => 0,
             };
         }
-        B::TileAttachment(color) => {
-            b.metal_index = color;
-            b.kind = bindless::RN_AIR_TILE_ATTACHMENT;
-            b.writable = 1;
-            b.dim = 1; // 2D
-        }
-        B::Synthetic {
-            binding: synth, ..
-        } => {
-            use m2v::pipeline::SyntheticBinding as S;
-            match synth {
-                S::HandleTable => b.kind = bindless::RN_AIR_HANDLE_TABLE,
-                S::SamplerTable => b.kind = bindless::RN_AIR_SAMPLER_TABLE,
-                S::RootTable => b.kind = bindless::RN_AIR_ROOT_TABLE,
-                S::FunctionTableDirectory => b.kind = bindless::RN_AIR_FUNC_TABLE_DIR,
-                S::ExecutionStatus => {
-                    b.kind = bindless::RN_AIR_EXEC_STATUS;
-                    b.writable = 1;
-                }
-                S::TessellationFactors => {
-                    b.kind = bindless::RN_AIR_TESS_FACTORS;
-                    b.metal_index = 0;
-                }
-                S::PatchIndices => {
-                    b.kind = bindless::RN_AIR_TESS_FACTORS;
-                    b.metal_index = 1;
-                }
-                S::ControlPointIndices => {
-                    b.kind = bindless::RN_AIR_TESS_FACTORS;
-                    b.metal_index = 2;
-                }
-                S::Imageblock => {
-                    b.kind = bindless::RN_AIR_IMAGEBLOCK;
-                    b.metal_index = 0;
-                    b.writable = 1;
-                }
-                S::TileMemory => {
-                    b.kind = bindless::RN_AIR_IMAGEBLOCK;
-                    b.metal_index = 1;
-                    b.writable = 1;
-                }
-                S::ShadowStencil => {
-                    b.kind = bindless::RN_AIR_SHADOW_STENCIL;
-                    b.writable = 1;
-                }
-                // ConstantBlob is reported through rn_air_compute_resources sidecar.
-                S::ConstantBlob => return,
-                _ => return,
-            }
-        }
         _ => return,
     }
     out.push(b);
-}
-
-/// The `[[threadgroup(n)]]` arguments of a kernel as kind-7 bindings: no descriptor, the
-/// Metal index in `metal_index`, the byte length 0 (the new model takes it as a runtime
-/// fact, which rn_air_translate_stage_tg reports).
-fn reflect_threadgroup(
-    function: &m2v::library::CompiledFunction,
-    out: &mut Vec<rn_air_binding>,
-) {
-    for arg in function.threadgroup_arguments() {
-        out.push(rn_air_binding {
-            metal_index: arg.index,
-            kind: RN_AIR_THREADGROUP_BUFFER,
-            ..Default::default()
-        });
-    }
 }
 
 /// The sampler half of an rn_air_binding from the AIR's own decoded state.
@@ -2285,25 +2396,6 @@ fn border_code(b: BorderColor) -> u32 {
     }
 }
 
-/// The dim code of rn_air.h for a Metal texture type: the dimension in the low bits, the
-/// arrayed flag in bit 3 (+8), and the multisampled flag in bit 4 (+16).
-fn texture_dim(ty: m2v::metal::TextureType) -> u32 {
-    use m2v::metal::TextureType as T;
-    let (dim, arrayed, ms) = match ty {
-        T::Type1D => (0, false, false),
-        T::Type1DArray => (0, true, false),
-        T::Type2D => (1, false, false),
-        T::Type2DMultisample => (1, false, true),
-        T::Type2DArray => (1, true, false),
-        T::Type2DMultisampleArray => (1, true, true),
-        T::Type3D => (2, false, false),
-        T::Cube => (3, false, false),
-        T::CubeArray => (3, true, false),
-        T::TextureBuffer => (4, false, false),
-    };
-    dim | if arrayed { 8 } else { 0 } | if ms { 16 } else { 0 }
-}
-
 /// Read `OpExecutionMode <entry> LocalSize x y z` out of the SPIR-V words: opcode 16, mode 17.
 fn scan_local_size(words: &[u32], out: &mut [u32; 3]) {
     let mut i = 5usize; // past the header
@@ -2331,7 +2423,7 @@ fn fill_info(info: *mut rn_air_kernel_info, reflection: &Reflection) {
     out.bindings[..count].copy_from_slice(&reflection.bindings);
     out.binding_count = count as u32;
     out.local_size = reflection.local_size;
-    out.local_size_spec_ids = [0, 1, 2];
+    out.local_size_spec_ids = reflection.local_size_spec_ids;
     out.dispatch_push_bytes = reflection.push_bytes;
     out.set = reflection.set;
     out.render_target_count = reflection.render_targets.len().min(8) as u32;

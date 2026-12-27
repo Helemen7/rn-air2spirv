@@ -2,51 +2,24 @@
 //!
 //! Metal's `Depth32Float` texels hold any `float`; a Vulkan depth aspect keeps a value outside
 //! `[0, 1]` only where `VK_EXT_depth_range_unrestricted` is enabled (RADV stores 1000.0 as 1.0
-//! without it, measured). The product reads the extension from the device's description and
-//! recommends it. A function whose depth comparisons the device makes, which read a depth image,
-//! compiled for a device without it enabled records `PrecisionNote::RestrictedDepthRange` (narrowed
-//! from every depth read to the device's comparisons), whatever its driver is measured to keep
-//! (MoltenVK's included), and requires nothing in its place: a read, a sample and a gather read
+//! without it, measured), which no runtime enables. A function whose depth comparisons the device
+//! makes, which read a depth image, records `PrecisionNote::RestrictedDepthRange` on every device
+//! (narrowed from every depth read to the device's comparisons), whatever its driver is measured
+//! to keep (MoltenVK's included), and requires nothing in its place: a read, a sample and a gather read
 //! the texels the consumer holds, which a colour image keeps, and record nothing, their use stated
 //! by the interface's `TextureSlot::access`. A size query reads no texel, and a color texture's read
 //! is not a depth texel.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use crate::device::profile::DeviceProfile;
 use crate::device::requirements::VkExtension;
-use crate::device::DevicePolicy;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::interface::SlotInterface;
-use crate::pipeline::testing::{compile, link_and_validate, llvm_assemble, profile, AssembleError};
-
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
+use crate::pipeline::testing::{compile, link_and_validate, llvm_assemble_text, profile, HEADER};
 
 /// Nearest, clamp-to-edge, normalized coordinates (a public fixture's constexpr sampler).
 const SAMPLER_WORDS: u64 = 34901797601017929;
 
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-depth-range-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, format!("{HEADER}{body}")).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{body}"),
-    }
+fn assemble(body: &str) -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{body}"))
 }
 
 /// A kernel that computes `%v` (a `float`) from texture `%t` of MSL type `tex_ty` by `body` and
@@ -159,60 +132,23 @@ fn depth_kernels() -> Vec<(&'static str, String, bool, bool)> {
     ]
 }
 
-fn unrestricted(p: &DeviceProfile) -> bool {
-    p.fields()
-        .enabled
-        .extensions
-        .contains(&VkExtension::ExtDepthRangeUnrestricted)
-}
-
-/// The committed profiles the product reads the extension from: the RADV and lavapipe
-/// profiles list it, MoltenVK's and the 1.2 floor's do not.
-#[test]
-fn the_extension_is_read_from_the_device_description() {
-    for (stem, listed) in [
-        ("amd-rdna3-radv", true),
-        ("lavapipe", true),
-        ("swiftshader", true),
-        ("moltenvk-m3", false),
-        ("intel-irisxe-anv", false),
-        ("vk12-floor", false),
-    ] {
-        let p = profile(stem, DevicePolicy::default()).expect(stem);
-        assert_eq!(unrestricted(&p), listed, "{stem}");
-    }
-}
-
-/// A comparison of a depth texel the device makes records `RestrictedDepthRange` exactly where the
-/// profile lacks the extension, MoltenVK's included, and no module requires the extension; a
+/// A comparison of a depth texel the device makes records `RestrictedDepthRange` on every profile,
+/// RADV's, which lists the extension, included, and no module requires the extension; a
 /// read, a sample and a gather never do, their use stated by the
 /// texture slot's access (read or sample) on every profile, as a color read's is; a size query
 /// reads no texel. Every comparison is the device's, a constexpr sampler's nearest one included.
 #[test]
-fn depth_comparisons_record_the_restricted_range_without_the_extension() {
+fn depth_comparisons_record_the_restricted_range_on_every_device() {
     let profiles = [
-        (
-            "radv",
-            profile("amd-rdna3-radv", DevicePolicy::default()).expect("radv"),
-        ),
-        (
-            "anv",
-            profile("intel-irisxe-anv", DevicePolicy::default()).expect("anv"),
-        ),
-        (
-            "m3",
-            profile("moltenvk-m3", DevicePolicy::default()).expect("m3"),
-        ),
+        ("radv", profile("amd-780m-radv").expect("radv")),
+        ("anv", profile("intel-irisxe-anv").expect("anv")),
+        ("m3", profile("moltenvk-m3").expect("m3")),
     ];
-    let [(_, radv), (_, anv), (_, m3)] = &profiles;
-    assert!(unrestricted(radv) && !unrestricted(anv) && !unrestricted(m3));
     for (form, text, texels, compares) in depth_kernels() {
-        let Some(bc) = assemble(form, &text) else {
-            return;
-        };
+        let bc = assemble(&text);
         for (device, p) in &profiles {
             let device_compares = compares;
-            let expected = device_compares && !unrestricted(p);
+            let expected = device_compares;
             let a = compile(&bc, "k", p).unwrap_or_else(|e| panic!("{form}: compile: {e}"));
             link_and_validate(&a, p).unwrap_or_else(|e| panic!("{form}: L3: {e}"));
             assert_eq!(

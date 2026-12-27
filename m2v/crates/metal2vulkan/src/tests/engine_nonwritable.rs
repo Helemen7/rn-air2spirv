@@ -8,45 +8,41 @@
 //! the driver may act on (read-only memory, a skipped barrier), and `spirv-val` does not check it
 //! against the module's writes, so a wrong one is silent all the way to the device.
 //!
-//! This file supplies the check `spirv-val` does not, as `tests/nonwritable_covers_the_module.rs`
-//! did for the old engine until 0.2.0 deleted both: an independent walk of the final words that roots every derived
-//! pointer and image at the variables it may come from, and fails when a store, a copy, an atomic,
-//! or an image write may land on a decorated variable, or on another variable of its descriptor
-//! binding (views of one binding are one memory). A written pointer or image the walk cannot root
-//! counts as a write to every variable of its storage class. On a profile without the two features
-//! it also requires the other direction, which the VUIDs make a validity rule there: every storage
-//! resource of a compiled graphics module is decorated.
+//! This file supplies the check `spirv-val` does not: an independent walk of the final words that
+//! roots every derived pointer and image at the variables it may come from, and fails when a store,
+//! a copy, an atomic, or an image write may land on a decorated variable, or on another variable of
+//! its descriptor binding (views of one binding are one memory). A written pointer or image the
+//! walk cannot root counts as a write to every variable of its storage class. On a profile without
+//! the two features it also requires the other direction, which the VUIDs make a validity rule
+//! there: every storage resource of a compiled graphics module is decorated.
 //!
-//! The same walk also holds the access a compiled function reports for each slot to what its
-//! module does, as `tests/reflection_access_covers_the_module.rs` did for the old engine's
-//! reflection until 0.2.0 deleted both. A consumer reads the reported access to decide what to stage, what to read back
-//! and which barriers to place, so an access narrower than the module's is a missing barrier, or a
-//! write to memory placed read-only. The interface takes it from what the body does
-//! (`memory::plan`), with what loaded pointers may do to a slot whose address escapes, and from the
-//! stores emission merged into their words; the sweep checks it against the final words: a buffer
-//! slot whose variables a store, copy or atomic may write reports `write`, one a load, copy or
-//! atomic may read reports `read` (every atomic read-modify-write reads its word, a sub-word
-//! store's two included), and a texture slot reports `write` for its image writes, `read` for its
-//! storage image reads, and `read` or `sample` for its samples, fetches and gathers (a sampled
-//! texture's `read` is a fetch, and so is a bicubic sample). The other direction is not checked: a
-//! reported access wider than the module's is legal.
+//! The same walk also holds the access a compiled function reports for each slot to what its module
+//! does. A consumer reads the reported access to decide what to stage, what to read back and which
+//! barriers to place, so an access narrower than the module's is a missing barrier, or a write to
+//! memory placed read-only. The interface takes it from what the body does (`memory::plan`), with
+//! what loaded pointers may do to a slot whose address escapes, and from the stores emission merged
+//! into their words; the sweep checks it against the final words: a buffer slot whose variables a
+//! store, copy or atomic may write reports `write`, and one a load, copy or atomic may read reports
+//! `read` (every atomic read-modify-write reads its word, a sub-word store's two included). It
+//! checks the slots whose memory is a variable of their own: a kernel's buffers on a device that
+//! binds them. A texture is an element of its class's set-1 array, and every other buffer is
+//! reached at its device address. The other direction is not checked: a reported access wider than
+//! the module's is legal.
 //!
-//! The authored inputs separate what AIR declares from what the body does. The sweeps compile
-//! every entry point of every committed opaque-pointer fixture on three committed profiles (the
-//! access sweep on four).
+//! One sweep ([`check_part`]) compiles every entry point of every committed opaque-pointer fixture
+//! once on each of its four profiles, and holds each module to the rules its profile is there for.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::PathBuf;
 
 use crate::device::requirements::VkFeature;
-use crate::device::{Device, DeviceDescription, DevicePolicy};
-use crate::library::{FunctionStage, Library};
+use crate::device::{Device, DeviceDescription};
+use crate::library::{CompiledFunction, FunctionStage, Library};
 use crate::metal::format::storage_image_choice;
 use crate::metal::PixelFormat;
 use crate::pipeline::sym::{ResourceKind, ResourceSlot};
 use crate::pipeline::testing::{
-    engine_dir, fixtures_dir, link_standalone, llvm_assemble, AssembleError,
+    engine_dir, fixtures_dir, link_standalone, llvm_assemble_text, try_llvm_assemble, AssembleError,
 };
 use crate::pipeline::{
     AccessSet, ComputePipelineDescriptor, FunctionDescriptor, LoweringInputs, SlotClass,
@@ -56,51 +52,41 @@ use crate::Budget;
 
 // ---- The independent walk ----
 
-const OP_ENTRY_POINT: u32 = 15;
-const OP_TYPE_IMAGE: u32 = 25;
-const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
-const OP_TYPE_ARRAY: u32 = 28;
-const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_FUNCTION: u32 = 54;
-const OP_FUNCTION_PARAMETER: u32 = 55;
-const OP_UNDEF: u32 = 1;
-const OP_FUNCTION_CALL: u32 = 57;
-const OP_VARIABLE: u32 = 59;
-const OP_IMAGE_TEXEL_POINTER: u32 = 60;
-const OP_LOAD: u32 = 61;
-/// `OpImageSampleImplicitLod` through `OpImageSampleProjDrefExplicitLod`, `OpImageFetch`,
-/// `OpImageGather` and `OpImageDrefGather`, and their sparse forms: each reads texels through a
-/// sampled image (operand 2), as a sample or a sampled texture's `read` does (a bicubic sample is
-/// fetches).
-const OP_IMAGE_SAMPLES: [u32; 22] = [
-    87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 305, 306, 307, 308, 309, 310, 311, 312, 313, 314,
-    315,
-];
-/// `OpImageRead` and `OpImageSparseRead`: each reads texels of its storage image (operand 2).
-const OP_IMAGE_READS: [u32; 2] = [98, 320];
+const OP_ENTRY_POINT: u32 = crate::spv::Op::EntryPoint as u32;
+const OP_TYPE_IMAGE: u32 = crate::spv::Op::TypeImage as u32;
+const OP_TYPE_SAMPLED_IMAGE: u32 = crate::spv::Op::TypeSampledImage as u32;
+const OP_TYPE_ARRAY: u32 = crate::spv::Op::TypeArray as u32;
+const OP_TYPE_RUNTIME_ARRAY: u32 = crate::spv::Op::TypeRuntimeArray as u32;
+const OP_TYPE_POINTER: u32 = crate::spv::Op::TypePointer as u32;
+const OP_FUNCTION: u32 = crate::spv::Op::Function as u32;
+const OP_FUNCTION_PARAMETER: u32 = crate::spv::Op::FunctionParameter as u32;
+const OP_UNDEF: u32 = crate::spv::Op::Undef as u32;
+const OP_FUNCTION_CALL: u32 = crate::spv::Op::FunctionCall as u32;
+const OP_VARIABLE: u32 = crate::spv::Op::Variable as u32;
+const OP_IMAGE_TEXEL_POINTER: u32 = crate::spv::Op::ImageTexelPointer as u32;
+const OP_LOAD: u32 = crate::spv::Op::Load as u32;
 /// `OpAtomicLoad`: reads its pointer (operand 2).
-const OP_ATOMIC_LOAD: u32 = 227;
-const OP_STORE: u32 = 62;
-const OP_COPY_MEMORY: u32 = 63;
-const OP_COPY_MEMORY_SIZED: u32 = 64;
-const OP_ACCESS_CHAIN: u32 = 65;
-const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
-const OP_PTR_ACCESS_CHAIN: u32 = 67;
-const OP_IN_BOUNDS_PTR_ACCESS_CHAIN: u32 = 70;
-const OP_DECORATE: u32 = 71;
-const OP_COPY_OBJECT: u32 = 83;
-const OP_SAMPLED_IMAGE: u32 = 86;
-const OP_IMAGE_WRITE: u32 = 99;
-const OP_IMAGE: u32 = 100;
-const OP_CONVERT_U_TO_PTR: u32 = 120;
-const OP_BITCAST: u32 = 124;
-const OP_SELECT: u32 = 169;
-const OP_ATOMIC_STORE: u32 = 228;
-const OP_PHI: u32 = 245;
-const OP_ATOMIC_FLAG_TEST_AND_SET: u32 = 318;
-const OP_ATOMIC_FLAG_CLEAR: u32 = 319;
-const OP_COPY_LOGICAL: u32 = 400;
+const OP_ATOMIC_LOAD: u32 = crate::spv::Op::AtomicLoad as u32;
+const OP_STORE: u32 = crate::spv::Op::Store as u32;
+const OP_COPY_MEMORY: u32 = crate::spv::Op::CopyMemory as u32;
+const OP_COPY_MEMORY_SIZED: u32 = crate::spv::Op::CopyMemorySized as u32;
+const OP_ACCESS_CHAIN: u32 = crate::spv::Op::AccessChain as u32;
+const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = crate::spv::Op::InBoundsAccessChain as u32;
+const OP_PTR_ACCESS_CHAIN: u32 = crate::spv::Op::PtrAccessChain as u32;
+const OP_IN_BOUNDS_PTR_ACCESS_CHAIN: u32 = crate::spv::Op::InBoundsPtrAccessChain as u32;
+const OP_DECORATE: u32 = crate::spv::Op::Decorate as u32;
+const OP_COPY_OBJECT: u32 = crate::spv::Op::CopyObject as u32;
+const OP_SAMPLED_IMAGE: u32 = crate::spv::Op::SampledImage as u32;
+const OP_IMAGE_WRITE: u32 = crate::spv::Op::ImageWrite as u32;
+const OP_IMAGE: u32 = crate::spv::Op::Image as u32;
+const OP_CONVERT_U_TO_PTR: u32 = crate::spv::Op::ConvertUToPtr as u32;
+const OP_BITCAST: u32 = crate::spv::Op::Bitcast as u32;
+const OP_SELECT: u32 = crate::spv::Op::Select as u32;
+const OP_ATOMIC_STORE: u32 = crate::spv::Op::AtomicStore as u32;
+const OP_PHI: u32 = crate::spv::Op::Phi as u32;
+const OP_ATOMIC_FLAG_TEST_AND_SET: u32 = crate::spv::Op::AtomicFlagTestAndSet as u32;
+const OP_ATOMIC_FLAG_CLEAR: u32 = crate::spv::Op::AtomicFlagClear as u32;
+const OP_COPY_LOGICAL: u32 = crate::spv::Op::CopyLogical as u32;
 /// `OpAtomicExchange` through `OpAtomicXor`: each reads and writes its pointer (operand 2).
 const OP_ATOMIC_READ_MODIFY_WRITE: std::ops::RangeInclusive<u32> = 229..=242;
 /// `OpAtomicFMinEXT`, `OpAtomicFMaxEXT`, `OpAtomicFAddEXT`: the same layout.
@@ -151,10 +137,6 @@ struct Walk {
     written: BTreeSet<u32>,
     /// The buffer variables a load, an atomic or a copy's source may read.
     read: BTreeSet<u32>,
-    /// The storage image variables an image read may read.
-    image_read: BTreeSet<u32>,
-    /// The image variables a sample, fetch or gather may read.
-    image_sampled: BTreeSet<u32>,
 }
 
 /// What an access does to the memory or image it reaches.
@@ -164,10 +146,6 @@ enum Effect {
     Write { image: bool },
     /// A load, an atomic, a copy's source.
     Read,
-    /// A storage image read.
-    ImageRead,
-    /// A sample, fetch or gather.
-    Sample,
 }
 
 /// Walk `words` (see the file docs). Panics on a written value whose origin the walk does not
@@ -246,8 +224,6 @@ fn walk(words: &[u32]) -> Walk {
                 targets.push((ops[2], Effect::Write { image: false }));
                 targets.push((ops[2], Effect::Read));
             }
-            _ if OP_IMAGE_READS.contains(&opcode) => targets.push((ops[2], Effect::ImageRead)),
-            _ if OP_IMAGE_SAMPLES.contains(&opcode) => targets.push((ops[2], Effect::Sample)),
             _ => {}
         }
         // The value instructions a pointer or an image passes through, each `[type, result, ..]`.
@@ -313,25 +289,14 @@ fn walk(words: &[u32]) -> Walk {
             out.storage.insert(var, class);
         }
     }
-    // The buffer variables (storage and uniform) and the image variables, by storage class: what
-    // an unrooted access may reach.
+    // The buffer variables (storage and uniform), by storage class: what an unrooted load may
+    // reach.
     let buffers: BTreeMap<u32, u32> = variables
         .iter()
         .filter(|&(_, &class)| {
             matches!(class, STORAGE_CLASS_STORAGE_BUFFER | STORAGE_CLASS_UNIFORM)
         })
         .map(|(&var, &class)| (var, class))
-        .collect();
-    let images: BTreeSet<u32> = variables
-        .iter()
-        .filter(|&(&var, &class)| {
-            class == STORAGE_CLASS_UNIFORM_CONSTANT
-                && type_of
-                    .get(&var)
-                    .and_then(|t| pointer.get(t))
-                    .is_some_and(|&(_, pointee)| is_image(innermost(pointee)))
-        })
-        .map(|(&var, _)| var)
         .collect();
     // Root each access.
     for (target, effect) in targets {
@@ -351,25 +316,12 @@ fn walk(words: &[u32]) -> Walk {
                 unrooted.push(id);
             }
         }
-        let reached = match effect {
-            Effect::Write { .. } => None,
-            Effect::Read => Some((&mut out.read, false)),
-            Effect::ImageRead => Some((&mut out.image_read, true)),
-            Effect::Sample => Some((&mut out.image_sampled, true)),
-        };
-        if let Some((set, image)) = reached {
-            if image {
-                set.extend(roots.iter().filter(|var| images.contains(var)));
-            } else {
-                set.extend(roots.iter().filter(|var| buffers.contains_key(var)));
-            }
+        if effect == Effect::Read {
+            (out.read).extend(roots.iter().filter(|var| buffers.contains_key(var)));
             for id in unrooted {
-                // An unrooted access reaches every variable of its kind: an image access every
-                // image, a load every buffer of its pointer's storage class.
-                if image {
-                    set.extend(images.iter().copied());
-                } else if let Some(&(class, _)) = type_of.get(&id).and_then(|ty| pointer.get(ty)) {
-                    set.extend(
+                // An unrooted load reaches every buffer of its pointer's storage class.
+                if let Some(&(class, _)) = type_of.get(&id).and_then(|ty| pointer.get(ty)) {
+                    out.read.extend(
                         buffers
                             .iter()
                             .filter(|&(_, &c)| c == class)
@@ -467,90 +419,82 @@ fn check(label: &str, words: &[u32], stores: bool) -> Counts {
 
 // ---- Compiling ----
 
-/// The committed profiles every input compiles on, and whether each enables
-/// `fragmentStoresAndAtomics` and `vertexPipelineStoresAndAtomics` (their JSON): a device that
-/// reaches buffers by device address, one that binds them, and the Vulkan 1.2 floor, which binds
-/// them and has neither feature.
+/// The device the authored kernels and the access sweep bind a kernel's buffers on: the 780M's,
+/// whose limits and robustness take the bound form (`DeviceProfile::binds_kernel_buffers`), and
+/// whose slots hold both narrow units.
+const BINDS: &str = "amd-780m-hawkpoint-radv";
+
+/// [`BINDS`] without the graphics stages' stores and atomics, 8- and 16-bit storage access and
+/// `shaderInt16`: a device that binds a kernel's buffers, has neither stores feature, and holds no
+/// narrow unit in a slot's views.
+const BARE: &str = "amd-780m-hawkpoint-radv without stores and narrow access";
+
+/// The profiles every input compiles on, and whether each enables `fragmentStoresAndAtomics` and
+/// `vertexPipelineStoresAndAtomics`: two devices that have both, and one that has neither.
 const PROFILES: [(&str, bool); 3] = [
     ("nvidia-rtx5080-laptop", true),
-    ("lunarg-desktop-baseline-2023", true),
-    ("vk12-floor", false),
+    (BINDS, true),
+    (BARE, false),
 ];
 
+/// Committed profile `stem`'s description, or [`BARE`]'s ([`BINDS`]'s without its features).
 fn description(stem: &str) -> DeviceDescription {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    DeviceDescription::from_khronos_json(&text, None).unwrap_or_else(|e| panic!("{stem}: {e}"))
-}
-
-fn device(stem: &str) -> Device {
-    Device::new(description(stem), DevicePolicy::default())
-        .unwrap_or_else(|e| panic!("{stem}: {e}"))
-}
-
-/// The name [`floor_with_16_bit`]'s device goes by in the access sweep.
-const FLOOR_WITH_16_BIT: &str = "vk12-floor+16-bit";
-
-/// `vk12-floor` with `shaderInt16` and `storageBuffer16BitAccess`: a slot's views hold the 16-bit
-/// unit and not the 8-bit one.
-fn floor_with_16_bit() -> Device {
-    let mut desc = description("vk12-floor");
-    desc.features
-        .extend([VkFeature::ShaderInt16, VkFeature::StorageBuffer16BitAccess]);
-    Device::new(desc, DevicePolicy::default())
-        .unwrap_or_else(|e| panic!("{FLOOR_WITH_16_BIT}: {e}"))
-}
-
-/// `llvm-as` of `text`, through a scratch file that is removed at once.
-fn assemble(text: &str) -> Result<Vec<u8>, AssembleError> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "m2v-nonwritable-{}-{}.ll",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&path, text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let assembled = llvm_assemble(&path);
-    std::fs::remove_file(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    assembled
-}
-
-/// Each entry point of `library` that compiles on `device`, with its final words. A kernel becomes
-/// a compute pipeline, any other stage is linked alone (as `src/tests/golden_hashes.rs` does).
-/// Refusals are skipped: the suites that own those inputs report on them.
-fn compiled(library: &Library, device: &Device) -> Vec<(String, Vec<u32>)> {
-    let budget = Budget::default();
-    let mut out = Vec::new();
-    for (index, info) in (0u32..).zip(library.functions()) {
-        if info.stage == FunctionStage::Visible {
-            continue;
-        }
-        let Ok(function) = library.function_at(index) else {
-            continue;
-        };
-        let function = FunctionDescriptor::new(function);
-        let Ok(compiled) = device.compile_function(&function, &LoweringInputs::new(), &budget)
-        else {
-            continue;
-        };
-        let module = if info.stage == FunctionStage::Kernel {
-            let descriptor = ComputePipelineDescriptor::new(StageSource::Compiled(compiled));
-            device
-                .compile_compute_pipeline(&descriptor, &budget)
-                .ok()
-                .map(|p| p.stage.spirv.to_vec())
-        } else {
-            link_standalone(compiled.artifact(), device.profile())
-                .ok()
-                .map(|(_, words)| words)
-        };
-        if let Some(words) = module {
-            out.push((info.name.to_owned(), words));
+    let file = if stem == BARE { BINDS } else { stem };
+    let mut desc = crate::pipeline::testing::description(file).expect("description");
+    if stem == BARE {
+        for f in [
+            VkFeature::FragmentStoresAndAtomics,
+            VkFeature::VertexPipelineStoresAndAtomics,
+            VkFeature::StorageBuffer8BitAccess,
+            VkFeature::StorageBuffer16BitAccess,
+            VkFeature::UniformAndStorageBuffer8BitAccess,
+            VkFeature::UniformAndStorageBuffer16BitAccess,
+            VkFeature::ShaderInt16,
+        ] {
+            desc.features.remove(&f);
         }
     }
-    out
+    desc
+}
+
+/// The device of [`description`].
+fn device(stem: &str) -> Device {
+    Device::from_queries(description(stem)).unwrap_or_else(|e| panic!("{stem}: {e}"))
+}
+
+/// The name [`bare_with_16_bit`]'s device goes by in the access sweep.
+const BARE_WITH_16_BIT: &str = "amd-780m-hawkpoint-radv without stores and 8-bit access";
+
+/// [`BARE`] with `shaderInt16` and `storageBuffer16BitAccess`: a slot's views hold the 16-bit unit
+/// and not the 8-bit one.
+fn bare_with_16_bit() -> Device {
+    let mut desc = description(BARE);
+    desc.features
+        .extend([VkFeature::ShaderInt16, VkFeature::StorageBuffer16BitAccess]);
+    Device::from_queries(desc).unwrap_or_else(|e| panic!("{BARE_WITH_16_BIT}: {e}"))
+}
+
+/// Each entry point of `library` that compiles on `device`, by name and stage. Refusals are skipped:
+/// the suites that own those inputs report on them.
+fn compiled(library: &Library, device: &Device) -> Vec<(String, FunctionStage, CompiledFunction)> {
+    (0u32..)
+        .zip(library.functions())
+        .filter(|(_, info)| info.stage != FunctionStage::Visible)
+        .filter_map(|(index, info)| {
+            let function = FunctionDescriptor::new(library.function_at(index).ok()?);
+            let compiled =
+                device.compile_function(&function, &LoweringInputs::new(), &Budget::default());
+            Some((info.name.to_owned(), info.stage, compiled.ok()?))
+        })
+        .collect()
+}
+
+/// The final words of `compiled` as a compute pipeline makes them of a kernel, or `None` where the
+/// pipeline is refused.
+fn kernel_words(compiled: CompiledFunction, device: &Device) -> Option<Vec<u32>> {
+    let descriptor = ComputePipelineDescriptor::new(StageSource::Compiled(compiled));
+    let pipeline = device.compile_compute_pipeline(&descriptor, &Budget::default());
+    Some(pipeline.ok()?.stage.spirv.to_vec())
 }
 
 // ---- Authored inputs ----
@@ -574,69 +518,9 @@ target triple = "air64_v28-apple-macosx26.0.0"
     )
 }
 
-/// A fragment function whose three buffers separate what AIR declares from what the body does.
-///
-/// `read_only` is declared `air.read` and only loaded. `declared_read` is declared `air.read` and
-/// stored through anyway (AIR's declared access is not a guarantee about the body), the case a
-/// metadata-driven decoration would get wrong. `written` is declared `air.read_write` and stored.
-const MIXED_BUFFER_ACCESS: &str = r#"define <4 x float> @mixed_buffer_access(<4 x float> noundef %position, ptr addrspace(1) noundef %read_only, ptr addrspace(1) noundef %declared_read, ptr addrspace(1) noundef %written) local_unnamed_addr #0 {
-  %v = load i32, ptr addrspace(1) %read_only, align 4
-  store i32 %v, ptr addrspace(1) %declared_read, align 4
-  store i32 %v, ptr addrspace(1) %written, align 4
-  ret <4 x float> %position
-}
-
-attributes #0 = { nounwind }
-
-!air.fragment = !{!0}
-!0 = !{ptr @mixed_buffer_access, !1, !3}
-!1 = !{!2}
-!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
-!3 = !{!4, !5, !6, !7}
-!4 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
-!5 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"read_only"}
-!6 = !{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"declared_read"}
-!7 = !{i32 3, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"written"}
-"#;
-
-/// A fragment function whose three storage textures separate what AIR declares from what the body
-/// does. Only `access::write` and `access::read_write` make a storage image, so the split is drawn
-/// inside `read_write`: `never_written` is declared `read_write` and only read,
-/// `read_then_written` is declared `read_write` and written, and `written` is declared `write`.
-const MIXED_IMAGE_ACCESS: &str = r#"define <4 x float> @mixed_image_access(<4 x float> noundef %position, ptr addrspace(1) %never_written, ptr addrspace(1) %read_then_written, ptr addrspace(1) %written) local_unnamed_addr #0 {
-  %s = tail call ptr addrspace(2) @air.get_read_sampler() #1
-  %a = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) readonly captures(none) %never_written, ptr addrspace(2) %s, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 3) #2
-  %av = extractvalue { <4 x float>, i8 } %a, 0
-  %b = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) readonly captures(none) %read_then_written, ptr addrspace(2) %s, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 3) #2
-  %bv = extractvalue { <4 x float>, i8 } %b, 0
-  %sum = fadd <4 x float> %av, %bv
-  tail call void @air.write_texture_2d.v4f32(ptr addrspace(1) captures(none) %read_then_written, <2 x i32> zeroinitializer, <4 x float> %sum, i32 0, i32 3) #3
-  tail call void @air.write_texture_2d.v4f32(ptr addrspace(1) captures(none) %written, <2 x i32> zeroinitializer, <4 x float> %av, i32 0, i32 3) #3
-  ret <4 x float> %sum
-}
-
-declare ptr addrspace(2) @air.get_read_sampler() local_unnamed_addr #1
-declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) readonly captures(none), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32) local_unnamed_addr #2
-declare void @air.write_texture_2d.v4f32(ptr addrspace(1) captures(none), <2 x i32>, <4 x float>, i32, i32) local_unnamed_addr #3
-
-attributes #0 = { nounwind }
-attributes #1 = { nounwind willreturn memory(inaccessiblemem: read) }
-attributes #2 = { nounwind willreturn memory(argmem: read) }
-attributes #3 = { nounwind willreturn memory(argmem: readwrite) }
-
-!air.fragment = !{!0}
-!0 = !{ptr @mixed_image_access, !1, !3}
-!1 = !{!2}
-!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
-!3 = !{!4, !5, !6, !7}
-!4 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
-!5 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<float, read_write>", !"air.arg_name", !"never_written"}
-!6 = !{i32 2, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<float, read_write>", !"air.arg_name", !"read_then_written"}
-!7 = !{i32 3, !"air.texture", !"air.location_index", i32 2, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"written"}
-"#;
-
 /// A fragment function that only reads its buffer and its `read_write` texture: on a device
-/// without `fragmentStoresAndAtomics` it must compile, with both decorated.
+/// without `fragmentStoresAndAtomics` it must compile, with every storage resource it declares
+/// decorated.
 const READ_ONLY: &str = r#"define <4 x float> @read_only(<4 x float> noundef %position, ptr addrspace(1) noundef %buffer, ptr addrspace(1) %texture) local_unnamed_addr #0 {
   %s = tail call ptr addrspace(2) @air.get_read_sampler() #1
   %t = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) readonly captures(none) %texture, ptr addrspace(2) %s, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 3) #2
@@ -663,24 +547,11 @@ attributes #2 = { nounwind willreturn memory(argmem: read) }
 !6 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<float, read_write>", !"air.arg_name", !"texture"}
 "#;
 
-/// The one entry point of `body` compiled on profile `stem`, checked by both rules, with the
-/// `(set, binding)` of each of its resources. Each fragment texture slot in `storage` is a storage
-/// texture of `R32Float`, under the choice `storage_image_choice` makes on the profile. `None` when
-/// `llvm-as` is not installed.
-fn authored_module(
-    label: &str,
-    body: &str,
-    stem: &str,
-    storage: &[u32],
-) -> Option<(Vec<u32>, Bindings)> {
-    let bitcode = match assemble(&authored(body)) {
-        Ok(bitcode) => bitcode,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return None;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejects {label}: {why}"),
-    };
+/// The one entry point of `body` compiled on profile `stem`, checked by both rules, with the `(set,
+/// binding)` of each of its resources. Each fragment texture slot in `storage` is a storage texture
+/// of `R32Float`, under the choice `storage_image_choice` makes on the profile.
+fn authored_module(label: &str, body: &str, stem: &str, storage: &[u32]) -> (Vec<u32>, Bindings) {
+    let bitcode = llvm_assemble_text(&authored(body));
     let library = Library::from_air(&bitcode).unwrap_or_else(|e| panic!("{label}: {e}"));
     let device = device(stem);
     let function = FunctionDescriptor::new(library.function_at(0).expect("the entry point"));
@@ -706,103 +577,22 @@ fn authored_module(
         .map(|&(_, stores)| stores)
         .expect("a listed profile");
     check(label, &words, stores);
-    Some((words, table.bindings))
+    (words, table.bindings)
 }
 
-/// The `(set, binding)`s of the variables of `words` decorated `NonWritable`.
-fn decorated_bindings(words: &[u32]) -> BTreeSet<(u32, u32)> {
-    let w = walk(words);
-    w.decorated
-        .iter()
-        .map(|var| {
-            *w.binding
-                .get(var)
-                .unwrap_or_else(|| panic!("%{var} is decorated NonWritable and has no binding"))
-        })
-        .collect()
-}
-
-/// `(set, binding)` of the fragment stage's resource `kind` at Metal index `index`.
-fn bound(bindings: &Bindings, kind: ResourceKind, index: u32) -> (u32, u32) {
-    let slot = ResourceSlot {
-        stage: Stage::Fragment,
-        kind,
-        index,
-    };
-    *bindings
-        .get(&slot)
-        .unwrap_or_else(|| panic!("no binding for {slot:?} in {bindings:?}"))
-}
-
-/// The profile that binds buffers and enables the fragment stage's stores.
-const BOUND_WITH_STORES: &str = "lunarg-desktop-baseline-2023";
-
-#[test]
-fn only_the_buffer_the_body_never_writes_is_decorated() {
-    let Some((words, bindings)) = authored_module(
-        "the mixed-buffer-access fragment function",
-        MIXED_BUFFER_ACCESS,
-        BOUND_WITH_STORES,
-        &[],
-    ) else {
-        return;
-    };
-    let decorated = decorated_bindings(&words);
-    for (index, name, expected) in [
-        (0, "read_only", true),
-        (1, "declared_read", false),
-        (2, "written", false),
-    ] {
-        let binding = bound(&bindings, ResourceKind::Buffer, index);
-        assert_eq!(
-            decorated.contains(&binding),
-            expected,
-            "buffer {index} ({name}) at {binding:?}: decorated NonWritable is {}, expected {expected}",
-            decorated.contains(&binding)
-        );
-    }
-}
-
-#[test]
-fn only_the_storage_image_the_body_never_writes_is_decorated() {
-    let Some((words, bindings)) = authored_module(
-        "the mixed-image-access fragment function",
-        MIXED_IMAGE_ACCESS,
-        BOUND_WITH_STORES,
-        &[0, 1, 2],
-    ) else {
-        return;
-    };
-    let decorated = decorated_bindings(&words);
-    for (index, name, expected) in [
-        (0, "never_written", true),
-        (1, "read_then_written", false),
-        (2, "written", false),
-    ] {
-        let binding = bound(&bindings, ResourceKind::Texture, index);
-        assert_eq!(
-            decorated.contains(&binding),
-            expected,
-            "texture {index} ({name}) at {binding:?}: decorated NonWritable is {}, expected \
-             {expected}",
-            decorated.contains(&binding)
-        );
-    }
-}
-
-/// The walk is not vacuous: decorating the written buffer of the mixed-access module by hand is
-/// caught.
+/// The walk is not vacuous: decorating by hand the buffer the merged-stores kernel writes whole
+/// words to (`words`, bound on [`BINDS`]) is caught.
 #[test]
 fn the_walk_catches_a_decoration_on_a_written_buffer() {
-    let Some((words, bindings)) = authored_module(
-        "the mixed-buffer-access fragment function",
-        MIXED_BUFFER_ACCESS,
-        BOUND_WITH_STORES,
-        &[],
-    ) else {
-        return;
+    let (words, bindings) = authored_module("the merged-stores kernel", MERGED_STORES, BINDS, &[]);
+    let slot = ResourceSlot {
+        stage: Stage::Kernel,
+        kind: ResourceKind::Buffer,
+        index: 2,
     };
-    let written = bound(&bindings, ResourceKind::Buffer, 2);
+    let written = *bindings
+        .get(&slot)
+        .expect("the kernel's `words` buffer is bound");
     let w = walk(&words);
     let var = *w
         .binding
@@ -831,102 +621,11 @@ fn the_walk_catches_a_decoration_on_a_written_buffer() {
     );
 }
 
+/// A fragment function that only reads compiles on a device without the stores features, and
+/// keeps both rules there (`authored_module` checks them).
 #[test]
 fn a_fragment_function_that_only_reads_compiles_without_the_stores_feature() {
-    let Some((words, bindings)) = authored_module(
-        "the read-only fragment function",
-        READ_ONLY,
-        "vk12-floor",
-        &[0],
-    ) else {
-        return;
-    };
-    let decorated = decorated_bindings(&words);
-    for (kind, name) in [
-        (ResourceKind::Buffer, "buffer"),
-        (ResourceKind::Texture, "texture"),
-    ] {
-        let binding = bound(&bindings, kind, 0);
-        assert!(
-            decorated.contains(&binding),
-            "the {name} at {binding:?} is only read, so it is decorated NonWritable"
-        );
-    }
-}
-
-// ---- The fixture sweep ----
-
-/// The committed opaque-pointer fixtures: the `.ll` files of `validation/fixtures/public` and its
-/// `engine/` directory, without the typed-pointer `.air.ll` ones (`xcrun metal-as`).
-fn fixtures() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for dir in [fixtures_dir(), engine_dir()] {
-        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
-            let path = entry.expect("fixture directory entry").path();
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-            if name.is_some_and(|n| n.ends_with(".ll") && !n.ends_with(".air.ll")) {
-                paths.push(path);
-            }
-        }
-    }
-    paths.sort();
-    paths
-}
-
-/// Every entry point of every committed fixture that compiles, on each profile, keeps both rules.
-#[test]
-fn every_public_fixture_decorates_only_what_it_never_writes() {
-    let devices: Vec<(&str, bool, Device)> = PROFILES
-        .iter()
-        .map(|&(stem, stores)| (stem, stores, device(stem)))
-        .collect();
-    let mut total = Counts::default();
-    let mut modules = 0usize;
-    for path in fixtures() {
-        let label = path
-            .strip_prefix(fixtures_dir())
-            .unwrap_or(&path)
-            .display()
-            .to_string();
-        let bitcode = match llvm_assemble(&path) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(AssembleError::Rejected(why)) => {
-                eprintln!("{label}: this llvm-as rejects it, so it is not checked: {why}");
-                continue;
-            }
-        };
-        let Ok(library) = Library::from_air(&bitcode) else {
-            continue;
-        };
-        for (stem, stores, device) in &devices {
-            for (entry, words) in compiled(&library, device) {
-                let counts = check(&format!("{label} {entry} on {stem}"), &words, *stores);
-                modules += 1;
-                total.graphics += counts.graphics;
-                total.decorated += counts.decorated;
-                total.written_storage += counts.written_storage;
-                total.without_stores += counts.without_stores;
-            }
-        }
-    }
-    eprintln!(
-        "{modules} modules checked: {} graphics, {} NonWritable variables, {} written storage \
-         resources; {} graphics modules with a storage resource on a profile without the stores",
-        total.graphics, total.decorated, total.written_storage, total.without_stores
-    );
-    // 1538 modules, 268 graphics, 48 decorated variables at this guard's introduction; the floors
-    // leave room for fixtures to come and go.
-    assert!(
-        modules >= 1000 && total.graphics >= 200 && total.decorated >= 30,
-        "the sweep checked far fewer modules than it did: {modules} modules, {} graphics, {} \
-         decorated variables",
-        total.graphics,
-        total.decorated
-    );
+    let _ = authored_module("the read-only fragment function", READ_ONLY, BARE, &[0]);
 }
 
 // ---- The reported access ----
@@ -935,16 +634,15 @@ fn every_public_fixture_decorates_only_what_it_never_writes() {
 #[derive(Debug, Default)]
 struct AccessCounts {
     buffers: usize,
-    textures: usize,
     written: usize,
     read: usize,
-    sampled: usize,
     /// One line per slot whose reported access is narrower than its module's.
     narrower: Vec<String>,
 }
 
-/// Every buffer and texture slot `bindings` binds in a module, against what the module does
-/// through that binding (see the file docs).
+/// Every buffer slot `bindings` binds in a module, against what the module does through that
+/// binding (see the file docs). A texture is an element of its class's set-1 array, which the
+/// stage's other textures of that class share, so no texture slot has memory of its own here.
 fn check_access(
     label: &str,
     words: &[u32],
@@ -954,69 +652,38 @@ fn check_access(
     let w = walk(words);
     let mut counts = AccessCounts::default();
     for (resource, &bound) in bindings {
-        let class = match resource.kind {
-            ResourceKind::Buffer => SlotClass::Buffer,
-            ResourceKind::Texture | ResourceKind::CombinedTextureSampler(_) => SlotClass::Texture,
-            _ => continue,
-        };
+        if resource.kind != ResourceKind::Buffer {
+            continue;
+        }
         let slot = SlotRef {
             stage: resource.stage,
-            class,
+            class: SlotClass::Buffer,
             index: resource.index,
         };
-        let interface = slots
-            .get(&slot)
-            .unwrap_or_else(|| panic!("{label}: {resource:?} is bound but {slot:?} is not a slot"));
+        let Some(SlotInterface::Buffer(b)) = slots.get(&slot) else {
+            panic!("{label}: {resource:?} is bound but {slot:?} is not a buffer slot");
+        };
         let vars: BTreeSet<u32> = w
             .binding
             .iter()
             .filter(|&(_, &b)| b == bound)
             .map(|(&var, _)| var)
             .collect();
-        let any = |set: &BTreeSet<u32>| !set.is_disjoint(&vars);
-        let (written, read, image_read, sampled) = (
-            any(&w.written),
-            any(&w.read),
-            any(&w.image_read),
-            any(&w.image_sampled),
-        );
-        let narrower = match interface {
-            SlotInterface::Buffer(b) => {
-                counts.buffers += 1;
-                (written && !b.access.write) || (read && !b.access.read)
-            }
-            SlotInterface::Texture(t) => {
-                counts.textures += 1;
-                (written && !t.access.write)
-                    || (image_read && !t.access.read)
-                    || (sampled && !t.access.read && !t.access.sample)
-            }
-            // A sampler has no memory; any other slot form is not this check's.
-            _ => continue,
-        };
-        if narrower {
+        let (written, read) = (!w.written.is_disjoint(&vars), !w.read.is_disjoint(&vars));
+        counts.buffers += 1;
+        if (written && !b.access.write) || (read && !b.access.read) {
             counts.narrower.push(format!(
-                "{label}: {slot:?} reports {interface:?}, but its module may write it: {written}, \
-                 read it: {}, sample it: {sampled} (binding {bound:?})",
-                read || image_read
+                "{label}: {slot:?} reports {b:?}, but its module may write it: {written}, read                  it: {read} (binding {bound:?})"
             ));
         }
         counts.written += usize::from(written);
-        counts.read += usize::from(read || image_read);
-        counts.sampled += usize::from(sampled);
+        counts.read += usize::from(read);
     }
     counts
 }
 
-/// The profiles of the access sweep, beside [`floor_with_16_bit`]: each binds buffers and textures
-/// by descriptor, so every slot's memory is a variable of the module. They differ in which narrow
-/// units a slot's views hold, and so in which stores merge into their words: `vk12-floor` has no
-/// 8- or 16-bit storage access, the floor with 16-bit access no `shaderInt8`,
-/// `lunarg-desktop-baseline-2023` no `shaderInt16`, and `moltenvk-m3` both widths.
-const BOUND_PROFILES: [&str; 3] = ["lunarg-desktop-baseline-2023", "vk12-floor", "moltenvk-m3"];
-
-/// A kernel whose four buffers AIR declares `air.write` (the most storage buffers `vk12-floor`
-/// gives a stage): a byte at `gid` of `bytes`, a `ushort` at `gid` of `halves`, a `uint` at `gid`
+/// A kernel whose four buffers AIR declares `air.write` (the most storage buffers the runtime's
+/// floor gives a stage): a byte at `gid` of `bytes`, a `ushort` at `gid` of `halves`, a `uint` at `gid`
 /// of `words`, and a byte at `gid` through a pointer that selects `bytes` or `other` by the
 /// thread's parity (a store with two candidate slots, dispatched by root, `other`'s only store).
 /// A byte or `ushort` store merges into its word through the sub-word store's two atomics, which
@@ -1064,21 +731,14 @@ fn decorated_with(words: &[u32], decoration: u32) -> BTreeSet<u32> {
 }
 
 /// A store merged into its word reads the word, so its slot reports a read, and nothing declares
-/// the slot's variable unreadable. On `vk12-floor`, with no narrow storage access, every byte and
+/// the slot's variable unreadable. On [`BARE`], with no narrow storage access, every byte and
 /// `ushort` store merges: their slots, `other` through the root dispatch, report `read` and
-/// `write`, and the module's atomics read each of them. On `moltenvk-m3`, whose slots hold both
+/// `write`, and the module's atomics read each of them. On [`BINDS`], whose slots hold both
 /// narrow units, each such store is one plain unit store and every slot reports `write` alone, as
 /// the `uint` slot does on both.
 #[test]
 fn a_store_merged_into_its_word_reports_a_read_of_its_slot() {
-    let bitcode = match assemble(&authored(MERGED_STORES)) {
-        Ok(bitcode) => bitcode,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejects the kernel: {why}"),
-    };
+    let bitcode = llvm_assemble_text(&authored(MERGED_STORES));
     let library = Library::from_air(&bitcode).expect("the kernel decodes");
     // (Metal index, name, whether its store is narrower than a word)
     let buffers = [
@@ -1087,7 +747,7 @@ fn a_store_merged_into_its_word_reports_a_read_of_its_slot() {
         (2, "words", false),
         (3, "other", true),
     ];
-    for (stem, narrow_units) in [("vk12-floor", false), ("moltenvk-m3", true)] {
+    for (stem, narrow_units) in [(BARE, false), (BINDS, true)] {
         let device = device(stem);
         let function = FunctionDescriptor::new(library.function_at(0).expect("the kernel"));
         let compiled = device
@@ -1204,14 +864,7 @@ attributes #0 = { nounwind }
 /// walk's coverage check does not reach them.
 #[test]
 fn an_escaped_slot_reports_what_loaded_pointers_may_do_to_it() {
-    let bitcode = match assemble(&authored(ESCAPED_SLOTS)) {
-        Ok(bitcode) => bitcode,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejects the kernels: {why}"),
-    };
+    let bitcode = llvm_assemble_text(&authored(ESCAPED_SLOTS));
     let library = Library::from_air(&bitcode).expect("the kernels decode");
     let slot = |index| SlotRef {
         stage: Stage::Kernel,
@@ -1253,31 +906,74 @@ fn an_escaped_slot_reports_what_loaded_pointers_may_do_to_it() {
     }
 }
 
-/// Every entry point of every committed fixture that compiles, linked alone on each bound
-/// profile, reports an access that covers its module's.
-#[test]
-fn every_public_fixture_reports_an_access_covering_its_module() {
-    let mut devices: Vec<(&str, Device)> = BOUND_PROFILES
-        .iter()
-        .map(|&stem| (stem, device(stem)))
-        .collect();
-    devices.push((FLOOR_WITH_16_BIT, floor_with_16_bit()));
-    let budget = Budget::default();
-    let mut total = AccessCounts::default();
-    let mut modules = 0usize;
-    for path in fixtures() {
+// ---- The fixture sweep ----
+
+/// The committed opaque-pointer fixtures: the `.ll` files of `validation/fixtures/public` and its
+/// `engine/` directory, without the typed-pointer `.air.ll` ones (`xcrun metal-as`).
+fn fixtures() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for dir in [fixtures_dir(), engine_dir()] {
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.expect("fixture directory entry").path();
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            if name.is_some_and(|n| n.ends_with(".ll") && !n.ends_with(".air.ll")) {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
+/// One profile of the sweep, and the rules its modules are held to.
+struct Swept {
+    stem: &'static str,
+    device: Device,
+    /// The decoration's rules ([`check`]), with whether the profile enables the graphics stages'
+    /// stores and atomics.
+    decoration: Option<bool>,
+    /// The reported access ([`check_access`]).
+    access: bool,
+}
+
+/// The sweep's profiles: [`PROFILES`] for the decoration's rules, and for the reported access those
+/// that bind a kernel's buffers by descriptor, so each such slot's memory is a variable of the
+/// module. These differ in which narrow units a slot's views hold, and so in which stores merge
+/// into their words: [`BARE`] has no 8- or 16-bit storage access, [`BARE_WITH_16_BIT`] no 8-bit
+/// access, and [`BINDS`] both widths.
+fn swept() -> Vec<Swept> {
+    let decorated = PROFILES.iter().map(|&(stem, stores)| Swept {
+        stem,
+        device: device(stem),
+        decoration: Some(stores),
+        access: [BARE, BINDS].contains(&stem),
+    });
+    let reported = Swept {
+        stem: BARE_WITH_16_BIT,
+        device: bare_with_16_bit(),
+        decoration: None,
+        access: true,
+    };
+    decorated.chain([reported]).collect()
+}
+
+/// Part `part` of `of`: every entry point of every fixture whose position is `part` modulo `of`,
+/// compiled once on each of [`swept`]'s profiles. Its module keeps the decoration's rules (a
+/// kernel's as a compute pipeline links it, any other stage's linked alone), and the access it
+/// reports covers what its module, linked alone, does.
+fn check_part(part: usize, of: usize) {
+    let profiles = swept();
+    let (mut total, mut reported) = (Counts::default(), AccessCounts::default());
+    let (mut decorated_modules, mut reported_modules) = (0usize, 0usize);
+    for path in fixtures().into_iter().skip(part).step_by(of) {
         let label = path
             .strip_prefix(fixtures_dir())
             .unwrap_or(&path)
             .display()
             .to_string();
-        let bitcode = match llvm_assemble(&path) {
+        let bitcode = match try_llvm_assemble(&path).map_err(AssembleError::rejection) {
             Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(AssembleError::Rejected(why)) => {
+            Err(why) => {
                 eprintln!("{label}: this llvm-as rejects it, so it is not checked: {why}");
                 continue;
             }
@@ -1285,53 +981,79 @@ fn every_public_fixture_reports_an_access_covering_its_module() {
         let Ok(library) = Library::from_air(&bitcode) else {
             continue;
         };
-        for (stem, device) in &devices {
-            for (index, info) in (0u32..).zip(library.functions()) {
-                if info.stage == FunctionStage::Visible {
-                    continue;
+        for on in &profiles {
+            for (entry, stage, compiled) in compiled(&library, &on.device) {
+                let label = format!("{label} {entry} on {}", on.stem);
+                let alone = link_standalone(compiled.artifact(), on.device.profile()).ok();
+                if let (true, Some((table, words))) = (on.access, &alone) {
+                    let slots = &compiled.artifact().interface.slots;
+                    let counts = check_access(&label, words, &table.bindings, slots);
+                    reported_modules += 1;
+                    reported.buffers += counts.buffers;
+                    reported.written += counts.written;
+                    reported.read += counts.read;
+                    reported.narrower.extend(counts.narrower);
                 }
-                let Ok(function) = library.function_at(index) else {
+                let Some(stores) = on.decoration else {
                     continue;
                 };
-                let function = FunctionDescriptor::new(function);
-                let Ok(compiled) =
-                    device.compile_function(&function, &LoweringInputs::new(), &budget)
-                else {
-                    continue;
+                let words = if stage == FunctionStage::Kernel {
+                    kernel_words(compiled, &on.device)
+                } else {
+                    alone.map(|(_, words)| words)
                 };
-                let Ok((table, words)) = link_standalone(compiled.artifact(), device.profile())
-                else {
-                    continue;
-                };
-                let counts = check_access(
-                    &format!("{label} {} on {stem}", info.name),
-                    &words,
-                    &table.bindings,
-                    &compiled.artifact().interface.slots,
-                );
-                modules += 1;
-                total.buffers += counts.buffers;
-                total.textures += counts.textures;
-                total.written += counts.written;
-                total.read += counts.read;
-                total.sampled += counts.sampled;
-                total.narrower.extend(counts.narrower);
+                if let Some(words) = words {
+                    let counts = check(&label, &words, stores);
+                    decorated_modules += 1;
+                    total.graphics += counts.graphics;
+                    total.decorated += counts.decorated;
+                    total.written_storage += counts.written_storage;
+                    total.without_stores += counts.without_stores;
+                }
             }
         }
     }
     eprintln!(
-        "{modules} modules checked: {} buffer and {} texture slots; {} written, {} read, {} \
-         sampled",
-        total.buffers, total.textures, total.written, total.read, total.sampled
+        "part {} of {of}: {decorated_modules} modules checked for the decoration: {} graphics, {} \
+         NonWritable variables, {} written storage resources; {} graphics modules with a storage \
+         resource on a profile without the stores. {reported_modules} modules checked for the \
+         reported access: {} buffer slots; {} written, {} read",
+        part + 1,
+        total.graphics,
+        total.decorated,
+        total.written_storage,
+        total.without_stores,
+        reported.buffers,
+        reported.written,
+        reported.read
     );
     assert!(
-        total.narrower.is_empty(),
+        reported.narrower.is_empty(),
         "{} slots report an access narrower than their module's:\n{}",
-        total.narrower.len(),
-        total.narrower.join("\n")
+        reported.narrower.len(),
+        reported.narrower.join("\n")
     );
+    // The floors leave room for fixtures to come and go.
     assert!(
-        modules >= 1000 && total.buffers >= 1000 && total.textures >= 300,
-        "the sweep checked far fewer than expected: {total:?} in {modules} modules"
+        decorated_modules >= 1000 / of
+            && total.graphics >= 200 / of
+            && total.decorated >= 30 / of
+            && reported_modules >= 1000 / of
+            && reported.buffers >= 1000 / of,
+        "the sweep checked far fewer modules than expected: {decorated_modules} modules, {} \
+         graphics, {} decorated variables; {reported_modules} modules, {} buffer slots",
+        total.graphics,
+        total.decorated,
+        reported.buffers
     );
+}
+
+#[test]
+fn every_public_fixture_keeps_both_rules_part_1_of_2() {
+    check_part(0, 2);
+}
+
+#[test]
+fn every_public_fixture_keeps_both_rules_part_2_of_2() {
+    check_part(1, 2);
 }

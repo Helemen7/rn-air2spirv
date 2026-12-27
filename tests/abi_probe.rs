@@ -5,6 +5,7 @@
 use m2v_air::budget::{Budget, Meter};
 
 #[test]
+#[ignore = "requires AIR_PROBE pointing at an external .bc file"]
 fn abi_probe() {
     let path = std::env::var("AIR_PROBE").expect("set AIR_PROBE to a .bc file");
     let code = std::fs::read(&path).expect("read the bitcode");

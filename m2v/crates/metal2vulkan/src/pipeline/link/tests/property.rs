@@ -1,5 +1,5 @@
 //! Over random pipelines: random compute and vertex+fragment pipelines of builder modules (random
-//! descriptor sets, descriptor arrays, specialization constants, and matched and unmatched
+//! descriptor sets, specialization constants, and matched and unmatched
 //! varyings, packed under tight limits) link; relocation writes only the reserved literals, so
 //! every stage's words with the relocation slots zeroed equal its serialized words whatever the
 //! pipeline; the relocated words pass `spirv-val`; and the table is consistent with the layout and
@@ -38,35 +38,13 @@ const VTS: [(IoNumeric, u8); 6] = [
 fn resources(b: &mut ModuleBuilder, rng: &mut Rng, stage: Stage) {
     let mut buffers = BTreeSet::new();
     for _ in 0..rng.below(6) {
-        buffers.insert(rng.below(31) as u32);
+        buffers.insert(rng.below(30) as u32);
     }
     for i in buffers {
         ssbo(b, res(stage, ResourceKind::Buffer, i));
     }
     if rng.below(2) == 0 {
-        let arg = ResourceKind::Synthetic(SyntheticBinding::ArgumentTable);
-        ubo(b, res(stage, arg, 0), 1 + rng.below(4));
-    }
-    if rng.below(2) == 0 {
-        let status = ResourceKind::Synthetic(SyntheticBinding::ExecutionStatus);
-        ssbo(b, res(stage, status, 0));
-    }
-    let sampled = image(b, Dim::D2, ImageUsage::Sampled);
-    let mut textures = BTreeSet::new();
-    for _ in 0..rng.below(4) {
-        textures.insert(rng.below(128) as u32);
-    }
-    for i in textures {
-        opaque(
-            b,
-            res(stage, ResourceKind::Texture, i),
-            sampled,
-            1 + rng.below(3),
-        );
-    }
-    let sampler = b.ty(Type::Sampler).expect("sampler");
-    for i in 0..rng.below(3) as u32 {
-        opaque(b, res(stage, ResourceKind::Sampler, i), sampler, 1);
+        ubo(b, res(stage, ResourceKind::Buffer, 30), 1 + rng.below(4));
     }
     let u = u32_ty(b);
     for i in 0..rng.below(3) as u32 {
@@ -157,7 +135,7 @@ fn check_linked(l: &Linked, stages: &[&FunctionArtifact], what: &str) {
 
 #[test]
 fn random_pipelines_link_and_relocate_only_their_literals() {
-    let p = profile("moltenvk-m3");
+    let p = profile("moltenvk-m3").expect("profile");
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     for round in 0..48 {
         let what = format!("round {round}");

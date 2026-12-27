@@ -107,7 +107,7 @@ pub enum TypeRule {
     MixedLayout,
     /// A `Block` struct nested inside another aggregate other than a descriptor array.
     NestedBlock,
-    /// `bool` (or an opaque type) inside an explicitly laid-out aggregate.
+    /// `bool`, a matrix or an opaque type inside an explicitly laid-out aggregate.
     NotLayoutable,
     /// The pointee is not allowed in the pointer's storage class.
     PointeeForClass(StorageClass),
@@ -129,10 +129,6 @@ pub enum LayoutViolation {
     Misaligned { offset: u32, align: u32 },
     /// The member starts before the end (and required padding) of the previous one.
     Overlap { offset: u32, min: u32 },
-    /// A matrix member without a matrix stride, or a non-matrix member with one.
-    MatrixStridePresence,
-    /// A matrix stride that is too small or misaligned for the column.
-    MatrixStride { stride: u32 },
     /// An array stride that is too small or misaligned for the element.
     ArrayStride { stride: u32 },
     /// A nested laid-out aggregate follows a less strict rule than its container.
@@ -167,6 +163,10 @@ pub enum ConstRule {
     /// An `OpSpecConstantOp` whose operands are not scalar constants of the types its operation
     /// requires, or none of which is specialization-dependent.
     SpecOpOperands,
+    /// A `WorkgroupSize` part that is an `OpSpecConstantOp`: each part is a plain constant or a
+    /// plain specialization constant, so the size a driver reads from the parts as declared is the
+    /// one the module's body computes with.
+    WorkgroupSizeOp,
 }
 
 /// A violated module-scope variable rule.
@@ -202,10 +202,6 @@ pub enum GlobalRule {
     PlainClass(StorageClass),
     /// An initializer whose type differs from the variable's.
     InitializerType,
-    /// An entry interface whose `Workgroup` variables mix explicitly laid-out `Block`s with
-    /// implicitly laid-out variables (`SPV_KHR_workgroup_memory_explicit_layout` allows all or
-    /// none).
-    MixedWorkgroupLayout,
     /// `Invariant` on a variable other than the `Position`, `ClipDistance`, `FragDepth`,
     /// `SampleMask` and `FragStencilRefEXT` outputs.
     InvariantTarget,
@@ -252,9 +248,6 @@ pub enum EntryRule {
     TessellationModes,
     /// A mesh entry without a nonzero vertex and primitive count and its primitive kind.
     MeshModes,
-    /// A geometry entry without its input primitive, its output primitive, and a nonzero count of
-    /// output vertices and invocations.
-    GeometryModes,
     /// An instruction the entry's execution model (and modes) cannot run: implicit derivatives
     /// outside fragment (or derivative-group compute), fragment-only operations elsewhere, or
     /// interlock without an interlock mode.
@@ -378,13 +371,8 @@ pub enum ControlRule {
     /// A loop's `exit_sel` is a variable of another function, or not of a 32-bit integer type.
     /// (An id that names no variable is `Dangling::Var`.)
     ExitSelector,
-    /// `OpKill`/`OpTerminateInvocation` outside the entry function while the entry declares an
-    /// interlock mode.
-    KillOutsideEntry(FuncId),
     /// A tangled instruction inside a switch-at-use.
     TangledInSwitchAtUse,
-    /// A switch-at-use calls a function that transitively executes a tangled instruction.
-    TangledCallInSwitchAtUse(FuncId),
     /// A switch too large to split into `OpSwitch`es within SPIR-V's limit of `(literal, label)`
     /// pairs: more chunks of arms than one `OpSwitch` carries, which no module within the word
     /// budget reaches.

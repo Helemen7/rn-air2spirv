@@ -22,13 +22,13 @@ use std::collections::BTreeMap;
 use crate::air::ir::Value;
 use crate::air::Entry;
 use crate::budget::{tree_bytes, Meter};
-use crate::error::Error;
+use crate::error::{AccessCause, Error};
 use crate::lower::select::SelectCx;
 use crate::memory::handles::{self, DomainKind};
 use crate::memory::plan::MemoryPlan;
 use crate::memory::provenance::{self, HandleClass, OffsetRange, Repr, Root, RootSetId};
 
-use super::{blob, refuse, slot_root, Check, Target};
+use super::{blob, refuse, slot_root, Target};
 
 /// The facts of every root set a buffer pointer of the function names, by set.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -79,10 +79,9 @@ pub(super) struct SetFacts {
     pub(super) statics: Result<Statics, StaticRefusal>,
     /// Every root is a blob-form constant global, and there is one (`blob::is_blob`).
     pub(super) blob: bool,
-    /// Some root is a blob-form constant global.
-    pub(super) any_blob: bool,
     /// The static slots of a wide pointer of the set, every one with a window; `None` when a
-    /// root is neither null, dynamic, nor such a slot (`dynamic::plan_entry`).
+    /// root is neither null, dynamic, a blob-form constant global, nor such a slot
+    /// (`dynamic::plan_entry`).
     pub(super) wide_slots: Option<Box<[usize]>>,
     /// Whether `wide_slots` were added to the dynamic plan's slots.
     pub(super) merged: bool,
@@ -114,7 +113,7 @@ impl StaticRefusal {
     /// The error a selection that needs the set's candidates returns.
     pub(super) fn error(self, cx: &SelectCx<'_>) -> Error {
         match self {
-            StaticRefusal::NotLowered => refuse(),
+            StaticRefusal::NotLowered => refuse(AccessCause::PointerForm),
             StaticRefusal::MissingSlot => cx.invariant("a buffer root names a missing slot"),
             StaticRefusal::PrimitiveData => crate::lower::raytracing::primitive_data_read(),
         }
@@ -280,7 +279,6 @@ fn read(e: &Entry, mp: &MemoryPlan, roots: &[Root], m: &mut Meter) -> Result<Set
                         Some(plan) => targets.push(Target {
                             slot,
                             root: slot_root(plan.slot.index),
-                            check: Check::None,
                         }),
                     },
                 },
@@ -294,6 +292,8 @@ fn read(e: &Entry, mp: &MemoryPlan, roots: &[Root], m: &mut Meter) -> Result<Set
         if let Some(slots) = wide.as_mut() {
             match r {
                 Root::Null | Root::Dynamic => {}
+                // The pipeline's data, reached by its address (`dynamic::Tables`).
+                Root::Global(_) if blob_global => {}
                 Root::Param(_) | Root::BufferElement { .. } => {
                     match slot.filter(|s| mp.slots.get(*s).is_some_and(|p| p.window.is_some())) {
                         Some(s) => slots.push(s),
@@ -339,7 +339,6 @@ fn read(e: &Entry, mp: &MemoryPlan, roots: &[Root], m: &mut Meter) -> Result<Set
             Some(refusal) => Err(refusal),
         },
         blob: !roots.is_empty() && blob_globals == roots.len(),
-        any_blob: blob_globals > 0,
         wide_slots: wide.map(Vec::into_boxed_slice),
         merged: false,
         table,

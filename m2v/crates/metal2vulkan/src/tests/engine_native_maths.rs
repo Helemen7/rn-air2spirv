@@ -1,34 +1,30 @@
-//! The device's forms of Metal's maths: on a device whose `float` functions are not Metal's own,
-//! the maths functions, divisions and fused multiply-adds (`NativeTranscendentals`,
+//! The device's forms of Metal's maths: on every device the maths functions, divisions and fused multiply-adds (`NativeTranscendentals`,
 //! `NativeDivision`, `NativeFma`) and `dot`, `mix` and `fast::sqrt` (`NativeDot`, `NativeMix`,
-//! `NativeTranscendentals`) are the device's instructions, each recording its kinds; and on every
-//! device not measured to answer Metal's, the NaN and the minimum and maximum are the device's
-//! (`NativeNanEncoding`, `NativeMinMax`).
+//! `NativeTranscendentals`) are the device's instructions, each recording its kinds, and so are the
+//! NaN and the minimum and maximum (`NativeNanEncoding`, `NativeMinMax`).
 //!
-//! The kernels read three `float`s from buffer 0 and store one result after them: a precise
-//! `sin`, `exp`, `atan2` and `pow`, a precise and an `arcp` division, a `half` `fma`, an addition,
-//! an `fmin`, a `saturate`, a `fast::sqrt`, a `dot` and a `float` and a `half` `mix`. On lavapipe
-//! each records its kind; the interpreter's answers stay within the bound the kind's docs state.
-//! `dot`, `mix` and `fast::sqrt` are the device's instructions on MoltenVK too, where a `float`
-//! one is MSL's own function and records no note. `llvm-as` assembles the module; without it the
-//! tests skip visibly.
+//! The kernels read three `float`s from buffer 0 and store one result after them: a precise `sin`,
+//! `exp`, `atan2` and `pow`, a precise and an `arcp` division, a `half` `fma`, an addition, an
+//! `fmin`, a `saturate`, a `fast::sqrt`, a `dot` and a `float` and a `half` `mix`. On lavapipe each
+//! records its kind; the interpreter's answers stay within the bound the kind's docs state. `dot`,
+//! `mix` and `fast::sqrt` are the device's instructions on MoltenVK too, each noted.
+
+use std::collections::BTreeSet;
 
 use crate::air::{self, SpecRequest};
-use crate::device::profile::{DeviceProfile, FloatFunctions};
-use crate::device::DevicePolicy;
+use crate::device::profile::DeviceProfile;
 use crate::lower::emit::emit_module;
 use crate::lower::select::{select, LowerInputs};
 use crate::lower::simd::WidestPin;
-use crate::memory::static_root::analyze_memory;
+use crate::memory::plan::analyze_memory;
 use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, link_and_validate, llvm_assemble, meter, profile, AssembleError, Scratch,
+    compile, link_and_validate, llvm_assemble_text, meter, profile, spirv_insts,
 };
 use crate::pipeline::PrecisionNote;
 use crate::spirv::interp::{run, Buffer, Config, Resources};
-use crate::spirv::testing::{committed_profiles_with, is_moltenvk_capture};
 
-const OP_FUNCTION: u32 = 54;
+const OP_FUNCTION: u32 = crate::spv::Op::Function as u32;
 
 /// A kernel: its name, the body defining `%r` from `%a`, `%b` and `%c`, and the note its device
 /// form records.
@@ -135,21 +131,9 @@ fn module() -> String {
     s
 }
 
-/// The module's bitcode, or `None` (skipped visibly) without `llvm-as`.
-fn bitcode() -> Option<Vec<u8>> {
-    let scratch = Scratch::new("m2v-native-maths");
-    let dir = scratch.path();
-    let ll = dir.join("native.ll");
-    std::fs::write(&ll, module()).expect("write");
-    let assembled = llvm_assemble(&ll);
-    match assembled {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(t)) => {
-            eprintln!("SKIPPED: {t}");
-            None
-        }
-        Err(AssembleError::Rejected(e)) => panic!("llvm-as rejected the module: {e}"),
-    }
+/// The module's bitcode.
+fn bitcode() -> Vec<u8> {
+    llvm_assemble_text(&module())
 }
 
 /// `entry` on `p` on the interpreter with inputs `x`: the stored result.
@@ -167,11 +151,12 @@ fn interpret(bitcode: &[u8], entry: &str, p: &DeviceProfile, x: [f32; 3]) -> f32
         &spec,
         &memory,
         p,
-        (&LowerInputs::new(), WidestPin::Weighed),
+        (&LowerInputs::new(), &BTreeSet::new(), WidestPin::Weighed),
         &mut m,
     )
     .expect("select");
-    let module = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    let mut module = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    module.rederive().expect("the module's records");
     let bytes = [x[0], x[1], x[2], 0.0]
         .iter()
         .flat_map(|v| v.to_le_bytes())
@@ -189,6 +174,7 @@ fn interpret(bitcode: &[u8], entry: &str, p: &DeviceProfile, x: [f32; 3]) -> f32
         push: vec![0; plan.push.push_range.map_or(4, |(_, end)| end as usize)],
         spec: Default::default(),
     };
+    let res = super::identity_harness::bind(&module, res, &Default::default());
     let out = run(&module, &Config::default(), res)
         .unwrap_or_else(|e| panic!("{entry}: interpreter: {e}"));
     let b = &out.buffers[0];
@@ -213,28 +199,11 @@ fn ulps(got: f32, want: f64) -> f64 {
     (f64::from(got) - want).abs() / ulp
 }
 
-/// On every committed profile but the MoltenVK captures, whose functions are Metal's own, the maths
-/// functions are the device's.
-#[test]
-fn the_maths_functions_are_the_device_s_but_on_moltenvk() {
-    let profiles = committed_profiles_with(DevicePolicy::default()).expect("profiles");
-    assert!(profiles.len() >= 10, "{} profiles", profiles.len());
-    for (stem, p) in &profiles {
-        assert_eq!(
-            p.fields().float_functions == FloatFunctions::Native,
-            !is_moltenvk_capture(stem),
-            "{stem}"
-        );
-    }
-}
-
 /// On lavapipe each kernel records its kind, passes L3, and is its entry alone (no routine).
 #[test]
 fn each_kernel_records_its_kind() {
-    let Some(bc) = bitcode() else {
-        return;
-    };
-    let p = profile("lavapipe", DevicePolicy::default()).expect("profile");
+    let bc = bitcode();
+    let p = profile("lavapipe").expect("profile");
     for k in &KERNELS {
         let a = compile(&bc, k.name, &p).unwrap_or_else(|e| panic!("{}: {e:?}", k.name));
         link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{}: L3: {e}", k.name));
@@ -253,10 +222,8 @@ fn each_kernel_records_its_kind() {
 /// instructions).
 #[test]
 fn the_maths_functions_are_within_their_bounds() {
-    let Some(bc) = bitcode() else {
-        return;
-    };
-    let p = profile("lavapipe", DevicePolicy::default()).expect("lavapipe");
+    let bc = bitcode();
+    let p = profile("lavapipe").expect("lavapipe");
     for (a, b) in [(1.0f32, 3.0f32), (-3.0, 0.7), (0.75, -4.1), (1e-30, 3e7)] {
         for div in ["native_fdiv", "native_fdiv_arcp"] {
             let q = interpret(&bc, div, &p, [a, b, 0.0]);
@@ -281,10 +248,8 @@ fn the_maths_functions_are_within_their_bounds() {
 /// `NClamp(x, 0, 1)`, answering the operand Metal does beside a NaN and between two numbers.
 #[test]
 fn the_nan_and_min_max_are_the_device_s() {
-    let Some(bc) = bitcode() else {
-        return;
-    };
-    let p = profile("lavapipe", DevicePolicy::default()).expect("lavapipe");
+    let bc = bitcode();
+    let p = profile("lavapipe").expect("lavapipe");
     let nan = f32::from_bits(0x7fc0_1234);
     for name in ["native_fadd", "native_fdiv", "native_fdiv_arcp"] {
         assert!(interpret(&bc, name, &p, [nan, 1.0, 0.0]).is_nan(), "{name}");
@@ -312,48 +277,37 @@ fn the_nan_and_min_max_are_the_device_s() {
 /// The `GLSL.std.450` instruction numbers and the opcodes of `words`' instructions.
 fn instructions(words: &[u32]) -> (Vec<u32>, Vec<u32>) {
     let (mut ext, mut ops) = (Vec::new(), Vec::new());
-    let mut i = 5;
-    while i < words.len() {
-        let (len, op) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
         if op == crate::spv::Op::ExtInst as u32 {
-            ext.push(words[i + 4]);
+            ext.push(inst[4]);
         }
         ops.push(op);
-        i += len;
     }
     (ext, ops)
 }
 
 /// `dot` is the device's `OpDot` and `mix` its `FMix` (a `half` one rounded once), with no fused
-/// multiply-add, and `fast::sqrt` the device's `Sqrt`, on lavapipe and on MoltenVK alike. On
-/// lavapipe each records its note; on MoltenVK a `float` `dot` and `mix` are MSL's own and record
-/// none, and a `half` `mix` records `NativeMix`. On the interpreter's model of the instructions each
+/// multiply-add, and `fast::sqrt` the device's `Sqrt`, on lavapipe and on MoltenVK alike, each
+/// recording its note. On the interpreter's model of the instructions each
 /// answer is within the bound its note states (`fast::sqrt` within Vulkan's `1 / InverseSqrt`, 4.5
 /// ulp, on lavapipe).
 #[test]
 fn dot_mix_and_fast_sqrt_are_the_device_s_on_every_profile() {
-    let Some(bc) = bitcode() else {
-        return;
-    };
-    let on = profile("lavapipe", DevicePolicy::default()).expect("lavapipe");
-    let metal = profile("moltenvk-m3", DevicePolicy::default()).expect("moltenvk-m3");
+    let bc = bitcode();
+    let on = profile("lavapipe").expect("lavapipe");
+    let metal = profile("moltenvk-m3").expect("moltenvk-m3");
     let (fma, fmix, sqrt) = (
         crate::spv::GlslStd450Op::Fma as u32,
         crate::spv::GlslStd450Op::FMix as u32,
         crate::spv::GlslStd450Op::Sqrt as u32,
     );
     for (p, stem) in [(&on, "lavapipe"), (&metal, "moltenvk-m3")] {
-        let own = p.fields().float_functions == FloatFunctions::Metal;
-        for (name, note, float) in [
-            ("native_dot", PrecisionNote::NativeDot, true),
-            ("native_mix", PrecisionNote::NativeMix, true),
-            ("native_half_mix", PrecisionNote::NativeMix, false),
-            (
-                "native_fast_sqrt",
-                PrecisionNote::NativeTranscendentals,
-                true,
-            ),
+        for (name, note) in [
+            ("native_dot", PrecisionNote::NativeDot),
+            ("native_mix", PrecisionNote::NativeMix),
+            ("native_half_mix", PrecisionNote::NativeMix),
+            ("native_fast_sqrt", PrecisionNote::NativeTranscendentals),
         ] {
             let what = format!("{name} on {stem}");
             let a = compile(&bc, name, p).unwrap_or_else(|e| panic!("{what}: {e:?}"));
@@ -368,12 +322,7 @@ fn dot_mix_and_fast_sqrt_are_the_device_s_on_every_profile() {
                 "native_fast_sqrt" => assert!(ext.contains(&sqrt), "{what}: {ext:?}"),
                 _ => assert!(ext.contains(&fmix), "{what}: {ext:?}"),
             }
-            assert_eq!(
-                a.precision.contains(&note),
-                !(own && float),
-                "{what}: {:?}",
-                a.precision
-            );
+            assert!(a.precision.contains(&note), "{what}: {:?}", a.precision);
         }
     }
     for p in [&on, &metal] {

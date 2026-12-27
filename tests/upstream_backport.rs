@@ -180,11 +180,12 @@ fn air_classifies_new_upstream_intrinsics() {
         classify(b"llvm.agx2.shfl", Sym::new(0), fn2_shfl, &t).unwrap(),
         DeclClass::Llvm(LlvmIntrinsic::Agx(AgxOp::Shfl))
     ));
-    assert_eq!(m2v::cache::SEMANTICS_VERSION, 2431);
-    assert_eq!(m2v::cache::ARTIFACT_FORMAT_VERSION, 524);
+    assert_eq!(m2v::cache::SEMANTICS_VERSION, 2541);
+    assert_eq!(m2v::cache::ARTIFACT_FORMAT_VERSION, 651);
 }
 
 #[test]
+#[ignore = "requires full Xcode xcrun metal"]
 fn signed_remainder_never_emits_srem_or_smod() {
     let air = compile_msl_to_air(
         r#"
@@ -205,6 +206,7 @@ fn signed_remainder_never_emits_srem_or_smod() {
 }
 
 #[test]
+#[ignore = "requires full Xcode xcrun metal"]
 fn constant_rotate_skips_runtime_umod_and_isub() {
     let air = compile_msl_to_air(
         r#"
@@ -228,6 +230,7 @@ fn constant_rotate_skips_runtime_umod_and_isub() {
 }
 
 #[test]
+#[ignore = "requires full Xcode xcrun metal"]
 fn mul24_mad24_and_mulhi64_translate_cleanly() {
     let air = compile_msl_to_air(
         r#"
@@ -278,6 +281,7 @@ fn mul24_mad24_and_mulhi64_translate_cleanly() {
 }
 
 #[test]
+#[ignore = "requires full Xcode xcrun metal"]
 fn point_size_and_direct_layer_viewport_translate() {
     let air = compile_msl_to_air(
         r#"
@@ -318,6 +322,7 @@ fn point_size_and_direct_layer_viewport_translate() {
 }
 
 #[test]
+#[ignore = "requires full Xcode xcrun metal"]
 fn divergent_pull_model_interpolation_hoists_cleanly() {
     let air = compile_msl_to_air(
         r#"
@@ -342,6 +347,7 @@ fn divergent_pull_model_interpolation_hoists_cleanly() {
 }
 
 #[test]
+#[ignore = "requires full Xcode xcrun metal"]
 fn fragment_quad_ops_use_quad_instructions_and_whole_quad_fast_path() {
     let air = compile_msl_to_air(
         r#"
@@ -400,6 +406,7 @@ fn fragment_quad_ops_use_quad_instructions_and_whole_quad_fast_path() {
 }
 
 #[test]
+#[ignore = "requires full Xcode xcrun metal"]
 fn simdgroup_matrix_mad_uses_paired_loop_without_dont_unroll() {
     let air = compile_msl_to_air(
         r#"
@@ -437,6 +444,7 @@ fn simdgroup_matrix_mad_uses_paired_loop_without_dont_unroll() {
 }
 
 #[test]
+#[ignore = "requires full Xcode xcrun metal"]
 fn psb_wide_pointer_coalesces_vec4_load() {
     let air = compile_msl_to_air(
         r#"

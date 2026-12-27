@@ -10,7 +10,7 @@ use crate::device::requirements::SpirvCapability;
 use crate::pipeline::sym::{PushField, ResourceKind, SpecKey};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, KillForm, LoopCtx, LoopSpec};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
-use crate::spirv::error::{BuildError, GlobalRule};
+use crate::spirv::error::{BuildError, GlobalRule, TypeRule};
 use crate::spirv::ids::{GlobalId, TypeId, Value};
 use crate::spirv::ir::{
     natural_layout, BinOp, ConstBits, Constant, DerivOp, ExecMode, ExecModel, GlslOp,
@@ -224,16 +224,11 @@ fn interpolation_functions() {
 
 #[test]
 fn fragment_interlock() {
-    for mode in [
-        ExecMode::PixelInterlockOrdered,
-        ExecMode::SampleInterlockOrdered,
-    ] {
-        let m = fragment(vec![mode], |f, _, _| {
-            f.begin_interlock().expect("begin");
-            f.end_interlock().expect("end");
-        });
-        assert_spirv_valid(m);
-    }
+    let m = fragment(vec![ExecMode::PixelInterlockOrdered], |f, _, _| {
+        f.begin_interlock().expect("begin");
+        f.end_interlock().expect("end");
+    });
+    assert_spirv_valid(m);
 }
 
 // ---- Stage interfaces and builtins ----
@@ -557,7 +552,7 @@ fn fragment_builtin_enablers_and_barycentrics() {
         let main = f.finish().expect("finish");
         b.entry(ExecModel::Fragment, main, vec![]).expect("entry");
         let m = b.finalize().expect("finalize");
-        let caps = &m.requirements().spirv_capabilities;
+        let caps = &m.requirements.spirv_capabilities;
         for cap in [primitive, layer, viewport, Cap::FragmentBarycentricKHR] {
             assert!(
                 caps.contains(&SpirvCapability::of(cap)),
@@ -833,13 +828,13 @@ fn laid(b: &mut ModuleBuilder, rule: LayoutRule, block: bool, members: &[TypeId]
 fn push_constants_uniform_buffers_and_layouts() {
     let mut b = ModuleBuilder::new();
     let t = tys(&mut b);
-    b.push_member(PushField::RootTableAddress, t.u64_, 0)
+    b.push_member(PushField::ArgumentTableAddress, t.u64_, 0)
         .expect("push u64");
     b.push_member(PushField::DispatchRegion, t.uvec4, 16)
         .expect("push uvec4");
     let push = b.push_global().expect("push block");
     let four = scalar(&mut b, t.u32_, 4);
-    // std140 UBO with a matrix and a vec4 array.
+    // A UBO of a vec4, a vec4 array and a float.
     let arr16 = b
         .ty(Type::Array {
             elem: t.vec4,
@@ -847,11 +842,15 @@ fn push_constants_uniform_buffers_and_layouts() {
             stride: Some(16),
         })
         .expect("vec4 array");
-    let ubo140 = laid(&mut b, LayoutRule::Std140, true, &[t.mat4, arr16, t.f32_]);
-    let u140 = b
-        .resource(slot(ResourceKind::Buffer, 0), StorageClass::Uniform, ubo140)
-        .expect("std140 ubo");
-    // std430 `u32[]`-style UBO view (needs uniformBufferStandardLayout).
+    let ubo_vec4 = laid(&mut b, LayoutRule::Std430, true, &[t.vec4, arr16, t.f32_]);
+    let u_vec4 = b
+        .resource(
+            slot(ResourceKind::Buffer, 0),
+            StorageClass::Uniform,
+            ubo_vec4,
+        )
+        .expect("vec4 ubo");
+    // A `u32[]`-style UBO view.
     let arr4 = b
         .ty(Type::Array {
             elem: t.u32_,
@@ -859,10 +858,14 @@ fn push_constants_uniform_buffers_and_layouts() {
             stride: Some(4),
         })
         .expect("u32 array");
-    let ubo430 = laid(&mut b, LayoutRule::Std430, true, &[arr4]);
-    let u430 = b
-        .resource(slot(ResourceKind::Buffer, 1), StorageClass::Uniform, ubo430)
-        .expect("std430 ubo");
+    let ubo_u32 = laid(&mut b, LayoutRule::Std430, true, &[arr4]);
+    let u_u32 = b
+        .resource(
+            slot(ResourceKind::Buffer, 1),
+            StorageClass::Uniform,
+            ubo_u32,
+        )
+        .expect("u32 ubo");
     // Scalar-layout SSBO with a vec3 followed by a float (needs scalarBlockLayout).
     let rta = b
         .ty(Type::RuntimeArray {
@@ -898,9 +901,9 @@ fn push_constants_uniform_buffers_and_layouts() {
         };
         m(f, push, &[zero]);
         m(f, push, &[one]);
-        m(f, u140, &[zero]);
-        m(f, u140, &[one, two]);
-        m(f, u430, &[zero, one]);
+        m(f, u_vec4, &[zero]);
+        m(f, u_vec4, &[one, two]);
+        m(f, u_u32, &[zero, one]);
         let v3 = m(f, ssbo_scalar, &[zero]);
         let base = f.module().global_value(ssbo_scalar).expect("base");
         let p = f.access_chain(base, &[zero]).expect("chain");
@@ -915,31 +918,23 @@ fn push_constants_uniform_buffers_and_layouts() {
     assert_spirv_valid(finish_compute(b, main));
 }
 
-/// A compute module with two workgroup variables, the second zero-initialized: both explicit
-/// `Block`s, both implicit, or (when `mixed`) one of each.
-fn workgroup_module(block_layout: bool, mixed: bool) -> Result<TypedModule, BuildError> {
+/// A compute module with two implicitly laid-out workgroup variables, the second
+/// zero-initialized.
+fn workgroup_module() -> Result<TypedModule, BuildError> {
     let mut b = ModuleBuilder::new();
     let t = tys(&mut b);
-    let first = if block_layout {
-        laid(&mut b, LayoutRule::Std430, true, &[t.u32_, t.u16_, t.u8_])
-    } else {
-        b.ty(Type::Struct {
+    let first = b
+        .ty(Type::Struct {
             members: [t.u32_, t.u16_, t.u8_].into(),
             layout: None,
         })
-        .expect("implicit struct")
-    };
+        .expect("implicit struct");
     let wg = b
         .plain_global(StorageClass::Workgroup, first, None)
         .expect("workgroup struct");
-    let second = if block_layout && !mixed {
-        laid(&mut b, LayoutRule::Std430, true, &[t.vec4])
-    } else {
-        t.vec4
-    };
-    let null = b.constant(Constant::Null { ty: second }).expect("null");
+    let null = b.constant(Constant::Null { ty: t.vec4 }).expect("null");
     let zeroed = b
-        .plain_global(StorageClass::Workgroup, second, Some(null))
+        .plain_global(StorageClass::Workgroup, t.vec4, Some(null))
         .expect("zero-initialized workgroup");
     let main = compute(&mut b, |f| {
         let zero = cval(f, t.u32_, 0);
@@ -957,14 +952,30 @@ fn workgroup_module(block_layout: bool, mixed: bool) -> Result<TypedModule, Buil
     b.finalize()
 }
 
+/// `Workgroup` memory is implicitly laid out: an explicitly laid-out variable or pointee there,
+/// `Block` or not, is refused, so no module needs `SPV_KHR_workgroup_memory_explicit_layout`.
 #[test]
-fn workgroup_explicit_layout_and_zero_init() {
-    assert_spirv_valid(workgroup_module(true, false).expect("explicit layout"));
-    assert_spirv_valid(workgroup_module(false, false).expect("implicit layout"));
-    assert_eq!(
-        workgroup_module(true, true).err(),
-        Some(BuildError::Global(GlobalRule::MixedWorkgroupLayout))
-    );
+fn workgroup_memory_is_implicitly_laid_out_and_zero_initialized() {
+    assert_spirv_valid(workgroup_module().expect("implicit layout"));
+    let mut b = ModuleBuilder::new();
+    let t = tys(&mut b);
+    let refused = Some(BuildError::Type(TypeRule::PointeeForClass(
+        StorageClass::Workgroup,
+    )));
+    for block in [true, false] {
+        let explicit = laid(&mut b, LayoutRule::Std430, block, &[t.u32_, t.u16_, t.u8_]);
+        assert_eq!(
+            b.plain_global(StorageClass::Workgroup, explicit, None)
+                .err(),
+            refused,
+            "block {block}"
+        );
+        let pointer = Type::Pointer {
+            class: StorageClass::Workgroup,
+            pointee: explicit,
+        };
+        assert_eq!(b.ty(pointer).err(), refused, "block {block}");
+    }
 }
 
 #[test]

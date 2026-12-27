@@ -20,19 +20,18 @@
 //! these classes.
 //!
 //! The module leaves every NaN's bits to the device, and records
-//! `PrecisionNote::NativeNanEncoding` where Metal answers a NaN the device is not measured to
-//! answer: every answer these tables give, but the canonical class of the arithmetic on a device
-//! measured to answer Metal's canonical NaN ([`NanEncoding::MetalCanonical`],
-//! [`NanAnswer::device_answers`]).
+//! `PrecisionNote::NativeNanEncoding` where Metal answers a NaN: every answer these tables give,
+//! and a signalling `float` NaN the entry reaches as a constant ([`holds_signalling_float`]).
 //!
 //! [`is_nan`] tests a value for a NaN, by `OpIsNan` where the entry declares
 //! `SignedZeroInfNanPreserve` for the width, without which a device may assume that no operand is a
 //! NaN and fold the test, and on the bits elsewhere (`(bits & 0x7FFFFFFF) > 0x7F800000`), which no
 //! float mode reaches: the conversions and functions whose answer at a NaN is a number test so.
 
-use crate::air::ir::{BinOp as AirBin, CastOp, FastMath};
-use crate::device::profile::NanEncoding;
-use crate::device::DeviceProfile;
+use crate::air::ir::{BinOp as AirBin, CastOp, Const, FastMath, Type};
+use crate::air::Entry;
+use crate::budget::Meter;
+use crate::error::Error;
 use crate::lower::arith::legal::{FloatFmt, Form, Held};
 use crate::lower::arith::math::FloatFn;
 use crate::lower::arith::narrow::u32_form;
@@ -51,9 +50,7 @@ pub enum NanAnswer {
     /// `0x7FC00000` for a result the device computes exactly, passing its operand's NaN on: the
     /// widening of a `half` to `float`, which a `half` held widened leaves no device operation at
     /// all, and `half` `fneg` and `fabs`, which a device computes on the sign alone. No device's
-    /// arithmetic answers it, so the canonical-NaN fact does not leave it to the device; where the
-    /// device's moves of a NaN are measured ([`moves_answered`]), the held `half` is its widening's
-    /// canonical NaN, so the widening and `fabs` answer it.
+    /// arithmetic answers it, so it is noted on every device.
     CanonicalExact,
     /// The canonical NaN with a NaN first operand's sign, and `+` for a NaN of another origin (a
     /// domain error): precise `asin`, `atan`, `asinh`, `atanh`.
@@ -71,18 +68,31 @@ pub enum NanAnswer {
     BaseToExponentOne,
 }
 
-impl NanAnswer {
-    /// Whether the device is measured to answer this NaN under `encoding`: on a device whose
-    /// arithmetic answers Metal's canonical NaN ([`NanEncoding::MetalCanonical`]) the canonical
-    /// class of the arithmetic, which the device fact covers, and not
-    /// [`NanAnswer::CanonicalExact`]; nothing on another ([`NanEncoding::Native`]). The device's
-    /// NaN of an answer it is not measured to give is noted `PrecisionNote::NativeNanEncoding`.
-    pub fn device_answers(self, encoding: NanEncoding) -> bool {
-        match encoding {
-            NanEncoding::MetalCanonical => self == NanAnswer::Canonical,
-            NanEncoding::Native => false,
-        }
-    }
+/// Whether `bits`, a `float` constant's (zero-extended), are a signalling NaN: every exponent bit
+/// set, the quiet bit (the mantissa's top bit) clear, and the payload below it nonzero.
+pub fn signalling_f32(bits: u64) -> bool {
+    let b = bits as u32;
+    b & 0x7F80_0000 == 0x7F80_0000 && b & 0x0040_0000 == 0 && b & 0x003F_FFFF != 0
+}
+
+/// Whether `entry`'s module, which holds the constants its function reaches, holds a `float`
+/// constant whose bits are a signalling NaN ([`signalling_f32`]); a vector's lanes and an
+/// aggregate's members are constants of their own. Metal keeps such a NaN's bits: one the program
+/// wrote, and one that decides an operation whose other operands only the run knows
+/// (`canon::sccp`'s fold of an `fadd`, `fsub`, `fmul`, `fdiv` or fused multiply-add with a NaN
+/// operand, which is that operand). The device's move of it as a `float` may quiet it, which no
+/// Vulkan rule forbids, so its bits are the device's. A `half` constant moves as its bits
+/// (`narrow::constant_bits`) and a `double` is not measured.
+pub fn holds_signalling_float(entry: &Entry, m: &mut Meter) -> Result<bool, Error> {
+    let consts = entry.module.consts();
+    m.tick(u32::try_from(consts.len()).unwrap_or(u32::MAX))?;
+    let types = entry.module.types();
+    Ok(consts.iter().any(|(_, c)| {
+        matches!(
+            (&c.value, types.get(c.ty)),
+            (Const::Float(bits), Some(Type::Float)) if signalling_f32(*bits)
+        )
+    }))
 }
 
 /// How [`is_nan`] tests a value for a NaN.
@@ -146,33 +156,19 @@ fn f32_scalar() -> Form {
 }
 
 /// The precise function a `fast_` refinement of `op` stands for (`super::refine_float`), and `op`
-/// itself where it is none.
+/// itself where the `fast_` call computes the same one.
 fn precise_of(op: FloatFn) -> FloatFn {
     use FloatFn as F;
     match op {
-        F::FastTanh => F::Tanh,
-        F::FastAsinh => F::Asinh,
-        F::FastSinh => F::Sinh,
-        F::FastCosh => F::Cosh,
-        F::FastAcosh => F::Acosh,
-        F::FastAtanh => F::Atanh,
         F::FastExp10 => F::Exp10,
         F::FastLog10 => F::Log10,
         F::FastFract => F::Fract,
-        F::FastMedian3 => F::Median3,
         F::FastPow => F::Pow,
-        F::FastSin => F::Sin,
-        F::FastCos => F::Cos,
         F::FastSqrt => F::Sqrt,
         F::FastExp => F::Exp,
         F::FastLog => F::Log,
-        F::FastLog2 => F::Log2,
         F::FastPowr => F::Powr,
         F::FastAtan2 { .. } => F::Atan2,
-        F::FastTan => F::Tan,
-        F::FastAsin => F::Asin,
-        F::FastAcos => F::Acos,
-        F::FastAtan => F::Atan,
         F::FastRsqrt => F::Rsqrt,
         F::FastSinPi => F::SinPi,
         F::FastCosPi => F::CosPi,
@@ -190,9 +186,6 @@ fn precise_of(op: FloatFn) -> FloatFn {
 /// `copysign`). `fabs` keeps its operand's payload with the sign cleared ([`NanAnswer::Operand`]),
 /// and precise `pow` a NaN base to the exponent one ([`NanAnswer::BaseToExponentOne`]).
 /// `sinpi`, `cospi`, and `tanpi` answer the canonical NaN in both modes for an infinity or a NaN.
-/// The math-library branch's refinements of `fast_tan`, `fast_asin`, `fast_acos`,
-/// `fast_atan`, and `fast_rsqrt` answer as those calls were measured: a `fast_` symbol's state
-/// either way.
 fn measured(op: FloatFn, fast: bool) -> Option<NanAnswer> {
     use FloatFn as F;
     use NanAnswer as A;
@@ -209,21 +202,13 @@ fn measured(op: FloatFn, fast: bool) -> Option<NanAnswer> {
         | F::Log
         | F::FastLog
         | F::Log2
-        | F::FastLog2
         | F::Log10
         | F::FastLog10
         | F::Acos
-        | F::FastAcos
         | F::Sinh
-        | F::FastSinh
         | F::Cosh
-        | F::FastCosh
         | F::Tanh
-        | F::FastTanh
-        | F::FastAsinh
-        | F::FastAtanh
         | F::Acosh
-        | F::FastAcosh
         | F::Powr
         | F::FastPowr
         | F::Floor
@@ -248,12 +233,9 @@ fn measured(op: FloatFn, fast: bool) -> Option<NanAnswer> {
         | F::FastTanPi => A::Canonical,
         F::Sin | F::Cos if !fast => A::Canonical,
         F::Tan if fast => A::Operand,
-        F::FastTan => A::Operand,
         F::Tan => A::Canonical,
         F::Asin if fast => A::DomainSign,
-        F::FastAsin => A::DomainSign,
         F::Atan | F::Asinh | F::Atanh if fast => A::Canonical,
-        F::FastAtan => A::Canonical,
         F::Asin | F::Atan | F::Asinh | F::Atanh => A::OperandSign,
         F::Round | F::Ldexp | F::Abs => A::Operand,
         F::Pow if !fast => A::BaseToExponentOne,
@@ -459,20 +441,4 @@ fn flagged_precise(op: FloatFn) -> bool {
         op,
         F::Sin | F::Cos | F::Tan | F::Asin | F::Acos | F::Atan | F::Asinh | F::Atanh | F::Atan2
     )
-}
-
-/// The profile's NaN encoding.
-pub fn encoding(p: &DeviceProfile) -> NanEncoding {
-    p.fields().nan_encoding
-}
-
-/// Whether profile `p`'s device is measured to answer Metal's NaN where an operation moves a NaN
-/// rather than computes one (`DriverDeviation::MetalNanMoves`): its widening of a `half` to
-/// `float` ([`NanAnswer::CanonicalExact`]), its `float` `fneg` and `fabs`
-/// ([`NanAnswer::Operand`]) and its `half` `fabs` ([`NanAnswer::CanonicalExact`]), each where the
-/// module moves its `half` values only as measured (`narrow::moves_unfolded`). A `half` `fneg`,
-/// whose held result keeps the operand's NaN with its sign flipped unless the driver's compiler
-/// moves the negation onto the `half`, is not among them.
-pub fn moves_answered(p: &DeviceProfile) -> bool {
-    p.takes_driver_deviation(crate::error::DriverDeviation::MetalNanMoves)
 }

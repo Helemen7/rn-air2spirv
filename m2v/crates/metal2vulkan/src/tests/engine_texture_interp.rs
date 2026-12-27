@@ -13,53 +13,31 @@
 //! - a depth read and a multisampled integer read.
 //!
 //! Containment: the interpreter traps any access outside an image, so a dispatch that overruns
-//! its image on a profile without robust image access (for a texel buffer, without
-//! `robustBufferAccess2`) completes only because the shader checks its reads and guards its
-//! writes, and the in-range texels are exact. `engine_texture_oob` checks the out-of-bounds
+//! its image on a profile without robust image access (for a texel buffer, on every profile)
+//! completes only because the shader checks its reads and guards its writes, and the in-range
+//! texels are exact. `engine_texture_oob` checks the out-of-bounds
 //! values themselves.
-//!
-//! `llvm-as` assembles the fixture; without it the tests skip visibly.
 
 use std::collections::BTreeMap;
 
-use crate::device::profile::{Containment, DeviceProfile, Robustness};
+use crate::device::profile::DeviceProfile;
 use crate::device::requirements::VkFeature;
-use crate::device::{Device, DeviceDescription};
 use crate::error::Error;
 use crate::lower::select::Plan;
+use crate::metal::PixelFormat;
 use crate::pipeline::interface::PushLoc;
-use crate::pipeline::sym::{Axis, PushField, ResourceKind, ResourceSlot, SpecKey, Stage};
-use crate::pipeline::testing::{engine_dir, llvm_assemble, typed_module, AssembleError};
+use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::testing::{
+    engine_dir, le_words, llvm_assemble, profile_without, texture_slot, typed_module,
+};
 use crate::spirv::interp::{
     run_with_images, Buffer, Config, Image, InterpError, Order, Resources, TrapKind,
 };
 use crate::spirv::ir::TypedModule;
+use crate::tests::identity_harness;
 
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("texture_ops.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected texture_ops: {why}"),
-    }
-}
-
-/// `stem` with the robustness features in `drop` removed.
-fn without(stem: &str, drop: &[VkFeature]) -> DeviceProfile {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    for f in drop {
-        desc.features.remove(f);
-    }
-    Device::new(desc, crate::device::DevicePolicy::default())
-        .expect("device")
-        .profile()
-        .clone()
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("texture_ops.ll"))
 }
 
 /// Every committed profile, and two without any robustness (so the shader contains itself).
@@ -77,14 +55,12 @@ fn quantized(p: &DeviceProfile, h: u16) -> u16 {
 
 fn profiles() -> Vec<(String, DeviceProfile)> {
     let mut out = crate::spirv::testing::committed_profiles().expect("profiles");
-    let all = [
-        VkFeature::RobustImageAccess,
-        VkFeature::RobustImageAccess2,
-        VkFeature::RobustBufferAccess,
-        VkFeature::RobustBufferAccess2,
-    ];
+    let all = [VkFeature::RobustImageAccess, VkFeature::RobustImageAccess2];
     for stem in ["moltenvk-m3", "lavapipe"] {
-        out.push((format!("{stem} unrobust"), without(stem, &all)));
+        out.push((
+            format!("{stem} unrobust"),
+            profile_without(stem, &all).expect("profile"),
+        ));
     }
     out
 }
@@ -92,26 +68,22 @@ fn profiles() -> Vec<(String, DeviceProfile)> {
 /// Reads are checked and writes guarded for images on `p`.
 fn contains_images(p: &DeviceProfile) -> bool {
     let f = p.fields();
-    !f.images.robust_image_access && matches!(f.containment, Containment::On { .. })
+    !f.images.robust_image_access
 }
 
-/// Reads are checked and writes guarded for texel buffers on `p`: `robustBufferAccess` may write
-/// past a texel buffer anywhere in its buffer.
-fn contains_texel_buffers(p: &DeviceProfile) -> bool {
-    matches!(
-        p.fields().containment,
-        Containment::On {
-            robust: Robustness::None | Robustness::Rba
-        }
-    )
-}
-
-/// The module of `entry` on `p`, or `None` when `p` needs a runtime input for it (a storage
-/// texture format without a formatless load/store).
+/// The module of `entry` on `p`, or `None` when `p` needs a runtime input for it, or refuses a
+/// storage read without a format the device cannot make (`IdentityCause::StorageTextureFormat`).
 fn module(bc: &[u8], entry: &str, stem: &str, p: &DeviceProfile) -> Option<(Plan, TypedModule)> {
+    use crate::error::{Cause, IdentityCause};
     match typed_module(bc, entry, p) {
         Ok(m) => Some(m),
         Err(Error::NeedsInput(_)) => None,
+        Err(Error::Unsupported(u))
+            if u.cause == Some(Cause::Identity(IdentityCause::StorageTextureFormat))
+                && !p.fields().images.storage_read_without_format =>
+        {
+            None
+        }
         Err(e) => panic!("{stem}: {entry}: {e}"),
     }
 }
@@ -119,20 +91,17 @@ fn module(bc: &[u8], entry: &str, stem: &str, p: &DeviceProfile) -> Option<(Plan
 /// Resources of a dispatch of 1x1x1 threadgroups, `[[buffer(i)]]` holding `init[i]`.
 fn resources(plan: &Plan, init: &[Vec<u8>]) -> Resources {
     let mut spec = BTreeMap::new();
-    for axis in [Axis::X, Axis::Y, Axis::Z] {
-        spec.insert(SpecKey::LocalSize(axis), 1);
-    }
-    spec.insert(SpecKey::FlatLocalSize, 1);
+    spec.extend(crate::pipeline::threadgroup_constants([1, 1, 1]));
     let push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
     // A single-region dispatch (the region is unused) with every buffer bound at its start.
     for f in &plan.push.fields {
         match (f.field, f.loc) {
             (PushField::SlotBindOffset(_) | PushField::DispatchRegion, PushLoc::Push { .. }) => {}
-            // A bound value read as data, which the interpreter writes from `spec`.
-            (PushField::Specialized(_), PushLoc::Push { .. }) => {}
             // 0: no channel narrower than the written word, every integer lane as written (the
             // interpreter's images hold words; the kernels write in-range values).
             (PushField::TextureIntegerChannels(_), PushLoc::Push { .. }) => {}
+            // `run_both` fills them for the images it places.
+            (field, _) if identity_harness::fills(field) => {}
             other => panic!("unexpected push field {other:?}"),
         }
     }
@@ -156,21 +125,20 @@ fn resources(plan: &Plan, init: &[Vec<u8>]) -> Resources {
     }
 }
 
-fn texture(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Texture,
-        index,
-    }
-}
-
-/// Run over `grid` threadgroups of one thread in both scheduling orders; both must agree.
+/// Run over `grid` threadgroups of one thread in both scheduling orders, with `images` placed as
+/// `plan` reaches their slots, each resource ID carrying a four-channel format's word; both
+/// orders must agree.
 fn run_both(
+    plan: &Plan,
     m: &TypedModule,
     res: &Resources,
     images: &[Image],
     grid: [u32; 3],
 ) -> Result<(Vec<Vec<u8>>, Vec<Image>), InterpError> {
+    let placed = identity_harness::place(plan, images);
+    let res = placed.bind(m, res.clone(), |_| {
+        identity_harness::word(PixelFormat::RGBA32Float)
+    });
     let mut outs = Vec::new();
     for order in [Order::Forward, Order::Reverse] {
         let cfg = Config {
@@ -178,8 +146,8 @@ fn run_both(
             order,
             ..Config::default()
         };
-        let (o, imgs) = run_with_images(m, &cfg, res.clone(), images.to_vec())?;
-        outs.push((o.buffers, imgs));
+        let (o, imgs) = run_with_images(m, &cfg, res.clone(), placed.images.clone())?;
+        outs.push((o.buffers, placed.unplace(imgs)));
     }
     assert_eq!(outs[0], outs[1], "scheduling orders disagree");
     Ok(outs.swap_remove(0))
@@ -189,43 +157,25 @@ fn fl(x: f32) -> u32 {
     x.to_bits()
 }
 
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
-/// `dst[i] = src[i] * 2` over a texel buffer of `N` texels; on a profile that contains texel
-/// buffers, a grid of `N + 3` threads checks its reads and drops its writes past the end.
+/// `dst[i] = src[i] * 2` over a texel buffer of `N` texels: on every profile a grid of `N + 3`
+/// threads checks its reads and drops its writes past the end.
 #[test]
 fn texel_buffers_double_their_input() {
     const N: u32 = 5;
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     let mut ran = 0;
-    let mut overran = 0;
     for (stem, p) in profiles() {
         let Some((plan, m)) = module(&bc, "texel_buffers", &stem, &p) else {
             continue;
         };
-        let mut src = Image::new(texture(0), [N, 1, 1], 1, 1, 1);
+        let mut src = Image::new(texture_slot(0), [N, 1, 1], 1, 1, 1);
         for (i, t) in src.texels.iter_mut().enumerate() {
             let x = i as f32;
             *t = [fl(x), fl(-x), fl(0.5 + x), fl(1.0)];
         }
-        let dst = Image::new(texture(1), [N, 1, 1], 1, 1, 1);
-        let threads = if contains_texel_buffers(&p) {
-            overran += 1;
-            N + 3
-        } else {
-            N
-        };
+        let dst = Image::new(texture_slot(1), [N, 1, 1], 1, 1, 1);
         let res = resources(&plan, &[]);
-        let (_, imgs) = run_both(&m, &res, &[src, dst], [threads, 1, 1])
+        let (_, imgs) = run_both(&plan, &m, &res, &[src, dst], [N + 3, 1, 1])
             .unwrap_or_else(|e| panic!("{stem}: {e:?}"));
         for (i, t) in imgs[1].texels.iter().enumerate() {
             let x = i as f32;
@@ -237,170 +187,21 @@ fn texel_buffers_double_their_input() {
         }
         ran += 1;
     }
-    assert!(ran > 0 && overran > 0, "ran {ran}, overran {overran}");
-}
-
-/// A texture buffer's reads take the bound swizzle: `texel_buffers` states
-/// `RuntimeFact::TextureSwizzle` for the slot it reads and not the one it writes, and under each
-/// swizzle's `TextureSwizzle` specialization writes `2 * src[i]` swizzled as Metal swizzles it:
-/// each channel from the source the swizzle names, 0 or 1 for `Zero` and
-/// `One`. Without the specialization the read is unswizzled.
-#[test]
-fn a_texel_buffer_read_takes_the_bound_swizzle() {
-    use crate::metal::{TextureSwizzle as S, TextureSwizzleChannels as C};
-    use crate::pipeline::facts::RuntimeFact;
-    use crate::pipeline::sym::{SlotClass, SlotRef};
-    const N: u32 = 5;
-    let Some(bc) = fixture() else {
-        return;
-    };
-    let read = SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Texture,
-        index: 0,
-    };
-    let written = SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Texture,
-        index: 1,
-    };
-    let swizzles = [
-        None,
-        Some(C::new(S::Blue, S::Green, S::Red, S::One)),
-        Some(C::new(S::Zero, S::One, S::Alpha, S::Red)),
-        Some(C::new(S::Green, S::Green, S::Green, S::Green)),
-        Some(C::new(S::Alpha, S::Blue, S::Green, S::Red)),
-    ];
-    let mut ran = 0;
-    for (stem, p) in profiles() {
-        let Some((plan, m)) = module(&bc, "texel_buffers", &stem, &p) else {
-            continue;
-        };
-        let facts = &plan.facts;
-        assert!(
-            facts.contains(&RuntimeFact::TextureSwizzle { slot: read }),
-            "{stem}"
-        );
-        assert!(
-            !facts.contains(&RuntimeFact::TextureSwizzle { slot: written }),
-            "{stem}"
-        );
-        for swizzle in swizzles {
-            let mut src = Image::new(texture(0), [N, 1, 1], 1, 1, 1);
-            for (i, t) in src.texels.iter_mut().enumerate() {
-                let x = i as f32;
-                *t = [fl(x), fl(-x), fl(0.5 + x), fl(1.0 + x)];
-            }
-            let dst = Image::new(texture(1), [N, 1, 1], 1, 1, 1);
-            let mut res = resources(&plan, &[]);
-            if let Some(s) = swizzle {
-                res.spec
-                    .insert(SpecKey::TextureSwizzle(read), u64::from(s.word()));
-            }
-            let (_, imgs) = run_both(&m, &res, &[src, dst], [N, 1, 1])
-                .unwrap_or_else(|e| panic!("{stem}: {e:?}"));
-            let pick = |s: S, t: [f32; 4]| match s {
-                S::Zero => 0.0,
-                S::One => 1.0,
-                S::Red => t[0],
-                S::Green => t[1],
-                S::Blue => t[2],
-                _ => t[3],
-            };
-            for (i, got) in imgs[1].texels.iter().enumerate() {
-                let x = i as f32;
-                let t = [x, -x, 0.5 + x, 1.0 + x];
-                let s = swizzle.unwrap_or(C::DEFAULT);
-                let want = [s.red, s.green, s.blue, s.alpha].map(|c| fl(2.0 * pick(c, t)));
-                assert_eq!(*got, want, "{stem} {swizzle:?} texel {i}");
-            }
-        }
-        ran += 1;
-    }
-    assert!(ran > 0);
-}
-
-/// A swizzled texture buffer's read past its texels reads Metal's out-of-bounds texel swizzled,
-/// its alpha the bound format's (1 where it has none) wherever the swizzle carries it, also where
-/// the function reads only the red lane (the MoltenVK lane read 0 there): `ob1_texel_buffer` writes
-/// `src.read(idx[t]).x`, so on a profile whose shader checks its texel-buffer reads it states
-/// `OutOfBoundsAlpha` for the slot it reads, and under a swizzle taking red from alpha reads each
-/// texel's alpha in bounds and the specialized alpha past them.
-#[test]
-fn a_swizzled_texel_buffer_reads_metals_out_of_bounds_alpha_in_any_lane() {
-    use crate::metal::{TextureSwizzle as S, TextureSwizzleChannels as C};
-    use crate::pipeline::facts::RuntimeFact;
-    use crate::pipeline::sym::{SlotClass, SlotRef};
-    let bc = match llvm_assemble(&engine_dir().join("ob1_texel_buffer.ll")) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected ob1_texel_buffer: {why}"),
-    };
-    let read = SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Texture,
-        index: 0,
-    };
-    const N: u32 = 4;
-    let at: [u32; 8] = [0, 1, 2, 3, 4, 7, 64, 1 << 20];
-    let idx: Vec<u8> = at
-        .iter()
-        .copied()
-        .chain(0..8)
-        .flat_map(|i: u32| i.to_le_bytes())
-        .collect();
-    let red_from_alpha = C::new(S::Alpha, S::Green, S::Blue, S::Alpha);
-    let mut ran = 0;
-    for (stem, p) in profiles() {
-        if !contains_texel_buffers(&p) {
-            continue;
-        }
-        let Some((plan, m)) = module(&bc, "ob1_texel_buffer", &stem, &p) else {
-            continue;
-        };
-        for fact in [
-            RuntimeFact::TextureSwizzle { slot: read },
-            RuntimeFact::OutOfBoundsAlpha { slot: read },
-        ] {
-            assert!(plan.facts.contains(&fact), "{stem}: {fact:?}");
-        }
-        // An `R32Uint` texture buffer: each texel `(v, 0, 0, 1)`, no alpha of its own.
-        let mut src = Image::new(texture(0), [N, 1, 1], 1, 1, 1);
-        for (i, t) in src.texels.iter_mut().enumerate() {
-            *t = [100 + i as u32, 0, 0, 1];
-        }
-        let dst = Image::new(texture(1), [8, 1, 1], 1, 1, 1);
-        let mut res = resources(&plan, &[idx.clone(), vec![0u8; 32]]);
-        res.spec.insert(
-            SpecKey::TextureSwizzle(read),
-            u64::from(red_from_alpha.word()),
-        );
-        res.spec.insert(SpecKey::OutOfBoundsAlpha(read), 1);
-        let (bufs, _) =
-            run_both(&m, &res, &[src, dst], [8, 1, 1]).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
-        assert_eq!(words(&bufs[1]), vec![1; 8], "{stem}");
-        ran += 1;
-    }
-    assert!(ran > 0);
+    assert!(ran > 0, "ran {ran}");
 }
 
 /// `t = 2 * (t + (1, 2, 3, 4))` per texel of a 2x2 read_write texture; on a profile that contains
 /// images, a 4x3 grid checks its reads and drops its writes outside the texture.
 #[test]
 fn read_write_fence_rereads_its_own_write() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     let mut ran = 0;
     let mut overran = 0;
     for (stem, p) in profiles() {
         let Some((plan, m)) = module(&bc, "read_write_fence", &stem, &p) else {
             continue;
         };
-        let mut t = Image::new(texture(0), [2, 2, 1], 1, 1, 1);
+        let mut t = Image::new(texture_slot(0), [2, 2, 1], 1, 1, 1);
         for (i, x) in t.texels.iter_mut().enumerate() {
             let i = i as u32;
             *x = [i, 10 * i, u32::MAX - i, 7];
@@ -412,7 +213,8 @@ fn read_write_fence_rereads_its_own_write() {
             [2, 2, 1]
         };
         let res = resources(&plan, &[]);
-        let (_, imgs) = run_both(&m, &res, &[t], grid).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        let (_, imgs) =
+            run_both(&plan, &m, &res, &[t], grid).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
         for (i, x) in imgs[0].texels.iter().enumerate() {
             let i = i as u32;
             let want = [
@@ -428,68 +230,26 @@ fn read_write_fence_rereads_its_own_write() {
     assert!(ran > 0 && overran > 0, "ran {ran}, overran {overran}");
 }
 
-/// A cube read of face 3 is layer 3 of the 2D-array view; a cube-array read of face 4 of cube 1
-/// is layer 10; the queries see the cube's width, the cube count, and the level count.
-#[test]
-fn cube_faces_read_their_view_layers() {
-    let Some(bc) = fixture() else {
-        return;
-    };
-    let mut ran = 0;
-    for (stem, p) in profiles() {
-        let Some((plan, m)) = module(&bc, "cube_faces", &stem, &p) else {
-            continue;
-        };
-        let face = |layer: usize| {
-            [
-                fl(layer as f32),
-                fl(0.25),
-                fl(-1.0),
-                fl(100.0 + layer as f32),
-            ]
-        };
-        let mut c = Image::new(texture(0), [4, 4, 1], 6, 3, 1);
-        let mut ca = Image::new(texture(1), [4, 4, 1], 12, 1, 1);
-        for img in [&mut c, &mut ca] {
-            for layer in 0..img.layers {
-                let i = img.index(0, layer, 0, [0, 0, 0]).expect("texel");
-                img.texels[i] = face(layer as usize);
-            }
-        }
-        let res = resources(&plan, &[vec![0; 48]]);
-        let (bufs, _) =
-            run_both(&m, &res, &[c, ca], [1, 1, 1]).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
-        let out = words(&bufs[0]);
-        assert_eq!(out[0..4], face(3), "{stem}");
-        assert_eq!(out[4..8], face(10), "{stem}");
-        assert_eq!(out[8..12], [fl(4.0), fl(2.0), fl(3.0), fl(0.0)], "{stem}");
-        ran += 1;
-    }
-    assert!(ran > 0);
-}
-
 /// Each query reads its image: level sizes halve, array sizes and level and sample counts are the
 /// bound image's, and a bound texture is not null.
 #[test]
 fn queries_read_the_bound_images() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     let mut ran = 0;
     for (stem, p) in profiles() {
         let Some((plan, m)) = module(&bc, "queries", &stem, &p) else {
             continue;
         };
         let images = [
-            Image::new(texture(0), [8, 4, 1], 3, 3, 1),
-            Image::new(texture(1), [4, 4, 2], 1, 1, 1),
-            Image::new(texture(2), [6, 4, 1], 1, 1, 4),
-            Image::new(texture(3), [5, 5, 1], 1, 1, 1),
+            Image::new(texture_slot(0), [8, 4, 1], 3, 3, 1),
+            Image::new(texture_slot(1), [4, 4, 2], 1, 1, 1),
+            Image::new(texture_slot(2), [6, 4, 1], 1, 1, 4),
+            Image::new(texture_slot(3), [5, 5, 1], 1, 1, 1),
         ];
         let res = resources(&plan, &[vec![0; 36]]);
-        let (bufs, _) =
-            run_both(&m, &res, &images, [1, 1, 1]).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
-        assert_eq!(words(&bufs[0]), [4, 2, 3, 3, 2, 4, 6, 5, 0], "{stem}");
+        let (bufs, _) = run_both(&plan, &m, &res, &images, [1, 1, 1])
+            .unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        assert_eq!(le_words(&bufs[0]), [4, 2, 3, 3, 2, 4, 6, 5, 0], "{stem}");
         ran += 1;
     }
     assert!(ran > 0);
@@ -499,21 +259,19 @@ fn queries_read_the_bound_images() {
 /// short stays negative in the int texel); a `half` read at level 1 rounds each component.
 #[test]
 fn short_texels_sign_extend_and_half_reads_round() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     let mut ran = 0;
     for (stem, p) in profiles() {
         let Some((plan, m)) = module(&bc, "short_texels", &stem, &p) else {
             continue;
         };
-        let mut s = Image::new(texture(0), [2, 2, 1], 1, 1, 1);
+        let mut s = Image::new(texture_slot(0), [2, 2, 1], 1, 1, 1);
         for (i, t) in s.texels.iter_mut().enumerate() {
             let i = i as i32;
             *t = [(-5 - i) as u32, (7 + i) as u32, i16::MIN as i32 as u32, 0];
         }
-        let d = Image::new(texture(1), [2, 2, 1], 1, 1, 1);
-        let mut h = Image::new(texture(2), [4, 4, 2], 1, 2, 1);
+        let d = Image::new(texture_slot(1), [2, 2, 1], 1, 1, 1);
+        let mut h = Image::new(texture_slot(2), [4, 4, 2], 1, 2, 1);
         // Every thread reads its own texel of level 1 into the same output: all hold one value.
         // 1 + 2^-12 is between two halves and rounds to even (1.0).
         for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
@@ -521,8 +279,8 @@ fn short_texels_sign_extend_and_half_reads_round() {
             h.texels[at] = [fl(1.5), fl(-0.25), fl(1.0 + 1.0 / 4096.0), fl(3.0)];
         }
         let res = resources(&plan, &[vec![0; 8]]);
-        let (bufs, imgs) =
-            run_both(&m, &res, &[s, d, h], [2, 2, 1]).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        let (bufs, imgs) = run_both(&plan, &m, &res, &[s, d, h], [2, 2, 1])
+            .unwrap_or_else(|e| panic!("{stem}: {e:?}"));
         for (i, t) in imgs[1].texels.iter().enumerate() {
             let i = i as i32;
             assert_eq!(
@@ -543,97 +301,43 @@ fn short_texels_sign_extend_and_half_reads_round() {
     assert!(ran > 0);
 }
 
-/// A `half` read rounds its `f32` texel to nearest even, half denormals kept, on every profile: on
-/// one with Metal's own sampler (`VkProperty::MetalSampler`) whatever the bound format's class,
-/// the slot's `TexelFormat` specialization, a 16-bit normalized texel's `f32` value of `65455 /
-/// 65535` and `65519 / 65535` too, which rounds twice there (one `half` unit in the last place
-/// above Metal's correctly rounded `c / 65535`, noted under the bound format); on any other
-/// profile with no class. Both record `PrecisionNote::HalfTexelConversion`. On a profile without `shaderFloat16` the rounding is the
-/// device's quantize alone (`PrecisionNote::NativeHalfQuantize`), whose result below the smallest
-/// normal half the interpreter gives as the zero of its sign.
+/// A `half` read rounds its `f32` texel to nearest even, half denormals kept, on every profile,
+/// with no class of the bound format, and records `PrecisionNote::HalfTexelConversion`. On a
+/// profile without `shaderFloat16` the rounding is the device's quantize alone
+/// (`PrecisionNote::NativeHalfQuantize`), whose result below the smallest normal half the
+/// interpreter gives as the zero of its sign.
 #[test]
-fn half_reads_convert_by_the_bound_format() {
-    use crate::device::requirements::VkProperty;
-    use crate::metal::texel_format::texel_format;
-    use crate::metal::PixelFormat;
+fn half_reads_round_their_texel_to_nearest_even() {
     use crate::pipeline::artifact::PrecisionNote;
-    use crate::pipeline::facts::RuntimeFact;
-    use crate::pipeline::sym::{SlotClass, SlotRef};
-    let Some(bc) = fixture() else {
-        return;
-    };
-    let slot = SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Texture,
-        index: 2,
-    };
-    let unorm16 = |c: u32| (f64::from(c) / 65535.0) as f32;
-    let float = [2f32.powi(-20), 65520.0, 1.0 + 1.0 / 4096.0, 3.0];
-    let cases: [(Option<u32>, [f32; 4], [u16; 4]); 3] = [
-        (None, float, [0x0010, 0x7C00, 0x3C00, 0x4200]),
-        (
-            Some(texel_format(PixelFormat::RGBA32Float).0),
-            float,
-            [0x0010, 0x7C00, 0x3C00, 0x4200],
-        ),
-        (
-            Some(texel_format(PixelFormat::RGBA16Unorm).0),
-            [unorm16(65455), unorm16(65519), unorm16(1), unorm16(65535)],
-            [0x3BFE, 0x3C00, 0x0100, 0x3C00],
-        ),
-    ];
+    let bc = fixture();
+    let texel = [2f32.powi(-20), 65520.0, 1.0 + 1.0 / 4096.0, 3.0];
+    let want: [u16; 4] = [0x0010, 0x7C00, 0x3C00, 0x4200];
     let mut ran = 0;
     for (stem, p) in profiles() {
         let Some((plan, m)) = module(&bc, "short_texels", &stem, &p) else {
             continue;
         };
-        let metal = p
-            .fields()
-            .enabled
-            .properties
-            .contains(&VkProperty::MetalSampler);
-        assert_eq!(
-            plan.facts.contains(&RuntimeFact::TexelFormat { slot }),
-            metal,
-            "{stem}"
-        );
         assert!(
             plan.precision.contains(&PrecisionNote::HalfTexelConversion),
             "{stem}"
         );
-        for (class, texel, want) in cases {
-            if class.is_some() && !metal {
-                continue;
-            }
-            let s = Image::new(texture(0), [2, 2, 1], 1, 1, 1);
-            let d = Image::new(texture(1), [2, 2, 1], 1, 1, 1);
-            let mut h = Image::new(texture(2), [4, 4, 2], 1, 2, 1);
-            for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let at = h.index(1, 0, 0, [x, y, 0]).expect("texel");
-                h.texels[at] = texel.map(fl);
-            }
-            let mut res = resources(&plan, &[vec![0; 8]]);
-            if let Some(c) = class {
-                res.spec.insert(SpecKey::TexelFormat(slot), u64::from(c));
-                res.spec.insert(
-                    SpecKey::PlainHalfTexels(slot),
-                    u64::from(crate::metal::texel_format::TexelFormat(c).plain_on_metal_sampler()),
-                );
-            }
-            let (bufs, _) = run_both(&m, &res, &[s, d, h], [2, 2, 1])
-                .unwrap_or_else(|e| panic!("{stem}: {e:?}"));
-            let halves: Vec<u16> = bufs[0]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            assert_eq!(
-                halves,
-                want.map(|h| quantized(&p, h)),
-                "{stem} class {class:?}"
-            );
+        let s = Image::new(texture_slot(0), [2, 2, 1], 1, 1, 1);
+        let d = Image::new(texture_slot(1), [2, 2, 1], 1, 1, 1);
+        let mut h = Image::new(texture_slot(2), [4, 4, 2], 1, 2, 1);
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let at = h.index(1, 0, 0, [x, y, 0]).expect("texel");
+            h.texels[at] = texel.map(fl);
         }
+        let res = resources(&plan, &[vec![0; 8]]);
+        let (bufs, _) = run_both(&plan, &m, &res, &[s, d, h], [2, 2, 1])
+            .unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        let halves: Vec<u16> = bufs[0]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(halves, want.map(|h| quantized(&p, h)), "{stem}");
         ran += 1;
     }
     assert!(ran > 0);
@@ -648,9 +352,7 @@ fn half_reads_convert_by_the_bound_format() {
 /// interpreter gives as the zero of the input's sign; every other answer is the same.
 #[test]
 fn half_reads_keep_subnormals_zeros_infinities_and_nans() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     // The `f32` decode of half `h`: its value, or the NaN of its sign and payload.
     let wide = |h: u16| -> u32 {
         let sign = u32::from(h & 0x8000) << 16;
@@ -682,15 +384,15 @@ fn half_reads_keep_subnormals_zeros_infinities_and_nans() {
             continue;
         };
         for (texel, want) in &sets {
-            let s = Image::new(texture(0), [2, 2, 1], 1, 1, 1);
-            let d = Image::new(texture(1), [2, 2, 1], 1, 1, 1);
-            let mut h = Image::new(texture(2), [4, 4, 2], 1, 2, 1);
+            let s = Image::new(texture_slot(0), [2, 2, 1], 1, 1, 1);
+            let d = Image::new(texture_slot(1), [2, 2, 1], 1, 1, 1);
+            let mut h = Image::new(texture_slot(2), [4, 4, 2], 1, 2, 1);
             for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 let at = h.index(1, 0, 0, [x, y, 0]).expect("texel");
                 h.texels[at] = *texel;
             }
             let res = resources(&plan, &[vec![0; 8]]);
-            let (bufs, _) = run_both(&m, &res, &[s, d, h], [2, 2, 1])
+            let (bufs, _) = run_both(&plan, &m, &res, &[s, d, h], [2, 2, 1])
                 .unwrap_or_else(|e| panic!("{stem}: {e:?}"));
             let got: Vec<u16> = bufs[0]
                 .as_chunks::<2>()
@@ -719,33 +421,23 @@ fn half_reads_keep_subnormals_zeros_infinities_and_nans() {
 /// format; a multisampled read reads its sample.
 #[test]
 fn depth_and_multisample_reads_read_their_texel() {
-    use crate::pipeline::facts::RuntimeFact;
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     let mut ran = 0;
     for (stem, p) in profiles() {
         let Some((plan, m)) = module(&bc, "depth_ms", &stem, &p) else {
             continue;
         };
-        assert!(
-            !plan
-                .facts
-                .iter()
-                .any(|f| matches!(f, RuntimeFact::TexelFormat { .. })),
-            "{stem}"
-        );
-        let mut dp = Image::new(texture(0), [2, 2, 1], 1, 1, 1);
+        let mut dp = Image::new(texture_slot(0), [2, 2, 1], 1, 1, 1);
         dp.texels[0] = [fl(0.75), fl(9.0), fl(9.0), fl(9.0)];
-        let mut ms = Image::new(texture(1), [2, 2, 1], 1, 1, 4);
+        let mut ms = Image::new(texture_slot(1), [2, 2, 1], 1, 1, 4);
         for sample in 0..4 {
             let i = ms.index(0, 0, sample, [0, 0, 0]).expect("texel");
             ms.texels[i] = [0, (-3 - sample as i32) as u32, 0, 0];
         }
         let res = resources(&plan, &[vec![0; 8]]);
-        let (bufs, _) =
-            run_both(&m, &res, &[dp, ms], [1, 1, 1]).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
-        assert_eq!(words(&bufs[0]), [fl(0.75), fl(-5.0)], "{stem}");
+        let (bufs, _) = run_both(&plan, &m, &res, &[dp, ms], [1, 1, 1])
+            .unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        assert_eq!(le_words(&bufs[0]), [fl(0.75), fl(-5.0)], "{stem}");
         ran += 1;
     }
     assert!(ran > 0);
@@ -755,9 +447,7 @@ fn depth_and_multisample_reads_read_their_texel() {
 /// neighbouring texel: a robust profile leaves out-of-range accesses to the device.
 #[test]
 fn an_uncontained_overrun_traps() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     let mut ran = 0;
     for (stem, p) in profiles() {
         if contains_images(&p) {
@@ -766,16 +456,20 @@ fn an_uncontained_overrun_traps() {
         let Some((plan, m)) = module(&bc, "read_write_fence", &stem, &p) else {
             continue;
         };
-        let t = Image::new(texture(0), [2, 2, 1], 1, 1, 1);
-        let res = resources(&plan, &[]);
+        let t = Image::new(texture_slot(0), [2, 2, 1], 1, 1, 1);
+        let placed = identity_harness::place(&plan, &[t]);
+        let res = placed.bind(&m, resources(&plan, &[]), |_| {
+            identity_harness::word(PixelFormat::RGBA32Float)
+        });
         let cfg = Config {
             workgroups: [3, 2, 1],
             ..Config::default()
         };
-        match run_with_images(&m, &cfg, res, vec![t]) {
-            Err(InterpError::Trap(trap)) => {
-                assert_eq!(trap.kind, TrapKind::ImageOutOfBounds { image: 0 }, "{stem}")
-            }
+        match run_with_images(&m, &cfg, res, placed.images.clone()) {
+            Err(InterpError::Trap(trap)) => assert!(
+                matches!(trap.kind, TrapKind::ImageOutOfBounds { .. }),
+                "{stem}: {trap:?}"
+            ),
             other => panic!("{stem}: {other:?}"),
         }
         ran += 1;

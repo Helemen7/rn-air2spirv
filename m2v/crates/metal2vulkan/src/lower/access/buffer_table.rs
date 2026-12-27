@@ -28,23 +28,26 @@
 //!   pointers, starts at a pointer-aligned address); a load with a smaller alignment would read
 //!   parts of two pointers and is not implemented.
 //!
+//! An element pointer that merges with a pointer the function loaded from memory is a wide pointer
+//! (`access::dynamic`): its load yields the element's address, the guest base of the slot the same
+//! element index names.
+//!
 //! A table pointer parked in a forwarding cell (`access::cell`) is its `u32` offset there. Every
 //! other use of a table (stores, atomics, a table pointer that escapes or merges with another root)
 //! is refused by the memory analysis already.
 
 use crate::air::abi::{AbiInt, ParamBinding};
 use crate::air::ir::{CastOp, Inst, InstId, InstKind, Value, ValueId};
-use crate::error::Error;
+use crate::error::{AccessCause, Error};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
-use crate::memory::leaf::k32;
-use crate::memory::provenance::{self, Repr};
+use crate::memory::provenance::{self, Repr, RootSetId};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, Value as SValue};
-use crate::spirv::ir::{BinOp, Type as SType};
+use crate::spirv::ir::Type as SType;
 
-use super::emit::index_u32;
+use super::pointer;
 use super::root_sets::TableSet;
 use super::{is_ptr_ty, operand, refuse, slot_root, GepTerms, NULL_ROOT};
 
@@ -81,6 +84,12 @@ pub enum TableStrategy {
     Select { c: ValueId, t: ValueId, f: ValueId },
     /// A load of an element pointer.
     Load(Element),
+    /// A load of an element pointer that is a wide pointer, merged as it is with one loaded from
+    /// memory: the element's address, of its slots `targets` (memory-plan slot, root number).
+    Address {
+        element: Element,
+        targets: Vec<(usize, u32)>,
+    },
 }
 
 impl TableStrategy {
@@ -92,6 +101,7 @@ impl TableStrategy {
             TableStrategy::Select { .. } => "access.buffer_table.pointer_select",
             TableStrategy::Load(Element::Root(_)) => "access.buffer_table.load",
             TableStrategy::Load(Element::Dynamic { .. }) => "access.buffer_table.load.clamped",
+            TableStrategy::Address { .. } => "access.buffer_table.load.address",
         }
     }
 
@@ -105,6 +115,9 @@ impl TableStrategy {
             TableStrategy::Select { .. } => 6,
             TableStrategy::Load(Element::Root(_)) => 8,
             TableStrategy::Load(Element::Dynamic { .. }) => 48,
+            TableStrategy::Address { targets, .. } => {
+                64u32.saturating_add(16u32.saturating_mul(targets.len() as u32))
+            }
         }
     }
 }
@@ -120,7 +133,7 @@ fn table_of(cx: &SelectCx<'_>, v: Value) -> Option<u32> {
 /// The table pointer operand `v` of a pointer into table `param`.
 fn table_operand(cx: &SelectCx<'_>, v: Value, param: u32) -> Result<ValueId, Error> {
     if table_of(cx, v) != Some(param) {
-        return Err(refuse());
+        return Err(refuse(AccessCause::ArgumentTable));
     }
     operand(cx, v)
 }
@@ -137,7 +150,7 @@ pub fn is_table_param(e: &crate::air::Entry, b: &ParamBinding) -> bool {
 
 /// The value of a buffer-table parameter: offset 0 into its table.
 pub fn param_value(fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
-    k32(fb, 0)
+    fb.u32_value(0)
 }
 
 /// The element pointer that load `at` through table pointer `ptr` into table `param` yields.
@@ -148,12 +161,16 @@ fn element(
     param: u32,
     align: Option<crate::air::ir::Align>,
 ) -> Result<Element, Error> {
-    let t = cx.memory.abi.buffer_table(param).ok_or_else(refuse)?;
+    let t = cx
+        .memory
+        .abi
+        .buffer_table(param)
+        .ok_or_else(|| refuse(AccessCause::ArgumentTable))?;
     let AbiInt::Const(first) = t.first else {
-        return Err(refuse());
+        return Err(refuse(AccessCause::UnfixedLocation));
     };
-    let Some(Repr::BufPtr { roots, wide: false }) = cx.memory.repr(Value::Inst(at)) else {
-        return Err(refuse());
+    let Some(Repr::BufPtr { roots, .. }) = cx.memory.repr(Value::Inst(at)) else {
+        return Err(refuse(AccessCause::ArgumentTable));
     };
     // The elements the set names, read once for the function (`root_sets`). A read wholly outside
     // the table is the null pointer alone.
@@ -171,7 +188,12 @@ fn element(
         } if p == param => (lo, hi, count),
         _ => return Err(cx.invariant("a table load with a root outside its table")),
     };
-    let root = |k: u32| first.checked_add(k).map(slot_root).ok_or_else(refuse);
+    let root = |k: u32| {
+        first
+            .checked_add(k)
+            .map(slot_root)
+            .ok_or_else(|| refuse(AccessCause::OffsetWidth))
+    };
     match count {
         1 => Ok(Element::Root(root(lo)?)),
         _ => {
@@ -195,10 +217,10 @@ fn element(
                 .store_size(ty)
                 .and_then(|s| u32::try_from(s).ok())
                 .filter(|s| *s > 0)
-                .ok_or_else(refuse)?;
+                .ok_or_else(|| refuse(AccessCause::ArgumentTable))?;
             // The division by the element size is exact only for an aligned load.
             if align.map_or(1, |a| a.bytes()) < u64::from(size) {
-                return Err(refuse());
+                return Err(refuse(AccessCause::UnderAligned));
             }
             Ok(Element::Dynamic {
                 ptr: operand(cx, ptr)?,
@@ -209,6 +231,19 @@ fn element(
             })
         }
     }
+}
+
+/// The slots of root set `roots`, a table load's elements, each with its root number; each slot's
+/// address is read (`pointer::observe`).
+fn addressed(cx: &mut SelectCx<'_>, roots: RootSetId) -> Result<Vec<(usize, u32)>, Error> {
+    let targets: Vec<(usize, u32)> = match cx.root_sets.get(roots).map(|s| &s.statics) {
+        Some(Ok(s)) => s.targets.iter().map(|t| (t.slot, t.root)).collect(),
+        _ => return Err(cx.invariant("a table load's elements without slots")),
+    };
+    for &(slot, _) in &targets {
+        pointer::observe(cx, slot)?;
+    }
+    Ok(targets)
 }
 
 /// Select the buffer-table strategy of `inst`, or `None` when it involves no table pointer.
@@ -266,7 +301,14 @@ pub fn select(
             let Some(param) = table_of(cx, *ptr) else {
                 return Ok(None);
             };
-            TableStrategy::Load(element(cx, at, *ptr, param, *align)?)
+            let element = element(cx, at, *ptr, param, *align)?;
+            match cx.memory.repr(here) {
+                Some(Repr::BufPtr { roots, wide: true }) => TableStrategy::Address {
+                    element,
+                    targets: addressed(cx, roots)?,
+                },
+                _ => TableStrategy::Load(element),
+            }
         }
         _ => {
             // Any other instruction on a table pointer has no model.
@@ -274,11 +316,36 @@ pub fn select(
             inst.kind
                 .for_each_value(|v| touches |= table_of(cx, v).is_some());
             if touches || table_of(cx, here).is_some() {
-                return Err(refuse());
+                return Err(refuse(AccessCause::ArgumentTable));
             }
             return Ok(None);
         }
     }))
+}
+
+/// The fat pointer to the start of the slot table element `e` names.
+fn element_pointer(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    e: &Element,
+) -> BResult<SValue> {
+    let root = match e {
+        Element::Root(r) => fb.u32_value(*r)?,
+        Element::Dynamic {
+            ptr,
+            size,
+            root_lo,
+            lo,
+            hi,
+        } => {
+            let off = cx.operand(fb, *ptr)?;
+            super::emit::table_entry(fb, off, *size, (*root_lo, [*lo, *hi]))?
+        }
+    };
+    let zero = fb.u32_value(0)?;
+    let u = fb.uint_ty(32)?;
+    let v2 = fb.module().ty(SType::Vector { elem: u, len: 2 })?;
+    fb.composite_construct(v2, &[root, zero])
 }
 
 /// Emit table strategy `s`, defining value `vid`.
@@ -290,21 +357,8 @@ pub fn emit(
 ) -> BResult<()> {
     let r = match s {
         TableStrategy::Gep { base, konst, terms } => {
-            let mut off = cx.operand(fb, *base)?;
-            if *konst != 0 {
-                let c = k32(fb, *konst)?;
-                off = fb.binary(BinOp::IAdd, off, c)?;
-            }
-            for (v, stride, form) in terms {
-                let x = cx.operand(fb, *v)?;
-                let mut x = index_u32(fb, x, *form)?;
-                if *stride != 1 {
-                    let s = k32(fb, *stride)?;
-                    x = fb.binary(BinOp::IMul, x, s)?;
-                }
-                off = fb.binary(BinOp::IAdd, off, x)?;
-            }
-            off
+            let base = cx.operand(fb, *base)?;
+            super::emit::gep_offset(cx, fb, base, (*konst, terms), None)?
         }
         TableStrategy::Copy { of } => cx.operand(fb, *of)?,
         TableStrategy::Select { c, t, f } => {
@@ -313,37 +367,12 @@ pub fn emit(
             let f = cx.operand(fb, *f)?;
             fb.select(c, t, f)?
         }
-        TableStrategy::Load(e) => {
-            let root = match e {
-                Element::Root(r) => k32(fb, *r)?,
-                Element::Dynamic {
-                    ptr,
-                    size,
-                    root_lo,
-                    lo,
-                    hi,
-                } => {
-                    let off = cx.operand(fb, *ptr)?;
-                    let size = k32(fb, *size)?;
-                    let k = fb.binary(BinOp::UDiv, off, size)?;
-                    let (lo, hi) = (k32(fb, *lo)?, k32(fb, *hi)?);
-                    let below = fb.binary(BinOp::ULessThan, k, lo)?;
-                    let k = fb.select(below, lo, k)?;
-                    let above = fb.binary(BinOp::ULessThan, hi, k)?;
-                    let k = fb.select(above, hi, k)?;
-                    // Element `k` is root `root_lo + (k - lo)`.
-                    let delta = fb.binary(BinOp::ISub, k, lo)?;
-                    let base = k32(fb, *root_lo)?;
-                    fb.binary(BinOp::IAdd, base, delta)?
-                }
-            };
-            let zero = k32(fb, 0)?;
-            let u = fb.module().ty(SType::Int {
-                width: 32,
-                signed: false,
-            })?;
-            let v2 = fb.module().ty(SType::Vector { elem: u, len: 2 })?;
-            fb.composite_construct(v2, &[root, zero])?
+        TableStrategy::Load(e) => element_pointer(cx, fb, e)?,
+        TableStrategy::Address { element, targets } => {
+            let fat = element_pointer(cx, fb, element)?;
+            // A read wholly outside the table is the null pointer.
+            let null = *element == Element::Root(NULL_ROOT);
+            pointer::static_address(cx, fb, fat, (targets.iter().copied(), null), 0)?
         }
     };
     cx.define(vid, r);

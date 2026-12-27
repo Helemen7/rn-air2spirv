@@ -41,6 +41,16 @@
 //! values without effect. The barrier after the shared loop orders every share before any
 //! invocation goes on to store a cell again. A slice write any condition fails keeps the serial
 //! loop.
+//!
+//! In a predicated walk (`simd::divergent`) the shared write is one of the walk's
+//! synchronizations (`super::shared_slice`): every invocation reaches its barrier, and the
+//! invocations live there take the shares. In a kernel's partial threadgroup
+//! (`LoweringInputs::partial_threadgroups`) those are Metal's threads, which then write every cell
+//! of the slice among them; a cell none of them stored holds zero, as the threadgroup's memory
+//! starts. That is what the M3 Max recorded for Metal's own partial threadgroup, whose one write
+//! lands zero for the cells of the threads past the grid (probe `imageblock_slice_past_the_grid`,
+//! and the conformance case `compute-imageblock-slice-past-the-grid`): the zero is measured, not
+//! documented.
 
 use crate::air::abi::{Builtin, ImageblockKind, ParamRole, Stage};
 use crate::air::intrinsics::{
@@ -53,8 +63,10 @@ use crate::air::ir::{
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::graph::LoopForest;
+use crate::lower::access::quad::pure;
 use crate::lower::select::SelectCx;
-use crate::lower::simd::uniform::{Among, Uniformity};
+use crate::lower::simd::uniform::Uniformity;
+use crate::lower::sync::barrier::workgroup_scope;
 
 /// The guard condition of slice write `call` when every invocation may share the write (module
 /// docs), else `None`.
@@ -65,13 +77,10 @@ pub(super) fn guard(
 ) -> Result<Option<InstId>, Error> {
     let e = cx.entry;
     let body = cx.body;
-    if !matches!(e.ep.stage, Stage::Kernel { .. })
-        || crate::lower::access::tile::is_tile(cx)
-        || !explicit_imageblock(cx)
-    {
+    if !matches!(e.ep.stage, Stage::Kernel { .. }) || !explicit_imageblock(cx) {
         return Ok(None);
     }
-    let Some(a) = block_of(body, call) else {
+    let Some(a) = body.block_of(call) else {
         return Ok(None);
     };
     let mut preds = e.cfg.predecessors(a);
@@ -98,7 +107,7 @@ pub(super) fn guard(
         return Ok(None);
     }
     let loops = LoopForest::compute(&e.cfg, m)?;
-    let u = Uniformity::under_barriers(e, body, Among::Workgroup, &loops, m)?;
+    let u = Uniformity::under_barriers(e, body, &loops, m)?;
     let held = match u.is_uniform(p) {
         true => region_holds(cx, &u, a, call, m),
         false => Ok(false),
@@ -114,14 +123,6 @@ fn explicit_imageblock(cx: &SelectCx<'_>) -> bool {
         ParamRole::Imageblock(arg) => arg.kind == ImageblockKind::Explicit && !arg.alias_implicit,
         _ => false,
     })
-}
-
-/// The block holding instruction `id` (blocks tile the instruction arena in order).
-fn block_of(body: &Body, id: InstId) -> Option<BlockId> {
-    body.blocks
-        .iter()
-        .find(|(_, k)| k.start.raw() <= id.raw() && id.raw() < k.end.raw())
-        .map(|(b, _)| b)
 }
 
 /// Whether `cond`'s only user is block `p`'s terminator.
@@ -145,19 +146,7 @@ fn only_branch_uses(body: &Body, cond: InstId, p: BlockId, m: &mut Meter) -> Res
 /// arithmetic, a load of `constant` memory, and the imageblock's data pointer.
 fn effect_free(cx: &SelectCx<'_>, kind: &InstKind) -> bool {
     match kind {
-        InstKind::BinOp { .. }
-        | InstKind::FNeg { .. }
-        | InstKind::Cast { .. }
-        | InstKind::ICmp { .. }
-        | InstKind::FCmp { .. }
-        | InstKind::Select { .. }
-        | InstKind::Freeze(_)
-        | InstKind::ExtractElement { .. }
-        | InstKind::InsertElement { .. }
-        | InstKind::ShuffleVector { .. }
-        | InstKind::ExtractValue { .. }
-        | InstKind::InsertValue { .. }
-        | InstKind::Gep { .. } => true,
+        kind if pure(kind) => true,
         InstKind::Load {
             ptr,
             volatile: false,
@@ -205,39 +194,24 @@ fn after_barrier(body: &Body, p: BlockId, m: &mut Meter) -> Result<bool, Error> 
                 op:
                     AirIntrinsic::Sync(Sync::Barrier {
                         flags,
-                        scope: ThreadScope::Threadgroup,
+                        scope,
+                        memory,
                         ..
                     }),
                 ..
             } = &call.callee
             {
-                return Ok(flags.threadgroup || flags.threadgroup_imageblock);
+                if workgroup_scope(*scope, *memory) == ThreadScope::Threadgroup {
+                    return Ok(flags.threadgroup || flags.threadgroup_imageblock);
+                }
             }
         }
-        if !pure_kind(&inst.kind) {
+        // Arithmetic and lane operations alone.
+        if !pure(&inst.kind) || matches!(inst.kind, InstKind::Gep { .. }) {
             return Ok(false);
         }
     }
     Ok(false)
-}
-
-/// Arithmetic and lane operations alone (no memory access, no call).
-fn pure_kind(kind: &InstKind) -> bool {
-    matches!(
-        kind,
-        InstKind::BinOp { .. }
-            | InstKind::FNeg { .. }
-            | InstKind::Cast { .. }
-            | InstKind::ICmp { .. }
-            | InstKind::FCmp { .. }
-            | InstKind::Select { .. }
-            | InstKind::Freeze(_)
-            | InstKind::ExtractElement { .. }
-            | InstKind::InsertElement { .. }
-            | InstKind::ShuffleVector { .. }
-            | InstKind::ExtractValue { .. }
-            | InstKind::InsertValue { .. }
-    )
 }
 
 /// Whether no phi of block `merge` has an incoming edge from block `a`.
@@ -301,7 +275,8 @@ fn region_holds(
             // The size operand is read only where the explicit-size flag is set
             // (`super::slice::select`).
             let role = |r| t.layout().index(r).and_then(|i| c.args.get(i)).copied();
-            let implicit = role(TexRole::Opaque(2)).is_some_and(|f| is_false(cx, f));
+            let implicit =
+                role(TexRole::Opaque(2)).is_some_and(|f| cx.entry.module.int(f) == Some(0));
             let ignored = role(TexRole::Opaque(4)).filter(|_| implicit);
             if !c.args.iter().all(|v| {
                 Some(*v) == ignored || imageblock_pointer(cx, *v) || u.is_uniform_value(e, *v)
@@ -331,17 +306,6 @@ fn slice_write(kind: &InstKind) -> Option<(&crate::air::ir::Call, &Texture)> {
         },
         _ => None,
     }
-}
-
-/// Whether `v` is the constant `false`.
-fn is_false(cx: &SelectCx<'_>, v: Value) -> bool {
-    let Value::Const(k) = v else {
-        return false;
-    };
-    matches!(
-        cx.entry.module.consts().get(k).map(|c| &c.value),
-        Some(Const::Int(0) | Const::Null)
-    )
 }
 
 /// Whether `v` is a pointer into the imageblock. A slice write reads only its field's offset,

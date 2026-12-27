@@ -1,8 +1,6 @@
 //! Device tests over the committed profiles (`validation/profiles/`, read-only) and synthetic
 //! descriptions.
 
-use std::path::PathBuf;
-
 use super::description::required_features;
 use super::*;
 use crate::device::requirements::{ApiVersion, FormatUsage, VkExtension, VkFeature};
@@ -10,10 +8,9 @@ use crate::error::{DescriptorError, Error};
 use crate::vk;
 
 mod description;
-mod driver_facts;
 mod enables;
+mod from_queries;
 mod host_identity;
-mod mechanism;
 mod profile;
 mod render_vocabulary;
 mod required_formats;
@@ -21,7 +18,7 @@ mod subgroup;
 
 /// Every committed profile: (file stem, JSON text), sorted by stem.
 pub(super) fn committed_profiles() -> Vec<(String, String)> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../metal2vulkan-validation/profiles");
+    let dir = metal2vulkan_devtools::profiles_dir();
     let mut out: Vec<(String, String)> = std::fs::read_dir(&dir)
         .expect("validation/profiles is readable")
         .map(|e| e.expect("directory entry").path())
@@ -34,6 +31,16 @@ pub(super) fn committed_profiles() -> Vec<(String, String)> {
         .collect();
     out.sort();
     out
+}
+
+/// `runtime-floor` without `features`. Without a feature the runtime's floor requires, the
+/// description is below that floor: a test of a form only such a device takes builds it so.
+pub(super) fn floor_without(features: &[VkFeature]) -> DeviceDescription {
+    let mut d = profile("runtime-floor");
+    for f in features {
+        d.features.remove(f);
+    }
+    d
 }
 
 /// The description of one committed profile.

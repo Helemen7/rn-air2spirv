@@ -3,10 +3,9 @@
 //! Removed threadgroup memory is not declared in the specialized function (MSL 5.8.1.2): what an
 //! access through it reads or changes is undefined, and on Metal it varies. When the body reaches
 //! the memory only as the address of loads, stores, and atomics (at its own address, or one derived
-//! from it), specialization makes each load and atomic with a result an absent read of its type
-//! (`FunctionConstant::AbsentMemory`): it marks the command buffer's execution status where it
-//! runs and takes zero, like a removed texture's read. Each store, and each atomic without a
-//! result, is dropped and marks nothing. A run that never reaches a read is Metal's.
+//! from it), specialization makes each load and atomic with a result read zero and marks
+//! nothing, as for a removed texture's read. Each store, and each atomic without a result, is dropped. A run that never reaches a read
+//! is Metal's.
 //!
 //! The kernels below are our own, each gated by `has_tg`, touching the removed memory `tg` only
 //! where the run-time flag `out[0]` is nonzero, and writing their result to `out[1]` (7 where the
@@ -16,14 +15,13 @@
 //! - `at_stores`: `tg[tid] = 5` and `atomic_store(&tg[1], 2)`, then `out[1] = 7`: only writes;
 //! - `at_compared`: `out[1] = (tg == null)`, a use that is no access.
 //!
-//! With `has_tg` false `at_accesses` compiles, on every committed profile, into a kernel that
-//! states its absent read and validates, reaching the status by address where the profile
-//! addresses buffers and through the stage's binding of it elsewhere. `at_stores` compiles
-//! everywhere without an absent read: its writes go. `at_compared` stays refused
+//! With `has_tg` false `at_accesses` and `at_stores` compile, on every committed profile, into
+//! kernels that mark nothing (no fact, no status push field or binding) and validate: the reads
+//! take zero and the writes go. `at_compared` stays refused
 //! `FunctionConstantArgument` while specializing. With `has_tg` true each kernel reads its
 //! memory, none absent.
 //!
-//! `llvm-as` assembles the module; without it the tests skip visibly. No GPU is used.
+//! No GPU is used.
 
 use std::sync::Arc;
 
@@ -33,15 +31,10 @@ use crate::error::{Error, Feature};
 use crate::library::{FunctionArtifact, FunctionConstantValue, FunctionConstantValues};
 use crate::metal::DataType;
 use crate::pipeline::compile::{compile_bitcode, EntryRef};
-use crate::pipeline::facts::RuntimeFact;
-use crate::pipeline::link::{link, LinkInputs};
 use crate::pipeline::lower_inputs::LoweringInputs;
-use crate::pipeline::relocate::relocate;
-use crate::pipeline::sym::Stage;
-use crate::pipeline::testing::{
-    llvm_assemble, meter, status_reach, status_reach_on, AssembleError, Scratch, StatusReach,
-};
-use crate::spirv::testing::{check_words_valid, committed_profiles};
+use crate::pipeline::testing::{check_alone, llvm_assemble_text, meter};
+use crate::spirv::testing::committed_profiles;
+use crate::spirv::testing::threadgroup_profiles;
 
 /// The kernels (module docs). Argument 0 is the removed threadgroup memory `tg`, gated by
 /// `has_tg`; argument 1 `out`; argument 2 `tid`.
@@ -144,21 +137,9 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
 !21 = !{!"Metal", i32 4, i32 0, i32 0}
 "#;
 
-/// [`MODULE`] assembled, or `None` (skipped visibly) without `llvm-as`.
-fn module() -> Option<Vec<u8>> {
-    let scratch = Scratch::new("m2v-absent-threadgroup");
-    let dir = scratch.path();
-    let ll = dir.join("absent_threadgroup.ll");
-    std::fs::write(&ll, MODULE).expect("write");
-    let r = llvm_assemble(&ll);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the module: {why}"),
-    }
+/// [`MODULE`] assembled.
+fn module() -> Vec<u8> {
+    llvm_assemble_text(MODULE)
 }
 
 /// `entry` compiled on `p` with `has_tg` set to `on`.
@@ -183,60 +164,26 @@ fn compile(
     )
 }
 
-/// Link `a` alone, relocate it, and run L3.
-fn validate(a: &FunctionArtifact, p: &DeviceProfile) {
-    let t = link(&[a], &LinkInputs::standalone(), p)
-        .unwrap_or_else(|e| panic!("link: {e}"))
-        .table;
-    let words = relocate(a, &t).expect("relocate");
-    check_words_valid(&words, &a.requirements, p).unwrap_or_else(|e| panic!("L3: {e}"));
-}
-
-/// Whether `a` states an absent read.
-fn absent(a: &FunctionArtifact) -> bool {
-    a.facts.contains(&RuntimeFact::AbsentArgumentRead {
-        stage: Stage::Kernel,
-    })
-}
-
-/// With `has_tg` false, the loads and the atomic of `at_accesses` are absent reads on every
-/// profile: the kernel states the status it marks, reached by address where the profile addresses
-/// buffers and through the stage's binding of it elsewhere, and validates. The writes of
-/// `at_stores` go, so it marks nothing and reaches no status.
+/// With `has_tg` false, the loads and the atomic of `at_accesses` are absent reads that take zero,
+/// and the writes of `at_stores` go: on every profile neither kernel marks anything (no fact, no
+/// status push field or binding), and both validate.
 #[test]
-fn absent_threadgroup_memory_marks_its_reads_and_drops_its_writes() {
-    let Some(bc) = module() else { return };
-    let mut bound = 0;
+fn absent_threadgroup_memory_reads_zero_and_drops_its_writes() {
+    let bc = module();
     for (stem, p) in committed_profiles().expect("profiles") {
-        let a = compile(&bc, "at_accesses", false, &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
-        assert!(absent(&a), "{stem}: {:?}", a.facts);
-        assert!(
-            a.facts.contains(&RuntimeFact::ExecutionStatus),
-            "{stem}: {:?}",
-            a.facts
-        );
-        let reach = status_reach(&a);
-        assert_eq!(reach, status_reach_on(&p), "{stem}");
-        bound += usize::from(reach == StatusReach::Binding);
-        validate(&a, &p);
-        let a = compile(&bc, "at_stores", false, &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
-        assert!(!absent(&a), "{stem}: {:?}", a.facts);
-        assert!(
-            !a.facts.contains(&RuntimeFact::ExecutionStatus),
-            "{stem}: {:?}",
-            a.facts
-        );
-        assert_eq!(status_reach(&a), StatusReach::None, "{stem}");
-        validate(&a, &p);
+        for entry in ["at_accesses", "at_stores"] {
+            let a =
+                compile(&bc, entry, false, &p).unwrap_or_else(|e| panic!("{stem} {entry}: {e}"));
+            check_alone(&a, &p);
+        }
     }
-    assert!(bound > 0, "no committed profile without buffer addresses");
 }
 
 /// Removed threadgroup memory used other than as an access's address stays refused while
 /// specializing, on every profile.
 #[test]
 fn absent_threadgroup_memory_compared_is_refused() {
-    let Some(bc) = module() else { return };
+    let bc = module();
     for (stem, p) in committed_profiles().expect("profiles") {
         match compile(&bc, "at_compared", false, &p) {
             Err(Error::Unsupported(u)) => {
@@ -250,14 +197,11 @@ fn absent_threadgroup_memory_compared_is_refused() {
 /// With `has_tg` true each kernel reads its threadgroup memory: no absent read.
 #[test]
 fn present_threadgroup_memory_is_read() {
-    let Some(bc) = module() else { return };
-    for (stem, p) in committed_profiles().expect("profiles") {
+    let bc = module();
+    for (stem, p) in threadgroup_profiles().expect("profiles") {
         for entry in ["at_accesses", "at_stores", "at_compared"] {
             match compile(&bc, entry, true, &p) {
-                Ok(a) => {
-                    assert!(!absent(&a), "{stem} {entry}: {:?}", a.facts);
-                    validate(&a, &p);
-                }
+                Ok(a) => check_alone(&a, &p),
                 Err(Error::NeedsInput(_)) => {}
                 Err(e) => panic!("{stem} {entry}: {e}"),
             }

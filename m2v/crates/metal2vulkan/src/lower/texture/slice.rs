@@ -29,10 +29,10 @@
 //! past the imageblock's extent in either axis is clipped to it (the cells past it are not the
 //! imageblock's; Metal leaves them undefined).
 //!
-//! Only these are pinned (else `Unsupported{Imageblocks, NotImplemented}`): the origin operand the
+//! Only these are pinned (else `Unsupported{Imageblocks, NotImplemented}`,
+//! `ImageblockCause::SliceWrite`): the origin operand the
 //! constant zero, the trailing flag the constant `false`, the flag a constant, a field pointer
-//! whose roots are all imageblock cells at one exact in-cell offset (in a tile function whose pass
-//! keeps fewer bytes of its cells, `LoweringInputs::kept_imageblock_bytes`, a field within them),
+//! whose roots are all imageblock cells at one exact in-cell offset,
 //! and a static texture slot or a heap element (a texture loaded from an argument buffer), not a
 //! switch. An integer element spells no signedness (neither the AIR symbol nor the texture
 //! argument's ABI metadata carries one): its texel class is the slot's from another operation, else
@@ -41,13 +41,13 @@
 //!
 //! A heap element is written as a heap `write` writes it: through its group's formatless storage
 //! class, at level 0, the write dropped through the null element, a narrower element as a slot's is
-//! (the texel does not depend on the member's format, so no binder check is needed). An integer
-//! element's class is the group's from another operation (no slot has a format input to give it).
+//! (the texel does not depend on the member's format, so nothing checks it). An integer element's
+//! class is the group's from another operation (no slot has a format input to give it).
 
 use crate::air::intrinsics::{Elem, TexRole, Texture};
 use crate::air::ir::{InstId, Value, ValueId};
 use crate::budget::Meter;
-use crate::error::{Error, Feature, RuntimeInput, Unsupported};
+use crate::error::{Error, ImageblockCause, RuntimeInput, Unsupported};
 use crate::lower::access::imageblock;
 use crate::lower::arith::legal::held_on;
 use crate::lower::arith::{FloatFmt, Form, Held};
@@ -80,10 +80,11 @@ pub struct Slice {
     pub leaf: Leaf,
     /// The element's texel conversion; its lanes are the element's.
     pub texel: TexelForm,
+    /// How an integer texel's lanes are saturated to the bound format's channels, as a write's
+    /// are (`super::int_range`).
+    pub saturate: super::IntRange,
     /// Discard a texel outside the texture in the shader (no robustness discards it).
     pub guard: bool,
-    /// The cell loads are contained.
-    pub contained: bool,
     /// The slot's storage class (`super::storage_class`): a converting one moves or encodes each
     /// texel's channels (`RotateArgb`'s rotation, `SrgbEncode`'s codes).
     pub class: StorageImageClass,
@@ -95,21 +96,21 @@ pub struct Slice {
 impl Slice {
     pub(super) fn words(&self) -> u32 {
         self.leaf.cost()
-            + if self.contained { 64 } else { 0 }
             + if self.guard { 48 } else { 0 }
             + super::emit::class_write_words(self.class)
             + if self.cooperative { 24 } else { 0 }
+            + self.saturate.words()
             + 320
     }
 }
 
 fn imageblocks() -> Error {
-    Unsupported::not_implemented(Feature::Imageblocks).into()
+    Unsupported::imageblocks(ImageblockCause::SliceWrite).into()
 }
 
 /// Whether `v` is the constant `i1` `b`.
 fn is_flag(cx: &SelectCx<'_>, v: Value, b: bool) -> bool {
-    super::const_int(cx, v) == Some(u64::from(b))
+    cx.entry.module.int(v) == Some(u64::from(b))
 }
 
 /// The texel class of an integer element written to `slot`: the slot's from another operation,
@@ -117,7 +118,7 @@ fn is_flag(cx: &SelectCx<'_>, v: Value, b: bool) -> bool {
 /// `StorageImageChoice` (an input on every profile: `NeedsInput(StorageTextureFormat)` without
 /// one). The choice's declared format gives the type, or, for a formatless choice, the type it
 /// keeps (`StorageImageChoice::numeric`); the function then depends on it
-/// (`RuntimeFact::StorageTextureNumericType`), so the binder keys the slot's choice even where a
+/// (`RuntimeFact::StorageTextureNumericType`), so the consumer keys the slot's choice even where a
 /// formatless declaration serves its format. A bound float format leaves the element's texels
 /// undefined: refused.
 fn integer_class(cx: &mut SelectCx<'_>, slot: SlotRef) -> Result<TexelClass, Error> {
@@ -193,14 +194,14 @@ pub(super) fn select(
         return Err(imageblocks());
     }
     let size = if is_flag(cx, flag, true) {
-        Some(imageblock::operand(cx, size)?)
+        Some(cx.value_operand(size)?)
     } else if is_flag(cx, flag, false) {
         None
     } else {
         return Err(imageblocks());
     };
     let level = storage_level(cx, ops, image)?;
-    let cell_bytes = imageblock::use_imageblock(cx, imageblock::CellUse::Read)?;
+    let cell_bytes = imageblock::use_imageblock(cx, imageblock::CellUse::Cells)?;
     let roots_ok = cx
         .memory
         .roots_of(ptr)
@@ -228,18 +229,12 @@ pub(super) fn select(
         _ => return Err(imageblocks()),
     };
     let bytes = lane_bytes * u32::from(lanes);
-    // A tile function's slice of words its pass does not keep is unmeasured
-    // (`access::tile::KeptCells`).
-    let limit = cx
-        .inputs
-        .kept_imageblock_bytes
-        .map_or(cell_bytes, |kept| kept.min(cell_bytes));
     let field = cx
         .memory
         .offset(ptr)
         .and_then(|o| o.exact())
         .and_then(|o| u32::try_from(o).ok())
-        .filter(|o| roots_ok && o.checked_add(bytes).is_some_and(|end| end <= limit))
+        .filter(|o| roots_ok && o.checked_add(bytes).is_some_and(|end| end <= cell_bytes))
         .ok_or_else(imageblocks)?;
     let slot = match image {
         ImageRef::Slot(index) => Some(SlotRef {
@@ -270,13 +265,6 @@ pub(super) fn select(
     if !image_access(cx, image)?.0 {
         return Err(imageblocks());
     }
-    // A slice written to a storage slot bound to a swizzled texture is not measured.
-    if super::swizzled_storage(cx, image)? {
-        return Err(crate::error::Unsupported::not_implemented(
-            crate::error::Feature::TextureSwizzle,
-        )
-        .into());
-    }
     slot::stage_stores(cx)?;
     let at = coord(cx, ops, t.image)?;
     // Every cell's offset is `region + k · cell_bytes + field`, the region 16-byte aligned.
@@ -299,15 +287,20 @@ pub(super) fn select(
     let guard = slot::write_guard(cx, false);
     let class = super::storage_class(cx, image)?;
     if conv == TexelConv::F32 {
-        super::half_storage_facts(cx, image, (class, false, true), m)?;
+        super::half_storage_facts(cx, image, (class, true))?;
     }
     if matches!(conv, TexelConv::F32 | TexelConv::F16) {
-        super::norm_storage_facts(cx, image, t.image, TexelForm { conv, lanes })?;
+        super::norm_storage_facts(cx, image)?;
     }
     if conv == TexelConv::F16 {
-        super::half_write_nans(cx, image, m)?;
+        super::half_write_nans(cx, image)?;
     }
-    mark(cx, image, |u| u.write = true);
+    let texel = TexelForm { conv, lanes };
+    let saturate = super::int_range(cx, image, TexelForm { conv, lanes: 4 })?;
+    mark(cx, image, |u| {
+        u.write = true;
+        u.slice = true;
+    });
     // Every invocation shares the write where its guard selects local id 0 at a uniform point.
     let cooperative = match super::cooperative::guard(cx, call, m)? {
         Some(cond) => {
@@ -328,9 +321,9 @@ pub(super) fn select(
         field,
         cell_bytes,
         leaf,
-        texel: TexelForm { conv, lanes },
+        texel,
+        saturate,
         guard,
-        contained: imageblock::contained(cx),
         class,
         cooperative,
     })))

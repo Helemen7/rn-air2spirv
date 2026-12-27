@@ -4,7 +4,7 @@
 //! enum, defined in the family module. A family whose lowering has not landed has an empty
 //! (uninhabited) enum: its `select` refuses, so no plan ever holds one, and every match over it
 //! is total by construction. Each variant of a family enum has exactly one emit function (the
-//! family's `emit`), a word cost for `SizeEstimate`, and a stable name for the `StrategyCensus`.
+//! family's `emit`), and a stable name and a word cost for the `StrategyCensus`.
 //!
 //! Interface-level lowering (stage IO, dispatch builtins, push fields) is planned per entry, not
 //! per instruction, so it has no variant here.
@@ -20,7 +20,6 @@ use crate::lower::sampler::SamplerStrategy;
 use crate::lower::select::FamilyPlans;
 use crate::lower::simd::SimdStrategy;
 use crate::lower::sync::barrier::BarrierStrategy;
-use crate::lower::sync::memory_model::MemoryModelStrategy;
 use crate::lower::tessellation::TessellationStrategy;
 use crate::lower::texture::TextureStrategy;
 
@@ -52,7 +51,6 @@ pub enum Strategy {
     Sampler(SamplerStrategy),
     Simd(SimdStrategy),
     Barrier(BarrierStrategy),
-    MemoryModel(MemoryModelStrategy),
     Fragment(FragmentStrategy),
     Tessellation(TessellationStrategy),
     RayTracing(RayTracingStrategy),
@@ -68,7 +66,6 @@ impl Strategy {
             Strategy::Sampler(s) => s,
             Strategy::Simd(s) => s,
             Strategy::Barrier(s) => s,
-            Strategy::MemoryModel(s) => s,
             Strategy::Fragment(s) => s,
             Strategy::Tessellation(s) => s,
             Strategy::RayTracing(s) => s,

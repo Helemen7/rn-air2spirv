@@ -1,5 +1,7 @@
-//! An ASTC texture's texels as Metal decodes them, from its blocks, for a device without its ASTC
-//! block: the texels a decoded twin of the texture holds (the runtime's `texture/decoded_twin.rs`).
+//! An ASTC texture's texels as Metal decodes them, from its blocks: the values the conformance
+//! suite holds Metal's recorded texels to, and a decoded twin of the texture would hold, for a
+//! consumer that keeps one on a device without its ASTC block. The runtime keeps none (it makes no
+//! texture of such a format, `Gap::TextureFormat`).
 //!
 //! **The decode** is the Khronos Data Format Specification's (its ASTC chapter): the block mode,
 //! the integer sequence encoding of the colour endpoints and the weights, the colour endpoint
@@ -40,45 +42,13 @@
 //! - a void-extent block's values are halves where its HDR bit (9) is set (infinities kept, every
 //!   NaN read as the quiet NaN `0x7FC00000`), else 16-bit values `C` read as an LDR channel is;
 //! - an error block reads the quiet NaN in every channel.
-//!
-//! **The twin's texels** ([`AstcTexels`]): [`AstcTexels::Float`] holds each texel's value exactly
-//! (`R32G32B32A32_SFLOAT`); [`AstcTexels::Half`] an HDR format's exactly as halves
-//! (`R16G16B16A16_SFLOAT`); [`AstcTexels::Unorm8`] an LDR format's 8-bit codes
-//! (`R8G8B8A8_UNORM`): a linear channel the code nearest its value, at most `1/510` off it, and an
-//! sRGB format's channels the code `C >> 8` itself, which Metal decodes through its table
-//! (`metal::texel_format::srgb_coded`) and the device decodes through the image's `R8G8B8A8_SRGB`
-//! view (`PrecisionNote::SrgbTexelDecode`). Whatever its policy, the runtime holds an LDR or sRGB
-//! format's twin in 8-bit codes and an HDR format's in halves.
-//!
-//! **The GPU's decode** ([`astc_decode_module`]) is this decode in integer operations, each
-//! texel's from its block alone, writing the texels [`decode`](AstcDecode::decode) writes; its
-//! bindings, shape and dispatch are the block decode's ([`BlockDecodeModule`]), its blocks and
-//! texels laid out as [`decode`](AstcDecode::decode)'s are.
 
 use std::sync::OnceLock;
 
-use super::block_decode::{decode_module, BlockDecodeModule};
-use crate::device::Device;
-use crate::error::Error;
 use crate::lower::arith::srgb::SRGB_DECODE_STEPS;
 use crate::metal::PixelFormat;
-use crate::vk::Format;
 
 mod hdr;
-mod kernel;
-
-/// The module of `device` that decodes `decode`'s blocks into the texels of `texels` on the GPU
-/// (the module docs): the bindings, shape and dispatch of [`BlockDecodeModule`], of which it
-/// reads the shape's first three words (the region's width, height and depth), its blocks
-/// `decode`'s, `⌈width / w⌉` across and `⌈height / h⌉` down of each layer for the footprint
-/// `w` x `h`.
-pub fn astc_decode_module(
-    device: &Device,
-    decode: AstcDecode,
-    texels: AstcTexels,
-) -> Result<BlockDecodeModule, Error> {
-    decode_module(device, kernel::typed_module(decode, texels)?, "ASTC decode")
-}
 
 /// How an ASTC format's blocks decode: its footprint, and its profile (LDR, sRGB-encoded LDR, or
 /// HDR).
@@ -97,25 +67,11 @@ pub struct AstcDecode {
     pub hdr: bool,
 }
 
-/// The texels a decoded twin of an ASTC texture holds (the module docs). An LDR or sRGB format
-/// has no half form and an HDR format no 8-bit one: each holds its compact form for the other.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum AstcTexels {
-    /// `R8G8B8A8_UNORM` codes: a linear channel the code nearest Metal's 12-bit value (at most
-    /// `1/510` off it), an sRGB format's channels Metal's own codes, which a function reads raw
-    /// and decodes through Metal's table. An HDR format's are [`Half`](Self::Half)'s.
-    Unorm8,
-    /// `R32G32B32A32_SFLOAT`: each channel Metal's value exactly.
-    Float,
-    /// `R16G16B16A16_SFLOAT`: an HDR format's channels, Metal's half-precision values exactly.
-    /// An LDR or sRGB format's are [`Unorm8`](Self::Unorm8)'s.
-    Half,
-}
-
 /// The most texels a block holds (12 x 12).
 const MOST_TEXELS: usize = 144;
+
+/// The bytes of a decoded texel: four `float`s.
+const TEXEL_BYTES: usize = 16;
 
 impl AstcDecode {
     /// The bytes of every block.
@@ -192,63 +148,9 @@ impl AstcDecode {
         })
     }
 
-    /// The form `texels` holds for this decode: [`AstcTexels::Float`], or the profile's compact
-    /// form, [`AstcTexels::Half`] for an HDR format and [`AstcTexels::Unorm8`] for the others.
-    pub fn form(self, texels: AstcTexels) -> AstcTexels {
-        match (texels, self.hdr) {
-            (AstcTexels::Float, _) => AstcTexels::Float,
-            (_, true) => AstcTexels::Half,
-            (_, false) => AstcTexels::Unorm8,
-        }
-    }
-
     /// The block's footprint, texels across and down.
     pub fn block_extent(self) -> [u32; 2] {
         [self.width, self.height]
-    }
-
-    /// The Vulkan format of the twin's texels of `texels` ([`form`](Self::form)'s):
-    /// `R8G8B8A8_UNORM` (an sRGB format's viewed as `R8G8B8A8_SRGB` too, where its linear samples
-    /// are the device's filter), `R16G16B16A16_SFLOAT` or `R32G32B32A32_SFLOAT`.
-    pub fn texel_format(self, texels: AstcTexels) -> Format {
-        match self.form(texels) {
-            AstcTexels::Unorm8 => Format::R8G8B8A8_UNORM,
-            AstcTexels::Half => Format::R16G16B16A16_SFLOAT,
-            AstcTexels::Float => Format::R32G32B32A32_SFLOAT,
-        }
-    }
-
-    /// The Metal pixel format whose texels the twin's of `texels` are: `RGBA8Unorm`,
-    /// `RGBA16Float` or `RGBA32Float`.
-    pub fn texel_pixel_format(self, texels: AstcTexels) -> PixelFormat {
-        match self.form(texels) {
-            AstcTexels::Unorm8 => PixelFormat::RGBA8Unorm,
-            AstcTexels::Half => PixelFormat::RGBA16Float,
-            AstcTexels::Float => PixelFormat::RGBA32Float,
-        }
-    }
-
-    /// The bytes of a twin's texel of `texels` ([`form`](Self::form)'s): 4, 8 or 16.
-    pub fn texel_bytes(self, texels: AstcTexels) -> u32 {
-        match self.form(texels) {
-            AstcTexels::Unorm8 => 4,
-            AstcTexels::Half => 8,
-            AstcTexels::Float => 16,
-        }
-    }
-
-    /// The block's texels, each channel's 16-bit interpolation result `C` (red, green, blue,
-    /// alpha), or for an HDR format its half-precision value's bits, row-major; `None` for an
-    /// error block (whose texels read magenta, or NaN for an HDR format).
-    pub fn block_values(self, block: &[u8; 16]) -> Option<Vec<[u16; 4]>> {
-        self.block_values_why(block).ok()
-    }
-
-    /// [`block_values`](Self::block_values), with why a block is an error block.
-    pub(crate) fn block_values_why(self, block: &[u8; 16]) -> Result<Vec<[u16; 4]>, Illegal> {
-        let mut out = [[0; 4]; MOST_TEXELS];
-        decode_block(self, u128::from_le_bytes(*block), &mut out)?;
-        Ok(out[..(self.width * self.height) as usize].to_vec())
     }
 
     /// The `float` channels Metal reads of a texel whose 16-bit interpolation results (an HDR
@@ -265,74 +167,21 @@ impl AstcDecode {
         })
     }
 
-    /// The twin's texel of `texels` of a texel whose 16-bit interpolation results (an HDR
-    /// format's half-precision bits) are `c`, its bytes in `out`
-    /// ([`texel_bytes`](Self::texel_bytes) of them).
-    fn twin_texel(self, texels: AstcTexels, c: [u16; 4], out: &mut [u8]) {
-        match self.form(texels) {
-            AstcTexels::Half => {
-                for (half, c) in out.as_chunks_mut::<2>().0.iter_mut().zip(c) {
-                    *half = c.to_le_bytes();
-                }
-            }
-            AstcTexels::Unorm8 => {
-                for (byte, c) in out.iter_mut().zip(c) {
-                    *byte = match self.srgb {
-                        true => (c >> 8) as u8,
-                        // The code nearest `k / 4095`: no `k` lies on a half code.
-                        false => ((u32::from(c >> 4) * 255 + 2047) / 4095) as u8,
-                    };
-                }
-            }
-            AstcTexels::Float => {
-                for (word, value) in out
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(self.metal_value(c))
-                {
-                    *word = value.to_le_bytes();
-                }
-            }
-        }
-    }
-
-    /// The twin's texels of `texels` of a region `width` x `height` x `depth` whose `blocks` are
-    /// laid out as a copy of the region out of the texture lays them (tight rows of blocks, each
-    /// image's after the last), laid out as a copy into the twin reads them.
-    pub fn decode(self, texels: AstcTexels, blocks: &[u8], size: [u32; 3]) -> Vec<u8> {
-        let [width, height, depth] = size.map(|axis| axis as usize);
-        let bytes = self.texel_bytes(texels) as usize;
-        let mut out = vec![0; width * height * depth * bytes];
-        self.decode_into(texels, blocks, size, &mut out);
-        out
-    }
-
-    /// [`decode`](Self::decode) into `out`, which holds exactly the region's texels: so bands of a
-    /// region's block rows can be decoded on several threads into one buffer.
+    /// The texels Metal reads of a region `width` x `height` x `depth` whose `blocks` are laid out
+    /// as a copy of the region out of the texture lays them (tight rows of blocks, each image's
+    /// after the last): four `float`s a texel, little-endian, in tight rows.
     ///
     /// # Panics
     ///
-    /// Where `blocks` holds fewer blocks than the region, or `out` another length.
-    pub fn decode_into(
-        self,
-        texels: AstcTexels,
-        blocks: &[u8],
-        [width, height, depth]: [u32; 3],
-        out: &mut [u8],
-    ) {
+    /// Where `blocks` holds fewer blocks than the region.
+    pub fn decode(self, blocks: &[u8], size: [u32; 3]) -> Vec<u8> {
+        let [width, height, depth] = size.map(|axis| axis as usize);
         let (bw, bh) = (self.width as usize, self.height as usize);
-        let (width, height) = (width as usize, height as usize);
         let (across, down) = (width.div_ceil(bw), height.div_ceil(bh));
-        let bytes = self.texel_bytes(texels) as usize;
-        let row = width * bytes;
-        assert_eq!(
-            out.len(),
-            row * height * depth as usize,
-            "the region's texels"
-        );
+        let row = width * TEXEL_BYTES;
+        let mut out = vec![0; row * height * depth];
         let mut values = [[0u16; 4]; MOST_TEXELS];
-        for b in 0..across * down * depth as usize {
+        for b in 0..across * down * depth {
             let block: [u8; 16] = blocks[b * 16..b * 16 + 16]
                 .try_into()
                 .expect("a block's 16 bytes");
@@ -342,11 +191,29 @@ impl AstcDecode {
             let (z, by, bx) = (b / (across * down), b / across % down, b % across);
             for (ty, y) in (by * bh..(by * bh + bh).min(height)).enumerate() {
                 for (tx, x) in (bx * bw..(bx * bw + bw).min(width)).enumerate() {
-                    let at = (z * height + y) * row + x * bytes;
-                    self.twin_texel(texels, values[ty * bw + tx], &mut out[at..at + bytes]);
+                    let at = (z * height + y) * row + x * TEXEL_BYTES;
+                    let texel = self.metal_value(values[ty * bw + tx]).map(f32::to_le_bytes);
+                    out[at..at + TEXEL_BYTES].copy_from_slice(texel.as_flattened());
                 }
             }
         }
+        out
+    }
+
+    /// The block's texels, each channel's 16-bit interpolation result `C` (red, green, blue,
+    /// alpha), or for an HDR format its half-precision value's bits, row-major; `None` for an
+    /// error block (whose texels read magenta, or NaN for an HDR format).
+    #[cfg(test)]
+    pub(crate) fn block_values(self, block: &[u8; 16]) -> Option<Vec<[u16; 4]>> {
+        self.block_values_why(block).ok()
+    }
+
+    /// [`block_values`](Self::block_values), with why a block is an error block.
+    #[cfg(test)]
+    pub(crate) fn block_values_why(self, block: &[u8; 16]) -> Result<Vec<[u16; 4]>, Illegal> {
+        let mut out = [[0; 4]; MOST_TEXELS];
+        decode_block(self, u128::from_le_bytes(*block), &mut out)?;
+        Ok(out[..(self.width * self.height) as usize].to_vec())
     }
 }
 

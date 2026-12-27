@@ -1,8 +1,8 @@
 //! Loads of uniform views that every trip of a loop reads alike, moved out of the loop.
 //!
-//! A kernel that reads its parameters from a `constant` buffer inside a loop often reads them again
-//! on every trip, inside the branches of the loop body, because nothing told its compiler the
-//! address cannot be read out of bounds. A driver's compiler keeps such a load where it stands
+//! A kernel that reads its parameters inside a loop often reads them again on every trip, inside
+//! the branches of the loop body, because nothing told its compiler the address cannot be read out
+//! of bounds. A driver's compiler keeps such a load where it stands
 //! too: it does not move a load out of a branch. On a 1x1 convolution kernel whose outer loop
 //! read 13 such words on each of its trips, the same module with those loads in the loop's
 //! preheader ran 13% faster at 120 trips and 3.8% at 24 on an RX 7900 XTX (RADV), and 3.6% faster
@@ -15,12 +15,13 @@
 //!
 //! - **A uniform view.** The load reads, through a chain of access indices, a module-scope
 //!   `Uniform` variable that is a descriptor resource whose type is a `Block` structure:
-//!   `memory::views` declares one only for a read-only buffer slot, and no shader writes a
+//!   `lower::access::table` declares one for the spilled push fields, and `memory::views` for the
+//!   constant-space arguments of a device that binds them as uniform buffers. No shader writes a
 //!   `Uniform` block. The load is neither volatile nor `MakePointerVisible`.
 //! - **The same address on every trip.** Every operand of its address is defined outside the loop,
 //!   or by an instruction inside it that computes its value from its operands alone (arithmetic,
-//!   conversions, selects, composites; [`pure`]), or by another such load, whose operands are in
-//!   turn the same on every trip. Those instructions move with it, in their order.
+//!   conversions, selects, composites; [`Inst::is_computation`]), or by another such load, whose
+//!   operands are in turn the same on every trip. Those instructions move with it, in their order.
 //! - **No write that could change the bytes.** No block from which the loop's header can be
 //!   reached (its body, the code before it, and the rest of an enclosing loop through that loop's
 //!   back edge) writes buffer or image memory: a store or atomic through a `StorageBuffer`,
@@ -30,12 +31,9 @@
 //!   write too. A loop in a function the entry calls moves loads only where the module makes no
 //!   such write at all.
 //! - **Safe to read early.** A load in the loop's header, or in a block the header leads to
-//!   unconditionally and alone ([`entry_run`]), runs whenever the loop is entered, so it moves on
-//!   every profile. A load elsewhere in the loop runs on some trips or paths only; it
-//!   moves only where the profile's containment rests on the device's robust buffer access
-//!   ([`Containment::On`] with [`Robustness::Rba`] or [`Robustness::Rba2`]), under which a read
-//!   past the bound range reads defined bytes rather than faulting, and a uniform view carries no
-//!   in-shader check that moving it could pass by.
+//!   unconditionally and alone ([`entry_run`]), runs whenever the loop is entered, so it moves. A
+//!   load elsewhere in the loop runs on some trips or paths only, and stays: the pass does not ask
+//!   whether the device contains a read out of bounds that the loop would not have made.
 //!
 //! The loops are taken innermost first, so a load leaves every loop it is the same in. The moved
 //! values are the same values, computed earlier: nothing a dispatch computes changes.
@@ -44,34 +42,23 @@
 mod tests;
 
 use crate::budget::Meter;
-use crate::device::profile::{Containment, Robustness};
 use crate::error::Error;
 use crate::spirv::ids::{BlockId, Value};
 use crate::spirv::ir::{
-    GlobalKind, Inst, InstNode, LoopMeta, StorageClass, Terminator, Type, TypedModule, ValueOrigin,
+    GlobalKind, GlobalVar, Inst, InstNode, LoopMeta, MemoryWrite, StorageClass, Terminator, Type,
+    TypedModule, ValueOrigin,
 };
 
 /// How deep an address's chain of moved instructions may go: a deeper one stays (a bound on the
 /// walk, which no measured address reaches).
 const MAX_DEPTH: u32 = 64;
 
-/// Move the loads of uniform views that are the same on every trip of their loop out of it, under
-/// `containment` (the module docs). Returns the moves made: a load counts once for each loop it
-/// leaves.
-pub fn hoist_uniform_loads(
-    m: &mut TypedModule,
-    containment: Containment,
-    meter: &mut Meter,
-) -> Result<u32, Error> {
-    if m.loops.is_empty() {
+/// Move the loads of uniform views that are the same on every trip of their loop out of it (the
+/// module docs). Returns the moves made: a load counts once for each loop it leaves.
+pub fn hoist_uniform_loads(m: &mut TypedModule, meter: &mut Meter) -> Result<u32, Error> {
+    if m.loops.is_empty() || !m.globals.iter().any(|g| is_uniform_view(m, g)) {
         return Ok(0);
     }
-    let speculate = matches!(
-        containment,
-        Containment::On {
-            robust: Robustness::Rba | Robustness::Rba2
-        }
-    );
     let writers = buffer_writers(m, meter)?;
     let any_writer = writers.iter().any(|&w| w);
     let blocks = m.blocks.len();
@@ -87,18 +74,11 @@ pub fn hoist_uniform_loads(
         movable: vec![false; values],
         stamp: 0,
         preds: preds(m),
-        pos: vec![u32::MAX; values],
+        pos: m.places(),
     };
-    for b in 0..blocks {
-        scratch.place(m, BlockId::new(u32::try_from(b).unwrap_or(u32::MAX)));
-    }
-    let r = hoist_loops(m, (speculate, any_writer), &writers, &mut scratch, meter);
+    let r = hoist_loops(m, any_writer, &writers, &mut scratch, meter);
     meter.release(bytes);
-    let moved = r?;
-    if moved > 0 {
-        m.rederive()?;
-    }
-    Ok(moved)
+    r
 }
 
 /// The per-block and per-value marks one loop at a time reads, each stamped with the loop's turn
@@ -122,39 +102,13 @@ impl Scratch {
     fn in_body(&self, b: BlockId) -> bool {
         Scratch::marked(&self.body, b, self.stamp)
     }
-
-    /// Record the place of every instruction result of `b`.
-    fn place(&mut self, m: &TypedModule, b: BlockId) {
-        let Some(block) = m.blocks.get(b.index()) else {
-            return;
-        };
-        for (i, n) in block.insts.iter().enumerate() {
-            if let Some(slot) = n.result.and_then(|r| self.pos.get_mut(r.index())) {
-                *slot = u32::try_from(i).unwrap_or(u32::MAX);
-            }
-        }
-    }
-
-    /// The instruction that defines `v`.
-    fn node_of<'m>(&self, m: &'m TypedModule, v: Value) -> Option<&'m InstNode> {
-        let ValueOrigin::Inst(b) = m.values.get(v.index())?.origin else {
-            return None;
-        };
-        let at = usize::try_from(*self.pos.get(v.index())?).ok()?;
-        m.blocks
-            .get(b.index())?
-            .insts
-            .get(at)
-            .filter(|n| n.result == Some(v))
-    }
 }
 
 /// Every loop of `m` whose preheader enters it, innermost first, each moved as the module docs
-/// say. `(speculate, any_writer)`: whether a load outside the header may move, and whether the
-/// module writes buffer memory anywhere.
+/// say. `any_writer`: whether the module writes buffer memory anywhere.
 fn hoist_loops(
     m: &mut TypedModule,
-    (speculate, any_writer): (bool, bool),
+    any_writer: bool,
     writers: &[bool],
     s: &mut Scratch,
     meter: &mut Meter,
@@ -185,7 +139,7 @@ fn hoist_loops(
         if writes_before(m, &lm, writers, s, meter)? {
             continue;
         }
-        moved = moved.saturating_add(hoist_loop(m, &lm, speculate, s, meter)?);
+        moved = moved.saturating_add(hoist_loop(m, &lm, s, meter)?);
     }
     Ok(moved)
 }
@@ -217,46 +171,21 @@ fn buffer_writers(m: &TypedModule, meter: &mut Meter) -> Result<Vec<bool>, Error
 
 /// Whether `inst` writes buffer or image memory, a call through `writers`.
 fn writes_memory(m: &TypedModule, inst: &Inst, writers: &[bool]) -> bool {
-    let reaches = |ptr: Value| {
-        pointer_class(m, ptr).is_none_or(|c| {
+    if let Inst::Call { func, .. } = inst {
+        return writers.get(func.index()).copied().unwrap_or(true);
+    }
+    match inst.memory_write() {
+        Some(MemoryWrite::Pointer(ptr)) => m.pointer(ptr).map_or(true, |(class, _)| {
             matches!(
-                c,
+                class,
                 StorageClass::StorageBuffer
                     | StorageClass::PhysicalStorageBuffer
                     | StorageClass::Uniform
                     | StorageClass::Image
             )
-        })
-    };
-    match inst {
-        Inst::Store { ptr, .. }
-        | Inst::AtomicStore { ptr, .. }
-        | Inst::Atomic { ptr, .. }
-        | Inst::AtomicCompareExchange { ptr, .. } => reaches(*ptr),
-        Inst::ImageWrite { .. } => true,
-        Inst::Call { func, .. } => writers.get(func.index()).copied().unwrap_or(true),
-        _ => false,
-    }
-}
-
-/// The storage class of the pointer `v`.
-fn pointer_class(m: &TypedModule, v: Value) -> Option<StorageClass> {
-    let def = m.values.get(v.index())?;
-    match m.types.get(def.ty).ok()? {
-        Type::Pointer { class, .. } => Some(*class),
-        _ => None,
-    }
-}
-
-/// The blocks `term` may branch to.
-fn targets(term: &Terminator) -> Vec<BlockId> {
-    match term {
-        Terminator::Branch(t) => vec![*t],
-        Terminator::CondBranch { t, f, .. } => vec![*t, *f],
-        Terminator::Switch { default, cases, .. } => std::iter::once(*default)
-            .chain(cases.iter().map(|&(_, c)| c))
-            .collect(),
-        _ => Vec::new(),
+        }),
+        Some(MemoryWrite::Image(_)) => true,
+        None => false,
     }
 }
 
@@ -265,7 +194,7 @@ fn preds(m: &TypedModule) -> Vec<Vec<BlockId>> {
     let mut preds = vec![Vec::new(); m.blocks.len()];
     for (i, b) in m.blocks.iter().enumerate() {
         let from = BlockId::new(u32::try_from(i).unwrap_or(u32::MAX));
-        for t in targets(&b.term) {
+        for t in b.term.targets() {
             if let Some(p) = preds.get_mut(t.index()) {
                 p.push(from);
             }
@@ -298,7 +227,7 @@ fn mark_body(
             *mark = stamp;
         }
         body.push(b);
-        stack.extend(targets(&block.term));
+        stack.extend(block.term.targets());
     }
     // Unmark any block entered from outside, until none is left.
     loop {
@@ -373,7 +302,6 @@ fn writes_before(
 fn hoist_loop(
     m: &mut TypedModule,
     lm: &LoopMeta,
-    speculate: bool,
     s: &mut Scratch,
     meter: &mut Meter,
 ) -> Result<u32, Error> {
@@ -394,7 +322,7 @@ fn hoist_loop(
             continue;
         };
         meter.tick(u32::try_from(block.insts.len()).unwrap_or(u32::MAX))?;
-        let early = speculate || run.contains(&b);
+        let early = run.contains(&b);
         for (i, node) in block.insts.iter().enumerate() {
             let (Some(v), Inst::Load { .. }) = (node.result, &node.inst) else {
                 continue;
@@ -425,7 +353,7 @@ fn hoist_loop(
         if closure.contains(&v) {
             continue;
         }
-        let Some(node) = s.node_of(m, v) else {
+        let Some(node) = m.placed(&s.pos, v) else {
             continue;
         };
         closure.push(v);
@@ -448,7 +376,7 @@ fn hoist_loop(
     order.sort_unstable();
     let mut moving: Vec<InstNode> = Vec::new();
     for &(_, _, v) in &order {
-        if let Some(node) = s.node_of(m, v) {
+        if let Some(node) = m.placed(&s.pos, v) {
             moving.push(node.clone());
         }
     }
@@ -468,7 +396,9 @@ fn hoist_loop(
         pre.insts.extend(moving);
     }
     for &b in layout.iter().chain(std::iter::once(&lm.preheader)) {
-        s.place(m, b);
+        if let Some(block) = m.blocks.get(b.index()) {
+            block.place(&mut s.pos);
+        }
     }
     Ok(loads)
 }
@@ -508,8 +438,9 @@ fn invariant(m: &TypedModule, v: Value, s: &mut Scratch, depth: u32) -> bool {
     }
 }
 
-/// Whether the body instruction defining `v` may move to the preheader: a load of a uniform view
-/// or an instruction [`pure`] admits, whose operands are all [`invariant`]. Memoized per loop.
+/// Whether the body instruction defining `v` may move to the preheader: a load of a uniform view,
+/// or an instruction that [computes](Inst::is_computation), whose operands are all [`invariant`].
+/// Memoized per loop.
 fn movable(m: &TypedModule, v: Value, s: &mut Scratch, depth: u32) -> bool {
     let stamp = s.stamp;
     if s.seen.get(v.index()).is_some_and(|&x| x == stamp) {
@@ -526,7 +457,7 @@ fn movable(m: &TypedModule, v: Value, s: &mut Scratch, depth: u32) -> bool {
     if depth >= MAX_DEPTH {
         return false;
     }
-    let Some(node) = s.node_of(m, v) else {
+    let Some(node) = m.placed(&s.pos, v) else {
         return false;
     };
     let ok = match &node.inst {
@@ -541,7 +472,7 @@ fn movable(m: &TypedModule, v: Value, s: &mut Scratch, depth: u32) -> bool {
             non_uniform: false,
             ..
         } if uniform_view(m, s, *base) => operands_invariant(m, &node.inst, s, depth),
-        inst if pure(inst) => operands_invariant(m, inst, s, depth),
+        inst if inst.is_computation() => operands_invariant(m, inst, s, depth),
         _ => false,
     };
     if let Some(x) = s.movable.get_mut(v.index()) {
@@ -556,47 +487,30 @@ fn operands_invariant(m: &TypedModule, inst: &Inst, s: &mut Scratch, depth: u32)
     ops.into_iter().all(|o| invariant(m, o, s, depth + 1))
 }
 
-/// Whether `inst` computes its result from its operands alone, reading no memory and with no
-/// effect, and is defined for every operand value (a division by zero gives an undefined value, not
-/// undefined behavior), so computing it early changes nothing.
-fn pure(inst: &Inst) -> bool {
-    matches!(
-        inst,
-        Inst::Unary { .. }
-            | Inst::Binary { .. }
-            | Inst::Select { .. }
-            | Inst::Convert { .. }
-            | Inst::BitFieldInsert { .. }
-            | Inst::BitFieldExtract { .. }
-            | Inst::Fma { .. }
-            | Inst::CompositeConstruct { .. }
-            | Inst::CompositeExtract { .. }
-            | Inst::CompositeInsert { .. }
-            | Inst::VectorExtractDynamic { .. }
-            | Inst::VectorInsertDynamic { .. }
-            | Inst::VectorShuffle { .. }
-    )
+/// Whether `g` is a uniform view: a `Uniform` descriptor resource whose type is a `Block`
+/// structure.
+fn is_uniform_view(m: &TypedModule, g: &GlobalVar) -> bool {
+    g.class == StorageClass::Uniform
+        && matches!(g.kind, GlobalKind::Resource(_))
+        && matches!(
+            m.types.get(g.pointee),
+            Ok(Type::Struct { layout: Some(l), .. }) if l.block
+        )
 }
 
 /// Whether the pointer `v` points into a uniform view: a chain of access indices from a
-/// module-scope `Uniform` descriptor resource whose type is a `Block` structure.
+/// module-scope variable that is one ([`is_uniform_view`]).
 fn uniform_view(m: &TypedModule, s: &Scratch, v: Value) -> bool {
     let mut v = v;
     for _ in 0..MAX_DEPTH {
         match m.values.get(v.index()).map(|d| d.origin) {
             Some(ValueOrigin::Global(g)) => {
-                let Some(g) = m.globals.get(g.index()) else {
-                    return false;
-                };
-                let block = matches!(
-                    m.types.get(g.pointee),
-                    Ok(Type::Struct { layout: Some(l), .. }) if l.block
-                );
-                return g.class == StorageClass::Uniform
-                    && matches!(g.kind, GlobalKind::Resource(_))
-                    && block;
+                return m
+                    .globals
+                    .get(g.index())
+                    .is_some_and(|g| is_uniform_view(m, g))
             }
-            Some(ValueOrigin::Inst(_)) => match s.node_of(m, v).map(|n| &n.inst) {
+            Some(ValueOrigin::Inst(_)) => match m.placed(&s.pos, v).map(|n| &n.inst) {
                 Some(Inst::AccessChain {
                     base,
                     non_uniform: false,

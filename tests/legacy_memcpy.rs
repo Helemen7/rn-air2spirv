@@ -23,8 +23,8 @@ fn legacy_alignment_and_volatile_are_distinct() {
     let modern_memcpy = class(b"llvm.memcpy.p1i8.p2i8.i64", vec![dst, src, len, flag]);
     let legacy_memmove = class(b"llvm.memmove.p1i8.p2i8.i64", vec![dst, src, len, align, flag]);
     let legacy_memset = class(b"llvm.memset.p1i8.i64", vec![dst, byte, len, align, flag]);
-    assert!(matches!(legacy_memcpy, DeclClass::Llvm(LlvmIntrinsic::Memcpy { .. })));
-    assert!(matches!(legacy_memmove, DeclClass::Llvm(LlvmIntrinsic::Memmove { .. })));
+    assert!(matches!(legacy_memcpy, DeclClass::Llvm(LlvmIntrinsic::Memcpy { overlaps: false, .. })));
+    assert!(matches!(legacy_memmove, DeclClass::Llvm(LlvmIntrinsic::Memcpy { overlaps: true, .. })));
     assert!(matches!(legacy_memset, DeclClass::Llvm(LlvmIntrinsic::Memset { .. })));
     assert_eq!(
         class(b"llvm.memcpy.p1i8.p2i8.i64", vec![dst, src, len, flag, align]),
@@ -47,7 +47,7 @@ fn legacy_alignment_and_volatile_are_distinct() {
     ));
     assert!(matches!(
         bind(legacy_memmove, &[a, a, a, yes], &c),
-        Ok(Bound::Llvm(LlvmIntrinsic::Memmove { volatile: true, .. }))
+        Ok(Bound::Llvm(LlvmIntrinsic::Memcpy { overlaps: true, volatile: true, .. }))
     ));
     assert!(matches!(
         bind(legacy_memset, &[a, a, a, no], &c),

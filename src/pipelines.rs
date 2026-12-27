@@ -1,4 +1,5 @@
-//! Full pipeline compilation entry points backed by `metal2vulkan::Device`:
+//! Full pipeline compilation entry points backed by `metal2vulkan::Device` (`eee796c78`
+//! identity-domain architecture — native Set 0/1/2/3, zero descriptor-set rewriting):
 //! - `rn_air_translate_tessellation_pipeline_v1` (post-tessellation vertex + synthesized VS/TCS + optional FS)
 //! - `rn_air_translate_mesh_pipeline_v1` (optional object + mesh + optional fragment)
 //! - `rn_air_translate_tile_pipeline_v1` (tile render pipeline lowered to compute)
@@ -6,9 +7,8 @@
 use crate::{
     bindless, check_layout_supported, device, enum_of, fill_info, function_constants,
     linked_definition, parse_dynamic_libraries, parse_render_state, reflect_binding, set_error,
-    rn_air_binding, rn_air_const, rn_air_dynamic_library, rn_air_kernel_info,
-    rn_air_linked_function, rn_air_render_state, Reflection, TranslationPermit, RN_AIR_FRAGMENT,
-    RN_AIR_KERNEL, RN_AIR_VERTEX,
+    rn_air_const, rn_air_dynamic_library, rn_air_kernel_info, rn_air_linked_function,
+    rn_air_render_state, Reflection, TranslationPermit,
 };
 use m2v::library::{DynamicLibrary, Library};
 use m2v::metal;
@@ -208,16 +208,15 @@ fn export_spirv(words: Vec<u32>, out_ptr: *mut *mut u32, out_bytes: *mut usize) 
     }
 }
 
-fn reflect_unified_pipeline(
+pub(crate) fn reflect_unified_pipeline(
     layout: &m2v::pipeline::PipelineLayout,
     slots: &BTreeMap<SlotRef, SlotInterface>,
-    push_placements: &[(&m2v::pipeline::PushPlacement, Stage)],
-    uses_heap: bool,
+    push_placements: &[&m2v::pipeline::PushPlacement],
     tag_stages: bool,
 ) -> Result<(Reflection, u32), String> {
     let mut bindings = Vec::new();
     for set in &layout.sets {
-        if set.set != 0 {
+        if set.set != 0 && set.set != bindless::RN_INPUT_ATTACHMENT_SET {
             continue;
         }
         for binding in &set.bindings {
@@ -226,12 +225,9 @@ fn reflect_unified_pipeline(
             if tag_stages && bindings.len() > start {
                 use m2v::pipeline::BindingSource as B;
                 let st = match binding.source {
-                    B::Buffer(s) | B::Texture(s) | B::Sampler(s) => Some(s.stage),
-                    B::SeparateTexture { texture, .. } => Some(texture.stage),
-                    B::SeparateSampler { stage, .. } | B::HeapSampler { stage, .. } => {
-                        Some(stage)
-                    }
+                    B::Buffer(s) => Some(s.stage),
                     B::AccelerationStructure { slot, .. } => Some(slot.stage),
+                    B::InputAttachment(_) => Some(Stage::Fragment),
                     _ => None,
                 };
                 if let Some(st) = st {
@@ -245,9 +241,13 @@ fn reflect_unified_pipeline(
             }
         }
     }
-    if uses_heap {
-        bindings.push(rn_air_binding {
+    let set_mask = bindless::layout_set_mask(layout);
+    if (set_mask & !(1u32)) != 0 {
+        bindings.push(crate::rn_air_binding {
+            metal_index: bindless::RN_IDENTITY_SET,
+            binding: set_mask,
             kind: bindless::RN_AIR_HEAP_MARKER,
+            dim: bindless::RN_IDENTITY_BINDING_COUNT,
             ..Default::default()
         });
     }
@@ -257,28 +257,21 @@ fn reflect_unified_pipeline(
         .map(|r| r.offset.saturating_add(r.size))
         .max()
         .unwrap_or(0);
-    for (placement, stage) in push_placements {
-        for placed in &placement.fields {
-            if let Some(mut pf) = reflect_single_push_field(placed) {
-                if tag_stages && (pf.metal_index == bindless::RN_PUSH_SLOT_BIND_OFFSET
-                    || pf.metal_index == bindless::RN_PUSH_SLOT_GUEST_BASE
-                    || pf.metal_index == bindless::RN_PUSH_TEXTURE_LEVELS)
-                {
-                    pf.writable |= stage_tag(*stage) << RN_AIR_STAGE_SHIFT;
-                }
-                if !bindings.iter().any(|b| {
-                    b.kind == bindless::RN_AIR_PUSH_FIELD
-                        && b.binding == pf.binding
-                        && b.metal_index == pf.metal_index
-                }) {
-                    bindings.push(pf);
-                }
+    for placement in push_placements {
+        let mut stage_fields = Vec::new();
+        bindless::reflect_push_fields(placement, &mut stage_fields);
+        for pf in stage_fields {
+            if !bindings.iter().any(|b| {
+                b.kind == pf.kind && b.binding == pf.binding && b.metal_index == pf.metal_index
+            }) {
+                bindings.push(pf);
             }
         }
     }
     let refl = Reflection {
         bindings,
         local_size: [1, 1, 1],
+        local_size_spec_ids: [0, 1, 2],
         push_bytes,
         set: 0,
         render_targets: Vec::new(),
@@ -292,56 +285,17 @@ fn reflect_unified_pipeline(
     Ok((refl, push_bytes))
 }
 
-fn reflect_single_push_field(placed: &m2v::pipeline::PlacedField) -> Option<rn_air_binding> {
-    use m2v::pipeline::{PushField as P, PushLoc};
-    let PushLoc::Push { offset } = placed.loc else {
-        return None;
-    };
-    let (kind, aux) = match placed.field {
-        P::DispatchRegion => return None,
-        P::RootTableAddress => (bindless::RN_PUSH_ROOT_TABLE_ADDR, 0),
-        P::ExecutionStatusAddress => (bindless::RN_PUSH_EXEC_STATUS_ADDR, 0),
-        P::SlotBindOffset(slot) => (bindless::RN_PUSH_SLOT_BIND_OFFSET, slot.index),
-        P::SlotGuestBase(slot) => (bindless::RN_PUSH_SLOT_GUEST_BASE, slot.index),
-        P::StageInRegion => (bindless::RN_PUSH_STAGE_IN_REGION, 0),
-        P::TextureLevels(slot) => (bindless::RN_PUSH_TEXTURE_LEVELS, slot.index),
-        P::InstanceCount(_) => (bindless::RN_PUSH_INSTANCE_COUNT, 0),
-        P::TessellationFactorOffset => (bindless::RN_PUSH_TESS_FACTOR_OFFSET, 0),
-        P::TessellationFactorInstanceStride => (bindless::RN_PUSH_TESS_FACTOR_STRIDE, 0),
-        P::TessellationFactorScale => (bindless::RN_PUSH_TESS_FACTOR_SCALE, 0),
-        P::ViewportCount => (bindless::RN_PUSH_VIEWPORT_COUNT, 0),
-        P::RenderTargetArrayLength => (bindless::RN_PUSH_RT_ARRAY_LENGTH, 0),
-        P::BaseVertexInstance => (bindless::RN_PUSH_BASE_VERTEX_INSTANCE, 0),
-        P::VerticesPerPrimitive => (bindless::RN_PUSH_VERTICES_PER_PRIM, 0),
-        P::PatchIndexOffset => (bindless::RN_PUSH_PATCH_INDEX_OFFSET, 0),
-        P::PatchIndexBound => (bindless::RN_PUSH_PATCH_INDEX_BOUND, 0),
-        P::ControlPointIndexOffset => (bindless::RN_PUSH_CTRL_POINT_INDEX_OFFSET, 0),
-        P::AmplificationId => (bindless::RN_PUSH_AMPLIFICATION_ID, 0),
-        P::AmplificationLayerOffset => (bindless::RN_PUSH_AMPLIFICATION_LAYER, 0),
-        P::AmplificationViewportOffset => (bindless::RN_PUSH_AMPLIFICATION_VIEWPORT, 0),
-        P::StageInStride(index) => (bindless::RN_PUSH_STAGE_IN_STRIDE, index),
-        P::ShadowStencilState => (bindless::RN_PUSH_SHADOW_STENCIL_STATE, 0),
-        P::ShaderTestsState => (bindless::RN_PUSH_SHADER_TESTS_STATE, 0),
-        _ => return None,
-    };
-    Some(rn_air_binding {
-        metal_index: kind,
-        binding: offset,
-        writable: aux,
-        kind: bindless::RN_AIR_PUSH_FIELD,
-        dim: placed.size,
-        ..Default::default()
-    })
-}
-
-fn extract_local_spec_ids(spec: &m2v::pipeline::SpecializationLayout) -> [u32; 4] {
+pub(crate) fn extract_local_spec_ids(spec: &m2v::pipeline::SpecializationLayout) -> [u32; 4] {
     let mut ids = [u32::MAX; 4];
     for c in &spec.constants {
         match c.key {
-            SpecKey::LocalSize(m2v::pipeline::Axis::X) => ids[0] = c.id,
-            SpecKey::LocalSize(m2v::pipeline::Axis::Y) => ids[1] = c.id,
-            SpecKey::LocalSize(m2v::pipeline::Axis::Z) => ids[2] = c.id,
-            SpecKey::FlatLocalSize => ids[3] = c.id,
+            SpecKey::LocalSize(m2v::pipeline::Axis::X)
+            | SpecKey::ObjectLocalSize(m2v::pipeline::Axis::X) => ids[0] = c.id,
+            SpecKey::LocalSize(m2v::pipeline::Axis::Y)
+            | SpecKey::ObjectLocalSize(m2v::pipeline::Axis::Y) => ids[1] = c.id,
+            SpecKey::LocalSize(m2v::pipeline::Axis::Z)
+            | SpecKey::ObjectLocalSize(m2v::pipeline::Axis::Z) => ids[2] = c.id,
+            SpecKey::FlatLocalSize | SpecKey::ObjectFlatLocalSize => ids[3] = c.id,
             _ => {}
         }
     }
@@ -380,7 +334,8 @@ pub unsafe extern "C" fn rn_air_translate_tessellation_pipeline_v1(
         let mut rpd = RenderPipelineDescriptor::new(v_src);
         rpd.fragment = f_src;
         if !rs.is_null() {
-            let (atts, rounding, _ds, sample_count, raster_en, a2c, call_depth) = parse_render_state(rs)?;
+            let (atts, rounding, _ds, sample_count, raster_en, a2c, call_depth) =
+                parse_render_state(rs)?;
             rpd.color_attachments = atts;
             rpd.texture_write_rounding_mode = rounding;
             rpd.raster_sample_count = sample_count;
@@ -393,26 +348,58 @@ pub unsafe extern "C" fn rn_air_translate_tessellation_pipeline_v1(
         if td.max_tessellation_factor > 0 {
             tdesc.max_tessellation_factor = td.max_tessellation_factor;
         }
-        tdesc.partition_mode = enum_of::<metal::TessellationPartitionMode>(td.partition_mode, "tessellation partition mode", 0)?;
-        tdesc.factor_format = enum_of::<metal::TessellationFactorFormat>(td.factor_format, "tessellation factor format", 0)?;
-        tdesc.factor_step_function = enum_of::<metal::TessellationFactorStepFunction>(td.factor_step_function, "tessellation factor step", 0)?;
-        tdesc.output_winding_order = enum_of::<metal::Winding>(td.output_winding_order, "tessellation winding", 0)?;
-        tdesc.control_point_index_type = enum_of::<metal::TessellationControlPointIndexType>(td.control_point_index_type, "tessellation control point index type", 0)?;
+        tdesc.partition_mode = enum_of::<metal::TessellationPartitionMode>(
+            td.partition_mode,
+            "tessellation partition mode",
+            0,
+        )?;
+        tdesc.factor_format = enum_of::<metal::TessellationFactorFormat>(
+            td.factor_format,
+            "tessellation factor format",
+            0,
+        )?;
+        tdesc.factor_step_function = enum_of::<metal::TessellationFactorStepFunction>(
+            td.factor_step_function,
+            "tessellation factor step",
+            0,
+        )?;
+        tdesc.output_winding_order =
+            enum_of::<metal::Winding>(td.output_winding_order, "tessellation winding", 0)?;
+        tdesc.control_point_index_type = enum_of::<metal::TessellationControlPointIndexType>(
+            td.control_point_index_type,
+            "tessellation control point index type",
+            0,
+        )?;
         tdesc.factor_scale_enabled = td.factor_scale_enabled != 0;
         rpd.tessellation = Some(tdesc);
         if td.nvattr > 0 || td.nvlayout > 0 {
             let mut vd = VertexDescriptor::new();
             if td.nvattr > 0 && !td.vattrs.is_null() {
                 for a in std::slice::from_raw_parts(td.vattrs, td.nvattr as usize) {
-                    let fmt = enum_of::<metal::VertexFormat>(a.format, "vertex format", a.index as usize)?;
-                    vd.attributes.insert(a.index, VertexAttributeDescriptor::new(fmt, a.offset, a.buffer_index));
+                    let fmt = enum_of::<metal::VertexFormat>(
+                        a.format,
+                        "vertex format",
+                        a.index as usize,
+                    )?;
+                    vd.attributes.insert(
+                        a.index,
+                        VertexAttributeDescriptor::new(fmt, a.offset, a.buffer_index),
+                    );
                 }
             }
             if td.nvlayout > 0 && !td.vlayouts.is_null() {
                 for l in std::slice::from_raw_parts(td.vlayouts, td.nvlayout as usize) {
-                    let stride = if l.stride == u32::MAX { None } else { Some(l.stride) };
+                    let stride = if l.stride == u32::MAX {
+                        None
+                    } else {
+                        Some(l.stride)
+                    };
                     let mut ld = VertexBufferLayoutDescriptor::new(stride);
-                    ld.step_function = enum_of::<metal::VertexStepFunction>(l.step_function, "vertex step function", l.buffer_index as usize)?;
+                    ld.step_function = enum_of::<metal::VertexStepFunction>(
+                        l.step_function,
+                        "vertex step function",
+                        l.buffer_index as usize,
+                    )?;
                     ld.step_rate = l.step_rate;
                     vd.layouts.insert(l.buffer_index, ld);
                 }
@@ -422,19 +409,16 @@ pub unsafe extern "C" fn rn_air_translate_tessellation_pipeline_v1(
         let pipe = dev
             .compile_render_pipeline(&rpd, &Budget::standard())
             .map_err(|e| format!("tessellation pipeline: {e}"))?;
-        check_layout_supported(&pipe.layout, RN_AIR_VERTEX, false)?;
+        check_layout_supported(&pipe.layout)?;
         let Some(tstate) = pipe.graphics.tessellation else {
             return Err("vertex function is not a post-tessellation patch function".into());
         };
-        let mut uses_heap = false;
         let mut vs_words = None;
         let mut tcs_words = None;
         let mut tes_words = None;
         let mut fs_words = None;
         for st in &pipe.stages {
-            let mut words = st.spirv.to_vec();
-            let (_dec, heap) = bindless::remap_sets_and_heap(&mut words, 0, &pipe.layout)?;
-            uses_heap |= heap;
+            let words = st.spirv.to_vec();
             match st.stage {
                 vk::ShaderStage::VERTEX => vs_words = Some(words),
                 vk::ShaderStage::TESSELLATION_CONTROL => tcs_words = Some(words),
@@ -444,15 +428,18 @@ pub unsafe extern "C" fn rn_air_translate_tessellation_pipeline_v1(
             }
         }
         let (Some(vw), Some(tcw), Some(tew)) = (vs_words, tcs_words, tes_words) else {
-            return Err("tessellation pipeline did not produce vertex + control + evaluation stages".into());
+            return Err(
+                "tessellation pipeline did not produce vertex + control + evaluation stages".into(),
+            );
         };
-        let push_list: Vec<_> = pipe.interface.push.iter().map(|p| (p, p.stage)).collect();
+        let push_list: Vec<_> = pipe.interface.push.iter().collect();
         let (refl, push_bytes) =
-            reflect_unified_pipeline(&pipe.layout, &pipe.interface.slots, &push_list, uses_heap, true)?;
+            reflect_unified_pipeline(&pipe.layout, &pipe.interface.slots, &push_list, true)?;
+        let set_mask = bindless::layout_set_mask(&pipe.layout);
         fill_info(&mut (*out).info, &refl);
         (*out).patch_control_points = tstate.patch_control_points;
         (*out).tess_push_offset = tstate.push_offset;
-        (*out).uses_heap = u32::from(uses_heap);
+        (*out).uses_heap = u32::from((set_mask & (1u32 << bindless::RN_IDENTITY_SET)) != 0);
         (*out).push_bytes = push_bytes;
         export_spirv(vw, &mut (*out).vs_spirv, &mut (*out).vs_bytes);
         export_spirv(tcw, &mut (*out).tcs_spirv, &mut (*out).tcs_bytes);
@@ -506,7 +493,8 @@ pub unsafe extern "C" fn rn_air_translate_mesh_pipeline_v1(
             mpd.fragment = Some(build_stage_source(&*fs)?);
         }
         if !rs.is_null() {
-            let (atts, rounding, _ds, sample_count, raster_en, a2c, _call_depth) = parse_render_state(rs)?;
+            let (atts, rounding, _ds, sample_count, raster_en, a2c, _call_depth) =
+                parse_render_state(rs)?;
             mpd.color_attachments = atts;
             mpd.texture_write_rounding_mode = rounding;
             mpd.raster_sample_count = sample_count;
@@ -527,29 +515,34 @@ pub unsafe extern "C" fn rn_air_translate_mesh_pipeline_v1(
             if md.max_mesh_grid > 0 {
                 mpd.max_total_threadgroups_per_mesh_grid = Some(md.max_mesh_grid);
             }
-            mpd.object_threadgroup_size_is_multiple_of_thread_execution_width = md.object_multiple_of_width != 0;
-            mpd.mesh_threadgroup_size_is_multiple_of_thread_execution_width = md.mesh_multiple_of_width != 0;
-            if md.req_object_threads[0] > 0 && md.req_object_threads[1] > 0 && md.req_object_threads[2] > 0 {
+            mpd.object_threadgroup_size_is_multiple_of_thread_execution_width =
+                md.object_multiple_of_width != 0;
+            mpd.mesh_threadgroup_size_is_multiple_of_thread_execution_width =
+                md.mesh_multiple_of_width != 0;
+            if md.req_object_threads[0] > 0
+                && md.req_object_threads[1] > 0
+                && md.req_object_threads[2] > 0
+            {
                 mpd.required_threads_per_object_threadgroup = Some(md.req_object_threads);
             }
-            if md.req_mesh_threads[0] > 0 && md.req_mesh_threads[1] > 0 && md.req_mesh_threads[2] > 0 {
+            if md.req_mesh_threads[0] > 0
+                && md.req_mesh_threads[1] > 0
+                && md.req_mesh_threads[2] > 0
+            {
                 mpd.required_threads_per_mesh_threadgroup = Some(md.req_mesh_threads);
             }
         }
         let pipe = dev
             .compile_mesh_pipeline(&mpd, &Budget::standard())
             .map_err(|e| format!("mesh pipeline: {e}"))?;
-        check_layout_supported(&pipe.layout, RN_AIR_FRAGMENT, false)?;
-        let mut uses_heap = false;
+        check_layout_supported(&pipe.layout)?;
         let mut ts_words = None;
         let mut ms_words = None;
         let mut fs_words = None;
         let mut obj_specs = [u32::MAX; 4];
         let mut mesh_specs = [u32::MAX; 4];
         for st in &pipe.stages {
-            let mut words = st.spirv.to_vec();
-            let (_dec, heap) = bindless::remap_sets_and_heap(&mut words, 0, &pipe.layout)?;
-            uses_heap |= heap;
+            let words = st.spirv.to_vec();
             match st.stage {
                 vk::ShaderStage::TASK_EXT => {
                     obj_specs = extract_local_spec_ids(&st.specialization);
@@ -564,22 +557,27 @@ pub unsafe extern "C" fn rn_air_translate_mesh_pipeline_v1(
             }
         }
         let Some(mw) = ms_words else {
-            return Err("mesh pipeline requires native VK_EXT_mesh_shader (no MESH_EXT stage emitted)".into());
+            return Err(
+                "mesh pipeline requires native VK_EXT_mesh_shader (no MESH_EXT stage emitted)"
+                    .into(),
+            );
         };
-        let push_list: Vec<_> = pipe.interface.push.iter().map(|p| (p, p.stage)).collect();
+        let push_list: Vec<_> = pipe.interface.push.iter().collect();
         let (refl, push_bytes) =
-            reflect_unified_pipeline(&pipe.layout, &pipe.interface.slots, &push_list, uses_heap, true)?;
+            reflect_unified_pipeline(&pipe.layout, &pipe.interface.slots, &push_list, true)?;
+        let set_mask = bindless::layout_set_mask(&pipe.layout);
         fill_info(&mut (*out).info, &refl);
-        if let Some(mi) = pipe.mesh_info {
-            (*out).object_thread_execution_width = mi.object_thread_execution_width;
-            (*out).mesh_thread_execution_width = mi.mesh_thread_execution_width;
-            (*out).max_total_threads_per_object_threadgroup = mi.max_total_threads_per_object_threadgroup;
-            (*out).max_total_threads_per_mesh_threadgroup = mi.max_total_threads_per_mesh_threadgroup;
-            (*out).max_total_threadgroups_per_mesh_grid = mi.max_total_threadgroups_per_mesh_grid;
+        (*out).object_thread_execution_width = 32;
+        (*out).mesh_thread_execution_width = 32;
+        if !mesh_desc.is_null() {
+            let md = &*mesh_desc;
+            (*out).max_total_threads_per_object_threadgroup = md.max_object_threads;
+            (*out).max_total_threads_per_mesh_threadgroup = md.max_mesh_threads;
+            (*out).max_total_threadgroups_per_mesh_grid = md.max_mesh_grid;
         }
         (*out).object_local_spec_ids = obj_specs;
         (*out).mesh_local_spec_ids = mesh_specs;
-        (*out).uses_heap = u32::from(uses_heap);
+        (*out).uses_heap = u32::from((set_mask & (1u32 << bindless::RN_IDENTITY_SET)) != 0);
         (*out).push_bytes = push_bytes;
         if let Some(tw) = ts_words {
             export_spirv(tw, &mut (*out).ts_spirv, &mut (*out).ts_bytes);
@@ -644,26 +642,24 @@ pub unsafe extern "C" fn rn_air_translate_tile_pipeline_v1(
         let pipe = dev
             .compile_tile_pipeline(&tpd, &Budget::standard())
             .map_err(|e| format!("tile pipeline: {e}"))?;
-        check_layout_supported(&pipe.layout, RN_AIR_KERNEL, false)?;
-        let mut words = pipe.stage.spirv.to_vec();
-        let (_dec, uses_heap) = bindless::remap_sets_and_heap(&mut words, 0, &pipe.layout)?;
-        let push_list: Vec<_> = pipe.interface.push.iter().map(|p| (p, p.stage)).collect();
+        check_layout_supported(&pipe.layout)?;
+        let words = pipe.stage.spirv.to_vec();
+        let push_list: Vec<_> = pipe.interface.push.iter().collect();
         let (refl, _push_bytes) =
-            reflect_unified_pipeline(&pipe.layout, &pipe.interface.slots, &push_list, uses_heap, false)?;
+            reflect_unified_pipeline(&pipe.layout, &pipe.interface.slots, &push_list, false)?;
+        let set_mask = bindless::layout_set_mask(&pipe.layout);
         fill_info(&mut (*out).info, &refl);
         (*out).max_total_threads_per_threadgroup = pipe.metal_info.max_total_threads_per_threadgroup;
         (*out).thread_execution_width = pipe.metal_info.thread_execution_width;
         (*out).local_spec_ids = extract_local_spec_ids(&pipe.stage.specialization);
         for c in &pipe.stage.specialization.constants {
             match c.key {
-                SpecKey::RenderAreaWidth => (*out).render_area_spec_ids[0] = c.id,
-                SpecKey::RenderAreaHeight => (*out).render_area_spec_ids[1] = c.id,
                 SpecKey::ImageblockWidth => (*out).imageblock_spec_ids[0] = c.id,
                 SpecKey::ImageblockHeight => (*out).imageblock_spec_ids[1] = c.id,
                 _ => {}
             }
         }
-        (*out).uses_heap = u32::from(uses_heap);
+        (*out).uses_heap = u32::from((set_mask & (1u32 << bindless::RN_IDENTITY_SET)) != 0);
         export_spirv(words, &mut (*out).spirv, &mut (*out).spirv_bytes);
         Ok(())
     })();

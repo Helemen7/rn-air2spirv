@@ -3,43 +3,31 @@
 //! four samples, alpha to coverage off and on, on committed profiles.
 //!
 //! Vulkan specifies no algorithm for converting the alpha to a coverage mask, where Metal's
-//! coverage is its own (a 2x2 ordered dither at two and four samples, measured on an Apple M3 Max
-//! by `runtime_lane::alpha_coverage`), so a pipeline that covers by alpha
+//! coverage is its own (a 2x2 ordered dither at two and four samples, measured on an Apple M3
+//! Max), so a pipeline that covers by alpha
 //! (`GraphicsState::alpha_to_coverage`) records `PrecisionNote::DeviceAlphaCoverage` on its
-//! fragment stage, and the vertex stage records none; on a profile measured to cover as Metal
-//! does (`DriverDeviation::MetalAlphaCoverage`: `moltenvk-m3`, MoltenVK on the M3 Max's macOS 27
-//! identity) it records no note and requires `VkProperty::MetalAlphaCoverage` in its place. A
-//! pipeline without alpha to coverage records neither, and requires no such property.
+//! fragment stage on every profile, and the vertex stage records none. A pipeline without alpha
+//! to coverage records no note.
 
 use crate::budget::Budget;
-use crate::device::requirements::VkProperty;
-use crate::device::{Device, DevicePolicy};
-use crate::error::DriverDeviation;
+use crate::device::Device;
 use crate::library::Library;
 use crate::metal::PixelFormat;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::descriptor::{ColorAttachmentDescriptor, RenderPipelineDescriptor};
-use crate::pipeline::testing::{description, engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{description, engine_dir, llvm_assemble};
 use crate::pipeline::{FunctionDescriptor, StageSource};
 use crate::vk;
 
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("a8r_targets.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected a8r_targets.ll: {why}"),
-    }
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("a8r_targets.ll"))
 }
 
 /// On each profile a pipeline that covers by alpha records `DeviceAlphaCoverage` on its fragment
-/// stage alone, but where the profile takes `MetalAlphaCoverage`, which requires the property
-/// instead; without alpha to coverage it records and requires neither (the module docs).
+/// stage alone; without alpha to coverage it records no note (the module docs).
 #[test]
 fn a_pipeline_covering_by_alpha_notes_the_device_s_coverage() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let library = Library::from_air(&bc).expect("library");
     let function = |name| {
         StageSource::Function(FunctionDescriptor::new(
@@ -53,15 +41,8 @@ fn a_pipeline_covering_by_alpha_notes_the_device_s_coverage() {
         "intel-irisxe-anv",
         "nvidia-rtx5080-laptop",
     ] {
-        let dev = Device::new(
-            description(stem).expect("committed description"),
-            DevicePolicy::default(),
-        )
-        .expect("device");
-        let metal = dev
-            .profile()
-            .takes_driver_deviation(DriverDeviation::MetalAlphaCoverage);
-        assert_eq!(metal, stem == "moltenvk-m3", "{stem}");
+        let dev = Device::from_queries(description(stem).expect("committed description"))
+            .expect("device");
         for samples in [1, 4] {
             for coverage in [false, true] {
                 let what = format!("{stem} {samples} samples, alpha to coverage {coverage}");
@@ -81,21 +62,12 @@ fn a_pipeline_covering_by_alpha_notes_the_device_s_coverage() {
                         stage
                             .precision_notes
                             .contains(&PrecisionNote::DeviceAlphaCoverage),
-                        fragment && coverage && !metal,
+                        fragment && coverage,
                         "{what}, {:?}: {:?}",
                         stage.stage,
                         stage.precision_notes
                     );
                 }
-                assert_eq!(
-                    pipeline
-                        .requirements
-                        .properties
-                        .contains(&VkProperty::MetalAlphaCoverage),
-                    coverage && metal,
-                    "{what}: {:?}",
-                    pipeline.requirements.properties
-                );
             }
         }
     }

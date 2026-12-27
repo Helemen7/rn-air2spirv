@@ -1,68 +1,36 @@
-//! The synthesized vertex stage of an emulated mesh function's pipeline.
+//! A mesh render pipeline's link: its mesh function's payload holds its object function's, and a
+//! pipeline without an object function draws through a launcher ([`Launcher`]).
 //!
-//! On a device without `VK_EXT_mesh_shader` a mesh function is a compute entry that writes each
-//! of its threadgroups' vertices and primitives to the draw's records
-//! ([`MeshRecords`], `SyntheticBinding::MeshRecords`; `lower::mesh` writes them). The pipeline
-//! draws them through a vertex stage link adds after the mesh stage ([`vertex_module`]): the
-//! draw is a non-indexed draw of `T · NP · k` vertices (`T` the draw's mesh threadgroups, `NP`
-//! the mesh type's primitives, `k` a primitive's indices) as a list of the mesh's topology
-//! ([`MeshRecords::topology`]), and vertex `v` is corner `c` of slot `s` of threadgroup `g`
-//! (`v = (g · NP + s) · k + c`), whose records begin at the draw's first word (word
-//! `RECORDS_BASE` of its work buffer, `SyntheticBinding::MeshWork`) plus `g` threadgroups'
-//! words. It reads the slot's primitive record and the record of the vertex the corner's index
-//! names, and writes:
-//!
-//! - `Position` from the vertex's position, and `PointSize` (a point mesh's, or a mesh's that
-//!   writes it) from its point size, 1.0 where it writes none;
-//! - `ClipDistance` from its clip distances, and `Layer` and `ViewportIndex` from the
-//!   primitive's;
-//! - each user varying from its record, the vertex's or, for primitive data and the raw indices,
-//!   the primitive's at every corner: the fragment function reads those flat
-//!   (`StageIoPlan::flat_primitive_inputs`), so whichever corner provokes, the primitive's value
-//!   is read.
-//!
-//! A slot at or past the threadgroup's count, a slot whose primitive is culled, and a slot with
-//! an index at or past `NV` draw nothing: every corner lies at [`FAR`], wholly outside the clip
-//! volume, and reads vertex 0's record instead (Vulkan defines no index past the mesh's vertices
-//! either). Vulkan's primitive order for the draw is the vertices' order: threadgroup by
-//! threadgroup in their linear order, slot by slot, which is the order Metal draws a mesh draw's
-//! primitives in.
-//!
-//! Under `VariantKey::mesh_last_first` (a draw under Apple's last provoking vertex on a device
-//! that takes flat inputs from the first) vertex `v` reads corner `(c + k - 1) mod k` instead:
-//! each primitive is drawn from Metal's last index first, a triangle `(i0, i1, i2)` as
-//! `(i2, i0, i1)`, which keeps its winding, and a line `(i0, i1)` as `(i1, i0)`, so its flat
-//! inputs are its last vertex's, as Metal's are at mode 1 (Metal probe: a mesh triangle's flat
-//! input from its last index).
-//!
-//! The records do not hold the primitive id: a fragment function that reads `[[primitive_id]]`
-//! behind an emulated mesh function is not implemented ([`records`]), since the vertex stage's
-//! primitives are counted across the draw.
+//! **The launcher.** Metal draws a mesh function without an object function over a grid the draw
+//! names, directly or in an indirect buffer, and draws nothing for one past its limits on a mesh
+//! grid (`bind::mesh_arguments`, as the M3 measured). Vulkan's `vkCmdDrawMeshTasksEXT` and its
+//! indirect form take a grid only within the device's mesh limits, and an indirect grid's counts
+//! are the GPU's. So such a pipeline's first stage is a task stage link adds: one invocation that
+//! reads the draw's three group counts at the address its draw pushes
+//! (`PushField::GroupCountsAddress`, Metal's `MTLDispatchThreadgroupsIndirectArguments` layout:
+//! an indirect buffer's place, or counts a direct draw writes) and emits that mesh grid where it
+//! lies within Metal's limits and the device's mesh limits, and no mesh threadgroup past them, as
+//! an object function's wrapper does (`lower::mesh`). Every draw of the pipeline, direct or
+//! indirect, is one task workgroup, `vkCmdDrawMeshTasksEXT(1, 1, 1)`, in its pass and in order,
+//! with no write before it; the mesh function's grid is the one emitted. Where the mesh function
+//! reads a payload, the launcher emits an arena of its size, never written: Metal gives a mesh
+//! function without an object function no payload contents.
 
+use crate::bind::mesh_arguments::{METAL_MESH_GRID_AXIS, METAL_MESH_GRID_TOTAL};
 use crate::budget::Meter;
 use crate::device::requirements::Requirements;
 use crate::device::DeviceProfile;
-use crate::error::{Error, Feature, InternalError, InternalKind, RuntimeInput, Unsupported};
-pub use crate::lower::mesh::{RECORDS_SLOT, WORK_SLOT};
-use crate::pipeline::artifact::{Reconvergence, SpecializationLayout, StageModule, StrategyCensus};
-use crate::pipeline::interface::{MeshRecords, RecordField, RecordValue, StageInterface};
-use crate::pipeline::stage_io::{IoNumeric, StageBuiltin};
-use crate::pipeline::sym::Stage;
-use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+use crate::error::{Error, Feature, RuntimeInput};
+use crate::lower::mesh::bounded_grid;
+use crate::pipeline::artifact::StageModule;
+use crate::pipeline::interface::{PlacedField, PushLoc, PushPlacement, StageInterface};
+use crate::pipeline::layout::PushConstantRange;
+use crate::pipeline::sym::{PushField, Stage};
+use crate::spirv::builder::ModuleBuilder;
 use crate::spirv::error::BResult;
-use crate::spirv::ids::{GlobalId, TypeId, Value};
-use crate::spirv::ir::{
-    natural_layout, BinOp, ConstBits, Constant, ConvOp, ExecModel, IoDecor, IoDir, LayoutRule,
-    MemAccess, StorageClass, Type, TypedModule,
-};
-use crate::spirv::serialize::{SymbolTable, ENTRY_NAME};
-use crate::spv::BuiltIn as B;
+use crate::spirv::ir::{BinOp, ExecMode, ExecModel, MemAccess, Type, TypedModule};
+use crate::spirv::serialize::SymbolTable;
 use crate::vk;
-
-/// Where a corner that draws nothing lies, in clip coordinates of `w` 1: `x` and `y` this far
-/// past the clip volume, so every primitive of such corners lies wholly outside it, a point or a
-/// wide line included.
-pub const FAR: f32 = 65536.0;
 
 /// The payload check of the mesh render pipeline of stages `ifaces`: its mesh function's payload
 /// arena holds at least its object function's (`StageInterface::payload`,
@@ -82,317 +50,134 @@ pub fn payload(ifaces: &[&StageInterface]) -> Result<(), Error> {
     }
 }
 
-/// The records of the mesh render pipeline of stages `ifaces` whose mesh function is emulated
-/// (`StageInterface::mesh_records`); `None` where its mesh function is not. A fragment function
-/// that reads `[[primitive_id]]` behind an emulated mesh function is
-/// `NotImplemented(MeshShading)` (the module docs).
-pub fn records(ifaces: &[&StageInterface]) -> Result<Option<MeshRecords>, Error> {
-    let Some(r) = ifaces.iter().find_map(|i| i.mesh_records.as_ref()) else {
-        return Ok(None);
-    };
-    let reads_id = ifaces.iter().any(|i| {
-        i.stage == Stage::Fragment
-            && (i.io.builtins.contains(&StageBuiltin::PrimitiveId)
-                || i.io
-                    .inputs
-                    .iter()
-                    .any(|v| v.role == crate::pipeline::stage_io::IoRole::PrimitiveId))
-    });
-    if reads_id {
-        return Err(Unsupported::not_implemented(Feature::MeshShading).into());
-    }
-    // An object threadgroup's slot holds the larger of the object and mesh functions' payloads
-    // (Metal links payloads of different sizes).
-    let payload = ifaces
-        .iter()
-        .filter_map(|i| i.emulated_payload)
-        .max()
-        .unwrap_or(0);
-    let slot_words = crate::lower::mesh::work::GRID
-        .checked_add(payload)
-        .ok_or_else(|| {
-            Error::Internal(InternalError::new(
-                InternalKind::Invariant,
-                "mesh records: a payload past the slot's word range".to_owned(),
-            ))
-        })?;
-    Ok(Some(MeshRecords {
-        slot_words,
-        ..r.clone()
-    }))
+/// The launcher of a mesh render pipeline without an object function (the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Launcher {
+    /// The push offset of its one field, `PushField::GroupCountsAddress`.
+    pub push_offset: u32,
+    /// The mesh function's payload arena's bytes (`StageInterface::payload`), which the launcher
+    /// emits unwritten; `None` where the mesh function has no payload.
+    pub payload: Option<u32>,
+    /// The most mesh threadgroups along each axis and in all of a grid it launches: Metal's
+    /// limits on a mesh grid, within the device's mesh limits.
+    pub limits: ([u32; 3], u32),
 }
 
-/// The synthesized vertex stage of records `r`, each primitive drawn from its last index first
-/// where `last_first`, as a final module under link table `table`, with its module's
-/// requirements: verified by the owned verifier, serialized, and relocated, as a compiled
-/// function's module is.
-pub fn synthesized_stage(
-    r: &MeshRecords,
-    last_first: bool,
-    table: &impl SymbolTable,
-    p: &DeviceProfile,
-    m: &mut Meter,
-) -> Result<(StageModule, Requirements), Error> {
-    let module = vertex_module(r, last_first)?;
-    let stats = crate::spirv::verify::verify(&module, p, m)?;
-    let module = crate::spirv::serialize::serialize_for(module, p)?;
-    let words = crate::spirv::serialize::relocate(&module, table)?;
-    Ok((
-        StageModule {
-            stage: vk::ShaderStage::VERTEX,
-            entry_point: ENTRY_NAME.to_owned(),
-            spirv: words.into(),
-            specialization: SpecializationLayout::default(),
-            required_subgroup_size: None,
-            stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
-            reconvergence: Reconvergence::Guaranteed,
-            precision_notes: Vec::new(),
-            strategies: StrategyCensus::default(),
-            constant_blob: None,
-            rounded_colors: Vec::new(),
-            specialized_notes: Vec::new(),
-            own_pixel_textures: Vec::new(),
-            snapshot_textures: Vec::new(),
-            snapshot_refusals: Vec::new(),
-            level_reads: Vec::new(),
-            private_bytes: 0,
-            stats,
-        },
-        module.requirements,
-    ))
-}
+impl Launcher {
+    /// The bytes of its push range: the counts' address.
+    pub const PUSH_BYTES: u32 = 8;
 
-fn ku(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<Value> {
-    let c = fb.u32_const(v)?;
-    fb.module().const_value(c)
-}
-
-fn kf(fb: &mut FunctionBuilder<'_>, v: f32) -> BResult<Value> {
-    let ty = fb.module().ty(Type::Float { width: 32 })?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(u64::from(v.to_bits())),
-    })?;
-    fb.module().const_value(c)
-}
-
-/// Word `at` of the records.
-fn word(fb: &mut FunctionBuilder<'_>, records: GlobalId, at: Value) -> BResult<Value> {
-    let zero = ku(fb, 0)?;
-    let base = fb.module().global_value(records)?;
-    let ptr = fb.access_chain(base, &[zero, at])?;
-    fb.load(ptr, MemAccess::default())
-}
-
-/// The scalar type of `numeric`.
-fn scalar(mb: &mut ModuleBuilder, numeric: IoNumeric) -> BResult<TypeId> {
-    match numeric {
-        IoNumeric::Float => mb.ty(Type::Float { width: 32 }),
-        IoNumeric::Sint => mb.ty(Type::Int {
-            width: 32,
-            signed: true,
-        }),
-        IoNumeric::Uint => mb.ty(Type::Int {
-            width: 32,
-            signed: false,
-        }),
-    }
-}
-
-/// The lanes of field `f` of the record at word `record`, each of its numeric type.
-fn lanes(
-    fb: &mut FunctionBuilder<'_>,
-    records: GlobalId,
-    record: Value,
-    f: &RecordField,
-) -> BResult<Vec<Value>> {
-    let ty = scalar(fb.module(), f.numeric)?;
-    let mut out = Vec::with_capacity(f.words as usize);
-    for j in 0..f.words {
-        let off = ku(fb, f.offset + j)?;
-        let at = fb.binary(BinOp::IAdd, record, off)?;
-        let w = word(fb, records, at)?;
-        out.push(match f.numeric {
-            IoNumeric::Uint => w,
-            IoNumeric::Float | IoNumeric::Sint => fb.convert(ConvOp::Bitcast, w, ty)?,
+    /// The launcher of the mesh render pipeline of stages `ifaces`, its push range placed beside
+    /// `ranges` (which it joins) at the first offset none covers (`tessellation::push_offset`);
+    /// `None` for a pipeline with an object function.
+    ///
+    /// Err: `Unsupported{MeshShading}` needing a larger `maxPushConstantsSize` where no offset
+    /// within it is free.
+    pub fn plan(
+        ifaces: &[&StageInterface],
+        ranges: &mut Vec<PushConstantRange>,
+        p: &DeviceProfile,
+    ) -> Result<Option<Launcher>, Error> {
+        if ifaces.iter().any(|i| i.stage == Stage::Object) {
+            return Ok(None);
+        }
+        let payload = (ifaces.iter())
+            .find(|i| i.stage == Stage::Mesh)
+            .and_then(|i| i.payload);
+        let push_offset = super::tessellation::push_offset(
+            ranges,
+            (Self::PUSH_BYTES, Self::PUSH_BYTES),
+            Feature::MeshShading,
+            p,
+        )?;
+        ranges.push(PushConstantRange {
+            stages: vk::ShaderStageFlags::TASK_EXT,
+            offset: push_offset,
+            size: Self::PUSH_BYTES,
         });
+        let limits = &p.fields().limits.mesh;
+        Ok(Some(Launcher {
+            push_offset,
+            payload,
+            limits: (
+                (limits.max_mesh_work_group_count).map(|axis| axis.min(METAL_MESH_GRID_AXIS)),
+                (limits.max_mesh_work_group_total_count).min(METAL_MESH_GRID_TOTAL),
+            ),
+        }))
     }
-    Ok(out)
-}
 
-/// What one field becomes: the output it is stored to and that output's type.
-struct Out<'r> {
-    field: &'r RecordField,
-    global: GlobalId,
-    ty: TypeId,
-}
+    /// Its push field, as the pipeline interface's placement of an object-stage range: the task
+    /// stage stands in the object function's place.
+    pub fn placement(&self) -> PushPlacement {
+        PushPlacement {
+            stage: Stage::Object,
+            fields: vec![PlacedField {
+                field: PushField::GroupCountsAddress,
+                loc: PushLoc::Push {
+                    offset: self.push_offset,
+                },
+                size: Self::PUSH_BYTES,
+            }],
+            push_range: Some((self.push_offset, Self::PUSH_BYTES)),
+            argument_table_size: 0,
+            tail_word: None,
+        }
+    }
 
-/// The synthesized vertex stage of records `r`, each primitive drawn from its last index first
-/// where `last_first` (the module docs).
-pub fn vertex_module(r: &MeshRecords, last_first: bool) -> BResult<TypedModule> {
-    let mut mb = ModuleBuilder::new();
-    let u32_ = scalar(&mut mb, IoNumeric::Uint)?;
-    let f32_ = scalar(&mut mb, IoNumeric::Float)?;
-    let vec4 = mb.ty(Type::Vector { elem: f32_, len: 4 })?;
-    let void = mb.ty(Type::Void)?;
-    let words = mb.ty(Type::RuntimeArray {
-        elem: u32_,
-        stride: Some(4),
-    })?;
-    let layout = natural_layout(mb.types(), LayoutRule::Std430, true, &[words])?;
-    let block = mb.ty(Type::Struct {
-        members: [words].into(),
-        layout: Some(layout),
-    })?;
-    let records = mb.resource(RECORDS_SLOT, StorageClass::StorageBuffer, block)?;
-    let work = mb.resource(WORK_SLOT, StorageClass::StorageBuffer, block)?;
-    let vertex_index = mb.builtin(B::VertexIndex, IoDir::Input, u32_)?;
-    let position = mb.builtin(B::Position, IoDir::Output, vec4)?;
-    let find = |value: RecordValue| r.fields.iter().find(|f| f.value == value);
-    let position_field = find(RecordValue::Position);
-    let culled_field = find(RecordValue::Culled);
-    let size_field = find(RecordValue::PointSize);
-    // A point list needs its point sizes; a mesh that writes them has them in any topology.
-    let point_size = if r.corners == 1 || size_field.is_some() {
-        Some(mb.builtin(B::PointSize, IoDir::Output, f32_)?)
-    } else {
-        None
-    };
-    let mut outs = Vec::new();
-    for f in &r.fields {
-        let (global, ty) = match &f.value {
-            RecordValue::Position | RecordValue::PointSize | RecordValue::Culled => continue,
-            RecordValue::ClipDistance => {
-                let len = mb.constant(Constant::Scalar {
-                    ty: u32_,
-                    bits: ConstBits(u64::from(f.words)),
-                })?;
-                let ty = mb.ty(Type::Array {
-                    elem: f32_,
-                    len,
-                    stride: None,
-                })?;
-                (mb.builtin(B::ClipDistance, IoDir::Output, ty)?, ty)
-            }
-            RecordValue::Layer => (mb.builtin(B::Layer, IoDir::Output, u32_)?, u32_),
-            RecordValue::ViewportIndex => {
-                (mb.builtin(B::ViewportIndex, IoDir::Output, u32_)?, u32_)
-            }
-            RecordValue::Varying(key) => {
-                let elem = scalar(&mut mb, f.numeric)?;
-                let ty = match f.words {
-                    1 => elem,
-                    n => mb.ty(Type::Vector { elem, len: n as u8 })?,
-                };
-                (
-                    mb.io(key.clone(), IoDir::Output, ty, IoDecor::default())?,
-                    ty,
-                )
-            }
+    /// Its task stage as a final module under link table `table`, with the requirements of its
+    /// module: verified by the owned verifier, serialized and relocated, as a compiled function's
+    /// module is.
+    pub fn stage(
+        &self,
+        table: &impl SymbolTable,
+        p: &DeviceProfile,
+        m: &mut Meter,
+    ) -> Result<(StageModule, Requirements), Error> {
+        super::synthesized(self.module()?, vk::ShaderStage::TASK_EXT, table, p, m)
+    }
+
+    /// Its `TaskEXT` entry: one invocation that loads the counts at the pushed address, holds them
+    /// within [`limits`](Self::limits) (none past them) and emits them with the payload.
+    fn module(&self) -> BResult<TypedModule> {
+        let mut mb = ModuleBuilder::new();
+        let u32_ = mb.uint_ty(32)?;
+        let u64_ = mb.uint_ty(64)?;
+        let field = mb.push_member(PushField::GroupCountsAddress, u64_, self.push_offset)?;
+        let push = mb.push_global()?;
+        let payload = match self.payload {
+            Some(bytes) => crate::memory::arena::declare_payload(&mut mb, u64::from(bytes))?.global,
+            None => None,
         };
-        outs.push(Out {
-            field: f,
-            global,
-            ty,
-        });
+        let void = mb.ty(Type::Void)?;
+        let mut fb = mb.function(void)?;
+        let base = fb.module().global_value(push)?;
+        let member = fb.u32_value(field.index)?;
+        let at = fb.access_chain(base, &[member])?;
+        let address = fb.load(at, MemAccess::default())?;
+        let mut counts = Vec::with_capacity(3);
+        for word in 0..3u64 {
+            let at = match word {
+                0 => address,
+                word => {
+                    let offset = fb.u64_value(4 * word)?;
+                    fb.binary(BinOp::IAdd, address, offset)?
+                }
+            };
+            let place = fb.device_place(at, u32_)?;
+            let access = MemAccess {
+                aligned: Some(4),
+                ..MemAccess::default()
+            };
+            counts.push(fb.load(place, access)?);
+        }
+        let [x, y, z] = bounded_grid(&mut fb, [counts[0], counts[1], counts[2]], self.limits)?;
+        fb.emit_mesh_tasks(x, y, z, payload)?;
+        let f = fb.finish()?;
+        mb.entry(
+            ExecModel::TaskEXT,
+            f,
+            vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
+        )?;
+        mb.finalize()
     }
-    let mut fb = mb.function(void)?;
-    let p = fb.module().global_value(vertex_index)?;
-    let v = fb.load(p, MemAccess::default())?;
-    // `v = (g · NP + s) · k + c`.
-    let per_group = ku(&mut fb, r.primitives.saturating_mul(r.corners))?;
-    let k = ku(&mut fb, r.corners)?;
-    let g = fb.binary(BinOp::UDiv, v, per_group)?;
-    let rem = fb.binary(BinOp::UMod, v, per_group)?;
-    let slot = fb.binary(BinOp::UDiv, rem, k)?;
-    let mut corner = fb.binary(BinOp::UMod, rem, k)?;
-    // Drawn from the last index first: corner `(c + k - 1) mod k`.
-    if last_first && r.corners > 1 {
-        let back = ku(&mut fb, r.corners - 1)?;
-        let moved = fb.binary(BinOp::IAdd, corner, back)?;
-        corner = fb.binary(BinOp::UMod, moved, k)?;
-    }
-    // The threadgroup's records, from the draw's first word: within a `u32`, since the binder
-    // binds them whole.
-    let at = ku(&mut fb, crate::lower::mesh::work::RECORDS_BASE)?;
-    let base = word(&mut fb, work, at)?;
-    let group_words = ku(&mut fb, r.group_words() as u32)?;
-    let mine = fb.binary(BinOp::IMul, g, group_words)?;
-    let first = fb.binary(BinOp::IAdd, base, mine)?;
-    let count = word(&mut fb, records, first)?;
-    let primitive_base = ku(&mut fb, r.primitive_base() as u32)?;
-    let stride = ku(&mut fb, r.primitive_words)?;
-    let into = fb.binary(BinOp::IMul, slot, stride)?;
-    let primitives = fb.binary(BinOp::IAdd, first, primitive_base)?;
-    let primitive = fb.binary(BinOp::IAdd, primitives, into)?;
-    let at = fb.binary(BinOp::IAdd, primitive, corner)?;
-    let index = word(&mut fb, records, at)?;
-    let below = fb.binary(BinOp::ULessThan, slot, count)?;
-    let nv = ku(&mut fb, r.vertices)?;
-    let named = fb.binary(BinOp::ULessThan, index, nv)?;
-    let mut drawn = fb.binary(BinOp::LogicalAnd, below, named)?;
-    if let Some(f) = culled_field {
-        let off = ku(&mut fb, f.offset)?;
-        let at = fb.binary(BinOp::IAdd, primitive, off)?;
-        let culled = word(&mut fb, records, at)?;
-        let zero = ku(&mut fb, 0)?;
-        let kept = fb.binary(BinOp::IEqual, culled, zero)?;
-        drawn = fb.binary(BinOp::LogicalAnd, drawn, kept)?;
-    }
-    let zero = ku(&mut fb, 0)?;
-    let index = fb.select(drawn, index, zero)?;
-    let one = ku(&mut fb, 1)?;
-    let vertex_stride = ku(&mut fb, r.vertex_words)?;
-    let into = fb.binary(BinOp::IMul, index, vertex_stride)?;
-    let vertices = fb.binary(BinOp::IAdd, first, one)?;
-    let vertex = fb.binary(BinOp::IAdd, vertices, into)?;
-    // The position, or `FAR` where the corner draws nothing.
-    let written = match position_field {
-        Some(f) => lanes(&mut fb, records, vertex, f)?,
-        None => vec![
-            kf(&mut fb, 0.0)?,
-            kf(&mut fb, 0.0)?,
-            kf(&mut fb, 0.0)?,
-            kf(&mut fb, 1.0)?,
-        ],
-    };
-    let far = [FAR, FAR, 0.0, 1.0];
-    let mut xyzw = Vec::with_capacity(4);
-    for (lane, away) in written.into_iter().zip(far) {
-        let away = kf(&mut fb, away)?;
-        xyzw.push(fb.select(drawn, lane, away)?);
-    }
-    let value = fb.composite_construct(vec4, &xyzw)?;
-    let p = fb.module().global_value(position)?;
-    fb.store(p, value, MemAccess::default())?;
-    if let Some(g) = point_size {
-        let written = match size_field {
-            Some(f) => lanes(&mut fb, records, vertex, f)?,
-            None => Vec::new(),
-        };
-        let size = match written.first() {
-            Some(&size) => size,
-            None => kf(&mut fb, 1.0)?,
-        };
-        let p = fb.module().global_value(g)?;
-        fb.store(p, size, MemAccess::default())?;
-    }
-    for o in &outs {
-        let record = if o.field.per_primitive {
-            primitive
-        } else {
-            vertex
-        };
-        let parts = lanes(&mut fb, records, record, o.field)?;
-        let value = match parts.as_slice() {
-            [one] if !matches!(o.field.value, RecordValue::ClipDistance) => *one,
-            _ => fb.composite_construct(o.ty, &parts)?,
-        };
-        let p = fb.module().global_value(o.global)?;
-        fb.store(p, value, MemAccess::default())?;
-    }
-    fb.ret(None)?;
-    let f = fb.finish()?;
-    mb.entry(ExecModel::Vertex, f, Vec::new())?;
-    mb.finalize()
 }

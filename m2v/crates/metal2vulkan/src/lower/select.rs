@@ -32,42 +32,43 @@
 //! `finish`), the slots' forms, extra transport, and push-table support
 //! (`access::finish_slots`, `access::accept_placement`), and the accumulators of [`SelectCx`]:
 //! descriptor counts per kind ([`DescriptorCounts`]), the simd class, and tangled instructions.
-//! The generic checks over those accumulators (per-stage descriptor limits, the subgroup tier,
-//! the size estimate) stay here.
+//! The generic checks over those accumulators (per-stage descriptor limits and the subgroup
+//! tier) stay here.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::air::abi::{Builtin, ImageblockKind, ParamBinding, ParamRole};
 use crate::air::error::Location;
-use crate::air::intrinsics::{AirIntrinsic, FunctionConstant, FunctionTable, LlvmIntrinsic};
+use crate::air::intrinsics::{AirIntrinsic, FunctionTable, LlvmIntrinsic};
 use crate::air::ir::{
     Body, CastOp, FuncId, Idx, Inst, InstId, InstKind, Type, TypeId, Value, ValueId, ValueIndex,
 };
 use crate::air::Entry;
 use crate::budget::{tree_bytes, Growth, Meter};
 use crate::device::function_storage;
-use crate::device::profile::Limits;
-use crate::device::requirements::{VkFeature, VkLimit};
+use crate::device::requirements::VkLimit;
 use crate::device::subgroup::{self, SimdClass, SubgroupRequirement, Tier};
 use crate::device::DeviceProfile;
 use crate::error::{
-    Capability, DiagName, Error, Feature, InternalError, InternalKind, LowerFamily, Unsupported,
+    invariant, Capability, DiagName, Error, Feature, IdentityCause, ImageblockCause, LowerFamily,
+    Unsupported,
 };
 use crate::lower::dispatch::DispatchPlan;
-use crate::lower::estimate::{self, SizeEstimate};
 use crate::lower::push;
+use crate::lower::simd::uniform::Uniformity;
 use crate::lower::strategy::{FamilyStrategy, Strategy};
 use crate::lower::{
     access, arith, dispatch, fragment, mesh, raytracing, sampler, simd, stage_io, sync,
     tessellation, texture,
 };
-use crate::memory::static_root::{self, MemoryPlan};
-use crate::pipeline::artifact::{PrecisionNote, SpecClause, SpecTest, SpecializedNote};
+use crate::memory::plan::{stage_of, MemoryPlan};
+use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::facts::RuntimeFact;
-use crate::pipeline::interface::{AccessSet, BufferForm, PushPlacement, Window};
+use crate::pipeline::interface::{AccessSet, BufferForm, PushLoc, PushPlacement, Window};
 use crate::pipeline::lower_inputs::LoweringInputs;
-use crate::pipeline::sym::{PushField, SlotRef, SpecKey, Stage};
+use crate::pipeline::sym::{PushField, SlotRef, Stage, VaryingKey};
 use crate::spirv::ids::{DemoteTy, ScalarTy};
 
 /// The per-function lowering inputs: exactly the public projection that is part of the compile key.
@@ -86,9 +87,6 @@ pub enum SelectorForm {
     /// An `i64`: its low word when the high word is 0, else `miss`, a `u32` that is no case
     /// literal of any switch on the value (literals fit 32 bits, WideSwitchLiteral).
     Narrow64 { miss: u32 },
-    /// An `i33`..`i64` held as two words without `shaderInt64`: the low word when the high word is
-    /// 0, else `miss`, as [`SelectorForm::Narrow64`] reads the 64-bit container.
-    Words { miss: u32 },
 }
 
 /// A slot's selected form with its proven use.
@@ -111,7 +109,6 @@ pub struct DescriptorCounts {
     pub storage_buffers: u32,
     pub sampled_images: u32,
     pub storage_images: u32,
-    pub input_attachments: u32,
     /// Fragment color attachments: no descriptor, but they count in `maxPerStageResources`.
     pub color_attachments: u32,
     /// Acceleration structures: their own limit, outside `maxPerStageResources`.
@@ -127,7 +124,6 @@ impl DescriptorCounts {
             storage_buffers: self.storage_buffers.saturating_add(o.storage_buffers),
             sampled_images: self.sampled_images.saturating_add(o.sampled_images),
             storage_images: self.storage_images.saturating_add(o.storage_images),
-            input_attachments: self.input_attachments.saturating_add(o.input_attachments),
             color_attachments: self.color_attachments.saturating_add(o.color_attachments),
             acceleration_structures: self
                 .acceleration_structures
@@ -143,7 +139,6 @@ impl DescriptorCounts {
             self.storage_buffers,
             self.sampled_images,
             self.storage_images,
-            self.input_attachments,
             self.acceleration_structures,
         ]
         .iter()
@@ -158,7 +153,6 @@ impl DescriptorCounts {
             self.storage_buffers,
             self.sampled_images,
             self.storage_images,
-            self.input_attachments,
             self.color_attachments,
         ]
         .iter()
@@ -166,54 +160,37 @@ impl DescriptorCounts {
         .sum()
     }
 
-    /// The first per-stage limit these counts exceed on `limits`: `(limit, required, available)`.
-    pub fn exceeded(&self, limits: &Limits) -> Option<(VkLimit, u64, u64)> {
-        let l = limits;
+    /// The first per-stage limit of `p` these counts are past.
+    pub fn over(&self, p: &DeviceProfile) -> Option<Capability> {
         [
-            (
-                VkLimit::MaxPerStageDescriptorSamplers,
-                u64::from(self.samplers),
-                l.max_per_stage_descriptor_samplers,
-            ),
+            (VkLimit::MaxPerStageDescriptorSamplers, self.samplers),
             (
                 VkLimit::MaxPerStageDescriptorUniformBuffers,
-                u64::from(self.uniform_buffers),
-                l.max_per_stage_descriptor_uniform_buffers,
+                self.uniform_buffers,
             ),
             (
                 VkLimit::MaxPerStageDescriptorStorageBuffers,
-                u64::from(self.storage_buffers),
-                l.max_per_stage_descriptor_storage_buffers,
+                self.storage_buffers,
             ),
             (
                 VkLimit::MaxPerStageDescriptorSampledImages,
-                u64::from(self.sampled_images),
-                l.max_per_stage_descriptor_sampled_images,
+                self.sampled_images,
             ),
             (
                 VkLimit::MaxPerStageDescriptorStorageImages,
-                u64::from(self.storage_images),
-                l.max_per_stage_descriptor_storage_images,
+                self.storage_images,
             ),
-            (
-                VkLimit::MaxPerStageDescriptorInputAttachments,
-                u64::from(self.input_attachments),
-                l.max_per_stage_descriptor_input_attachments,
-            ),
-            (
-                VkLimit::MaxPerStageResources,
-                self.resources(),
-                l.max_per_stage_resources,
-            ),
+        ]
+        .map(|(limit, n)| (limit, u64::from(n)))
+        .into_iter()
+        .chain([
+            (VkLimit::MaxPerStageResources, self.resources()),
             (
                 VkLimit::MaxPerStageDescriptorAccelerationStructures,
                 u64::from(self.acceleration_structures),
-                l.max_per_stage_descriptor_acceleration_structures,
             ),
-        ]
-        .into_iter()
-        .map(|(limit, n, max)| (limit, n, u64::from(max)))
-        .find(|(_, n, max)| n > max)
+        ])
+        .find_map(|(limit, n)| p.over(limit, n))
     }
 }
 
@@ -398,10 +375,6 @@ pub struct Plan {
     pub families: FamilyPlans,
     pub facts: Vec<RuntimeFact>,
     pub precision: Vec<PrecisionNote>,
-    /// The notes of `precision` an access keeps only on the arms its specialization selects,
-    /// with their conditions ([`resolve_notes`]).
-    pub specialized: Vec<SpecializedNote>,
-    pub estimate: SizeEstimate,
     /// The private memory a thread keeps, in bytes, as selection holds it to the device's
     /// Function storage (`MemoryPlan::private_bytes`).
     pub private_bytes: u64,
@@ -415,75 +388,26 @@ impl Plan {
 
     /// The census of the plan's strategies: uses and estimated words per strategy name, each use
     /// named as the finished plan lowers it (`FamilyStrategy::name`).
-    ///
-    /// An instruction of a nil texture's arm, which the default presence specialization never runs
-    /// (`TexturePlan::absent_arm`), counts as a use of its strategy and of [`texture::ABSENT_ARM`],
-    /// and its words count under [`texture::ABSENT_ARM`] alone, so the census still names every
-    /// strategy the module uses and the words of that arm are one entry.
     pub fn census(&self) -> BTreeMap<String, (u32, u64)> {
         let mut out: BTreeMap<String, (u32, u64)> = BTreeMap::new();
-        let arm = &self.families.texture.absent_arm;
-        for (i, s) in self.strategy.iter().enumerate() {
-            let Some(s) = s else { continue };
-            let words = u64::from(s.words());
-            // The separate form's sampled images: their uses and words under their own name, the
-            // nil arm's words under the nil arm's.
-            let separate = separate_samplings(&self.families, s);
-            let separate_words = u64::from(separate) * u64::from(sampler::SEPARATE_WORDS);
-            if separate != 0 {
-                tally(&mut out, sampler::SEPARATE_BINDING.into(), separate, 0);
-            }
-            if ValueId::from_index(i).is_some_and(|v| arm.binary_search(&v).is_ok()) {
-                tally(&mut out, s.name(&self.families), 1, 0);
-                tally(
-                    &mut out,
-                    texture::ABSENT_ARM.into(),
-                    1,
-                    words + separate_words,
-                );
-            } else {
-                tally(&mut out, s.name(&self.families), 1, words);
-                if separate != 0 {
-                    tally(
-                        &mut out,
-                        sampler::SEPARATE_BINDING.into(),
-                        0,
-                        separate_words,
-                    );
-                }
-            }
+        for s in self.strategy.iter().flatten() {
+            tally(&mut out, s.name(&self.families), 1, u64::from(s.words()));
         }
         // A shared routine's words are its callers', once, as are a heap handle's
         // out-of-bounds-alpha masks.
-        let access = access::routine_words(&self.families.access);
         let heap = texture::routine_words(&self.families.texture, &self.families.access);
         let sampler = sampler::routine_words(&self.families.sampler);
         for (name, words) in arith::routine_words(&self.families.arith)
-            .chain(access)
             .chain(heap)
             .chain(sampler)
         {
             tally(&mut out, name.into(), 0, words);
-        }
-        // The barriers a device's lockstep stands for: uses, no words.
-        let device = self.families.simd.device_lockstep;
-        if device != 0 {
-            tally(&mut out, simd::DEVICE_LOCKSTEP.into(), device, 0);
         }
         // A kernel emulated in place of the widest mode's pin: one use, no words.
         if self.families.simd.widest_pin {
             tally(&mut out, simd::WIDEST_PIN.into(), 1, 0);
         }
         out
-    }
-}
-
-/// The sampling operations of strategy `s` that read separate bindings: none unless the stage takes
-/// its combined bindings apart.
-fn separate_samplings(families: &FamilyPlans, s: &Strategy) -> u32 {
-    match s {
-        Strategy::Texture(t) if families.sampler.separate => t.combined_samplings(),
-        _ => 0,
     }
 }
 
@@ -511,13 +435,6 @@ pub struct SelectCx<'a> {
     /// Runtime facts the function depends on, on the ledger as [`charge_facts`] charges them.
     pub facts: BTreeSet<RuntimeFact>,
     pub precision: BTreeSet<PrecisionNote>,
-    /// The notes accesses keep only on the arms the module selects by a slot's specialization,
-    /// each with its clauses ([`SelectCx::note_when`]); a note `precision` also holds is
-    /// unconditional.
-    pub(crate) specialized: BTreeMap<PrecisionNote, BTreeSet<NoteClause>>,
-    /// The ledger bytes `specialized` holds, charged as [`SelectCx::note_when`] keeps each clause
-    /// and released once `finish` has resolved them.
-    noted: usize,
     /// The descriptors the families' selections use, per kind (checked against the per-stage
     /// limits once the access family has chosen its slot forms).
     pub descriptors: DescriptorCounts,
@@ -526,11 +443,12 @@ pub struct SelectCx<'a> {
     /// Tangled instructions (subgroup/quad ops, derivatives, implicit-LOD samples, barriers),
     /// which the families that select them add.
     pub tangled: BTreeSet<ValueId>,
+    /// The tangled instructions that read other lanes only to take derivatives: `dfdx`, `dfdy`
+    /// and `fwidth`, implicit-LOD samples and LOD queries (`lower::simd`'s module,
+    /// **Reconvergence**).
+    pub derivatives: BTreeSet<ValueId>,
     /// Each family's own plan.
     pub families: FamilyPlans,
-    /// The offset shapes the access family has read while selecting this function's typed
-    /// accesses, each definition's once; released when the instruction walk ends.
-    pub(crate) shapes: access::local::Shapes,
     /// What each root set a buffer pointer of the function names holds, read once per set before
     /// any instruction is selected.
     pub(crate) root_sets: access::root_sets::RootSetFacts,
@@ -540,50 +458,31 @@ pub struct SelectCx<'a> {
     func: FuncId,
     /// Whether each instruction's result is observed, by `InstId` ([`observed_results`]).
     observed: Vec<bool>,
+    /// The parameters the body uses (`users::params_used`).
+    pub(crate) used: BTreeSet<u32>,
+    /// The body's workgroup uniformity, once something asked for it ([`SelectCx::uniformity`]).
+    uniformity: &'a OnceCell<Uniformity>,
 }
 
-impl SelectCx<'_> {
-    /// Record `note` for an access that keeps its near-equivalent only where one of `when`'s
-    /// clauses holds: each clause the arms of one specialization select. An empty `when` records
-    /// nothing (the access is exact under every specialization); a clause with no test holds
-    /// always, so the note is unconditional, and a note already unconditional keeps no clause. Each
-    /// clause kept for the first time is charged to `m` while selection holds it
-    /// ([`clause_bytes`]): a switch over many candidate slots keeps clauses for each.
-    pub(crate) fn note_when(
-        &mut self,
-        note: PrecisionNote,
-        when: Vec<NoteClause>,
-        m: &mut Meter,
-    ) -> Result<(), Error> {
-        if when.iter().any(BTreeSet::is_empty) {
+impl<'a> SelectCx<'a> {
+    /// The workgroup uniformity of the entry's body, which no selection changes: worked out where
+    /// it is first asked for, and on the ledger until the selection ends.
+    pub(crate) fn uniformity(&self, m: &mut Meter) -> Result<&'a Uniformity, Error> {
+        let known = self.uniformity;
+        if let Some(u) = known.get() {
+            return Ok(u);
+        }
+        let u = Uniformity::of(self.entry, self.body, m)?;
+        Ok(known.get_or_init(|| u))
+    }
+
+    /// Record `note` for an access that keeps its near-equivalent where `when` holds: a note is
+    /// static, so it holds for the function wherever some specialization or bound state may need
+    /// it.
+    pub(crate) fn note_when(&mut self, note: PrecisionNote, when: bool) {
+        if when {
             self.precision.insert(note);
-            return Ok(());
         }
-        if when.is_empty() || self.precision.contains(&note) {
-            return Ok(());
-        }
-        let clauses = match self.specialized.entry(note) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => {
-                let bytes = tree_bytes(
-                    1,
-                    std::mem::size_of::<(PrecisionNote, BTreeSet<NoteClause>)>(),
-                );
-                m.charge(bytes)?;
-                self.noted = self.noted.saturating_add(bytes);
-                e.insert(BTreeSet::new())
-            }
-        };
-        for clause in when {
-            if clauses.contains(&clause) {
-                continue;
-            }
-            let bytes = clause_bytes(&clause);
-            m.charge(bytes)?;
-            self.noted = self.noted.saturating_add(bytes);
-            clauses.insert(clause);
-        }
-        Ok(())
     }
 
     /// The AIR type of `v` in the entry function.
@@ -596,13 +495,26 @@ impl SelectCx<'_> {
         arith::constant(self.entry, v)
     }
 
+    /// The value id of plain operand `v`: an instruction's result, a parameter, or a constant
+    /// lowering materializes ([`constant`](Self::constant)). Any other constant is refused.
+    pub fn value_operand(&self, v: Value) -> Result<ValueId, Error> {
+        if matches!(v, Value::Const(_)) && self.constant(v).is_none() {
+            return Err(access::not_lowered(LowerFamily::Arith));
+        }
+        (self.values.id(v)).ok_or_else(|| self.invariant("an operand out of the value range"))
+    }
+
     /// The lowered representation of value `v` of AIR type `ty`: a pointer's is the access
     /// family's, every other value's the arith family's. Both families own their legality, so
     /// this routing never changes when they grow.
     pub fn lowered_repr(&self, v: Value, ty: TypeId) -> Result<DemoteTy, Error> {
-        // A member-wise phi is the composite of its members' representations.
+        // A member-wise phi is the composite of its members' representations, or, with none,
+        // refused as its planning was.
         if let Some(d) = arith::aggregate::phi_repr(&self.families.arith, v) {
             return Ok(d.clone());
+        }
+        if let Some(e) = arith::aggregate::phi_refusal(&self.families.arith, v) {
+            return Err(e);
         }
         // An intersect result is the ray tracing family's record.
         if let Some(record) = raytracing::result_repr(self, v) {
@@ -614,8 +526,8 @@ impl SelectCx<'_> {
             // An index word is held as its low word.
             Ok(word)
         } else if access::handle::is_word(&self.families.access, v) {
-            // A handle word is held as its handle index.
-            Ok(DemoteTy::HandleIndex)
+            // A handle word is held as its handle index, or as its resource ID.
+            Ok(access::handle::word_repr(self, v))
         } else if let Some(p) = access::cell::word_pointer(self, v) {
             // A pointer word from a forwarding cell is held as its pointer.
             access::lowered_pointer(self, p)
@@ -732,7 +644,7 @@ pub fn param_family(stage: Stage, role: &ParamRole) -> Result<LowerFamily, Error
             LowerFamily::StageIo
         }
         // A mesh function's amplification is a render stage's: its id from the push word the
-        // binder writes for each amplification it draws, its count the specialization constant.
+        // consumer writes for each amplification it draws, its count the specialization constant.
         ParamRole::Builtin(Builtin::AmplificationId | Builtin::AmplificationCount)
             if stage == Stage::Mesh =>
         {
@@ -771,7 +683,9 @@ pub fn param_family(stage: Stage, role: &ParamRole) -> Result<LowerFamily, Error
         {
             LowerFamily::Fragment
         }
-        ParamRole::Imageblock(_) => return refuse(Feature::Imageblocks),
+        ParamRole::Imageblock(_) => {
+            return Err(Unsupported::imageblocks(ImageblockCause::Stage).into())
+        }
         ParamRole::AccelerationStructure { .. } => LowerFamily::RayTracing,
         ParamRole::FunctionTable(_) => return refuse(Feature::DynamicCall),
         // Its only readers are intersect calls, which read its words.
@@ -797,10 +711,6 @@ pub fn entry_param_family(e: &Entry, stage: Stage, role: &ParamRole) -> Result<L
         return Ok(LowerFamily::Tessellation);
     }
     param_family(stage, role)
-}
-
-fn invariant(detail: &str) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
 }
 
 fn not_lowered(f: LowerFamily) -> Error {
@@ -834,21 +744,21 @@ pub(crate) fn decl_name(cx: &SelectCx<'_>, decl: FuncId) -> DiagName {
 fn route_air(cx: &SelectCx<'_>, op: &AirIntrinsic, decl: FuncId) -> Route {
     use AirIntrinsic as A;
     match op {
-        A::Math(_) | A::Convert(_) | A::Pack(_) => Route::Family(LowerFamily::Arith),
+        A::Math(_) | A::Convert(_) | A::Pack(_) | A::Interleave(_) => {
+            Route::Family(LowerFamily::Arith)
+        }
         A::Atomic(_) | A::Coherent(_) | A::AsyncCopy(_) => Route::Family(LowerFamily::Access),
         A::Texture(_) => Route::Family(LowerFamily::Texture),
         A::Sampler(_) => Route::Family(LowerFamily::Sampler),
-        A::BoolReduce(_)
-        | A::Group(_)
-        | A::IsUniform(_)
-        | A::SimdgroupSize(_)
-        | A::SimdMatrix(_) => Route::Family(LowerFamily::Simd),
+        A::BoolReduce(_) | A::Group(_) | A::IsUniform(_) | A::SimdMatrix(_) => {
+            Route::Family(LowerFamily::Simd)
+        }
         A::Sync(_) | A::Derivative(_) => Route::Family(LowerFamily::Barrier),
         A::Fragment(_) | A::Interpolate(_) => Route::Family(LowerFamily::Fragment),
-        // A read of an argument the function constants removed, which specialization made.
-        A::FunctionConstant(
-            FunctionConstant::AbsentRead(_) | FunctionConstant::AbsentMemory(_),
-        ) => Route::Family(LowerFamily::Access),
+        A::MaskVote(_) => Route::Refuse(invariant("a mask's vote survived canonicalization")),
+        A::SimdgroupSize(_) => {
+            Route::Refuse(invariant("a simdgroup's size survived canonicalization"))
+        }
         A::FunctionConstant(_) => Route::Refuse(invariant(
             "a function-constant intrinsic survived canonicalization",
         )),
@@ -869,7 +779,7 @@ fn route_air(cx: &SelectCx<'_>, op: &AirIntrinsic, decl: FuncId) -> Route {
         A::FunctionTable(_) => {
             Route::Refuse(Unsupported::not_implemented(Feature::DynamicCall).into())
         }
-        // A structure's instance count is the binder's.
+        // A structure's instance count is the consumer's.
         A::AccelerationStructure(crate::air::intrinsics::AccelerationStructure::InstanceCount) => {
             Route::Family(LowerFamily::RayTracing)
         }
@@ -879,13 +789,23 @@ fn route_air(cx: &SelectCx<'_>, op: &AirIntrinsic, decl: FuncId) -> Route {
                 .into(),
         ),
         A::Tensor(_) => Route::Refuse(Unsupported::not_implemented(Feature::Tensors).into()),
-        // An encoder operation writes its command's record through device addresses.
+        // An encoder operation is the access family's (`access::object`).
         A::IndirectCommand(_) => Route::Family(LowerFamily::Access),
         A::Mesh(_) => Route::Family(LowerFamily::Mesh),
         // Canonicalization makes every vector data call its element accesses.
         A::VectorData(_) => Route::Refuse(invariant(
             "a vector data function survived canonicalization",
         )),
+        // And every shuffle its element reads.
+        A::Shuffle(_) => Route::Refuse(invariant("a shuffle survived canonicalization")),
+        // Every work-group copy its accesses, in a kernel, which alone has a threadgroup.
+        A::GroupCopy(_) => Route::Refuse(
+            Unsupported::not_implemented(Feature::Lowering(LowerFamily::Dispatch))
+                .naming(decl_name(cx, decl))
+                .into(),
+        ),
+        // And every one of these its arithmetic.
+        A::OpenClMath(_) => Route::Refuse(invariant("a maths function survived canonicalization")),
         // Canonicalization answers every space query of a generic pointer (`canon::generic`).
         A::PointerSpace(_) => Route::Refuse(invariant(
             "a generic pointer's space query survived canonicalization",
@@ -921,9 +841,7 @@ fn route_air(cx: &SelectCx<'_>, op: &AirIntrinsic, decl: FuncId) -> Route {
 fn route_llvm(op: &LlvmIntrinsic) -> Route {
     use LlvmIntrinsic as L;
     match op {
-        L::Memset { .. } | L::Memcpy { .. } | L::Memmove { .. } => {
-            Route::Family(LowerFamily::Access)
-        }
+        L::Memset { .. } | L::Memcpy { .. } => Route::Family(LowerFamily::Access),
         L::Agx(_) => Route::Family(LowerFamily::Simd),
         L::Float { .. } | L::Int { .. } | L::Abs { .. } | L::Cttz { .. } | L::Ctlz { .. } => {
             Route::Family(LowerFamily::Arith)
@@ -1031,9 +949,7 @@ fn select_inst(
         LowerFamily::Sampler => Strategy::Sampler(sampler::select(cx, at, inst)?),
         LowerFamily::Simd => Strategy::Simd(simd::select(cx, at, inst, m)?),
         LowerFamily::Barrier => Strategy::Barrier(sync::barrier::select(cx, at, inst)?),
-        LowerFamily::MemoryModel => {
-            Strategy::MemoryModel(sync::memory_model::select(cx, at, inst)?)
-        }
+        LowerFamily::MemoryModel => Strategy::Barrier(sync::memory_model::select(cx, inst)?),
         LowerFamily::Fragment => Strategy::Fragment(fragment::select(cx, at, inst)?),
         LowerFamily::Tessellation => Strategy::Tessellation(tessellation::select(cx, at, inst)?),
         LowerFamily::RayTracing => Strategy::RayTracing(raytracing::select(cx, at, inst, m)?),
@@ -1048,20 +964,20 @@ fn select_inst(
 /// succeeds only for a parameter whose value its `param_value` then produces, in the value's
 /// lowered representation (`SelectCx::lowered_repr`), wherever an instruction or terminator reads
 /// it.
-fn select_params(cx: &mut SelectCx<'_>, used: &[bool]) -> Result<(), Error> {
+fn select_params(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     let entry = cx.entry;
     // Every argument without a binding is one a function-constant predicate removed, and
     // canonicalization gave each read of it its absent value or refused it, but for the removed
     // textures and samplers it kept, which are the absent handle and need no plan of their own.
-    let unbound = used.iter().enumerate().any(|(i, u)| {
-        *u && !entry.ep.params.iter().any(|b| b.param as usize == i)
-            && !entry.absent_handles.iter().any(|b| b.param as usize == i)
+    let unbound = cx.used.iter().any(|&i| {
+        !entry.ep.params.iter().any(|b| b.param == i)
+            && !entry.absent_handles.iter().any(|b| b.param == i)
     });
     if unbound {
         return Err(invariant("a read of an argument without a binding"));
     }
     for b in &entry.ep.params {
-        if !used.get(b.param as usize).copied().unwrap_or(false) {
+        if !cx.used.contains(&b.param) {
             continue;
         }
         select_param(cx, b).map_err(|e| located_param(e, cx, Some(b.param)))?;
@@ -1107,23 +1023,13 @@ pub fn miss_literal(literals: &BTreeSet<u64>) -> Option<u32> {
 ///
 /// Each form assumes the lowered value holds the AIR integer zero-extended, so its bits are the
 /// case literals': an `i8`/`i16` held at its own width, an `Int(2..=32)` in the 32-bit container,
-/// an `Int(33..=64)` in the 64-bit one, or, without `shaderInt64`, as two words (a `uvec2`, low
-/// word first). Any other pairing of AIR type and representation is not a form this function knows
-/// and is refused until one is added for it.
+/// an `Int(33..=64)` in the 64-bit one. Any other pairing of AIR type and representation is not a
+/// form this function knows and is refused until one is added for it.
 pub fn selector_form(
     air: &Type,
     lowered: &DemoteTy,
-    int64: bool,
     literals: &BTreeSet<u64>,
 ) -> Result<SelectorForm, Error> {
-    let words = DemoteTy::Vector {
-        elem: ScalarTy::Int { bits: 32 },
-        len: 2,
-    };
-    if matches!(air, Type::Int(33..=64)) && !int64 && *lowered == words {
-        let miss = miss_literal(literals).ok_or_else(|| not_lowered(LowerFamily::Arith))?;
-        return Ok(SelectorForm::Words { miss });
-    }
     let DemoteTy::Scalar(repr) = lowered else {
         return Err(not_lowered(LowerFamily::Arith));
     };
@@ -1136,13 +1042,6 @@ pub fn selector_form(
         // zero-extended bit patterns: the container is the selector.
         (Type::Int(2..=32), ScalarTy::Int { bits: 32 }) => Ok(SelectorForm::Direct),
         (Type::Int(33..=64), ScalarTy::Int { bits: 64 }) => {
-            if !int64 {
-                return Err(Unsupported::needs(
-                    Feature::Int64Arithmetic,
-                    Capability::Feature(VkFeature::ShaderInt64),
-                )
-                .into());
-            }
             let miss = miss_literal(literals).ok_or_else(|| not_lowered(LowerFamily::Arith))?;
             Ok(SelectorForm::Narrow64 { miss })
         }
@@ -1151,16 +1050,17 @@ pub fn selector_form(
 }
 
 /// Whether `p`'s device holds `e`'s private memory: what a driver backs with scratch, the plan's
-/// `private_bytes` (the private arena, and each typed `alloca`, call stacks among them, and each
+/// `private_bytes` (the private arena where it is not in the runtime's device memory, which a
+/// kernel's past the floor is, `memory::plan::ArenaLayout::device`; and each typed `alloca`, call
+/// stacks among them, and each
 /// constant held as a `Private` variable that an access indexes at run time), may take a thread
 /// up to `device::function_storage::ceiling`: the profile's `function_storage`, or Metal's 192 KiB
-/// for a vertex or fragment function on a device not measured. Past it the entry is
-/// `Unsupported{PrivateMemory}`, or `Unsupported{Recursion}` with a call stack, needing more.
-/// Past the profile's own value (a device not measured holds the floor, 16 KiB) an entry within
-/// that ceiling records `PrecisionNote::FunctionStorageAssumed`, which it returns. A private arena
-/// past its `u32` offsets is first the translator's own bound, a property of its encoding that
-/// selection refuses at the arena's first pointer (`LimitExceeded(PrivateArenaBytes)`), so the
-/// device's storage is not asked.
+/// for a vertex or fragment function. Past it the entry is `Unsupported{PrivateMemory}`, or
+/// `Unsupported{Recursion}` with a call stack, needing more. Past the profile's own value (the
+/// floor, 16 KiB) an entry within that ceiling records `PrecisionNote::FunctionStorageAssumed`,
+/// which it returns. A private arena past its `u32` offsets is first the translator's own bound, a
+/// property of its encoding that selection refuses at the arena's first pointer
+/// (`LimitExceeded(PrivateArenaBytes)`), so the device's storage is not asked.
 fn function_storage(
     e: &Entry,
     mp: &MemoryPlan,
@@ -1171,7 +1071,7 @@ fn function_storage(
     if mp.priv_arena.static_size > crate::budget::PRIVATE_ARENA_BYTES {
         return Ok(None);
     }
-    let available = function_storage::ceiling(storage, static_root::stage_of(e));
+    let available = function_storage::ceiling(storage, stage_of(e));
     if required > available {
         let feature = match e.call_stack {
             Some(_) => Feature::Recursion,
@@ -1184,7 +1084,7 @@ fn function_storage(
         };
         return Err(Unsupported::needs(feature, limit).into());
     }
-    Ok((required > storage.bytes()).then_some(PrecisionNote::FunctionStorageAssumed))
+    Ok((required > storage).then_some(PrecisionNote::FunctionStorageAssumed))
 }
 
 /// Select the plan of `e` under `inputs`, a kernel weighed for the `Emulated` tier in place of its
@@ -1193,7 +1093,7 @@ pub fn select(
     e: &Entry,
     mp: &MemoryPlan,
     p: &DeviceProfile,
-    (inputs, widest_pin): (&LowerInputs, simd::WidestPin),
+    (inputs, uniform, widest_pin): (&LowerInputs, &BTreeSet<VaryingKey>, simd::WidestPin),
     m: &mut Meter,
 ) -> Result<Plan, Error> {
     let func = e
@@ -1205,7 +1105,7 @@ pub fn select(
         .as_ref()
         .ok_or_else(|| invariant("the entry function has no body"))?;
     let storage_note = function_storage(e, mp, p)?;
-    let stage = static_root::stage_of(e);
+    let stage = stage_of(e);
     let observed = observed_results(body, m)?;
     let observed_bytes = observed.len();
     let root_sets = match access::root_sets::plan(e, mp, m) {
@@ -1216,6 +1116,11 @@ pub fn select(
         }
     };
     let root_bytes = root_sets.charged();
+    let uniformity = OnceCell::new();
+    // The user varyings a vertex function writes the same at every vertex of a primitive, which
+    // a fragment function of its pipeline reads flat where it interpolates them.
+    let mut families = FamilyPlans::default();
+    families.stage_io.interface.uniform_outputs = uniform.iter().cloned().collect();
     let cx = SelectCx {
         entry: e,
         body,
@@ -1225,33 +1130,37 @@ pub fn select(
         stage,
         values: mp.values,
         push: BTreeSet::new(),
-        // A call stack's depth, and OpenCL mode, which a compiled kernel's pipeline must match.
+        // A call stack's depth, and OpenCL mode, which a compiled kernel's pipeline must match. No
+        // variant is chosen for the mode's 1D images: each reads the 2D texture Apple's OpenCL
+        // binds for it, and the consumer refuses a 1D texture there, whose read Metal does not
+        // define (Macs answer it differently).
         facts: (e.call_stack.into_iter())
             .map(|stack| RuntimeFact::CallStackDepth { depth: stack.depth })
             .chain(inputs.open_cl_mode.then_some(RuntimeFact::OpenClMode))
             .collect(),
-        // Private memory past the floor of a device not measured rests on no measurement, as
-        // does a group operation in a branch no measurement says Metal speculates. A rate-map
-        // decoder canon compiled is Apple's over Metal's bytes: no note.
+        // Private memory past the floor rests on no measurement, as does a group operation in a
+        // branch no measurement says Metal speculates. A rate-map decoder canon compiled is Apple's
+        // over Metal's bytes: no note.
         precision: (storage_note.into_iter())
             .chain(
                 e.unmeasured_speculation
                     .then_some(PrecisionNote::UnmeasuredGroupSpeculation),
             )
             .collect(),
-        specialized: BTreeMap::new(),
-        noted: 0,
         descriptors: DescriptorCounts::default(),
         simd: SimdClass::None,
         tangled: BTreeSet::new(),
-        families: FamilyPlans::default(),
-        shapes: access::local::Shapes::default(),
+        derivatives: BTreeSet::new(),
+        families,
         root_sets,
         phis: access::phis::PhiFacts::default(),
         func: e.func,
         observed,
+        used: crate::lower::users::params_used(body),
+        uniformity: &uniformity,
     };
-    let result = select_entry(cx, body, func.params.len(), widest_pin, m);
+    let result = select_entry(cx, body, widest_pin, m);
+    m.release(uniformity.get().map_or(0, Uniformity::ledger_bytes));
     m.release(observed_bytes);
     m.release(root_bytes);
     result
@@ -1260,38 +1169,34 @@ pub fn select(
 fn select_entry(
     mut cx: SelectCx<'_>,
     body: &Body,
-    params: usize,
     widest_pin: simd::WidestPin,
     m: &mut Meter,
 ) -> Result<Plan, Error> {
-    // The user varyings a vertex function writes the same at every vertex of a primitive, which
-    // a fragment function of its pipeline reads flat where it interpolates them.
-    if cx.stage == Stage::Vertex {
-        cx.families.stage_io.interface.uniform_outputs =
-            stage_io::uniform_varyings(cx.entry, cx.inputs, m)?
-                .into_iter()
-                .collect();
-    }
     // A vertex or mesh function of a module stating `agx.allow_mismatched_component_counts` as 1,
     // which link reads when a fragment input's component count differs from its output's.
     cx.families.stage_io.interface.mismatched_component_counts =
         cx.entry.ep.mismatched_component_counts;
     tessellation::plan_entry(&mut cx).map_err(|e| located_param(e, &cx, None))?;
-    // The framebuffer-fetch forms first: an output to a storage-form attachment is no interface
-    // variable.
+    // The framebuffer-fetch forms first: a write the function computes over its input attachment
+    // decides its output's interface variable.
     fragment::plan_entry(&mut cx).map_err(|e| located_param(e, &cx, None))?;
     stage_io::plan_entry(&mut cx).map_err(|e| located_param(e, &cx, None))?;
     mesh::plan_entry(&mut cx).map_err(|e| located_param(e, &cx, None))?;
 
-    // Uses: which parameters are read, and the block of every use (for demotion).
+    // The strategy table, and the walk's scratch: which parameters are read, and the block of
+    // every use (for demotion).
     let n = cx.values.len();
-    let bytes = n.saturating_mul(std::mem::size_of::<Option<Strategy>>() + 8);
+    let table = n.saturating_mul(std::mem::size_of::<Option<Strategy>>());
+    let bytes = table.saturating_add(n.saturating_mul(8));
     m.charge(bytes)?;
     // The pointer phis' incoming values, once per phi, before any use reads them.
-    let phis = match access::phis::plan(&cx, m) {
+    let phis = access::phis::plan(&mut cx, m);
+    // The incoming offsets belong to the plan. A refusal drops them with the strategy table.
+    let on_error = bytes.saturating_add(cx.families.access.local.phi_offset_bytes());
+    let phis = match phis {
         Ok(p) => p,
         Err(err) => {
-            m.release(bytes);
+            m.release(on_error);
             return Err(err);
         }
     };
@@ -1300,17 +1205,19 @@ fn select_entry(
     // The facts the function holds, on the ledger from the walk to the plan ([`charge_facts`]):
     // a function sampling many slots holds a fact for each.
     let mut fact_bytes = Growth::default();
-    let selected = select_body(&mut cx, body, params, &mut fact_bytes, m);
-    // Only the instruction walk reads typed-access shapes.
-    cx.shapes.release(m);
-    // The specialized notes' clauses are held until `finish` resolves them, and the facts until it
-    // moves them into the plan.
-    let noted = cx.noted;
+    let selected = select_body(&mut cx, body, &mut fact_bytes, m);
+    // The facts are held until `finish` moves them into the plan.
     let result = selected.and_then(|sel| finish(cx, sel, widest_pin, &mut fact_bytes, m));
-    m.release(noted);
-    m.release(fact_bytes.charged());
-    m.release(bytes);
     m.release(phi_bytes);
+    // The plan holds the strategy table and the facts through emission and serialization: they
+    // stay on the ledger.
+    match &result {
+        Ok(_) => m.release(bytes - table),
+        Err(_) => {
+            m.release(on_error);
+            m.release(fact_bytes.charged());
+        }
+    }
     result
 }
 
@@ -1328,7 +1235,6 @@ struct BodySelection {
     selectors: BTreeMap<ValueId, SelectorForm>,
     cross: Vec<(ValueId, DemoteTy)>,
     phis: Vec<(ValueId, DemoteTy)>,
-    blocks: u64,
 }
 
 /// A texture or sampler family's refusal of an `air.*` call that names nothing names the
@@ -1367,16 +1273,33 @@ fn located_param(e: Error, cx: &SelectCx<'_>, arg: Option<u32>) -> Error {
     }
 }
 
+/// Whether emission produces a value for `v` under the strategies selected: a lowered constant, a
+/// parameter its family loads, or an instruction whose strategy yields one, a phi among them.
+fn produced(cx: &SelectCx<'_>, strategy: &[Option<Strategy>], v: Value) -> bool {
+    match v {
+        Value::Const(_) => cx.constant(v).is_some(),
+        Value::Arg(_) => {
+            cx.param(v).is_some() || access::handle::absent_param(cx.entry, v).is_some()
+        }
+        Value::Inst(i) => {
+            let valued = (cx.values.inst(i))
+                .and_then(|id| strategy.get(id.index())?.as_ref())
+                .is_some_and(|s| s.yields_value());
+            let phi =
+                (cx.body.insts.get(i)).is_some_and(|i| matches!(i.kind, InstKind::Phi { .. }));
+            valued || phi
+        }
+    }
+}
+
 fn select_body(
     cx: &mut SelectCx<'_>,
     body: &Body,
-    params: usize,
     fact_bytes: &mut Growth,
     m: &mut Meter,
 ) -> Result<BodySelection, Error> {
     let values = cx.values;
     let mut strategy: Vec<Option<Strategy>> = vec![None; values.len()];
-    let mut used = vec![false; params];
     // The defining block of every instruction, and whether it yields a lowered SSA value.
     let mut def_block: Vec<u32> = vec![u32::MAX; body.insts.len()];
     let mut switch_literals: BTreeMap<Value, BTreeSet<u64>> = BTreeMap::new();
@@ -1388,39 +1311,25 @@ fn select_body(
             }
         }
     }
-    for inst in body.insts.values() {
-        inst.kind.for_each_value(|v| {
-            if let Value::Arg(a) = v {
-                if let Some(u) = used.get_mut(a.raw() as usize) {
-                    *u = true;
-                }
-            }
-        });
-    }
     // The index extensions and words, before any family asks for them.
     access::index::plan_extensions(cx, m)?;
+    // The encodings each pointer-cell slot group's loads read, before any store.
+    access::cell::plan_reads(cx, m)?;
     // The handle words, before any use of one is selected.
     access::handle::plan_words(cx, m)?;
     // The spin reads, before any atomic is selected.
     access::atomic::spin::plan(cx, m)?;
     // The indirect-command object words, before any use of one is selected.
-    access::encode::plan_objects(cx, m)?;
-    // The encodings each pointer-cell slot group's loads read, before any store.
-    access::cell::plan_reads(cx, m)?;
+    access::object::plan_objects(cx, m)?;
     // The primitive-data stores nothing reads back, before any store.
     raytracing::plan_unread_stores(cx, m)?;
-    select_params(cx, &used)?;
+    select_params(cx)?;
     // The member-wise phis' representations, before any use of one is selected.
     arith::aggregate::plan_phis(cx, m)?;
-    // A blended extended-range output, whose blend the function computes by the device's
-    // arithmetic.
-    arith::output_precision::note_extended_range_sources(cx)?;
     // The `half` chains' operations held at `float` precision, before any of them is selected.
     cx.families.arith.held_at_float = arith::half_chain::plan(cx, m)?;
 
-    let mut blocks = 0u64;
     for (b, block) in body.blocks.iter() {
-        blocks += 1;
         for id in block.inst_ids() {
             m.tick(1)?;
             let inst = body
@@ -1458,27 +1367,11 @@ fn select_body(
             charge_facts(cx, fact_bytes, m)?;
         }
     }
+    // Four word stores of one block at consecutive words of one slot, once each is selected.
+    access::quad::plan(cx, body, &mut strategy, m)?;
 
     // Each member-wise phi's value on each edge, assembled from values emission produces.
     {
-        let produced = |v: Value| match v {
-            Value::Const(_) => cx.constant(v).is_some(),
-            Value::Arg(_) => {
-                cx.param(v).is_some() || access::handle::absent_param(cx.entry, v).is_some()
-            }
-            Value::Inst(i) => {
-                let valued = values
-                    .inst(i)
-                    .and_then(|id| strategy.get(id.index()))
-                    .and_then(Option::as_ref)
-                    .is_some_and(|s| s.yields_value());
-                let phi = body
-                    .insts
-                    .get(i)
-                    .is_some_and(|inst| matches!(inst.kind, InstKind::Phi { .. }));
-                valued || phi
-            }
-        };
         let located_phi = |(e, phi): (Error, InstId)| match body
             .blocks
             .iter()
@@ -1487,6 +1380,7 @@ fn select_body(
             Some((b, _)) => located(e, cx, b.raw(), phi),
             None => e,
         };
+        let produced = |v: Value| produced(cx, &strategy, v);
         let incoming = arith::aggregate::plan_incoming(cx, &produced, m).map_err(located_phi)?;
         cx.families.arith.incoming = incoming;
     }
@@ -1497,24 +1391,7 @@ fn select_body(
         let ty = cx
             .value_ty(v)
             .ok_or_else(|| invariant("a terminator operand without a type"))?;
-        let produced = match v {
-            Value::Const(_) => cx.constant(v).is_some(),
-            Value::Arg(_) => {
-                cx.param(v).is_some() || access::handle::absent_param(cx.entry, v).is_some()
-            }
-            Value::Inst(i) => {
-                let lowered = values
-                    .inst(i)
-                    .and_then(|id| strategy.get(id.index()))
-                    .is_some_and(Option::is_some);
-                let phi = body
-                    .insts
-                    .get(i)
-                    .is_some_and(|inst| matches!(inst.kind, InstKind::Phi { .. }));
-                lowered || phi
-            }
-        };
-        if !produced {
+        if !produced(cx, strategy, v) {
             return Err(not_lowered(LowerFamily::Arith));
         }
         cx.lowered_repr(v, ty)
@@ -1539,8 +1416,7 @@ fn select_body(
                     .and_then(|t| cx.entry.module.types().get(t))
                     .ok_or_else(|| invariant("a switch selector without a type"))?;
                 let lits = switch_literals.get(v).cloned().unwrap_or_default();
-                let int64 = cx.profile.fields().leaf.int64;
-                let form = selector_form(air, &lowered, int64, &lits)
+                let form = selector_form(air, &lowered, &lits)
                     .map_err(|e| located(e, cx, b.raw(), tid))?;
                 let id = values
                     .id(*v)
@@ -1561,13 +1437,15 @@ fn select_body(
     // read, an `extractvalue` that the memory analysis resolves) or was refused.
     let mut cross: BTreeMap<ValueId, DemoteTy> = BTreeMap::new();
     let index = cx.families.read_index(body.insts.len());
+    // One instruction's reads, each with the block it is read in.
+    let mut uses: Vec<(Value, u32)> = Vec::new();
     for (b, block) in body.blocks.iter() {
         for id in block.inst_ids() {
             m.tick(1)?;
             let Some(inst) = body.insts.get(id) else {
                 continue;
             };
-            let mut uses: Vec<(Value, u32)> = Vec::new();
+            uses.clear();
             match &inst.kind {
                 InstKind::Phi { incoming, .. } => {
                     for (v, from) in incoming.iter() {
@@ -1581,7 +1459,7 @@ fn select_body(
                     .families
                     .reads_indexed(&index, body, id, inst, |r| uses.push((r, b.raw()))),
             }
-            for (v, at) in uses {
+            for &(v, at) in &uses {
                 let Value::Inst(d) = v else { continue };
                 let home = def_block.get(d.raw() as usize).copied().unwrap_or(u32::MAX);
                 if home == at {
@@ -1607,13 +1485,14 @@ fn select_body(
             }
         }
     }
+    // The narrow results whose bits above their width no use reads, unmasked.
+    arith::demand::drop_unread_wraps(body, values, &mut strategy, m)?;
     phis.sort();
     Ok(BodySelection {
         strategy,
         selectors,
         cross: cross.into_iter().collect(),
         phis,
-        blocks,
     })
 }
 
@@ -1626,8 +1505,6 @@ fn finish(
 ) -> Result<Plan, Error> {
     let p = cx.profile;
     let stage = cx.stage;
-    // The class of the lockstep pass's simdgroup barriers, beside the program's own.
-    sync::barrier::lockstep_class(&mut cx);
     // Each family completes its own plan and contributes its descriptors, facts, simd class,
     // and tangled instructions before the combined checks below.
     stage_io::finish(&mut cx)?;
@@ -1639,89 +1516,66 @@ fn finish(
     access::tile::finish(&mut cx)?;
     texture::finish(&mut cx)?;
     sampler::finish(&mut cx)?;
-    // The bound texture and sampler values the function reads as data.
-    crate::lower::specialized::request(&mut cx);
     // The lane reads where some lane may not take part (a kernel's outside workgroup-uniform
     // control flow, every one of another stage), whose subgroup-tier form needs `Ballot`, before
-    // the simd class selects the tier; the emulated tier reads a kernel's same analysis below.
-    let uniformity = simd::partly_live(&mut cx, &sel.strategy, m)?;
+    // the simd class selects the tier.
+    simd::partly_live(&mut cx, &sel.strategy, m)?;
     simd::whole_quads(&mut cx, &sel.strategy, m)?;
-    simd::finish(&mut cx)?;
+    simd::finish(&mut cx, m)?;
     tessellation::finish(&mut cx)?;
     sync::barrier::finish(&mut cx)?;
     sync::memory_model::finish(&mut cx)?;
-    arith::finish(&mut cx)?;
+    arith::finish(&mut cx, m)?;
 
-    // An object function's partial threadgroups read its region, which a folded variant's slot
-    // plan then reads from its record; so do a kernel's under its input.
+    // An object function's partial threadgroups read its region; so do a kernel's under its input.
     mesh::plan_partial_groups(&mut cx)?;
     let slots = access::finish_slots(&mut cx, m)?;
-    access::absent::finish(&mut cx);
-    sync::memory_model::finish_interlock(&mut cx, &slots)?;
+    if let Some(body) = (cx.entry.module.func(cx.entry.func)).and_then(|f| f.body.as_ref()) {
+        cx.families.access.joined = access::joined::plan(&cx, &sel.strategy, body, m)?;
+    }
+    sync::memory_model::finish_coherent_slots(&mut cx, &slots)?;
     charge_facts(&cx, fact_bytes, m)?;
     let descriptors = cx.descriptors;
-    if let Some((limit, required, available)) = descriptors.exceeded(&p.fields().limits) {
-        return Err(Unsupported::needs(
-            Feature::DescriptorCount,
-            Capability::Limit {
-                limit,
-                required,
-                available,
-            },
-        )
-        .into());
+    if let Some(over) = descriptors.over(p) {
+        return Err(Unsupported::needs(Feature::DescriptorCount, over).into());
     }
 
-    stage_io::finish_merged(&mut cx)?;
-    let placement = push::place(stage, &cx.push);
+    texture::push_sizes(&mut cx);
+    let placement = push::place(stage, push::base(&cx), p.push_window(), &cx.push);
     access::accept_placement(&cx, &placement)?;
+    // On the floor every stage that pushes more than one short field ends with its tail, a hole
+    // above the others, so every load a driver widens from them stays inside its upload.
+    push::check_floor(&placement, p.push_window()).map_err(invariant)?;
 
     // A kernel compiled for dispatches with a partial simdgroup emulates its simdgroups whatever
-    // tier the profile's subgroups give them, and depends on that variant. A kernel whose lockstep
-    // order is only exact on emulated simdgroups emulates them on every dispatch, which no variant
-    // selects, and so does a large kernel whose `Direct` tier pins the device's widest mode
-    // (`simd::widest_pin`), unless the emulated tier refuses it below or the kernel keeps the pin
-    // (`widest_pin`, a plan made again past its driver's stage bound).
+    // tier the profile's subgroups give them, and depends on that variant. A large kernel whose
+    // `Direct` tier pins the device's widest mode (`simd::widest_pin`) emulates them on every
+    // dispatch, which no variant selects, unless the emulated tier refuses it below or the kernel
+    // keeps the pin (`widest_pin`, a plan made again past its driver's stage bound).
     let model = &p.fields().subgroup;
     let variant = cx.inputs.emulated_simdgroups && stage == Stage::Kernel;
-    let lockstep = cx.entry.lockstep.emulated && stage == Stage::Kernel;
+    // A kernel whose every cross-lane operation stays inside its quad takes its quads from the
+    // subgroup at the size the device gives, where the device's narrowest size is below 32: no
+    // pin, so no widest mode to weigh. One with compute derivatives keeps the tier its class
+    // takes: a flattened local size has no derivative quads (`dispatch::plan_kernel`).
+    let quad_free = !variant
+        && !cx.families.barrier.compute_derivatives
+        && simd::quad_only(&sel.strategy)
+        && subgroup::quad_free(&cx.simd, stage, model);
     let widest = !variant
-        && !lockstep
+        && !quad_free
         && widest_pin == simd::WidestPin::Weighed
-        && simd::widest_pin(&cx, m)?;
-    let mut tier = if variant || lockstep || widest {
-        if variant {
-            cx.facts.insert(RuntimeFact::EmulatedSimdgroups);
-        }
+        && simd::widest_pin(&cx, &sel.strategy, m)?;
+    let mut tier = if variant || widest {
         subgroup::emulated_tier(&cx.simd, stage, model)?
+    } else if quad_free {
+        Tier::Direct
     } else {
         subgroup::tier(&cx.simd, stage, model)?
     };
-    // A flat grid of the call's threadgroups returns its invocations past the grid before the
-    // body (`dispatch::emit_entry`), so the rest of their workgroup cannot meet a workgroup
-    // synchronization: a module that would hold one (the emulated tier's exchanges, or a
-    // simdgroup barrier emitted at workgroup scope where the subgroup is not the simdgroup) is
-    // refused, and its dispatch runs split instead.
-    if cx.inputs.flat_grid && cx.inputs.call_threadgroups {
-        let set = simd::divergent::SyncSet::WorkgroupBarriers { stage, tier };
-        if tier == Tier::Emulated || sel.strategy.iter().flatten().any(|s| set.holds(s)) {
-            return Err(Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands).into());
-        }
-    }
-    // A kernel's partial threadgroups walk their invocations past the grid on a subgroup tier
-    // (`simd::divergent::barriers`); the emulated tier's exchanges are not walked so, and its
-    // dispatches keep their exact split.
-    if cx.inputs.partial_threadgroups && stage == Stage::Kernel && tier == Tier::Emulated {
-        return Err(Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands).into());
-    }
+    cx.families.simd.quad_free = quad_free;
     if tier == Tier::Emulated {
-        match simd::workgroup::check(
-            &mut cx,
-            &sel.strategy,
-            &mut sel.cross,
-            uniformity.as_ref(),
-            m,
-        ) {
+        match simd::workgroup::check(&mut cx, &sel.strategy, &mut sel.cross, m) {
             // The emulated tier's exchange carries its own active flags.
             Ok(()) => cx.families.simd.partly_live.clear(),
             // A kernel the emulated tier refuses, which changed nothing, keeps its `Direct` tier
@@ -1733,102 +1587,24 @@ fn finish(
     }
     if tier != Tier::Emulated {
         // A workgroup barrier part of the workgroup skips is walked predicated in every tier.
-        simd::divergent::barriers(
-            &mut cx,
-            &sel.strategy,
-            &mut sel.cross,
-            tier,
-            uniformity.as_ref(),
-            m,
-        )?;
-    }
-    if let Some(u) = &uniformity {
-        m.release(u.ledger_bytes());
+        simd::divergent::barriers(&mut cx, &sel.strategy, &mut sel.cross, tier, m)?;
     }
     // A fragment function's group operations run full quads, as Metal runs its helpers.
     simd::full_quads(&mut cx)?;
-    let requirement = SubgroupRequirement {
-        // A vertex function's subgroups its driver runs as Metal does without the stage listed: its
-        // module needs that fact in place of the stage.
-        metal_vertex_simdgroups: cx.families.simd.prefix_lane,
-        ..subgroup::requirement(tier, stage, &p.fields().subgroup)
+    // The threadgroup arena's words, now that every access and the tier are known.
+    access::local::choose_words(&mut cx, tier);
+    let requirement = if cx.families.simd.quad_free {
+        subgroup::quad_requirement(stage, &p.fields().subgroup)
+    } else {
+        subgroup::requirement(tier, stage, &p.fields().subgroup)
     };
     let dispatch = match stage {
         Stage::Kernel | Stage::Object | Stage::Mesh => Some(dispatch::plan_kernel(&mut cx, tier)?),
         Stage::Vertex | Stage::Fragment => None,
     };
 
-    // The instructions the default presence specialization never runs, for the census alone.
-    cx.families.texture.absent_arm =
-        texture::absent_arm(cx.entry, cx.body, &sel.strategy, cx.values, m)?;
-
-    let mut estimate = SizeEstimate::default();
-    estimate.add(estimate::MODULE_WORDS);
-    estimate.add(estimate::SLOT_WORDS.saturating_mul(descriptors.descriptors()));
-    estimate.add(estimate::PUSH_FIELD_WORDS.saturating_mul(placement.fields.len() as u64));
-    estimate.add(estimate::BLOCK_WORDS.saturating_mul(sel.blocks));
-    estimate
-        .add(estimate::VARIABLE_WORDS.saturating_mul((sel.cross.len() + sel.phis.len()) as u64));
-    for s in sel.strategy.iter().flatten() {
-        estimate.add(u64::from(s.words()));
-        // The separate form's sampled images.
-        let separate = separate_samplings(&cx.families, s);
-        estimate.add(u64::from(separate) * u64::from(sampler::SEPARATE_WORDS));
-        if tier == Tier::Emulated {
-            estimate.add(u64::from(simd::workgroup::extra_words(s)));
-        }
-    }
-    for v in &cx.families.simd.partly_live {
-        if let Some(s) = sel.strategy.get(v.index()).and_then(Option::as_ref) {
-            estimate.add(u64::from(simd::partly_live_words(s, tier)));
-        }
-    }
-    if let Some(p) = &cx.families.simd.predication {
-        estimate.add(simd::divergent::extra_words(
-            cx.body,
-            cx.values,
-            &sel.strategy,
-            p,
-        ));
-    }
-    let access = access::routine_words(&cx.families.access);
-    let heap = texture::routine_words(&cx.families.texture, &cx.families.access);
-    let sampler = sampler::routine_words(&cx.families.sampler);
-    for (_, words) in arith::routine_words(&cx.families.arith)
-        .chain(access)
-        .chain(heap)
-        .chain(sampler)
-    {
-        estimate.add(words);
-    }
-    estimate.add(stage_io::estimate_words(&cx.families.stage_io));
-    estimate.add(mesh::estimate_words(&cx.families.mesh));
-    if dispatch.as_ref().is_some_and(|d| d.flat_grid) {
-        estimate.add(dispatch::FLAT_GRID_WORDS);
-    }
-    if dispatch.as_ref().is_some_and(|d| d.folded_groups) {
-        estimate.add(dispatch::FOLDED_GROUPS_WORDS);
-    }
-    // A kernel's partial threadgroups: the test before the body, and each builtin parameter's.
-    if let Some(d) = dispatch
-        .as_ref()
-        .filter(|d| d.partial_groups && stage == Stage::Kernel)
-    {
-        let derivations = 1 + d.params.len() as u64;
-        estimate.add(dispatch::PARTIAL_THREADGROUPS_WORDS.saturating_mul(derivations));
-    }
-    estimate.add(tessellation::estimate_words(&cx.families.tessellation));
-    estimate.add(
-        cx.families
-            .access
-            .tile
-            .as_ref()
-            .map_or(0, access::tile::TilePlan::words_estimate),
-    );
-
-    let (entry, body) = (cx.entry, cx.body);
-    let (precision, specialized) = resolve_notes(&cx.families, cx.precision, cx.specialized);
-    let mut plan = Plan {
+    let precision: Vec<PrecisionNote> = cx.precision.into_iter().collect();
+    let plan = Plan {
         stage,
         values: cx.values,
         strategy: sel.strategy,
@@ -1845,190 +1621,197 @@ fn finish(
         families: cx.families,
         facts: cx.facts.into_iter().collect(),
         precision,
-        specialized,
-        estimate,
         private_bytes: cx.memory.private_bytes,
     };
-    let walk = match &plan.families.simd.predication {
-        Some(p) => walk_construct_words(entry, body, &plan, p, m)?,
-        None => 0,
-    };
-    plan.estimate.add(walk);
+    identity_admits(&plan)?;
     Ok(plan)
 }
 
-/// The words the predicated walk of `plan` adds for the constructs of its structured tree
-/// (`structurize::emit::construct_words`): the tree emission builds from the same view, here
-/// built, measured and released before emission.
-fn walk_construct_words(
-    entry: &Entry,
-    body: &Body,
-    plan: &Plan,
-    p: &simd::divergent::Predication,
-    m: &mut Meter,
-) -> Result<u64, Error> {
-    let view = crate::lower::view::EntryView::new(entry, body, plan);
-    let s = crate::structurize::structurize(&view, m)?;
-    let words = crate::structurize::emit::construct_words(&s.tree, |b| p.syncs(b), m);
-    s.release(m);
-    words
+/// Whether fact `f` names state of a bound texture or sampler the identity domains do not source
+/// yet: anything but a texture's presence, its format's missing alpha and its border texels,
+/// which its resource ID holds.
+fn identity_unsourced(f: &RuntimeFact) -> bool {
+    matches!(
+        f,
+        RuntimeFact::ImageViewShape { .. } | RuntimeFact::StorageTextureNumericType { .. }
+    )
 }
 
-/// The constant a [`NoteTest`] reads: a sampler slot's `SamplerState` word or its
-/// `NearestPixelSampler` boolean, by the function's slot index, or a texture slot's
-/// `UnmeasuredTexels` boolean, or the class of the format bound at a texture slot, which no
-/// constant carries (`SpecKey::BoundTexelFormat`), or the whole word of the sampler bound at a
-/// sampler slot, which none carries either (`SpecKey::BoundSamplerWord`), or whether a texture a
-/// stage's handles can name is two-plane YCbCr (`SpecKey::HeapYCbCrTextures`) or held by its raw
-/// texels alone (`SpecKey::HeapRawTextures`), or the families of such textures whose texels may
-/// hold a NaN (`SpecKey::HeapNanFamilies`), or whether a sampler state an argument buffer can
-/// name filters (`SpecKey::FilteringArgumentSampler`), which the plan gives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum NoteOn {
-    Sampler(u32),
-    NearestPixel(u32),
-    Unmeasured(u32),
-    Bound(u32),
-    BoundSampler(u32),
-    HeapYCbCr(Stage),
-    HeapRaw(Stage),
-    HeapNan(Stage),
-    ArgumentSamplers,
-}
-
-/// A test of one slot's specialization constant `v`: it holds where `(v & mask == bits) == equal`,
-/// as the declared constant's [`SpecTest`] does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct NoteTest {
-    pub on: NoteOn,
-    pub mask: u32,
-    pub bits: u32,
-    pub equal: bool,
-}
-
-impl NoteTest {
-    /// The test that `on`'s value masked by `mask` is `bits`.
-    pub(crate) fn equal(on: NoteOn, mask: u32, bits: u32) -> NoteTest {
-        NoteTest {
-            on,
-            mask,
-            bits,
-            equal: true,
-        }
-    }
-
-    /// The test that `on`'s value masked by `mask` is not `bits`.
-    pub(crate) fn differ(on: NoteOn, mask: u32, bits: u32) -> NoteTest {
-        NoteTest {
-            on,
-            mask,
-            bits,
-            equal: false,
-        }
+/// Under the identity domains on profile `p`, the plans lowered so far: a kernel, a vertex or a
+/// fragment function that reaches memory only through its buffer slots' device addresses (a
+/// kernel on a device that binds its buffer arguments, through its slots' storage views of set 0
+/// at their pushed bind offsets, `AccessPlan::robust_views`), the
+/// device addresses it loads or makes from integers (`access::dynamic`, no root table), its
+/// textures' and runtime samplers' resource IDs and its constexpr samplers' pushed indices, with no
+/// descriptor and no state of a bound texture or sampler but its resource ID's: a texture's
+/// presence, its format's missing alpha and the border texels a read through a sampler reads
+/// (`SlotPlan::identity_lowered`, [`identity_unsourced`]). The values it reads of the encoder are
+/// pushed: the dispatch's region, a texture's size (`PushField::TextureSize`), a storage texture's
+/// integer channel widths, its level count
+/// and the first element of its levels' run in set 1's storage array (`PushField::TextureLevels`,
+/// `PushField::TextureLevelBase`), the compute
+/// encoder's stage-in region (`PushField::StageInRegion`) and the stride a kernel's stage-in layout
+/// of `MTLBufferLayoutStrideDynamic` reads its buffer's bind at (`PushField::StageInStride`), the
+/// stride of a vertex layout whose
+/// attributes the function pulls (`PushField::VertexBufferStride`): a post-tessellation function's
+/// control points and patches, and a plain vertex function's layouts that a pipeline made for
+/// indirect command buffers pulls; the render encoder's alpha test
+/// reference code a fragment function under the private alpha test compares with
+/// (`PushField::AlphaTestReference`); the positions of the pass's samples
+/// (`PushField::SamplePositions`); the index of the sampled-texture array's element a
+/// fragment function reads a colour attachment through (`PushField::FetchedColor`, framebuffer
+/// fetch on a device with neither ordered form), and the second-plane array's element of its
+/// alpha plane where the attachment holds one (`PushField::FetchedPlane`); the stencil bit a fragment function whose
+/// stencil output is drawn by bits keeps (`PushField::StencilBit`); the render pass's length, at
+/// or past which a
+/// vertex function that writes `[[render_target_array_index]]` stores `Layer` 0
+/// (`PushField::RenderTargetArrayLength`); the address of the runtime's memory that holds a
+/// kernel's private arena past the floor (`PushField::PrivateArenaAddress`), and of the
+/// pipeline's constant data (`PushField::ConstantDataAddress`); the draw's viewport
+/// count, at or past which a vertex function that writes `[[viewport_array_index]]` stores
+/// `ViewportIndex` 0 (`PushField::ViewportCount`); the draw's viewport depth range, which a
+/// vertex function under the depth range fold folds into its position
+/// (`PushField::DepthRangeFold`), and the map of its viewport, which one under the viewport fold
+/// does (`PushField::ViewportFold`); and a vertex function's indirect command buffer
+/// execution range and command (`PushField::IndirectRange`, `PushField::IndirectSequence`,
+/// `PushField::IndirectBase`), or its commands' records and their layout
+/// (`PushField::IndirectRecords`, `PushField::IndirectLayout`), which a fragment function reads
+/// too. Its
+/// fields past the push window are a parameter block, whose address the window holds. Its refusal
+/// names the first form the plan holds that they do not lower ([`identity_refusal`]).
+fn identity_admits(plan: &Plan) -> Result<(), Error> {
+    match identity_refusal(plan) {
+        None => Ok(()),
+        Some(form) => Err(identity_unsupported(form)),
     }
 }
 
-/// A conjunction of [`NoteTest`]s.
-pub(crate) type NoteClause = BTreeSet<NoteTest>;
-
-/// The tests one B-tree node holds: a set of tests allocates a whole node however few it holds.
-const NODE_TESTS: usize = 11;
-
-/// The ledger bytes of clause `c` held in a note's set: its entry in the set, and its own set of
-/// tests, at least one whole node of [`NODE_TESTS`] tests.
-fn clause_bytes(c: &NoteClause) -> usize {
-    let test = std::mem::size_of::<NoteTest>();
-    tree_bytes(1, std::mem::size_of::<NoteClause>())
-        .saturating_add(tree_bytes(c.len(), test).max(NODE_TESTS * test))
+/// The identity domains' refusal of a form a plan holds, by its cause and name.
+fn identity_unsupported((cause, form): (IdentityCause, String)) -> Error {
+    Unsupported::identity(cause)
+        .naming(DiagName::new(form))
+        .into()
 }
 
-/// Each test of `tests` alone, as clauses: the disjunction of the tests.
-pub(crate) fn any_of(tests: impl IntoIterator<Item = NoteTest>) -> Vec<NoteClause> {
-    tests.into_iter().map(|t| [t].into()).collect()
+/// What the identity domains refuse of texture slot `slot`: its type or its bound texture's state.
+fn texture_state(slot: SlotRef) -> (IdentityCause, String) {
+    (
+        IdentityCause::TextureState,
+        format!(
+            "texture argument {slot:?}: a type the identity arrays hold no element of, or state of \
+             the bound texture beyond its resource ID"
+        ),
+    )
 }
 
-/// The declared constant `t` reads, as its [`SpecTest`], or `None` where the function declares no
-/// such constant, or a sampler word whose fields leave out a bit the test reads. A texture slot's
-/// bound format class (`NoteOn::Bound`) is no constant: its test reads `SpecKey::BoundTexelFormat`,
-/// which the runtime takes from the bound texture; nor is a sampler slot's bound word
-/// (`NoteOn::BoundSampler`), whose test reads `SpecKey::BoundSamplerWord`, which the plan gives.
-fn declared(families: &FamilyPlans, t: NoteTest) -> Option<SpecTest> {
-    let key = match t.on {
-        NoteOn::Unmeasured(index) => {
-            let s = families.texture.slots.get(&index)?;
-            s.unmeasured.then_some(SpecKey::UnmeasuredTexels(s.slot))?
-        }
-        // Read from the bound texture by the runtime, never a constant: every slot has one.
-        NoteOn::Bound(index) => SpecKey::BoundTexelFormat(families.texture.slots.get(&index)?.slot),
-        // Given by the plan from the bound sampler, never a constant: every runtime slot has one.
-        NoteOn::BoundSampler(index) => {
-            SpecKey::BoundSamplerWord(families.sampler.slots.get(&index)?.slot)
-        }
-        // Given by the plan from what the command's handles can name, never a constant.
-        NoteOn::HeapYCbCr(stage) => SpecKey::HeapYCbCrTextures(stage),
-        NoteOn::HeapRaw(stage) => SpecKey::HeapRawTextures(stage),
-        NoteOn::HeapNan(stage) => SpecKey::HeapNanFamilies(stage),
-        NoteOn::ArgumentSamplers => SpecKey::FilteringArgumentSampler,
-        NoteOn::Sampler(index) => {
-            let r = families.sampler.slots.get(&index)?;
-            let fields = r.fields();
-            (fields != 0 && t.mask & !fields == 0).then_some(SpecKey::SamplerState {
-                slot: r.slot,
-                fields,
-            })?
-        }
-        NoteOn::NearestPixel(index) => {
-            let r = families.sampler.slots.get(&index)?;
-            r.nearest.then_some(SpecKey::NearestPixelSampler(r.slot))?
-        }
+/// The refusal of a plan that reads texture slot `slot` in a form the identity arrays hold no
+/// element of ([`identity_admits`]).
+pub(crate) fn refuse_texture_state(slot: SlotRef) -> Error {
+    identity_unsupported(texture_state(slot))
+}
+
+/// Whether the identity domains push encoder value `field`, placed at `loc`, for a plan whose
+/// buffer arguments are reached through their storage views where `views`
+/// (`AccessPlan::robust_views`): the encoder values [`identity_admits`] reads, a buffer slot's
+/// bounds and the zero address its checked loads read, a bicubic sample's texel treatment, the
+/// parameter block's address in the push window, and a slot's bind offset where the views are
+/// reached. The match names every field, with no wildcard: a field added to [`PushField`] does not
+/// compile until it is placed on one side of it.
+fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
+    match field {
+        PushField::ArgumentTableAddress => matches!(loc, PushLoc::Push { .. }),
+        PushField::SlotBindOffset(_) => views,
+        PushField::SlotGuestBase(_)
+        | PushField::SlotBounds(_)
+        | PushField::ZeroAddress
+        | PushField::DispatchRegion
+        | PushField::GroupCountsAddress
+        | PushField::TextureIntegerChannels(_)
+        | PushField::TextureLevels(_)
+        | PushField::TextureSize(_)
+        | PushField::TextureLevelBase(_)
+        | PushField::BicubicTexels(_)
+        | PushField::TextureRows(_)
+        | PushField::ConstexprSampler(_)
+        | PushField::StageInRegion
+        | PushField::StageInStride(_)
+        | PushField::VertexBufferStride(_)
+        | PushField::AlphaTestReference
+        | PushField::SamplePositions
+        | PushField::FetchedColor { .. }
+        | PushField::FetchedPlane { .. }
+        | PushField::StencilBit
+        | PushField::RenderTargetArrayLength
+        | PushField::PrivateArenaAddress
+        | PushField::ConstantDataAddress
+        | PushField::ViewportCount
+        | PushField::DepthRangeFold
+        | PushField::ViewportFold
+        | PushField::IndirectRange
+        | PushField::IndirectSequence
+        | PushField::IndirectBase
+        | PushField::IndirectRecords
+        | PushField::IndirectLayout => true,
+        PushField::TessellationFactorInstanceStride
+        | PushField::TessellationFactorScale
+        | PushField::InstanceCount(_)
+        | PushField::TessellationFactorAddress
+        | PushField::PatchIndexAddress
+        | PushField::ControlPointIndexAddress
+        | PushField::TailWord => false,
+    }
+}
+
+/// The first form plan `plan` holds that the identity domains do not lower yet, as a Metal
+/// program reaches it, which [`identity_admits`]'s refusal names (diagnostics only); `None` where
+/// it holds none.
+fn identity_refusal(plan: &Plan) -> Option<(IdentityCause, String)> {
+    // A kernel on a device that binds its buffer arguments reaches each storage view at its
+    // pushed bind offset (`AccessPlan::robust_views`).
+    let views = plan.families.access.robust_views;
+    let field = (plan.push.fields.iter()).find(|f| !identity_pushes(f.field, f.loc, views));
+    if let Some(f) = field {
+        return Some((
+            IdentityCause::EncoderValue,
+            format!("an encoder value the function reads as {:?}", f.field),
+        ));
+    }
+    if (plan.slots.iter().flatten())
+        .any(|c| !(c.form == BufferForm::Psb || views && c.form == BufferForm::Descriptor))
+    {
+        return Some((
+            IdentityCause::Descriptor,
+            "a buffer argument not reached through its device address".to_owned(),
+        ));
+    }
+    if let Some(s) = (plan.families.texture.slots.values()).find(|s| !s.identity_lowered()) {
+        return Some(texture_state(s.slot));
+    }
+    if let Some(f) = plan.facts.iter().find(|f| identity_unsourced(f)) {
+        return Some((
+            IdentityCause::TextureState,
+            format!("state of a bound texture or sampler beyond its resource ID ({f:?})"),
+        ));
+    }
+    // A bound kernel's views are set 0's storage buffers, one a view slot, its uniform views
+    // (`AccessPlan::uniform`) uniform buffers there.
+    let bound = match views {
+        true => (plan.slots.iter().flatten())
+            .filter(|c| c.form == BufferForm::Descriptor)
+            .count() as u64,
+        false => 0,
     };
-    Some(SpecTest {
-        key,
-        mask: t.mask,
-        bits: t.bits,
-        equal: t.equal,
-    })
-}
-
-/// `clause` over the function's declared constants, or `None` where a test reads none.
-fn declared_clause(families: &FamilyPlans, clause: &NoteClause) -> Option<SpecClause> {
-    let mut all = clause
-        .iter()
-        .map(|&t| declared(families, t))
-        .collect::<Option<Vec<_>>>()?;
-    all.sort_unstable();
-    all.dedup();
-    Some(SpecClause { all })
-}
-
-/// The module's notes and its specialized notes: every note `precision` holds, and each of
-/// `specialized` whose clauses all read constants the function declares, with those clauses
-/// (sorted, each once); a specialized note `precision` holds, or one whose clause reads a constant
-/// the function does not declare, is unconditional. The notes come back sorted, the specialized
-/// ones among them.
-fn resolve_notes(
-    families: &FamilyPlans,
-    mut precision: BTreeSet<PrecisionNote>,
-    specialized: BTreeMap<PrecisionNote, BTreeSet<NoteClause>>,
-) -> (Vec<PrecisionNote>, Vec<SpecializedNote>) {
-    let mut kept = Vec::new();
-    for (note, clauses) in specialized {
-        if precision.contains(&note) {
-            continue;
-        }
-        let when = clauses
-            .iter()
-            .map(|c| declared_clause(families, c))
-            .collect::<Option<BTreeSet<_>>>();
-        precision.insert(note);
-        if let Some(when) = when {
-            kept.push(SpecializedNote {
-                note,
-                when: when.into_iter().collect(),
-            });
-        }
+    let uniform = plan.families.access.uniform.len() as u64;
+    if plan.descriptors.descriptors() != bound
+        || u64::from(plan.descriptors.storage_buffers) != bound - uniform
+        || u64::from(plan.descriptors.uniform_buffers) != uniform
+    {
+        return Some((
+            IdentityCause::Descriptor,
+            "a resource bound through a descriptor".to_owned(),
+        ));
     }
-    (precision.into_iter().collect(), kept)
+    None
 }
 
 #[cfg(test)]
@@ -2041,79 +1824,41 @@ mod tests {
     fn selector_forms_follow_the_lowered_representation() {
         let int = |bits| DemoteTy::Scalar(ScalarTy::Int { bits });
         let lits: BTreeSet<u64> = [0, 1, 5].into_iter().collect();
-        let form =
-            |air: Type, lowered: &DemoteTy, int64| selector_form(&air, lowered, int64, &lits);
+        let form = |air: Type, lowered: &DemoteTy| selector_form(&air, lowered, &lits);
         assert_eq!(
-            form(Type::Int(1), &DemoteTy::Scalar(ScalarTy::Bool), false),
+            form(Type::Int(1), &DemoteTy::Scalar(ScalarTy::Bool)),
             Ok(SelectorForm::Bool)
         );
-        assert_eq!(
-            form(Type::Int(8), &int(8), false),
-            Ok(SelectorForm::ZeroExtend)
-        );
-        assert_eq!(
-            form(Type::Int(16), &int(16), false),
-            Ok(SelectorForm::ZeroExtend)
-        );
-        assert_eq!(
-            form(Type::Int(32), &int(32), false),
-            Ok(SelectorForm::Direct)
-        );
-        assert_eq!(
-            form(Type::Int(64), &int(64), true),
-            Ok(SelectorForm::Narrow64 { miss: 2 })
-        );
-        assert_eq!(
-            form(Type::Int(64), &int(64), false),
-            Err(Unsupported::needs(
-                Feature::Int64Arithmetic,
-                Capability::Feature(VkFeature::ShaderInt64),
-            )
-            .into())
-        );
+        assert_eq!(form(Type::Int(8), &int(8)), Ok(SelectorForm::ZeroExtend));
+        assert_eq!(form(Type::Int(16), &int(16)), Ok(SelectorForm::ZeroExtend));
+        assert_eq!(form(Type::Int(32), &int(32)), Ok(SelectorForm::Direct));
         // The held forms: narrow widths are zero-extended in their container.
         for w in [2, 8, 16, 24, 31] {
             assert_eq!(
-                form(Type::Int(w), &int(32), false),
+                form(Type::Int(w), &int(32)),
                 Ok(SelectorForm::Direct),
                 "i{w}"
             );
         }
-        // Without `shaderInt64` the selector is two words.
+        // Two words are not a representation of any integer.
         let words = DemoteTy::Vector {
             elem: ScalarTy::Int { bits: 32 },
             len: 2,
         };
         for w in [33, 40, 63, 64] {
             assert_eq!(
-                form(Type::Int(w), &int(64), true),
+                form(Type::Int(w), &int(64)),
                 Ok(SelectorForm::Narrow64 { miss: 2 }),
                 "i{w}"
             );
             assert_eq!(
-                form(Type::Int(w), &int(64), false),
-                Err(Unsupported::needs(
-                    Feature::Int64Arithmetic,
-                    Capability::Feature(VkFeature::ShaderInt64),
-                )
-                .into()),
-                "i{w}"
-            );
-            assert_eq!(
-                form(Type::Int(w), &words, false),
-                Ok(SelectorForm::Words { miss: 2 }),
-                "i{w}"
-            );
-            // Two words are the representation only without `shaderInt64`.
-            assert_eq!(
-                form(Type::Int(w), &words, true),
+                form(Type::Int(w), &words),
                 Err(not_lowered(LowerFamily::Arith)),
                 "i{w}"
             );
         }
-        // A two-word representation of a narrower integer is not a selector form.
         assert_eq!(
-            form(Type::Int(32), &words, false),
+            form(Type::Int(32), &words),
             Err(not_lowered(LowerFamily::Arith))
         );
         for (air, lowered) in [
@@ -2132,7 +1877,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                form(air, &lowered, true),
+                form(air, &lowered),
                 Err(not_lowered(LowerFamily::Arith)),
                 "{lowered:?}"
             );
@@ -2143,20 +1888,19 @@ mod tests {
     /// `maxPerStageResources`, and color attachments count only there.
     #[test]
     fn descriptor_counts_check_every_per_stage_limit() {
-        let limits = Limits {
-            max_per_stage_descriptor_samplers: 2,
-            max_per_stage_descriptor_uniform_buffers: 2,
-            max_per_stage_descriptor_storage_buffers: 2,
-            max_per_stage_descriptor_sampled_images: 2,
-            max_per_stage_descriptor_storage_images: 2,
-            max_per_stage_descriptor_input_attachments: 2,
-            max_per_stage_resources: 4,
-            max_per_stage_descriptor_acceleration_structures: 2,
-            ..Limits::default()
-        };
+        let mut p = crate::pipeline::testing::profile("lavapipe").expect("profile");
+        p.edit(|x| {
+            x.limits.max_per_stage_descriptor_samplers = 2;
+            x.limits.max_per_stage_descriptor_uniform_buffers = 2;
+            x.limits.max_per_stage_descriptor_storage_buffers = 2;
+            x.limits.max_per_stage_descriptor_sampled_images = 2;
+            x.limits.max_per_stage_descriptor_storage_images = 2;
+            x.limits.max_per_stage_resources = 4;
+            x.limits.max_per_stage_descriptor_acceleration_structures = 2;
+        });
         let none = DescriptorCounts::default();
-        assert_eq!(none.exceeded(&limits), None);
-        let cases: [(DescriptorCounts, VkLimit); 8] = [
+        assert_eq!(none.over(&p), None);
+        let cases: [(DescriptorCounts, VkLimit); 7] = [
             (
                 DescriptorCounts {
                     samplers: 3,
@@ -2194,13 +1938,6 @@ mod tests {
             ),
             (
                 DescriptorCounts {
-                    input_attachments: 3,
-                    ..none
-                },
-                VkLimit::MaxPerStageDescriptorInputAttachments,
-            ),
-            (
-                DescriptorCounts {
                     storage_buffers: 2,
                     sampled_images: 2,
                     color_attachments: 1,
@@ -2217,7 +1954,11 @@ mod tests {
             ),
         ];
         for (c, limit) in cases {
-            assert_eq!(c.exceeded(&limits).map(|e| e.0), Some(limit), "{c:?}");
+            let over = c.over(&p);
+            assert!(
+                matches!(over, Some(Capability::Limit { limit: l, .. }) if l == limit),
+                "{c:?}: {over:?}"
+            );
         }
         let samplers_are_no_resource = DescriptorCounts {
             samplers: 2,
@@ -2225,7 +1966,7 @@ mod tests {
             sampled_images: 2,
             ..none
         };
-        assert_eq!(samplers_are_no_resource.exceeded(&limits), None);
+        assert_eq!(samplers_are_no_resource.over(&p), None);
         assert_eq!(samplers_are_no_resource.descriptors(), 6);
         let sum = samplers_are_no_resource.plus(&DescriptorCounts {
             storage_buffers: 1,
@@ -2305,7 +2046,7 @@ mod tests {
             let explicit = if stage == Stage::Kernel {
                 Ok(LowerFamily::Access)
             } else {
-                Err(Unsupported::not_implemented(Feature::Imageblocks).into())
+                Err(Unsupported::imageblocks(ImageblockCause::Stage).into())
             };
             assert_eq!(
                 param_family(stage, &imageblock(ImageblockKind::Explicit, false)),
@@ -2326,7 +2067,7 @@ mod tests {
             let data = if stage == Stage::Fragment {
                 Ok(LowerFamily::Fragment)
             } else {
-                Err(Unsupported::not_implemented(Feature::Imageblocks).into())
+                Err(Unsupported::imageblocks(ImageblockCause::Stage).into())
             };
             assert_eq!(
                 param_family(stage, &imageblock(ImageblockKind::Data, false)),

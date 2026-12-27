@@ -10,12 +10,12 @@ use crate::device::subgroup::SubgroupRequirement;
 use crate::pipeline::sym::{PushField, ResourceSlot, VaryingKey};
 use crate::spirv::error::{BResult, BuildError, Dangling};
 use crate::spirv::ids::{BlockId, ConstId, FuncId, GlobalId, TypeId, Value, VarId};
-use crate::spirv::ir::constant::Consts;
+use crate::spirv::ir::constant::{Constant, Consts};
 use crate::spirv::ir::inst::{
     AtomicOp, BinOp, Contraction, ConvOp, DerivOp, GlslOp, GroupInst, ImageOperands, ImageQuery,
     ModelNeed, RayQueryInst, SampleForm, Scope, ScopeId, SemanticsId, TexelMemory, UnOp,
 };
-use crate::spirv::ir::types::{IoDir, StorageClass, Types};
+use crate::spirv::ir::types::{IoDir, StorageClass, Type, Types};
 
 /// Where an SSA value comes from.
 #[non_exhaustive]
@@ -114,6 +114,8 @@ pub enum GlobalKind {
         dir: IoDir,
         patch: bool,
     },
+    /// A fragment tile image variable (`SPV_EXT_shader_tile_image`), decorated with `Location`.
+    TileImage { color: u32 },
 }
 
 /// A module-scope variable.
@@ -181,7 +183,7 @@ impl MemAccess {
     }
 }
 
-/// An instruction. A closed enum over the opcodes the new core emits; there is no generic
+/// An instruction. A closed enum over the opcodes the translator emits; there is no generic
 /// operand-list escape hatch. Opcodes are grouped by family; each family enum in
 /// [`inst`](super::inst) names one opcode per variant.
 #[non_exhaustive]
@@ -215,8 +217,6 @@ pub enum Inst {
         offset: Value,
         count: Value,
     },
-    /// `OpFmaKHR` (`SPV_KHR_fma`): `a * b + c` rounded once (Vulkan: "Correctly rounded").
-    Fma { a: Value, b: Value, c: Value },
     /// `OpBitFieldSExtract` (`signed`) or `OpBitFieldUExtract`.
     BitFieldExtract {
         signed: bool,
@@ -265,9 +265,9 @@ pub enum Inst {
     Undef,
     // ---- Memory (builder/ops/memory.rs) ----
     /// `OpAccessChain`. `non_uniform` marks an element of a descriptor array chosen by an index
-    /// that may differ between invocations: the result and every value that carries the element
-    /// on ([`Inst::carries_non_uniform`]) are decorated `NonUniform`
-    /// (VUID-RuntimeSpirv-NonUniform-06274), and derivation requires the array kind's non-uniform
+    /// that may differ between invocations: the result and every value that carries the element on
+    /// ([`Inst::carries_non_uniform`]) are decorated `NonUniform` (VUID-RuntimeSpirv-None-10148 and
+    /// VUID-RuntimeSpirv-subgroupSize-10149), and derivation requires the array kind's non-uniform
     /// indexing capability instead of its dynamic one.
     AccessChain {
         base: Value,
@@ -336,42 +336,39 @@ pub enum Inst {
         dref: Option<Value>,
         ops: ImageOperands,
     },
-    /// `OpImageFetch`, or `OpImageSparseFetch` (`sparse`).
+    /// `OpImageFetch`.
     ImageFetch {
         image: Value,
         coord: Value,
         ops: ImageOperands,
-        sparse: bool,
     },
-    /// `OpImageGather` of component `component` (carried by constant `component_id`), or
-    /// `OpImageSparseGather` (`sparse`).
+    /// `OpImageGather` of component `component` (carried by constant `component_id`).
     ImageGather {
         sampled_image: Value,
         coord: Value,
         component: u32,
         component_id: ConstId,
         ops: ImageOperands,
-        sparse: bool,
     },
-    /// `OpImageDrefGather`, or `OpImageSparseDrefGather` (`sparse`).
+    /// `OpImageDrefGather`.
     ImageDrefGather {
         sampled_image: Value,
         coord: Value,
         dref: Value,
         ops: ImageOperands,
-        sparse: bool,
     },
-    /// `OpImageRead`, or `OpImageSparseRead` (`sparse`).
+    /// `OpImageRead`.
     ImageRead {
         image: Value,
         coord: Value,
         ops: ImageOperands,
-        sparse: bool,
         mem: TexelMemory,
     },
-    /// `OpImageSparseTexelsResident`: whether the residency code of a sparse access says every
-    /// texel it accessed was resident.
-    ImageSparseTexelsResident(Value),
+    /// `OpColorAttachmentReadEXT` (`SPV_EXT_shader_tile_image`).
+    ColorAttachmentRead {
+        attachment: Value,
+        sample: Option<Value>,
+    },
     /// `OpImageWrite`.
     ImageWrite {
         image: Value,
@@ -409,16 +406,80 @@ pub enum Inst {
     IsHelperInvocation,
     /// `OpSetMeshOutputsEXT`: the vertices and primitives a mesh workgroup outputs.
     SetMeshOutputs { vertices: Value, primitives: Value },
-    /// `OpEmitVertex`: a geometry entry emits a vertex of its output values.
-    EmitVertex,
-    /// `OpEndPrimitive`: a geometry entry ends its output primitive.
-    EndPrimitive,
     // ---- Ray queries (builder/ops/ray.rs) ----
     /// A `SPV_KHR_ray_query` instruction.
     RayQuery(RayQueryInst),
 }
 
+/// The memory an instruction writes ([`Inst::memory_write`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryWrite {
+    /// Through a pointer (a store, memory copy destination, or atomic).
+    Pointer(Value),
+    /// Through an image value (`OpImageWrite`).
+    Image(Value),
+}
+
 impl Inst {
+    /// What the instruction writes, if anything. The match is exhaustive on purpose: a new
+    /// instruction must be classified here, so a write is never mistaken for a read (and its
+    /// variable decorated `NonWritable`). A call writes nothing itself.
+    pub fn memory_write(&self) -> Option<MemoryWrite> {
+        match self {
+            Inst::Store { ptr, .. }
+            | Inst::AtomicStore { ptr, .. }
+            | Inst::Atomic { ptr, .. }
+            | Inst::AtomicCompareExchange { ptr, .. } => Some(MemoryWrite::Pointer(*ptr)),
+            Inst::ImageWrite { image, .. } => Some(MemoryWrite::Image(*image)),
+            // Initializing, proceeding, and confirming update the query's own state.
+            Inst::RayQuery(
+                RayQueryInst::Initialize { query, .. }
+                | RayQueryInst::Proceed { query }
+                | RayQueryInst::Confirm { query },
+            ) => Some(MemoryWrite::Pointer(*query)),
+            Inst::RayQuery(RayQueryInst::Get { .. }) => None,
+            Inst::Load { .. }
+            | Inst::Unary { .. }
+            | Inst::Binary { .. }
+            | Inst::Select { .. }
+            | Inst::BitFieldInsert { .. }
+            | Inst::BitFieldExtract { .. }
+            | Inst::Convert { .. }
+            | Inst::CompositeConstruct { .. }
+            | Inst::CompositeExtract { .. }
+            | Inst::CompositeInsert { .. }
+            | Inst::VectorExtractDynamic { .. }
+            | Inst::VectorInsertDynamic { .. }
+            | Inst::VectorShuffle { .. }
+            | Inst::Undef
+            | Inst::AccessChain { .. }
+            | Inst::ArrayLength { .. }
+            | Inst::Call { .. }
+            | Inst::AtomicLoad { .. }
+            | Inst::ImageTexelPointer { .. }
+            | Inst::ControlBarrier { .. }
+            | Inst::MemoryBarrier { .. }
+            | Inst::SampledImage { .. }
+            | Inst::Image(_)
+            | Inst::ImageSample { .. }
+            | Inst::ColorAttachmentRead { .. }
+            | Inst::ImageFetch { .. }
+            | Inst::ImageGather { .. }
+            | Inst::ImageDrefGather { .. }
+            | Inst::ImageRead { .. }
+            | Inst::ImageQuery { .. }
+            | Inst::ImageQueryLod { .. }
+            | Inst::Derivative { .. }
+            | Inst::Group { .. }
+            | Inst::Glsl { .. }
+            | Inst::BeginInterlock
+            | Inst::EndInterlock
+            | Inst::DemoteToHelperInvocation
+            | Inst::IsHelperInvocation
+            | Inst::SetMeshOutputs { .. } => None,
+        }
+    }
+
     /// The heap bytes of the instruction's boxed operand list, for the byte ledger.
     pub fn heap_bytes(&self) -> usize {
         match self {
@@ -431,6 +492,27 @@ impl Inst {
             | Inst::VectorShuffle { components: v, .. } => std::mem::size_of_val::<[u32]>(v),
             _ => 0,
         }
+    }
+
+    /// Whether the instruction computes its result from its operands alone, reading no memory and
+    /// with no effect, and is defined for every operand value (a division by zero gives an undefined
+    /// value, not undefined behavior). GLSL's functions are not among them: some interpolate.
+    pub fn is_computation(&self) -> bool {
+        matches!(
+            self,
+            Inst::Unary { .. }
+                | Inst::Binary { .. }
+                | Inst::Select { .. }
+                | Inst::Convert { .. }
+                | Inst::BitFieldInsert { .. }
+                | Inst::BitFieldExtract { .. }
+                | Inst::CompositeConstruct { .. }
+                | Inst::CompositeExtract { .. }
+                | Inst::CompositeInsert { .. }
+                | Inst::VectorExtractDynamic { .. }
+                | Inst::VectorInsertDynamic { .. }
+                | Inst::VectorShuffle { .. }
+        )
     }
 
     /// Whether the instruction is tangled: its result depends on which invocations execute it
@@ -449,9 +531,9 @@ impl Inst {
     /// sampler, or sampled image): a non-uniform access chain or a chain into a block element one
     /// reached, an opaque load of one (the image or sampler), a texel pointer into one (an image
     /// atomic's pointer), a sampled image of such an image or sampler, and the image of such a
-    /// sampled image. Each result is decorated `NonUniform` (VUID-RuntimeSpirv-NonUniform-06274);
-    /// the builder refuses the other uses that would carry the element on. Data loaded from a block
-    /// element carries none.
+    /// sampled image. Each result is decorated `NonUniform` (VUID-RuntimeSpirv-None-10148 and
+    /// VUID-RuntimeSpirv-subgroupSize-10149); the builder refuses the other uses that would carry
+    /// the element on. Data loaded from a block element carries none.
     pub fn carries_non_uniform(&self, marked: impl Fn(Value) -> bool, opaque: bool) -> bool {
         match self {
             Inst::AccessChain {
@@ -532,11 +614,6 @@ impl Inst {
                 f(*t);
                 f(*e);
             }
-            Inst::Fma { a, b, c } => {
-                f(*a);
-                f(*b);
-                f(*c);
-            }
             Inst::BitFieldInsert {
                 base,
                 insert,
@@ -588,9 +665,7 @@ impl Inst {
             | Inst::DemoteToHelperInvocation
             | Inst::IsHelperInvocation
             | Inst::ControlBarrier { .. }
-            | Inst::MemoryBarrier { .. }
-            | Inst::EmitVertex
-            | Inst::EndPrimitive => {}
+            | Inst::MemoryBarrier { .. } => {}
             Inst::SetMeshOutputs {
                 vertices,
                 primitives,
@@ -661,7 +736,12 @@ impl Inst {
                 f(*coord);
                 ops(o, &mut f);
             }
-            Inst::ImageSparseTexelsResident(code) => f(*code),
+            Inst::ColorAttachmentRead { attachment, sample } => {
+                f(*attachment);
+                if let Some(s) = sample {
+                    f(*s);
+                }
+            }
             Inst::ImageGather {
                 sampled_image,
                 coord,
@@ -761,11 +841,6 @@ impl Inst {
                 f(t);
                 f(e);
             }
-            Inst::Fma { a, b, c } => {
-                f(a);
-                f(b);
-                f(c);
-            }
             Inst::BitFieldInsert {
                 base,
                 insert,
@@ -817,9 +892,7 @@ impl Inst {
             | Inst::DemoteToHelperInvocation
             | Inst::IsHelperInvocation
             | Inst::ControlBarrier { .. }
-            | Inst::MemoryBarrier { .. }
-            | Inst::EmitVertex
-            | Inst::EndPrimitive => {}
+            | Inst::MemoryBarrier { .. } => {}
             Inst::SetMeshOutputs {
                 vertices,
                 primitives,
@@ -890,7 +963,12 @@ impl Inst {
                 f(coord);
                 ops(o, &mut f);
             }
-            Inst::ImageSparseTexelsResident(code) => f(code),
+            Inst::ColorAttachmentRead { attachment, sample } => {
+                f(attachment);
+                if let Some(s) = sample {
+                    f(s);
+                }
+            }
             Inst::ImageGather {
                 sampled_image,
                 coord,
@@ -992,11 +1070,11 @@ impl Inst {
             }
             Inst::RayQuery(op) => op.for_each_const(f),
             Inst::Unary { .. }
+            | Inst::ColorAttachmentRead { .. }
             | Inst::Binary { .. }
             | Inst::Select { .. }
             | Inst::BitFieldInsert { .. }
             | Inst::BitFieldExtract { .. }
-            | Inst::Fma { .. }
             | Inst::Convert { .. }
             | Inst::CompositeConstruct { .. }
             | Inst::CompositeExtract { .. }
@@ -1014,7 +1092,6 @@ impl Inst {
             | Inst::ImageSample { .. }
             | Inst::ImageFetch { .. }
             | Inst::ImageDrefGather { .. }
-            | Inst::ImageSparseTexelsResident(_)
             | Inst::ImageQuery { .. }
             | Inst::ImageQueryLod { .. }
             | Inst::Derivative { .. }
@@ -1023,9 +1100,60 @@ impl Inst {
             | Inst::EndInterlock
             | Inst::DemoteToHelperInvocation
             | Inst::IsHelperInvocation
-            | Inst::SetMeshOutputs { .. }
-            | Inst::EmitVertex
-            | Inst::EndPrimitive => {}
+            | Inst::SetMeshOutputs { .. } => {}
+        }
+    }
+
+    /// The opcode the instruction is written as.
+    pub fn opcode(&self) -> crate::spv::Op {
+        use crate::spv::Op;
+        match self {
+            Inst::Load { .. } => Op::Load,
+            Inst::Store { .. } => Op::Store,
+            Inst::Unary { op, .. } => op.to_spirv(),
+            Inst::Binary { op, .. } => op.to_spirv(),
+            Inst::Select { .. } => Op::Select,
+            Inst::BitFieldInsert { .. } => Op::BitFieldInsert,
+            Inst::BitFieldExtract { signed: true, .. } => Op::BitFieldSExtract,
+            Inst::BitFieldExtract { signed: false, .. } => Op::BitFieldUExtract,
+            Inst::Convert { op, .. } => op.to_spirv(),
+            Inst::CompositeConstruct { .. } => Op::CompositeConstruct,
+            Inst::CompositeExtract { .. } => Op::CompositeExtract,
+            Inst::CompositeInsert { .. } => Op::CompositeInsert,
+            Inst::VectorExtractDynamic { .. } => Op::VectorExtractDynamic,
+            Inst::VectorInsertDynamic { .. } => Op::VectorInsertDynamic,
+            Inst::VectorShuffle { .. } => Op::VectorShuffle,
+            Inst::Undef => Op::Undef,
+            Inst::AccessChain { .. } => Op::AccessChain,
+            Inst::ArrayLength { .. } => Op::ArrayLength,
+            Inst::Call { .. } => Op::FunctionCall,
+            Inst::AtomicLoad { .. } => Op::AtomicLoad,
+            Inst::AtomicStore { .. } => Op::AtomicStore,
+            Inst::Atomic { op, .. } => op.to_spirv(),
+            Inst::AtomicCompareExchange { .. } => Op::AtomicCompareExchange,
+            Inst::ImageTexelPointer { .. } => Op::ImageTexelPointer,
+            Inst::ControlBarrier { .. } => Op::ControlBarrier,
+            Inst::MemoryBarrier { .. } => Op::MemoryBarrier,
+            Inst::SampledImage { .. } => Op::SampledImage,
+            Inst::Image(_) => Op::Image,
+            Inst::ImageSample { form, .. } => form.to_spirv(),
+            Inst::ImageFetch { .. } => Op::ImageFetch,
+            Inst::ImageGather { .. } => Op::ImageGather,
+            Inst::ImageDrefGather { .. } => Op::ImageDrefGather,
+            Inst::ImageRead { .. } => Op::ImageRead,
+            Inst::ColorAttachmentRead { .. } => Op::ColorAttachmentReadEXT,
+            Inst::ImageWrite { .. } => Op::ImageWrite,
+            Inst::ImageQuery { query, .. } => query.to_spirv(),
+            Inst::ImageQueryLod { .. } => Op::ImageQueryLod,
+            Inst::Derivative { op, .. } => op.to_spirv(),
+            Inst::Group { op, .. } => op.to_spirv(),
+            Inst::Glsl { .. } => Op::ExtInst,
+            Inst::BeginInterlock => Op::BeginInvocationInterlockEXT,
+            Inst::EndInterlock => Op::EndInvocationInterlockEXT,
+            Inst::DemoteToHelperInvocation => Op::DemoteToHelperInvocation,
+            Inst::IsHelperInvocation => Op::IsHelperInvocationEXT,
+            Inst::SetMeshOutputs { .. } => Op::SetMeshOutputsEXT,
+            Inst::RayQuery(op) => op.to_spirv(),
         }
     }
 
@@ -1046,7 +1174,6 @@ impl Inst {
             } => Some(ModelNeed::Fragment),
             Inst::BeginInterlock | Inst::EndInterlock => Some(ModelNeed::Interlock),
             Inst::SetMeshOutputs { .. } => Some(ModelNeed::Mesh),
-            Inst::EmitVertex | Inst::EndPrimitive => Some(ModelNeed::Geometry),
             Inst::AtomicLoad { scope, .. }
             | Inst::AtomicStore { scope, .. }
             | Inst::Atomic { scope, .. }
@@ -1076,10 +1203,9 @@ pub struct InstNode {
 
 // Every instruction is as large as the largest variant of [`Inst`], so a field added to one form,
 // or to an operand struct several forms hold, grows every instruction of every module and the
-// translation's peak memory with it (four texel fields in `ImageOperands` made it 104 bytes, and
-// the ledger peak of about 9,600 corpus rows grew). The size is pinned here; growing it is a
-// decision to record, not a side effect. (Pointer-width bound: the boxed slices of `Inst::Call` and
-// others make it 8-byte aligned.)
+// translation's peak memory with it (four texel fields in `ImageOperands` make it 104 bytes). The
+// size is pinned here; growing it is a decision to record, not a side effect. (Pointer-width bound:
+// the boxed slices of `Inst::Call` and others make it 8-byte aligned.)
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(std::mem::size_of::<Inst>() == 88);
@@ -1176,27 +1302,20 @@ impl Terminator {
         }
     }
 
-    /// Call `f` on every block the terminator may branch to, in operand order.
-    pub fn for_each_target(&self, mut f: impl FnMut(BlockId)) {
-        match self {
-            Terminator::Branch(t) => f(*t),
-            Terminator::CondBranch { t, f: e, .. } => {
-                f(*t);
-                f(*e);
-            }
-            Terminator::Switch { default, cases, .. } => {
-                f(*default);
-                for (_, c) in cases {
-                    f(*c);
-                }
-            }
+    /// The blocks the terminator may branch to, in operand order, with duplicates.
+    pub fn targets(&self) -> impl Iterator<Item = BlockId> + '_ {
+        let (a, b, cases): (Option<BlockId>, Option<BlockId>, &[(u64, BlockId)]) = match self {
+            Terminator::Branch(x) => (Some(*x), None, &[]),
+            Terminator::CondBranch { t, f, .. } => (Some(*t), Some(*f), &[]),
+            Terminator::Switch { default, cases, .. } => (Some(*default), None, cases.as_slice()),
             Terminator::Return
             | Terminator::ReturnValue(_)
             | Terminator::Kill
             | Terminator::TerminateInvocation
             | Terminator::Unreachable
-            | Terminator::EmitMeshTasks { .. } => {}
-        }
+            | Terminator::EmitMeshTasks { .. } => (None, None, &[]),
+        };
+        a.into_iter().chain(b).chain(cases.iter().map(|c| c.1))
     }
 
     /// Call `f` on every block the terminator may branch to, in operand order.
@@ -1233,6 +1352,18 @@ pub struct Block {
     pub term: Terminator,
 }
 
+impl Block {
+    /// Record the place of each of the block's instruction results in `places`
+    /// ([`TypedModule::places`]).
+    pub(in crate::spirv) fn place(&self, places: &mut [u32]) {
+        for (i, n) in self.insts.iter().enumerate() {
+            if let Some(place) = n.result.and_then(|r| places.get_mut(r.index())) {
+                *place = u32::try_from(i).unwrap_or(u32::MAX);
+            }
+        }
+    }
+}
+
 /// A function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Function {
@@ -1244,19 +1375,11 @@ pub struct Function {
     pub blocks: Vec<BlockId>,
     /// `Function`-storage variables, declared at the top of the entry block.
     pub vars: Vec<VarId>,
-    /// Whether the function is a routine its callers share (`ModuleBuilder::routine`), which
-    /// `serialize::serialize_for` declares `DontInline` for a profile whose driver converts every
-    /// function to one inlined at each call.
-    pub routine: bool,
-    /// Whether the routine is a texel routine (`ModuleBuilder::texel_routine`): a linear filter
-    /// emulation's sum, which `serialize` declares `DontInline` for every profile, so a driver
-    /// that honours the control compiles it once and calls it from each site.
+    /// Whether the function is a kept routine (`ModuleBuilder::kept_routine`): one combined
+    /// binding's sample emulation, which `serialize` declares
+    /// `DontInline`, so a driver that honours the control compiles it once and calls it from each
+    /// site.
     pub kept: bool,
-    /// Whether the routine is a sampling routine (`ModuleBuilder::sampling_routine`): one
-    /// combined binding's sample emulation, which `serialize::serialize_for` declares
-    /// `DontInline` for a profile whose driver keeps such a call a call
-    /// (`DriverWorkaround::DontInlineKeepsCalls`) or inlines every function at each call.
-    pub sampling: bool,
 }
 
 /// Metadata of every loop, recorded by `FunctionBuilder::loop_`.
@@ -1312,7 +1435,7 @@ impl Unrolling {
     }
 }
 
-/// The execution models the new core emits.
+/// The execution models the translator emits.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExecModel {
@@ -1327,9 +1450,6 @@ pub enum ExecModel {
     TaskEXT,
     /// A mesh function (`SPV_EXT_mesh_shader`).
     MeshEXT,
-    /// The pass-through geometry stage link synthesizes for a fragment function that reads
-    /// `[[barycentric_coord]]` on a device without `fragmentShaderBarycentric`.
-    Geometry,
 }
 
 impl ExecModel {
@@ -1354,7 +1474,6 @@ pub enum ExecMode {
     DepthLess,
     StencilRefReplacing,
     PixelInterlockOrdered,
-    SampleInterlockOrdered,
     LocalSize {
         x: u32,
         y: u32,
@@ -1379,9 +1498,6 @@ pub enum ExecMode {
     /// `RequireFullQuadsKHR` (`SPV_KHR_quad_control`, fragment only): every quad starts with its
     /// four invocations, helpers included, and they take part in every group operation.
     RequireFullQuads,
-    /// `PostDepthCoverage` (`SPV_KHR_post_depth_coverage`, fragment only): `SampleMask` reads the
-    /// coverage after the early depth and stencil tests.
-    PostDepthCoverage,
     // ---- Tessellation ----
     /// The triangle patch domain.
     Triangles,
@@ -1408,29 +1524,12 @@ pub enum ExecMode {
     OutputLines,
     /// Triangles (`OutputTrianglesEXT`).
     OutputTriangles,
-    // ---- Geometry ----
-    /// A geometry entry's input primitive: points (`InputPoints`). Its triangles are
-    /// [`ExecMode::Triangles`] and its output points [`ExecMode::OutputPoints`].
-    InputPoints,
-    /// Lines (`InputLines`).
-    InputLines,
-    /// A geometry entry's output primitive: line strips (`OutputLineStrip`).
-    OutputLineStrip,
-    /// Triangle strips (`OutputTriangleStrip`).
-    OutputTriangleStrip,
-    /// A geometry entry's invocations per input primitive (`Invocations`).
-    Invocations {
-        n: u32,
-    },
 }
 
 impl ExecMode {
     /// Whether this mode declares fragment shader interlock.
     pub fn is_interlock(self) -> bool {
-        matches!(
-            self,
-            ExecMode::PixelInterlockOrdered | ExecMode::SampleInterlockOrdered
-        )
+        matches!(self, ExecMode::PixelInterlockOrdered)
     }
 }
 
@@ -1488,9 +1587,6 @@ pub struct TypedModule {
     /// User varyings decorated `PerPrimitiveEXT` (`ModuleBuilder::per_primitive`): a mesh entry's
     /// primitive outputs, and the fragment inputs that read them.
     pub(in crate::spirv) per_primitive: std::collections::BTreeSet<GlobalId>,
-    /// The `InterpolateAtOffset` offsets are Metal's moved by 7/16
-    /// (`ModuleBuilder::offsets_from_seven_sixteenths`).
-    pub(in crate::spirv) offsets_from_seven_sixteenths: bool,
     /// Resources decorated `Coherent`: every storage buffer and storage image resource of a
     /// module built with `ModuleBuilder::coherent_resources`.
     pub(in crate::spirv) coherent: std::collections::BTreeSet<GlobalId>,
@@ -1501,19 +1597,20 @@ pub struct TypedModule {
     /// walk finds no write to the binding.
     pub(in crate::spirv) unwritten_buffers:
         std::collections::BTreeSet<crate::pipeline::sym::ResourceSlot>,
+    /// Buffer bindings whose memory no other binding or address reaches
+    /// (`ModuleBuilder::unaliased_buffer`): the storage view of one that has a single view is not
+    /// decorated `Aliased`.
+    pub(in crate::spirv) unaliased_buffers:
+        std::collections::BTreeSet<crate::pipeline::sym::ResourceSlot>,
+    /// Storage image arrays whose elements the module reaches through no other array
+    /// (`ModuleBuilder::apart`).
+    pub(in crate::spirv) apart: std::collections::BTreeSet<GlobalId>,
     /// The enabling capability chosen for a builtin whose registry offers alternatives
     /// (`ModuleBuilder::enable_builtin`).
     pub(in crate::spirv) enabling: std::collections::BTreeMap<GlobalId, crate::spv::Capability>,
     /// The values decorated `NonUniform`: every result that carries a non-uniform descriptor
     /// element ([`Inst::carries_non_uniform`]), recorded as the builder appends it.
     pub(in crate::spirv) non_uniform: std::collections::BTreeSet<Value>,
-    /// The narrowings to 16 bits of the conversion pairs that round a `half` in a form measured
-    /// to answer Metal's where the driver takes `DriverDeviation::MetalHalfConversion`
-    /// (`ModuleBuilder::measured_roundings`), recorded as the builder emits them.
-    pub(in crate::spirv) measured_roundings: std::collections::BTreeSet<Value>,
-    /// The texels the texture family's writes store, whose stored NaN the write's own notes
-    /// account for (`ModuleBuilder::stored_texels`), recorded as the builder emits them.
-    pub(in crate::spirv) stored_texels: std::collections::BTreeSet<Value>,
     /// The `Function` variables the emitter holds workgroup uniform by construction: the `cont`
     /// flag of a predicated loop that iterates together, which the lowering's uniformity analysis
     /// proved. An in-memory record for checks (`spirv::testing::barriers`), kept only where they
@@ -1539,17 +1636,6 @@ impl TypedModule {
         &self.consts
     }
 
-    /// The narrowings to 16 bits of the conversion pairs that round a `half` in a form measured to
-    /// answer Metal's (`ModuleBuilder::note_measured_rounding`).
-    pub fn measured_roundings(&self) -> &std::collections::BTreeSet<Value> {
-        &self.measured_roundings
-    }
-
-    /// The texels the texture family's writes store (`ModuleBuilder::note_stored_texel`).
-    pub fn stored_texels(&self) -> &std::collections::BTreeSet<Value> {
-        &self.stored_texels
-    }
-
     /// The SSA value of a constant.
     pub fn const_value(&self, c: ConstId) -> BResult<Value> {
         self.const_values
@@ -1566,6 +1652,69 @@ impl TypedModule {
             Some(def) => Ok(def),
             None => Err(BuildError::Dangling(Dangling::Value(v))),
         }
+    }
+
+    /// Intern type `t`, declaring it when new.
+    pub(in crate::spirv) fn ty(&mut self, t: Type) -> BResult<TypeId> {
+        let (id, fresh) = self.types.intern(t, &self.consts)?;
+        if fresh {
+            self.decls.push(Decl::Type(id));
+        }
+        Ok(id)
+    }
+
+    /// A new value of type `ty`.
+    pub(in crate::spirv) fn new_value(
+        &mut self,
+        ty: TypeId,
+        origin: ValueOrigin,
+    ) -> BResult<Value> {
+        let v = u32::try_from(self.values.len()).map_err(|_| BuildError::IdSpaceExhausted)?;
+        self.values.push(ValueDef { ty, origin });
+        Ok(Value::new(v))
+    }
+
+    /// Plain constant `c`, declared with a value of its own when new.
+    pub(in crate::spirv) fn constant(&mut self, c: Constant) -> BResult<ConstId> {
+        let ty = c.ty();
+        let (id, fresh) = self.consts.intern(c, &self.types)?;
+        if fresh {
+            if id.index() != self.const_values.len() {
+                return Err(BuildError::Dangling(Dangling::Const(id)));
+            }
+            let v = self.new_value(ty, ValueOrigin::Const(id))?;
+            self.const_values.push(v);
+            self.decls.push(Decl::Const(id));
+        }
+        Ok(id)
+    }
+
+    /// The storage class and pointee of pointer value `v`.
+    pub fn pointer(&self, v: Value) -> BResult<(StorageClass, TypeId)> {
+        match self.types.get(self.value(v)?.ty)? {
+            Type::Pointer { class, pointee } => Ok((*class, *pointee)),
+            _ => Err(BuildError::Dangling(Dangling::Value(v))),
+        }
+    }
+
+    /// Where each instruction's result lies in its block, by [`Value`] (`u32::MAX` for a value no
+    /// instruction defines).
+    pub(in crate::spirv) fn places(&self) -> Vec<u32> {
+        let mut places = vec![u32::MAX; self.values.len()];
+        for b in &self.blocks {
+            b.place(&mut places);
+        }
+        places
+    }
+
+    /// The instruction that defines `v`, found by [`TypedModule::places`].
+    pub(in crate::spirv) fn placed(&self, places: &[u32], v: Value) -> Option<&InstNode> {
+        let ValueOrigin::Inst(b) = self.values.get(v.index())?.origin else {
+            return None;
+        };
+        let at = usize::try_from(*places.get(v.index())?).ok()?;
+        let node = self.blocks.get(b.index())?.insts.get(at)?;
+        (node.result == Some(v)).then_some(node)
     }
 
     /// Every value definition, indexed by [`Value`].
@@ -1625,10 +1774,5 @@ impl TypedModule {
     #[cfg(test)]
     pub fn interface(&self) -> &[GlobalId] {
         &self.interface
-    }
-
-    /// The module's derived device requirements.
-    pub fn requirements(&self) -> &Requirements {
-        &self.requirements
     }
 }

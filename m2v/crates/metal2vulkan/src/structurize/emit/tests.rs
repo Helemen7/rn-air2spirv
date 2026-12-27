@@ -8,7 +8,8 @@
 //! whole batch of graphs.
 //!
 //! **Gate and soak** (the split). Every graph of at most five blocks with out-degree at most two
-//! and of at most three blocks with switches is emitted in every run. G-rel emits deterministic
+//! (the five-block ones in four tests, by enumeration index) and of at most three blocks with
+//! switches is emitted in every run. G-rel emits deterministic
 //! hash samples of the larger families (`generate::in_sample`): one in 64 of the 710,556 six-block
 //! graphs, one in 8 of the 111,807 four-block switch graphs, and one in 4,096 of the 15,794,698
 //! five-block ones, each with every check below. The ignored `soak_` tests emit every six-block
@@ -22,23 +23,23 @@ mod convergence;
 
 use std::collections::BTreeMap;
 
-use super::{emit, CodeEmitter, StructVars};
+use super::{emit, CodeEmitter, Poll, StructVars};
 use crate::air::ir::{BlockId, ValueId};
 use crate::budget::{Budget, Meter, CONSTRUCT_NESTING};
 use crate::device::profile::DeviceProfile;
 use crate::error::{Error, Limit};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
-use crate::spirv::ids::{DemoteTy, FuncId, ScalarTy, TypeId, Value, VarId};
+use crate::spirv::ids::{BlockId as SpvBlockId, DemoteTy, FuncId, ScalarTy, TypeId, Value, VarId};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ExecMode, ExecModel, Inst, MemAccess, StorageClass, Type,
-    TypedModule, UnOp,
+    BinOp, Block, ConstBits, Constant, ExecMode, ExecModel, Inst, MemAccess, StorageClass,
+    Terminator, Type, TypedModule, UnOp, ValueOrigin,
 };
 use crate::spirv::testing::{check_valid, committed_profiles, spirv_val, TargetEnv};
 use crate::structurize::promote::{promote_single_store, PromoteReport};
 use crate::structurize::testkit::generate::{self, Rng};
 use crate::structurize::testkit::TestCfg;
-use crate::structurize::tree::Stmt;
+use crate::structurize::tree::{Stmt, DISPATCH_WAYS};
 use crate::structurize::{prepare, structurize, CfgView};
 
 fn meter() -> Meter {
@@ -122,7 +123,12 @@ impl CodeEmitter for TestEmitter<'_> {
         Ok(())
     }
 
-    fn block(&mut self, b: BlockId, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+    fn block(
+        &mut self,
+        b: BlockId,
+        fb: &mut FunctionBuilder<'_>,
+        _poll: &mut Poll<'_>,
+    ) -> BResult<()> {
         let vars = self.vars.as_ref().expect("bound");
         let loads: Vec<VarId> = self.preds[b.raw() as usize]
             .iter()
@@ -279,6 +285,7 @@ fn build_batch(graphs: &[TestCfg]) -> Batch {
     let before = b.finalize().unwrap();
     let mut after = before.clone();
     let report = promote_single_store(&mut after, &mut m).unwrap();
+    after.rederive().unwrap();
     assert_eq!(m.ledger(), 0, "P8/P9 left ledger bytes behind");
     Batch {
         before,
@@ -294,8 +301,8 @@ fn profile() -> DeviceProfile {
     committed_profiles()
         .unwrap()
         .into_iter()
-        .find(|(name, _)| name == "swiftshader")
-        .expect("committed swiftshader profile")
+        .find(|(name, _)| name == "runtime-floor")
+        .expect("committed runtime-floor profile")
         .1
 }
 
@@ -382,12 +389,50 @@ fn canonical(n: u32, choices: Vec<Vec<u32>>) -> Vec<TestCfg> {
 }
 
 #[test]
-fn exhaustive_out_degree_two_up_to_five_blocks_emit_valid_spirv() {
-    let graphs: Vec<TestCfg> = (1..=5)
+fn exhaustive_out_degree_two_up_to_four_blocks_emit_valid_spirv() {
+    let graphs: Vec<TestCfg> = (1..=4)
         .flat_map(|n| canonical(n, generate::out_degree_two_choices(n)))
         .collect();
-    assert_eq!(graphs.len(), 2 + 8 + 91 + 1419 + 28752);
-    assert_eq!(check_all(graphs, 4000, Depth::Full), 30272);
+    assert_eq!(graphs.len(), 2 + 8 + 91 + 1419);
+    assert_eq!(check_all(graphs, 4000, Depth::Full), 1520);
+}
+
+/// The 28,752 five-block out-degree-two graphs are emitted in this many tests: part `p` emits the
+/// graphs whose enumeration index is `p` modulo the parts, so the parts together emit every one,
+/// each checked as the smaller graphs are.
+const FIVE_BLOCK_PARTS: u64 = 4;
+
+fn exhaustive_out_degree_two_five_blocks_part(part: u64) {
+    let keep = |i: u64| i % FIVE_BLOCK_PARTS == part;
+    let (total, checked) = check_kept(
+        5,
+        &generate::out_degree_two_choices(5),
+        keep,
+        4000,
+        Depth::Full,
+    );
+    assert_eq!(total, 28_752);
+    assert_eq!(checked, (0..total).filter(|&i| keep(i)).count() as u64);
+}
+
+#[test]
+fn exhaustive_out_degree_two_five_blocks_emit_valid_spirv_part_1_of_4() {
+    exhaustive_out_degree_two_five_blocks_part(0);
+}
+
+#[test]
+fn exhaustive_out_degree_two_five_blocks_emit_valid_spirv_part_2_of_4() {
+    exhaustive_out_degree_two_five_blocks_part(1);
+}
+
+#[test]
+fn exhaustive_out_degree_two_five_blocks_emit_valid_spirv_part_3_of_4() {
+    exhaustive_out_degree_two_five_blocks_part(2);
+}
+
+#[test]
+fn exhaustive_out_degree_two_five_blocks_emit_valid_spirv_part_4_of_4() {
+    exhaustive_out_degree_two_five_blocks_part(3);
 }
 
 #[test]
@@ -420,21 +465,27 @@ fn check_sampled(
     size: usize,
     depth: Depth,
 ) -> (u64, u64) {
+    check_kept(n, choices, |i| generate::in_sample(i, every), size, depth)
+}
+
+/// [`check_sampled`] over the graphs whose enumeration index `keep` accepts.
+fn check_kept(
+    n: u32,
+    choices: &[Vec<u32>],
+    keep: impl Fn(u64) -> bool,
+    size: usize,
+    depth: Depth,
+) -> (u64, u64) {
     let profile = profile();
     let mut batch = Vec::with_capacity(size);
     let mut checked = 0u64;
-    let total = generate::canonical_sampled(
-        n,
-        choices,
-        |i| generate::in_sample(i, every),
-        |g| {
-            batch.push(g.clone());
-            if batch.len() == size {
-                checked += check_batch(&batch, &profile, depth).funcs.len() as u64;
-                batch.clear();
-            }
-        },
-    );
+    let total = generate::canonical_sampled(n, choices, keep, |g| {
+        batch.push(g.clone());
+        if batch.len() == size {
+            checked += check_batch(&batch, &profile, depth).funcs.len() as u64;
+            batch.clear();
+        }
+    });
     if !batch.is_empty() {
         checked += check_batch(&batch, &profile, depth).funcs.len() as u64;
     }
@@ -688,7 +739,7 @@ fn nesting(g: &TestCfg) -> u64 {
     let mut depth = vec![0u64; s.tree.len()];
     let mut max = 0;
     for (id, st) in s.tree.stmts().rev() {
-        let inner = depth[id.index()] + u64::from(super::is_construct(st));
+        let inner = depth[id.index()] + u64::from(super::constructs(st));
         max = max.max(inner);
         for c in st.children() {
             depth[c.index()] = inner;
@@ -836,6 +887,112 @@ fn a_deep_sequence_and_a_deep_loop_nest_emit() {
     let batch = build_batch(&[g]);
     assert_eq!(loops_of(&batch.after, batch.funcs[0].1), depth as usize);
     check_valid(batch.after, &profile()).unwrap();
+}
+
+/// A loop that switches to one of the blocks `1..=exits`, each of which leaves for a block of its
+/// own, `exits + 1` after it, or goes round.
+fn many_exits(exits: u32) -> TestCfg {
+    let around = exits + 1;
+    let succ: Vec<Vec<u32>> = std::iter::once((1..=exits).collect())
+        .chain((1..=exits).map(|k| vec![around + k, around]))
+        .chain(std::iter::once(vec![0]))
+        .chain((0..exits).map(|_| vec![]))
+        .collect();
+    TestCfg::from_successors(&succ)
+}
+
+/// The value of constant `v` of `m`.
+fn constant(m: &TypedModule, v: Value) -> Option<u64> {
+    match m.values()[v.index()].origin {
+        ValueOrigin::Const(c) => m.consts().scalar_bits(c).map(|b| b.0),
+        _ => None,
+    }
+}
+
+/// The original block whose code `b` holds: `TestEmitter::block` adds its number and one.
+fn original(m: &TypedModule, b: &Block) -> Option<u64> {
+    b.insts.iter().find_map(|n| match n.inst {
+        Inst::Binary {
+            op: BinOp::IAdd, b, ..
+        } => constant(m, b).map(|id| id - 1),
+        _ => None,
+    })
+}
+
+/// The original block that runs from `at` on with `j` in the exit selector `sel`, and how many
+/// switches lead there.
+fn arrives(m: &TypedModule, mut at: SpvBlockId, sel: Value, j: u64) -> (u64, u32) {
+    let mut known = BTreeMap::new();
+    let mut switches = 0;
+    loop {
+        let b = &m.blocks()[at.index()];
+        if let Some(id) = original(m, b) {
+            return (id, switches);
+        }
+        for n in &b.insts {
+            let v = match n.inst {
+                Inst::Load { ptr, .. } if ptr == sel => Some(j),
+                Inst::Binary {
+                    op: BinOp::ShiftRightLogical,
+                    a,
+                    b,
+                    ..
+                } => known.get(&a).zip(constant(m, b)).map(|(v, by)| v >> by),
+                _ => None,
+            };
+            known.extend(n.result.zip(v));
+        }
+        at = match &b.term {
+            Terminator::Branch(to) => *to,
+            Terminator::Switch {
+                sel,
+                default,
+                cases,
+            } => {
+                assert!(cases.len() < DISPATCH_WAYS, "{} cases", cases.len());
+                switches += 1;
+                let taken = cases.iter().find(|(l, _)| *l == known[sel]);
+                taken.map_or(*default, |(_, to)| *to)
+            }
+            other => panic!("{other:?} on the way to an exit"),
+        };
+    }
+}
+
+/// llvmpipe drops, without an error, what its lowering nests past 80 conditions, and a driver
+/// that chains a switch's cases nests one level per case: an exit dispatch of any length is
+/// switches of at most `DISPATCH_WAYS` ways, and each exit still leads to its own block.
+#[test]
+fn an_exit_dispatch_of_many_ways_is_switches_of_few() {
+    for (exits, deep) in [(16, 1), (17, 2), (146, 2), (256, 2), (257, 3), (300, 3)] {
+        let batch = build_batch(&[many_exits(exits)]);
+        let m = &batch.before;
+        let [l] = m.loops() else {
+            panic!("{} loops", m.loops().len());
+        };
+        let sel = m.vars()[l.exit_sel.expect("a selector").index()].value;
+        let mut left = 0;
+        for (i, b) in m.blocks().iter().enumerate() {
+            // A block that names its exit and breaks.
+            let Some(j) = b.insts.iter().find_map(|n| match n.inst {
+                Inst::Store { ptr, value, .. } if ptr == sel => constant(m, value),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let from = m.blocks().iter().find(|b| {
+                matches!(b.term, Terminator::CondBranch { t, f, .. }
+                    if t.index() == i || f.index() == i)
+            });
+            let from = original(m, from.expect("a block that leaves")).expect("a named block");
+            let (id, switches) = arrives(m, l.merge, sel, j);
+            assert_eq!(id, from + u64::from(exits) + 1, "exit {j} of {exits}");
+            assert!(switches <= deep, "{switches} switches for {exits} exits");
+            left += 1;
+        }
+        assert_eq!(left, exits);
+        check_valid(batch.after, &profile()).unwrap();
+    }
 }
 
 #[test]

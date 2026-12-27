@@ -5,10 +5,36 @@
 //! - **Colors** (fragment outputs) sit at their attachment index (Vulkan's fragment output
 //!   location is the color attachment); the module carries the dual-source `Index`.
 //! - **Varyings** match across the stages by user key, never by ordinal. The vertex function's
-//!   outputs are numbered densely in output order, one location each at component 0, and each
-//!   fragment input takes the number of its key; a fragment input without a vertex output of its
-//!   key and type is a Metal link error (`UnmatchedVarying`). Unmatched vertex outputs stay (legal
-//!   in both APIs). A fragment function alone numbers its inputs densely in declaration order.
+//!   outputs are placed as **Packing** below says, and each fragment input takes the place of its
+//!   key; a fragment input without a vertex output of its
+//!   key and type is a Metal link error (`UnmatchedVarying`, `NotRepresentable`). Each such
+//!   refusal names how the input differs (`VaryingCause`): no output writes its key
+//!   (`KeyUnwritten`), or the output of its key differs first in numeric class (`NumericClass`),
+//!   in bit width (`BitWidth`) or in component count alone (`ComponentCount`). Behind a vertex
+//!   function, a 32-bit `float` input matching a 16-bit IEEE `half` output's key and component
+//!   count widens across the shared 32-bit float SPIR-V interface (`lower::stage_io` already
+//!   declares every float varying 32-bit and widens `half` outputs on store, without
+//!   `StorageInputOutput16`, as OpenGL ES shaders lowered to Metal emit when a `mediump` vertex
+//!   output meets a `highp` fragment input). Narrowing (`float4 -> half4`, measured refused on
+//!   the M3 Max in conformance case `unmatched-varyings`) stays `NotRepresentable`
+//!   (`MetalMeasured`), while unmeasured `bfloat` mismatches are refused conservatively as
+//!   `NotImplemented` (`RefusalBasis::Ours`), each with `BitWidth`. Behind a vertex
+//!   or mesh function of `StageIo::mismatched_component_counts`, Metal links an input that differs
+//!   from its output in component count alone. Behind a vertex function, an input of fewer
+//!   components reads the output's first lanes, as Metal's does (measured), and takes the
+//!   output's location and component: Vulkan matches it there under `maintenance4`, which the
+//!   runtime's floor enables, and a description without it is this translator's gap
+//!   (`UnmatchedVarying`, `NotImplemented`, `ComponentCount`). An input of more components never
+//!   reaches link from a render pipeline's compile, whose vertex function declares such an output
+//!   at the input's count, 0 in the lanes past its own (`LoweringInputs::widened_varyings`);
+//!   behind a vertex function compiled without that it is that gap too.
+//!   Behind a mesh function Metal links an input whatever type its output has (measured, the
+//!   conformance probe `mesh_varyings`), and gives it the bits the mesh function stored. Here an
+//!   input of fewer components reads the output's first lanes, as Metal's does, and a `float`
+//!   input reads a `half` output's value, where Metal's reads the bits of two `half`s, which no
+//!   program can mean. Any other pair is this translator's gap (`NotImplemented`).
+//!   Unmatched vertex outputs stay (legal in both APIs). A fragment function alone has its inputs
+//!   placed the same way.
 //!   The raw viewport index (`IoRole::ViewportIndex`) is such a varying, of its own key, which the
 //!   fragment stage reads flat: one more flat input component under the limits below. A fragment
 //!   function reads it exactly when compiled for a vertex function that writes
@@ -17,62 +43,63 @@
 //!   stage writes, is `NeedsInput(ViewportIndex)`. The raw render target slice index
 //!   (`IoRole::RenderTargetArrayIndex`) is the same for `[[render_target_array_index]]`
 //!   (`LoweringInputs::render_target_array_index_varying`, `NeedsInput(RenderTargetArrayIndex)`),
-//!   which a vertex function writes in every variant, the one without `Layer` included. The window
-//!   depth (`IoRole::WindowDepth`) is such a varying too, read without perspective: a fragment
-//!   function that reads it was compiled for a draw whose vertex function writes it
-//!   (`LoweringInputs::window_depth_varying`), and one linked with another vertex function is
-//!   `NeedsInput(FramebufferFetch)`.
+//!   which a vertex function writes in every variant, the one without `Layer` included.
 //!   The primitive ID (`IoRole::PrimitiveId`) is such a varying, read flat: a fragment function
-//!   compiled for a device that cannot declare a fragment `PrimitiveId`, or for an emulated
-//!   post-tessellation vertex function, reads its `[[primitive_id]]` from it, and its pipeline's
-//!   vertex function writes it, compiled under `LoweringInputs::primitive_id_varying`
+//!   compiled for a device that cannot declare a fragment `PrimitiveId` reads its
+//!   `[[primitive_id]]` from it, as one behind a post-tessellation vertex function does, which
+//!   writes it, compiled under `LoweringInputs::primitive_id_varying`
 //!   (`NeedsInput(PrimitiveId)` otherwise, and for a fragment function that reads Vulkan's
 //!   `PrimitiveId` behind a vertex function that writes the varying). A mesh function writes none,
 //!   so a mesh render pipeline whose fragment function reads it is refused as needing
-//!   `geometryShader` or `tessellationShader`.
-//! - **Barycentric weights** (`IoRole::Barycentric`), which a fragment function compiled for a
-//!   device without `fragmentShaderBarycentric` reads and the pipeline's synthesized geometry
-//!   stage writes (`link::geometry`), no vertex function: each takes one whole location after
-//!   every vertex output's, below `maxFragmentInputComponents / 4`, and is never packed. A
-//!   fragment function alone numbers them with its other inputs.
-//! - **Mesh outputs**, per vertex and per primitive alike, are numbered densely in output order,
-//!   one location each at component 0, within `maxMeshOutputComponents / 4` locations
-//!   (`maxVertexOutputComponents / 4` for an emulated mesh function's, which its pipeline's
-//!   synthesized vertex stage writes). In a mesh render pipeline each fragment input takes the
-//!   number of the mesh output of its key and type (`UnmatchedVarying` without one), below
-//!   `maxFragmentInputComponents / 4`; the raw indices follow the vertex rule above. The fragment
-//!   function reads per primitive exactly the inputs whose keys the mesh function writes per
-//!   primitive (`StageIo::primitive_inputs`), and a render pipeline's fragment function none:
-//!   otherwise it was compiled for another pipeline (`NeedsInput(PrimitiveVaryings)`).
+//!   `geometryShader` or `tessellationShader`; it writes Vulkan's `PrimitiveId`, and one compiled
+//!   under `LoweringInputs::unread_primitive_id`, which writes neither, is `NeedsInput(PrimitiveId)`
+//!   behind a fragment function that reads it.
+//! - **Mesh outputs**, per vertex and per primitive alike, are placed as **Packing** below says, a
+//!   location holding outputs of one of the two kinds only, within `maxMeshOutputComponents / 4`
+//!   locations. In a mesh render pipeline each fragment input takes the place of the mesh output of
+//!   its key, its type as said above (`UnmatchedVarying` otherwise, its cause named as behind a
+//!   vertex function); the raw indices follow the vertex rule above. The fragment function reads per
+//!   primitive exactly the inputs whose keys the mesh function writes per primitive
+//!   (`StageIo::primitive_inputs`), and a render pipeline's fragment function none: otherwise it was
+//!   compiled for another pipeline (`NeedsInput(PrimitiveVaryings)`).
 //! - **Uniform varyings**. A fragment function reads flat each interpolated varying its vertex
 //!   function writes the same at every vertex of a primitive (`StageIo::uniform_inputs`,
 //!   `LoweringInputs::uniform_varyings`), and the varying packs with the flat ones. One compiled
 //!   for a vertex or mesh function that does not list the key among its `StageIo::uniform_outputs`
 //!   was compiled for another pipeline (`NeedsInput(UniformVaryings)`).
-//! - **Limits.** The vertex outputs must fit `maxVertexOutputComponents / 4` locations and every
-//!   fragment input location must be below `maxFragmentInputComponents / 4`. When the dense
-//!   numbering does not fit, link packs as little as the limits need:
-//!   1. **unread outputs only**: the varyings the fragment stage reads keep one whole location
-//!      each, densely in output order, and the unmatched vertex outputs follow, first-fit by
-//!      decreasing width into four-component locations shared only by outputs of one numeric
-//!      class. Only the vertex module's unread outputs move to a `Component` other than 0, so
-//!      this needs a relocatable `Component` on those alone, and no interpolated input shares a
-//!      location;
-//!   2. **everything**: when that does not fit either and every varying carries a relocatable
-//!      `Component`, the read varyings are packed too, first-fit by decreasing width into
-//!      locations shared only by varyings of one numeric class and one interpolation (Vulkan
-//!      requires both to agree within a location), then the unread outputs as in 1.
+//! - **Limits.** The vertex outputs must fit `maxVertexOutputComponents / 4` locations, a mesh
+//!   function's outputs `maxMeshOutputComponents / 4`, a
+//!   post-tessellation vertex function's, an evaluation shader's outputs,
+//!   `maxTessellationEvaluationOutputComponents / 4` (the Vulkan specification's table of shader
+//!   input and output locations), and every fragment input location must be below
+//!   `maxFragmentInputComponents / 4`.
+//!   A mesh function's outputs must fit `maxMeshOutputMemorySize` bytes, and with its payload
+//!   `maxMeshPayloadAndOutputMemorySize`: 16 bytes for each location its user outputs take here
+//!   and its built-in outputs take (`StageInterface::mesh_outputs`; its indices take none), at
+//!   each vertex its module declares, or at each primitive for those written per primitive, each
+//!   count rounded up to the device's `meshOutputPerVertexGranularity` or
+//!   `meshOutputPerPrimitiveGranularity` (the Vulkan specification's mesh shader output size).
+//!   Past either the pipeline is `Unsupported{MeshShading}` naming the limit.
+//! - **Packing.** The varyings of a render pipeline share locations, so that a vertex or mesh
+//!   function writes and a fragment function interpolates no more of them than the values need (a
+//!   device counts a mesh function's output memory by the locations it writes): a driver
+//!   that compiles the two stages apart (the runtime's pipeline libraries) keeps every location
+//!   the modules name. The varyings the fragment stage reads are placed first, first-fit by
+//!   decreasing width into four-component locations shared only by varyings of one numeric class
+//!   and one interpolation (Vulkan requires both to agree within a location), then the unmatched
+//!   outputs in the same way, in locations of their own. A stage whose module carries no
+//!   relocatable `Component` for one of its varyings keeps every varying of the pipeline at a
+//!   location of its own, numbered densely in output order.
 //!
-//!   A pipeline that does not fit packed either is refused naming the limit.
+//!   A pipeline whose varyings do not fit is refused naming the limit.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::device::requirements::{VkFeature, VkLimit};
 use crate::device::DeviceProfile;
-use crate::error::{
-    Capability, Error, Feature, InternalError, InternalKind, RuntimeInput, Unsupported,
-};
+use crate::error::{Capability, Cause, Error, Feature, RuntimeInput, Unsupported, VaryingCause};
 use crate::library::FunctionArtifact;
+use crate::pipeline::interface::StageInterface;
 use crate::pipeline::stage_io::{Interpolation, IoNumeric, IoRole, IoType, StageBuiltin, StageIo};
 use crate::pipeline::sym::{Stage, Symbol, VaryingKey};
 
@@ -80,19 +107,46 @@ use crate::pipeline::sym::{Stage, Symbol, VaryingKey};
 pub type Locations = BTreeMap<VaryingKey, (u32, u32)>;
 
 fn invariant(detail: &str) -> Error {
-    Error::Internal(InternalError::new(
-        InternalKind::Invariant,
-        format!("stage interface: {detail}"),
-    ))
+    crate::error::invariant(format!("stage interface: {detail}"))
 }
 
-/// The refusal of a fragment input of type `read` whose producer writes its key as `written`:
-/// Metal's link error, except a component-count mismatch behind `agx.allow_mismatched_component_counts`.
-fn unmatched(producer: &StageIo, written: Option<IoType>, read: IoType) -> Error {
-    if written.is_some_and(|w| counts_alone(w, read)) && producer.mismatched_component_counts {
-        Unsupported::not_implemented(Feature::UnmatchedVarying).into()
+/// The refusal of a fragment input of type `read` whose producer `producer` writes its key as
+/// `written` (`None`: not at all), naming how they differ ([`varying_cause`]): Metal's link
+/// error (`NotRepresentable`), except a type that differs in component count alone behind a
+/// producer of [`StageIo::mismatched_component_counts`], any type that differs behind a mesh
+/// function (`mesh`) and an unmeasured `bfloat` mismatch, which are refused as `NotImplemented`
+/// (`RefusalBasis::Ours`; see the module docs).
+fn unmatched(producer: &StageIo, mesh: bool, written: Option<IoType>, read: IoType) -> Error {
+    let cause = Some(Cause::UnmatchedVarying(varying_cause(written, read)));
+    if written.is_some_and(|w| {
+        mesh || w.bfloat
+            || read.bfloat
+            || counts_alone(w, read) && producer.mismatched_component_counts
+    }) {
+        Unsupported {
+            cause,
+            ..Unsupported::not_implemented(Feature::UnmatchedVarying)
+        }
+        .into()
     } else {
-        Unsupported::not_representable(Feature::UnmatchedVarying).into()
+        Unsupported {
+            cause,
+            ..Unsupported::not_representable(Feature::UnmatchedVarying)
+        }
+        .into()
+    }
+}
+
+/// How fragment input type `read` differs from output type `written` (`None`: no output of its
+/// key): the first of numeric class, bit width and component count that differs.
+fn varying_cause(written: Option<IoType>, read: IoType) -> VaryingCause {
+    match written {
+        None => VaryingCause::KeyUnwritten,
+        Some(w) if w.numeric != read.numeric => VaryingCause::NumericClass,
+        Some(w) if w.source_bits != read.source_bits || w.bfloat != read.bfloat => {
+            VaryingCause::BitWidth
+        }
+        Some(_) => VaryingCause::ComponentCount,
     }
 }
 
@@ -100,28 +154,41 @@ fn unmatched(producer: &StageIo, written: Option<IoType>, read: IoType) -> Error
 fn counts_alone(written: IoType, read: IoType) -> bool {
     written.numeric == read.numeric
         && written.source_bits == read.source_bits
+        && written.bfloat == read.bfloat
         && written.components != read.components
 }
 
-/// Fragment input type `read` reads the first lanes of vertex output type `written` under
-/// `agx.allow_mismatched_component_counts` and Vulkan `maintenance4`.
-fn reads_first_lanes(v: &StageIo, written: IoType, read: IoType, p: &DeviceProfile) -> bool {
-    counts_alone(written, read)
-        && read.components < written.components
-        && v.mismatched_component_counts
-        && p.fields().enabled.features.contains(&VkFeature::Maintenance4)
+/// Vertex or mesh output `written` is a 16-bit IEEE `half` widening to a 32-bit `float` fragment
+/// input of equal component count (see the module docs).
+fn half_to_float_widens(written: IoType, read: IoType) -> bool {
+    written.numeric == IoNumeric::Float
+        && read.numeric == IoNumeric::Float
+        && !written.bfloat
+        && !read.bfloat
+        && written.components == read.components
+        && written.source_bits == 16
+        && read.source_bits == 32
 }
 
-fn limit_error(limit: VkLimit, locations: u64, max_components: u32) -> Error {
-    Unsupported::needs(
+/// Fragment input type `read` reads the first lanes of output type `written` (see the module
+/// docs): `read` has fewer components of the same class, Metal links the two (`links`: behind a
+/// mesh function, or a vertex function of [`StageIo::mismatched_component_counts`]), and the
+/// description states `maintenance4`, under which Vulkan matches an input of fewer components than
+/// its output at the output's location and component.
+fn reads_first_lanes(links: bool, written: IoType, read: IoType, p: &DeviceProfile) -> bool {
+    counts_alone(written, read)
+        && read.components < written.components
+        && links
+        && (p.fields().enabled.features).contains(&VkFeature::Maintenance4)
+}
+
+/// `locations` locations of four components within the profile's component `limit`.
+fn locations_fit(p: &DeviceProfile, limit: VkLimit, locations: u64) -> Result<(), Error> {
+    p.within(
         Feature::InterfaceComponents,
-        Capability::Limit {
-            limit,
-            required: locations.saturating_mul(4),
-            available: u64::from(max_components),
-        },
+        limit,
+        locations.saturating_mul(4),
     )
-    .into()
 }
 
 /// The roles each stage may list: vertex attributes in and varyings out, fragment varyings in
@@ -167,11 +234,8 @@ fn check_roles(stage: Stage, io: &StageIo) -> Result<(), Error> {
                             ..
                         } | IoRole::ViewportIndex
                             | IoRole::RenderTargetArrayIndex
-                            | IoRole::WindowDepth
-                            | IoRole::SelectedLayer
-                            | IoRole::SelectedViewport
                             | IoRole::PrimitiveId
-                            | IoRole::MergedCommand
+                            | IoRole::IndirectCommand
                     )
                 })
         }
@@ -185,10 +249,8 @@ fn check_roles(stage: Stage, io: &StageIo) -> Result<(), Error> {
                             ..
                         } | IoRole::ViewportIndex
                             | IoRole::RenderTargetArrayIndex
-                            | IoRole::WindowDepth
-                            | IoRole::Barycentric { .. }
                             | IoRole::PrimitiveId
-                            | IoRole::MergedCommand
+                            | IoRole::IndirectCommand
                     )
                 })
                 && io
@@ -229,23 +291,18 @@ fn check_raw_indices(v: &StageIo, f: &StageIo) -> Result<(), Error> {
             return Err(Error::NeedsInput(input));
         }
     }
-    // The window depth: compiled for a draw whose vertex function writes it.
-    let writes = v.outputs.iter().any(|x| x.role == IoRole::WindowDepth);
-    let reads = f.inputs.iter().any(|x| x.role == IoRole::WindowDepth);
-    if reads && !writes {
-        return Err(Error::NeedsInput(RuntimeInput::FramebufferFetch));
-    }
     Ok(())
 }
 
 /// The fragment function reads `[[primitive_id]]` from its varying (`IoRole::PrimitiveId`)
 /// exactly where the vertex function `vertex` writes it (see the module docs): a vertex function
 /// compiled without `LoweringInputs::primitive_id_varying` behind one that reads it, and one that
-/// writes it (an emulated post-tessellation vertex function, behind which Vulkan's `PrimitiveId`
-/// counts the tessellator's triangles) behind one that reads Vulkan's `PrimitiveId`, are
-/// `NeedsInput(PrimitiveId)`; a fragment function linked alone reads it as any other input. A mesh
-/// function writes none, and a mesh render pipeline whose fragment function reads the varying is
-/// refused as needing a device that declares a fragment `PrimitiveId`.
+/// writes it behind one that reads Vulkan's `PrimitiveId`, are `NeedsInput(PrimitiveId)`; a
+/// fragment function linked alone reads it as any other input. A mesh function writes no varying:
+/// a mesh render pipeline whose fragment function reads it is refused as needing a device that
+/// declares a fragment `PrimitiveId`, and one whose fragment function reads Vulkan's behind a mesh
+/// function compiled without its own (`LoweringInputs::unread_primitive_id`) is
+/// `NeedsInput(PrimitiveId)`.
 fn check_primitive_id(
     mesh: Option<&StageIo>,
     vertex: Option<&StageIo>,
@@ -258,7 +315,10 @@ fn check_primitive_id(
         };
         list.iter().any(|x| x.role == IoRole::PrimitiveId)
     };
-    if vertex.is_some_and(|v| role(v, true)) && f.builtins.contains(&StageBuiltin::PrimitiveId) {
+    let unwritten = mesh.is_some_and(|m| !m.builtins.contains(&StageBuiltin::PrimitiveId));
+    if (unwritten || vertex.is_some_and(|v| role(v, true)))
+        && f.builtins.contains(&StageBuiltin::PrimitiveId)
+    {
         return Err(Error::NeedsInput(RuntimeInput::PrimitiveId));
     }
     if !role(f, false) {
@@ -298,6 +358,15 @@ fn check_uniform_inputs(g: &StageIo, f: &StageIo) -> Result<(), Error> {
     }
 }
 
+/// Whether a mesh function writes its output of `role` per primitive: primitive data, and the raw
+/// render target slice and viewport indices.
+fn per_primitive(role: &IoRole) -> bool {
+    matches!(
+        role,
+        IoRole::PrimitiveVarying { .. } | IoRole::ViewportIndex | IoRole::RenderTargetArrayIndex
+    )
+}
+
 /// The fragment function reads per primitive exactly the inputs of the keys its mesh function
 /// writes per primitive, and a fragment function without a mesh function none (see the module
 /// docs).
@@ -305,14 +374,7 @@ fn check_primitive_inputs(mesh: Option<&StageIo>, f: &StageIo) -> Result<(), Err
     let per_primitive: BTreeSet<&VaryingKey> = mesh
         .into_iter()
         .flat_map(|m| &m.outputs)
-        .filter(|x| {
-            matches!(
-                x.role,
-                IoRole::PrimitiveVarying { .. }
-                    | IoRole::ViewportIndex
-                    | IoRole::RenderTargetArrayIndex
-            )
-        })
+        .filter(|x| per_primitive(&x.role))
         .map(|x| &x.key)
         .collect();
     let expected: BTreeSet<&VaryingKey> = f
@@ -327,41 +389,6 @@ fn check_primitive_inputs(mesh: Option<&StageIo>, f: &StageIo) -> Result<(), Err
     Ok(())
 }
 
-/// A mesh render pipeline's fragment inputs: each at the location of the mesh output of its key
-/// and type, below `maxFragmentInputComponents / 4`; its colors at their attachments.
-fn mesh_fragment(
-    m: &StageIo,
-    f: &StageIo,
-    table: &mut Locations,
-    p: &DeviceProfile,
-) -> Result<(), Error> {
-    let l = &p.fields().limits;
-    let mut end = 0u64;
-    for x in &f.inputs {
-        let at = match m.outputs.iter().find(|o| o.key == x.key) {
-            Some(o) if o.ty == x.ty => table
-                .get(&x.key)
-                .copied()
-                .ok_or_else(|| invariant("a mesh output without its location"))?,
-            o => return Err(unmatched(m, o.map(|o| o.ty), x.ty)),
-        };
-        end = end.max(u64::from(at.0) + 1);
-    }
-    if end.saturating_mul(4) > u64::from(l.max_fragment_input_components) {
-        return Err(limit_error(
-            VkLimit::MaxFragmentInputComponents,
-            end,
-            l.max_fragment_input_components,
-        ));
-    }
-    for x in &f.outputs {
-        if let IoRole::Color { attachment, .. } = x.role {
-            table.insert(x.key.clone(), (attachment, 0));
-        }
-    }
-    Ok(())
-}
-
 /// One user varying of the pipeline.
 struct Varying<'a> {
     key: &'a VaryingKey,
@@ -369,6 +396,8 @@ struct Varying<'a> {
     numeric: IoNumeric,
     /// The fragment stage reads it (with this interpolation).
     read: Option<Interpolation>,
+    /// The mesh function writes it per primitive.
+    per_primitive: bool,
 }
 
 /// The location and component of every key of `stages`' interfaces (see the module docs).
@@ -376,17 +405,13 @@ pub fn assign(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Result<Locatio
     let mut vertex: Option<&StageIo> = None;
     let mut fragment: Option<&StageIo> = None;
     let mut mesh: Option<&StageIo> = None;
-    let mut emulated_mesh = false;
     for a in stages {
         let io = &a.interface.io;
         check_roles(a.interface.stage, io)?;
         match a.interface.stage {
             Stage::Vertex => vertex = Some(io),
             Stage::Fragment => fragment = Some(io),
-            Stage::Mesh => {
-                mesh = Some(io);
-                emulated_mesh = a.interface.mesh_records.is_some();
-            }
+            Stage::Mesh => mesh = Some(io),
             Stage::Kernel | Stage::Object => {}
         }
     }
@@ -398,31 +423,7 @@ pub fn assign(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Result<Locatio
         check_primitive_inputs(mesh, f)?;
         check_primitive_id(mesh, vertex, f)?;
     }
-    let l = &p.fields().limits;
     let mut table = Locations::new();
-    if let Some(m) = mesh {
-        let need = m.outputs.len() as u64;
-        let (limit, available) = match emulated_mesh {
-            true => (
-                VkLimit::MaxVertexOutputComponents,
-                l.max_vertex_output_components,
-            ),
-            false => (
-                VkLimit::MaxMeshOutputComponents,
-                l.mesh.max_mesh_output_components,
-            ),
-        };
-        if need.saturating_mul(4) > u64::from(available) {
-            return Err(limit_error(limit, need, available));
-        }
-        for (n, x) in m.outputs.iter().enumerate() {
-            table.insert(x.key.clone(), (n as u32, 0));
-        }
-        if let Some(f) = fragment {
-            mesh_fragment(m, f, &mut table, p)?;
-        }
-        return Ok(table);
-    }
     if let Some(v) = vertex {
         let mut attrs: Vec<(u32, &VaryingKey)> = v
             .inputs
@@ -433,17 +434,11 @@ pub fn assign(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Result<Locatio
             })
             .collect();
         attrs.sort();
-        if attrs.len() as u64 > u64::from(l.max_vertex_input_attributes) {
-            return Err(Unsupported::needs(
-                Feature::InterfaceComponents,
-                Capability::Limit {
-                    limit: VkLimit::MaxVertexInputAttributes,
-                    required: attrs.len() as u64,
-                    available: u64::from(l.max_vertex_input_attributes),
-                },
-            )
-            .into());
-        }
+        p.within(
+            Feature::InterfaceComponents,
+            VkLimit::MaxVertexInputAttributes,
+            attrs.len() as u64,
+        )?;
         for (n, (_, key)) in attrs.into_iter().enumerate() {
             table.insert(key.clone(), (n as u32, 0));
         }
@@ -455,94 +450,49 @@ pub fn assign(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Result<Locatio
             }
         }
     }
-    let varyings = varyings(vertex, fragment, p)?;
-    let output = output_limit(stages, p);
-    let dense: Vec<(u32, u32)> = (0..varyings.len()).map(|i| (i as u32, 0)).collect();
-    let placed = match check_limits(&varyings, &dense, output, p) {
-        Ok(()) => dense,
-        Err(e) => {
-            let unread = varyings.iter().filter(|v| v.read.is_none());
-            let outputs_only = pack(&varyings, Pack::UnreadOnly);
-            if packable(stages, unread.map(|v| v.key))
-                && check_limits(&varyings, &outputs_only, output, p).is_ok()
-            {
-                outputs_only
-            } else if packable(stages, varyings.iter().map(|v| v.key)) {
-                let packed = pack(&varyings, Pack::Everything);
-                check_limits(&varyings, &packed, output, p)?;
-                packed
-            } else {
-                return Err(e);
-            }
-        }
+    let varyings = varyings(vertex, mesh, fragment, p)?;
+    let placed = if packable(stages) {
+        pack(&varyings)
+    } else {
+        (0..varyings.len()).map(|i| (i as u32, 0)).collect()
     };
-    let mut next = placed.iter().map(|at| at.0 + 1).max().unwrap_or(0);
+    check_limits(&varyings, &placed, output_limit(stages), p)?;
+    if let Some(m) = stages.iter().find(|a| a.interface.stage == Stage::Mesh) {
+        check_mesh_memory(&m.interface, &varyings, &placed, p)?;
+    }
     for (v, at) in varyings.iter().zip(placed) {
         table.insert(v.key.clone(), at);
-    }
-    // The barycentric weights a synthesized geometry stage writes: whole locations after the
-    // vertex outputs', which a fragment function alone numbered with its other inputs.
-    if vertex.is_some() {
-        let mut weights = false;
-        for x in fragment.into_iter().flat_map(|f| &f.inputs) {
-            if matches!(x.role, IoRole::Barycentric { .. }) {
-                table.insert(x.key.clone(), (next, 0));
-                next += 1;
-                weights = true;
-            }
-        }
-        if weights && u64::from(next).saturating_mul(4) > u64::from(l.max_fragment_input_components)
-        {
-            return Err(limit_error(
-                VkLimit::MaxFragmentInputComponents,
-                u64::from(next),
-                l.max_fragment_input_components,
-            ));
-        }
     }
     Ok(table)
 }
 
-/// The pipeline's varyings in numbering order: the vertex outputs in output order (each marked
-/// with the interpolation of the fragment input that reads it), or a fragment function's inputs
-/// alone in declaration order.
+/// The pipeline's varyings in numbering order: the vertex or mesh function's outputs in output
+/// order (each marked with the interpolation of the fragment input that reads it), or a fragment
+/// function's inputs alone in declaration order.
 fn varyings<'a>(
     vertex: Option<&'a StageIo>,
+    mesh: Option<&'a StageIo>,
     fragment: Option<&'a StageIo>,
     p: &DeviceProfile,
 ) -> Result<Vec<Varying<'a>>, Error> {
     let interpolation = |x: &crate::pipeline::stage_io::IoVariable| match &x.role {
         IoRole::Varying { interpolation, .. } => *interpolation,
-        // A fragment input: a raw index is read flat. A selected index, which only the
-        // synthesized geometry stage reads, is a flat integer too.
+        // A fragment input: a raw index is read flat.
         IoRole::ViewportIndex
         | IoRole::RenderTargetArrayIndex
-        | IoRole::SelectedLayer
-        | IoRole::SelectedViewport
         | IoRole::PrimitiveId
-        | IoRole::MergedCommand => Some(Interpolation::Flat),
-        // The window depth is read without perspective, at the centre and at a sample.
-        IoRole::WindowDepth => Some(Interpolation::Smooth {
-            sampling: crate::pipeline::stage_io::Sampling::Center,
-            perspective: false,
-        }),
-        IoRole::Barycentric { perspective } => Some(Interpolation::Smooth {
-            sampling: crate::pipeline::stage_io::Sampling::Center,
-            perspective: *perspective,
-        }),
+        | IoRole::IndirectCommand => Some(Interpolation::Flat),
         IoRole::Attribute { .. } | IoRole::Color { .. } | IoRole::PrimitiveVarying { .. } => None,
     };
-    // The barycentric weights are the synthesized geometry stage's, no vertex output's.
     let reads: BTreeMap<&VaryingKey, (IoType, Option<Interpolation>)> = fragment
         .map(|f| {
             f.inputs
                 .iter()
-                .filter(|x| !matches!(x.role, IoRole::Barycentric { .. }))
                 .map(|x| (&x.key, (x.ty, interpolation(x))))
                 .collect()
         })
         .unwrap_or_default();
-    let Some(v) = vertex else {
+    let Some(v) = mesh.or(vertex) else {
         return Ok(fragment
             .map(|f| {
                 f.inputs
@@ -552,6 +502,7 @@ fn varyings<'a>(
                         components: x.ty.components,
                         numeric: x.ty.numeric,
                         read: interpolation(x),
+                        per_primitive: false,
                     })
                     .collect()
             })
@@ -561,11 +512,20 @@ fn varyings<'a>(
     let mut matched = BTreeSet::new();
     for x in &v.outputs {
         let read = match reads.get(&x.key) {
-            Some((ty, interp)) if *ty == x.ty || reads_first_lanes(v, x.ty, *ty, p) => {
+            Some((ty, interp))
+                if *ty == x.ty
+                    || half_to_float_widens(x.ty, *ty)
+                    || reads_first_lanes(
+                        mesh.is_some() || v.mismatched_component_counts,
+                        x.ty,
+                        *ty,
+                        p,
+                    ) =>
+            {
                 matched.insert(&x.key);
                 *interp
             }
-            Some((ty, _)) => return Err(unmatched(v, Some(x.ty), *ty)),
+            Some((ty, _)) => return Err(unmatched(v, mesh.is_some(), Some(x.ty), *ty)),
             None => None,
         };
         out.push(Varying {
@@ -573,25 +533,19 @@ fn varyings<'a>(
             components: x.ty.components,
             numeric: x.ty.numeric,
             read,
+            per_primitive: mesh.is_some() && per_primitive(&x.role),
         });
     }
-    if matched.len() != reads.len() {
-        return Err(Unsupported::not_representable(Feature::UnmatchedVarying).into());
+    if let Some((_, (ty, _))) = reads.iter().find(|(k, _)| !matched.contains(*k)) {
+        return Err(unmatched(v, mesh.is_some(), None, *ty));
     }
     Ok(out)
 }
 
-/// Every varying of `keys` carries a relocatable `Component` in every stage that declares it, so
+/// Every varying of `stages` carries a relocatable `Component` in every stage that declares it, so
 /// link may place it at a component other than 0.
-fn packable<'k>(stages: &[&FunctionArtifact], keys: impl Iterator<Item = &'k VaryingKey>) -> bool {
-    let keys: BTreeSet<&VaryingKey> = keys.collect();
+fn packable(stages: &[&FunctionArtifact]) -> bool {
     stages.iter().all(|a| {
-        let io = &a.interface.io;
-        let declared: BTreeSet<&VaryingKey> = io
-            .variables()
-            .filter(|x| x.role.is_varying())
-            .map(|x| &x.key)
-            .collect();
         let with_component: BTreeSet<&VaryingKey> = a
             .module
             .relocs
@@ -601,42 +555,40 @@ fn packable<'k>(stages: &[&FunctionArtifact], keys: impl Iterator<Item = &'k Var
                 _ => None,
             })
             .collect();
-        declared
-            .iter()
-            .all(|k| !keys.contains(k) || with_component.contains(k))
+        a.interface
+            .io
+            .variables()
+            .filter(|x| x.role.is_varying())
+            .all(|x| with_component.contains(&x.key))
     })
 }
 
-/// The output location limit of `stages`' vertex stage and its components: a vertex function's
-/// outputs fit `maxVertexOutputComponents / 4` locations, and a post-tessellation vertex
-/// function's, whose module is a tessellation evaluation entry
+/// The output location limit of `stages`' vertex or mesh stage: a mesh function's outputs fit `maxMeshOutputComponents / 4` locations, a vertex function's
+/// `maxVertexOutputComponents / 4`, and a post-tessellation vertex function's, whose module is a
+/// tessellation evaluation entry
 /// ([`StageInterface::tessellation`](crate::pipeline::interface::StageInterface::tessellation)),
-/// `maxTessellationEvaluationOutputComponents / 4`. `None` without a vertex stage.
-fn output_limit(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Option<(VkLimit, u32)> {
-    let l = &p.fields().limits;
-    let vertex = stages.iter().find(|a| a.interface.stage == Stage::Vertex)?;
-    Some(match vertex.interface.tessellation {
-        Some(t) if t.emulated.is_none() => (
-            VkLimit::MaxTessellationEvaluationOutputComponents,
-            l.max_tessellation_evaluation_output_components,
-        ),
-        _ => (
-            VkLimit::MaxVertexOutputComponents,
-            l.max_vertex_output_components,
-        ),
+/// `maxTessellationEvaluationOutputComponents / 4` (the Vulkan specification's table of shader
+/// input and output locations). `None` without either.
+fn output_limit(stages: &[&FunctionArtifact]) -> Option<VkLimit> {
+    let producer = (stages.iter())
+        .map(|a| &a.interface)
+        .find(|i| matches!(i.stage, Stage::Vertex | Stage::Mesh))?;
+    Some(match (producer.stage, producer.tessellation) {
+        (Stage::Mesh, _) => VkLimit::MaxMeshOutputComponents,
+        (_, Some(_)) => VkLimit::MaxTessellationEvaluationOutputComponents,
+        (_, None) => VkLimit::MaxVertexOutputComponents,
     })
 }
 
-/// The output location limit of the stage before the fragment stage, `output` (a vertex
-/// function's limit and its components, or an evaluation stage's: [`output_limit`]), and the
+/// The output location limit of the stage before the fragment stage, `output` (a vertex or mesh
+/// function's or an evaluation stage's: [`output_limit`]), and the
 /// fragment input location limit, for `placed` (one `(location, component)` per varying).
 fn check_limits(
     varyings: &[Varying<'_>],
     placed: &[(u32, u32)],
-    output: Option<(VkLimit, u32)>,
+    output: Option<VkLimit>,
     p: &DeviceProfile,
 ) -> Result<(), Error> {
-    let l = &p.fields().limits;
     let end = |read_only: bool| -> u64 {
         varyings
             .iter()
@@ -646,50 +598,67 @@ fn check_limits(
             .max()
             .unwrap_or(0)
     };
-    if let Some((limit, components)) = output {
-        let need = end(false);
-        if need.saturating_mul(4) > u64::from(components) {
-            return Err(limit_error(limit, need, components));
-        }
+    if let Some(limit) = output {
+        locations_fit(p, limit, end(false))?;
     }
-    let need = end(true);
-    if need.saturating_mul(4) > u64::from(l.max_fragment_input_components) {
-        return Err(limit_error(
-            VkLimit::MaxFragmentInputComponents,
-            need,
-            l.max_fragment_input_components,
-        ));
-    }
-    Ok(())
+    locations_fit(p, VkLimit::MaxFragmentInputComponents, end(true))
 }
 
-/// How much [`pack`] packs (see the module docs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pack {
-    /// The read varyings keep one whole location each; only the unread outputs share.
-    UnreadOnly,
-    /// Every varying shares locations with its numeric class and interpolation.
-    Everything,
+/// The mesh function `m`'s outputs, its user ones `placed` (one `(location, component)` per
+/// varying), fit the device's mesh output memory, alone and with its payload (see the module
+/// docs).
+fn check_mesh_memory(
+    m: &StageInterface,
+    varyings: &[Varying<'_>],
+    placed: &[(u32, u32)],
+    p: &DeviceProfile,
+) -> Result<(), Error> {
+    let l = &p.fields().limits.mesh;
+    let Some(shape) = m.mesh_outputs else {
+        return Err(invariant("a mesh function without its output shape"));
+    };
+    let bytes = |per_primitive: bool, builtins: u32, count: u32, granularity: u32| {
+        let user: BTreeSet<u32> = (varyings.iter().zip(placed))
+            .filter(|(v, _)| v.per_primitive == per_primitive)
+            .map(|(_, at)| at.0)
+            .collect();
+        let slots = u64::from(count).next_multiple_of(u64::from(granularity.max(1)));
+        (user.len() as u64)
+            .saturating_add(u64::from(builtins))
+            .saturating_mul(16)
+            .saturating_mul(slots)
+    };
+    let output = bytes(
+        false,
+        shape.vertex_builtins,
+        shape.vertices,
+        l.mesh_output_per_vertex_granularity,
+    )
+    .saturating_add(bytes(
+        true,
+        shape.primitive_builtins,
+        shape.primitives,
+        l.mesh_output_per_primitive_granularity,
+    ));
+    let payload = u64::from(m.payload.unwrap_or(0));
+    p.within(
+        Feature::MeshShading,
+        VkLimit::MaxMeshOutputMemorySize,
+        output,
+    )?;
+    p.within(
+        Feature::MeshShading,
+        VkLimit::MaxMeshPayloadAndOutputMemorySize,
+        output.saturating_add(payload),
+    )
 }
 
 /// The packed placement of `varyings` (see the module docs), one `(location, component)` each.
-fn pack(varyings: &[Varying<'_>], how: Pack) -> Vec<(u32, u32)> {
-    // (numeric, interpolation, next free component) of each location, by location.
-    let mut bins: Vec<(IoNumeric, Option<Interpolation>, u32)> = Vec::new();
+fn pack(varyings: &[Varying<'_>]) -> Vec<(u32, u32)> {
+    // (numeric, interpolation, per primitive, next free component) of each location, by location.
+    let mut bins: Vec<(IoNumeric, Option<Interpolation>, bool, u32)> = Vec::new();
     let mut placed = vec![(0, 0); varyings.len()];
-    if how == Pack::UnreadOnly {
-        // Whole locations: nothing else fits in a bin whose next free component is 4.
-        for (i, v) in varyings.iter().enumerate() {
-            if v.read.is_some() {
-                placed[i] = (bins.len() as u32, 0);
-                bins.push((v.numeric, v.read, 4));
-            }
-        }
-    }
     for read in [true, false] {
-        if read && how == Pack::UnreadOnly {
-            continue;
-        }
         let mut group: Vec<usize> = (0..varyings.len())
             .filter(|&i| varyings[i].read.is_some() == read)
             .collect();
@@ -698,18 +667,23 @@ fn pack(varyings: &[Varying<'_>], how: Pack) -> Vec<(u32, u32)> {
         for i in group {
             let v = &varyings[i];
             let width = u32::from(v.components);
-            let fit = bins.iter().position(|(numeric, interp, used)| {
-                *numeric == v.numeric && *interp == v.read && used + width <= 4
-            });
+            let fit = bins
+                .iter()
+                .position(|(numeric, interp, per_primitive, used)| {
+                    *numeric == v.numeric
+                        && *interp == v.read
+                        && *per_primitive == v.per_primitive
+                        && used + width <= 4
+                });
             let at = match fit {
                 Some(b) => b,
                 None => {
-                    bins.push((v.numeric, v.read, 0));
+                    bins.push((v.numeric, v.read, v.per_primitive, 0));
                     bins.len() - 1
                 }
             };
-            placed[i] = (at as u32, bins[at].2);
-            bins[at].2 += width;
+            placed[i] = (at as u32, bins[at].3);
+            bins[at].3 += width;
         }
     }
     placed

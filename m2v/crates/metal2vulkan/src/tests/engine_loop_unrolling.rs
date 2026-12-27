@@ -4,24 +4,25 @@
 //! `#pragma unroll N`, and `llvm.loop.unroll.disable` for `#pragma nounroll`. The loop's
 //! `OpLoopMerge` asks the driver the same, a hint that changes no answer: `Unroll` for the first
 //! two, `PartialCount` and the factor for a count, `DontUnroll` for the last. A loop that asks
-//! nothing, or asks what the translator does not take (a count of 0), asks the driver nothing.
-//! Each kernel sums the buffer's first four words (1 to 4) into its first. `llvm-as` assembles the
-//! module; without it each test skips visibly.
+//! nothing, or asks what the translator does not take (a count of 0), asks the driver nothing. Each
+//! kernel sums the buffer's first four words (1 to 4) into its first.
+
+use std::collections::BTreeSet;
 
 use crate::air::{self, SpecRequest};
-use crate::device::{DevicePolicy, DeviceProfile};
+use crate::device::DeviceProfile;
 use crate::lower::emit::emit_module;
 use crate::lower::select::{select, LowerInputs};
 use crate::lower::simd::WidestPin;
-use crate::memory::static_root::analyze_memory;
+use crate::memory::plan::analyze_memory;
 use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, link_and_validate, llvm_assemble, meter, profile, AssembleError, Scratch,
+    compile, link_and_validate, llvm_assemble_text, meter, profile, spirv_insts,
 };
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 use crate::spv::Op;
 
-const PROFILES: [&str; 4] = ["amd-rdna3-radv", "lavapipe", "vk12-floor", "moltenvk-m3"];
+const PROFILES: [&str; 4] = ["amd-780m-radv", "lavapipe", "runtime-floor", "moltenvk-m3"];
 
 /// The kernels: name, and the latch's attachment.
 const KERNELS: [(&str, &str); 6] = [
@@ -77,32 +78,19 @@ exit:
     s
 }
 
-/// Assemble the module, or `None` (skipped visibly) without `llvm-as`.
-fn assemble() -> Option<Vec<u8>> {
-    let scratch = Scratch::new("m2v-loop-unrolling");
-    let ll = scratch.path().join("unrolling.ll");
-    std::fs::write(&ll, module()).expect("write");
-    match llvm_assemble(&ll) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(t)) => {
-            eprintln!("SKIPPED: {t}");
-            None
-        }
-        Err(AssembleError::Rejected(e)) => panic!("llvm-as rejected the module: {e}"),
-    }
+/// Assemble the module.
+fn assemble() -> Vec<u8> {
+    llvm_assemble_text(&module())
 }
 
 /// The `LoopControl` of each `OpLoopMerge` in module `words` and the literals after it, in order.
 fn loop_controls(words: &[u32]) -> Vec<Vec<u32>> {
-    let mut i = 5;
     let mut controls = Vec::new();
-    while i < words.len() {
-        let (len, op) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
         if op == Op::LoopMerge as u32 {
-            controls.push(words[i + 3..i + len].to_vec());
+            controls.push(inst[3..].to_vec());
         }
-        i += len;
     }
     controls
 }
@@ -123,11 +111,12 @@ fn interpret(bitcode: &[u8], entry: &str, p: &DeviceProfile) -> u32 {
         &spec,
         &memory,
         p,
-        (&LowerInputs::new(), WidestPin::Weighed),
+        (&LowerInputs::new(), &BTreeSet::new(), WidestPin::Weighed),
         &mut m,
     )
     .expect("select");
-    let module = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    let mut module = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    module.rederive().expect("the module's records");
     let bytes = [1u32, 2, 3, 4]
         .iter()
         .flat_map(|w| w.to_le_bytes())
@@ -145,6 +134,7 @@ fn interpret(bitcode: &[u8], entry: &str, p: &DeviceProfile) -> u32 {
         push: vec![0; 4],
         spec: Default::default(),
     };
+    let res = super::identity_harness::bind(&module, res, &Default::default());
     let out = run(&module, &Config::default(), res)
         .unwrap_or_else(|e| panic!("{entry}: interpreter: {e}"));
     let b = out.buffers.first().expect("buffer");
@@ -154,11 +144,9 @@ fn interpret(bitcode: &[u8], entry: &str, p: &DeviceProfile) -> u32 {
 /// Kernel `entry`'s one loop asks `control` (its `LoopControl` and the literals after it) on
 /// every profile, and the kernel sums to 10.
 fn asks(entry: &str, control: &[u32]) {
-    let Some(bitcode) = assemble() else {
-        return;
-    };
+    let bitcode = assemble();
     for stem in PROFILES {
-        let p = profile(stem, DevicePolicy::default()).expect("profile");
+        let p = profile(stem).expect("profile");
         let what = format!("{entry} on {stem}");
         let a = compile(&bitcode, entry, &p).unwrap_or_else(|e| panic!("{what}: {e:?}"));
         link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));

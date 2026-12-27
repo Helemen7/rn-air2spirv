@@ -267,14 +267,23 @@ fn serde_round_trips_and_rejects_unknown_bits() {
     assert!(serde_json::from_str::<TextureUsage>("1024").is_err());
 }
 
-/// A swizzle's word holds each channel's `MTLTextureSwizzle` raw value in three bits, red's
-/// lowest (`SpecKey::TextureSwizzle`).
+/// A swizzle composes over the channels its format's mapping gives: a constant whatever the mapping
+/// holds, and the channel the mapping gives where a swizzle names one, as `A8Unorm` held in red
+/// gives its red for every alpha read.
 #[test]
-fn a_swizzle_word_holds_each_channels_source() {
-    use super::{TextureSwizzle as S, TextureSwizzleChannels as C};
-    assert_eq!(C::DEFAULT_WORD, C::DEFAULT.word());
-    assert_eq!(C::DEFAULT_WORD, 2 | 3 << 3 | 4 << 6 | 5 << 9);
-    let bgr1 = C::new(S::Blue, S::Green, S::Red, S::One);
-    assert_eq!(bgr1.word(), 4 | 3 << 3 | 2 << 6 | 1 << 9);
-    assert_eq!(C::new(S::Zero, S::Zero, S::Zero, S::Zero).word(), 0);
+fn a_swizzle_composes_over_its_format_s_mapping() {
+    use crate::vk::{ComponentMapping, ComponentSwizzle as S};
+    use TextureSwizzle::{Alpha, Blue, One, Red, Zero};
+    let mapping = |r, g, b, a| ComponentMapping { r, g, b, a };
+    let identity = ComponentMapping::IDENTITY;
+    assert_eq!(TextureSwizzleChannels::DEFAULT.compose(identity), identity);
+    assert_eq!(
+        TextureSwizzleChannels::new(Blue, Zero, One, Red).compose(identity),
+        mapping(S::B, S::ZERO, S::ONE, S::R)
+    );
+    let alpha_in_red = mapping(S::ZERO, S::ZERO, S::ZERO, S::R);
+    assert_eq!(
+        TextureSwizzleChannels::new(Alpha, Alpha, Red, One).compose(alpha_in_red),
+        mapping(S::IDENTITY, S::R, S::ZERO, S::ONE)
+    );
 }

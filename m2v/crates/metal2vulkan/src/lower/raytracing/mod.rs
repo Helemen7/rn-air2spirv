@@ -2,7 +2,7 @@
 //!
 //! An acceleration-structure argument (`primitive_acceleration_structure`,
 //! `instance_acceleration_structure`) at `[[buffer(n)]]` is an `OpTypeAccelerationStructureKHR`
-//! descriptor bound at that slot (`ResourceKind::AccelerationStructure`); the binder binds a
+//! descriptor bound at that slot (`ResourceKind::AccelerationStructure`); the consumer binds a
 //! top-level structure there, wrapping a primitive-level one in one identity instance.
 //!
 //! An `air.intersect` call ([`Intersect`]) is one complete traversal: a ray query initialized
@@ -28,21 +28,19 @@
 //! [`primitive_data_root`]: crate::memory::provenance::primitive_data_root
 //!
 //! A multi-level intersector (`intersector<instancing, max_levels<n>>`) traverses a Vulkan
-//! top-level structure, which holds one level of instances: the binder refuses a Metal instance
-//! of an instance structure (`bind::acceleration`). So a hit traversed exactly one instance: its
-//! `instance_count` is 1, and the call writes that instance's id and user id into the first
-//! element of the instance-id and user-instance-id arrays it is given ([`LevelIds`]); a miss's
-//! count is 0, with every other field, and it writes neither.
+//! top-level structure, which holds one level of instances. So a hit traversed exactly one
+//! instance: its `instance_count` is 1, and the call writes that instance's id and user id into
+//! the first element of the instance-id and user-instance-id arrays it is given ([`LevelIds`]); a
+//! miss's count is 0, with every other field, and it writes neither.
 //!
 //! **The instance count**. `air.get_instance_count_instance_acceleration_structure`
 //! (`get_instance_count()`) of an entry argument's instance structure reads the push field
 //! `PushField::InstanceCount` of its slot (`RuntimeFact::AccelerationStructureInstanceCount`):
 //! no Vulkan instruction reads a structure's instance count, and the consumer that holds the
-//! Metal structure knows it, so the binder writes it (`StageTable::acceleration_structures`, 0
-//! for an unbound slot). A structure argument whose every reader is such a query needs no
-//! descriptor, so no ray tracing feature: its count is exact on every device wherever the
-//! consumer knows the count when it records the command (`bind::BoundAccelerationStructure`).
-//! The other queries of a structure (its instances' primitive structures, its instance
+//! Metal structure knows it, so the consumer writes it (0 for an unbound slot). A structure
+//! argument whose every reader is such a query needs no descriptor, so no ray tracing feature: its
+//! count is exact on every device wherever the consumer knows the count when it records the
+//! command. The other queries of a structure (its instances' primitive structures, its instance
 //! descriptors) stay refused.
 //!
 //! An `intersection_function_table` argument at `[[buffer(n)]]` is a read-only buffer of `u32`
@@ -51,8 +49,8 @@
 //! and `1` (`FunctionHandle::RESERVED_WORD`) for Metal's opaque triangle intersection function
 //! (`setOpaqueTriangleIntersectionFunctionWithSignature:`). Its only readers are intersect calls.
 //! The candidate's entry is the one at its instance's shader-binding-table record offset, where the
-//! binder carries Metal's table offset (`bind::acceleration`). An intersection function the
-//! pipeline links would be a case of the entry's switch; linking one is not implemented, so an
+//! consumer's instance carries Metal's table offset. An intersection function the pipeline links
+//! would be a case of the entry's switch; linking one is not implemented, so an
 //! intersect call through a table of a stage that may link one is refused
 //! ([`Entry::intersection_candidates`]).
 //!
@@ -87,15 +85,15 @@ use crate::air::intrinsics::{
     AccelerationStructure, AirIntrinsic, FunctionTable, Instancing, Intersect, IntersectRole,
     IntersectTags, ResultField,
 };
+use crate::air::ir::gep::Step;
 use crate::air::ir::{
-    AddrSpace, ArgIdx, Body, Callee, CastOp, Const, FuncId, Inst, InstId, InstKind, Type, TypeId,
-    Value,
+    AddrSpace, ArgIdx, Body, Callee, CastOp, FuncId, Inst, InstId, InstKind, Type, TypeId, Value,
 };
 use crate::budget::{tree_bytes, vec_bytes, Growth, Meter};
 use crate::device::requirements::VkFeature;
 use crate::error::{
-    Capability, Error, Feature, InputError, InputErrorKind, InternalError, InternalKind, Location,
-    LowerFamily, Unsupported,
+    invariant, Capability, Error, Feature, InputError, InputErrorKind, Location, LowerFamily,
+    Unsupported,
 };
 use crate::lower::access::local::{self, IntrinsicStore};
 use crate::lower::arith;
@@ -104,11 +102,11 @@ use crate::lower::select::{decl_name, param_binding, FamilyPlans, Plan, SelectCx
 use crate::lower::strategy::FamilyStrategy;
 use crate::memory::provenance::primitive_data_root;
 use crate::memory::provenance::{OffsetRange, Root};
-use crate::memory::views::{self, View, ViewKind};
+use crate::memory::views::{self, View};
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::{
-    AccessSet, BufferForm, BufferKind, BufferSlot, DescriptorView, SlotInterface, Window,
+    AccessSet, BufferForm, BufferKind, BufferSlot, SlotInterface, Window,
 };
 use crate::pipeline::sym::{
     AccelerationStructureLevel, PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, Stage,
@@ -117,10 +115,6 @@ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, GlobalId, Value as SValue};
 use crate::spirv::ir::{ExecMode, MemAccess, StorageClass, Type as SType};
-
-fn invariant(detail: &str) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
-}
 
 fn not_lowered() -> Error {
     Unsupported::not_implemented(Feature::Lowering(LowerFamily::RayTracing)).into()
@@ -161,7 +155,7 @@ pub enum RayTracingStrategy {
     /// ([`plan_unread_stores`]): nothing.
     UnreadStore,
     /// `air.get_instance_count_instance_acceleration_structure` of the structure at this buffer
-    /// slot: the binder's push field.
+    /// slot: the consumer's push field.
     InstanceCount(SlotRef),
 }
 
@@ -182,9 +176,8 @@ pub struct IntersectPlan {
 
 /// Where a multi-level intersector writes the ids of the instances a hit traversed: the first
 /// element of its instance-id array and of its user-instance-id array, each a `u32` store through
-/// the call's thread pointer. A Vulkan top-level structure holds one level of instances (the binder
-/// refuses a Metal instance of an instance structure, `bind::acceleration`), so a hit traverses
-/// exactly one instance: Metal's `instance_count` is 1 and its one id is the first element's.
+/// the call's thread pointer. A Vulkan top-level structure holds one level of instances, so a hit
+/// traverses exactly one instance: Metal's `instance_count` is 1 and its one id is the first element's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LevelIds {
     pub instance: IntrinsicStore,
@@ -202,8 +195,7 @@ const INTERSECT_FIELD_WORDS: u32 = 12;
 /// An upper estimate of reading a candidate's intersection function table entry: the bind
 /// residual, the bound range, three contained word reads, and the acceptance. Measured:
 /// `kernel_instance_as_intersect.ll` emits 188 words more than its null-table variant on
-/// `lavapipe`, the table's descriptor included, which the estimate prices at
-/// `estimate::SLOT_WORDS` (40) besides these words.
+/// `lavapipe`, the table's descriptor included.
 const INTERSECT_TABLE_WORDS: u32 = 170;
 /// An upper estimate of a multi-level intersector's id writes besides their two stores: the two
 /// committed gets, their merge with the miss, and the hit's branch.
@@ -292,7 +284,7 @@ fn table_slot(stage: Stage, slot: u32) -> SlotRef {
 
 /// The artifact's statement of every intersection function table the function reads: a
 /// read-only `Whole` buffer slot of its Metal buffer index, a storage view of its words, which
-/// the binder binds like any other buffer slot of the stage.
+/// the consumer binds like any other buffer slot of the stage.
 pub fn slot_interfaces(plan: &Plan) -> impl Iterator<Item = (SlotRef, SlotInterface)> + '_ {
     plan.families.raytracing.tables.iter().map(|&slot| {
         (
@@ -300,7 +292,7 @@ pub fn slot_interfaces(plan: &Plan) -> impl Iterator<Item = (SlotRef, SlotInterf
             SlotInterface::Buffer(BufferSlot {
                 access: AccessSet::READ,
                 window: Window::Whole,
-                form: BufferForm::Descriptor(DescriptorView::Storage),
+                form: BufferForm::Descriptor,
                 kind: BufferKind::IntersectionFunctionTable,
             }),
         )
@@ -315,7 +307,7 @@ pub fn declare(
 ) -> BResult<Declared> {
     let mut d = Declared::default();
     for &slot in &plan.families.raytracing.tables {
-        let view = views::declare(mb, table_slot(plan.stage, slot), ViewKind::Storage)?;
+        let view = views::declare(mb, table_slot(plan.stage, slot))?;
         d.tables.insert(slot, view);
     }
     for (slot, level) in &plan.families.raytracing.structures {
@@ -353,7 +345,7 @@ fn slot_of(b: &ParamBinding) -> Result<(u32, AccelerationStructureLevel), Error>
 /// Plan a used acceleration-structure argument (its descriptor, on a profile that can build and
 /// query acceleration structures) or intersection function table argument (its words). A structure
 /// argument whose every reader is an instance count query has no descriptor: each query reads the
-/// binder's count, which needs no device feature.
+/// consumer's count, which needs no device feature.
 pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
     if let ParamRole::IntersectionTable(arg) = &b.role {
         return select_table(cx, b, arg);
@@ -520,17 +512,11 @@ fn table(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, slot: u32) -> BResul
             "intersection function table slot {slot} is not declared"
         )));
     };
-    let residual = if cx.plan.families.access.direct_storage_buffers {
-        let c = fb.u32_const(0)?;
-        fb.module().const_value(c)?
-    } else {
-        cx.push_field(
-            fb,
-            PushField::SlotBindOffset(table_slot(cx.plan.stage, slot)),
-        )?
-    };
-    let two = fb.u32_const(2)?;
-    let two = fb.module().const_value(two)?;
+    let residual = cx.push_field(
+        fb,
+        PushField::SlotBindOffset(table_slot(cx.plan.stage, slot)),
+    )?;
+    let two = fb.u32_value(2)?;
     let base = fb.binary(crate::spirv::ir::BinOp::ShiftRightLogical, residual, two)?;
     Ok((view, base))
 }
@@ -795,18 +781,12 @@ fn reads(cx: &SelectCx<'_>, inst: &Inst) -> Vec<(Value, Option<u64>)> {
                     ..
                 } => (Some(0), None),
                 Callee::Llvm {
-                    op: LlvmIntrinsic::Memcpy { .. } | LlvmIntrinsic::Memmove { .. },
+                    op: LlvmIntrinsic::Memcpy { .. },
                     ..
                 } => (Some(0), Some(1)),
                 _ => (None, None),
             };
-            let length = call.args.get(2).and_then(|&l| match l {
-                Value::Const(c) => match cx.entry.module.consts().get(c).map(|k| &k.value) {
-                    Some(Const::Int(n)) => Some(*n),
-                    _ => None,
-                },
-                _ => None,
-            });
+            let length = call.args.get(2).and_then(|&l| cx.entry.module.int(l));
             call.args
                 .iter()
                 .enumerate()
@@ -1004,24 +984,6 @@ fn join(a: Option<Range>, b: Option<Range>) -> Option<Range> {
     }
 }
 
-/// Index an array or vector of `len` elements of `size` bytes from offsets `[lo, hi]`: the
-/// constant index `k`'s element, or any element for a dynamic one.
-fn element_index(lo: &mut i64, hi: &mut i64, size: u64, len: u64, k: Option<i64>) -> Option<()> {
-    let size = i64::try_from(size).ok()?;
-    match k {
-        Some(k) => {
-            let d = k.checked_mul(size)?;
-            *lo = lo.checked_add(d)?;
-            *hi = hi.checked_add(d)?;
-        }
-        None => {
-            let last = i64::try_from(len.checked_sub(1)?).ok()?;
-            *hi = hi.checked_add(last.checked_mul(size)?)?;
-        }
-    }
-    Some(())
-}
-
 /// The offsets of `getelementptr src_ty, base, indices` from a base in `[lo, hi]`: a constant
 /// index adds its displacement, a dynamic array or vector index adds `[0, (len - 1) * size]`,
 /// and a dynamic first index (pointer arithmetic past the object) bounds nothing.
@@ -1032,57 +994,25 @@ fn gep_range(
     indices: &[Value],
 ) -> Option<(i64, i64)> {
     let layouts = &cx.memory.layouts;
-    let types = cx.entry.module.types();
-    let konst = |v: Value| match v {
-        Value::Const(c) => match cx.entry.module.consts().get(c).map(|k| &k.value) {
-            Some(Const::Int(n)) => {
-                let bits = cx.value_ty(v).and_then(|t| match types.get(t) {
-                    Some(Type::Int(b)) => Some(*b),
-                    _ => None,
-                })?;
-                // Sign-extend the index from its width.
-                let shift = 64u32.checked_sub(u32::from(bits))?;
-                Some(((*n as i64) << shift) >> shift)
+    for step in cx.entry.module.gep_steps(layouts, src_ty, indices) {
+        let by = match step? {
+            Step::Field(offset) => i64::try_from(offset).ok()?,
+            Step::Elements {
+                konst, elem, over, ..
+            } => {
+                let size = i64::try_from(layouts.alloc_size(elem)?).ok()?;
+                match konst {
+                    Some(k) => k.checked_mul(size)?,
+                    None => {
+                        let last = i64::try_from(over.count()?.checked_sub(1)?).ok()?;
+                        hi = hi.checked_add(last.checked_mul(size)?)?;
+                        continue;
+                    }
+                }
             }
-            _ => None,
-        },
-        _ => None,
-    };
-    let add = |lo: &mut i64, hi: &mut i64, d: i64| -> Option<()> {
-        *lo = lo.checked_add(d)?;
-        *hi = hi.checked_add(d)?;
-        Some(())
-    };
-    let mut cur = src_ty;
-    for (n, &i) in indices.iter().enumerate() {
-        if n == 0 {
-            let size = i64::try_from(layouts.alloc_size(src_ty)?).ok()?;
-            add(&mut lo, &mut hi, konst(i)?.checked_mul(size)?)?;
-            continue;
-        }
-        match types.get(cur)? {
-            Type::Struct { fields, .. } => {
-                let k = usize::try_from(konst(i)?).ok()?;
-                let off = i64::try_from(*layouts.field_offsets(cur)?.get(k)?).ok()?;
-                add(&mut lo, &mut hi, off)?;
-                cur = *fields.get(k)?;
-            }
-            Type::Array { elem, len } => {
-                element_index(&mut lo, &mut hi, layouts.alloc_size(*elem)?, *len, konst(i))?;
-                cur = *elem;
-            }
-            Type::Vector { elem, len } => {
-                element_index(
-                    &mut lo,
-                    &mut hi,
-                    layouts.alloc_size(*elem)?,
-                    u64::from(*len),
-                    konst(i),
-                )?;
-                cur = *elem;
-            }
-            _ => return None,
-        }
+        };
+        lo = lo.checked_add(by)?;
+        hi = hi.checked_add(by)?;
     }
     Some((lo, hi))
 }
@@ -1189,9 +1119,9 @@ pub fn select(
     }
 }
 
-/// `get_instance_count()` of the instance structure argument `args[0]`: the binder's count of
-/// the structure bound at its slot. A structure that is not an entry argument (an argument-buffer
-/// member, an instance's own structure) has no slot the binder knows.
+/// `get_instance_count()` of the instance structure argument `args[0]`: the consumer's count of the
+/// structure bound at its slot. A structure that is not an entry argument (an argument-buffer
+/// member, an instance's own structure) has no slot the consumer knows.
 fn instance_count(
     cx: &mut SelectCx<'_>,
     args: &[Value],
@@ -1366,15 +1296,8 @@ fn level_ids(
         ))
     };
     let levels = match arg(IntersectRole::MaxLevels) {
-        // A null constant is 0, as `air::intrinsics::sig::Immediates` reads an immediate: the
-        // decoder spells a scalar integer zero `Int(0)`, but the canonical passes fold
-        // `freeze i8 undef`, or an `extractvalue` of `zeroinitializer`, to a null `i8`.
-        Some(Value::Const(c)) => match cx.entry.module.consts().get(c).map(|k| &k.value) {
-            Some(Const::Int(n)) => Some(*n),
-            Some(Const::Null) => Some(0),
-            _ => None,
-        },
-        _ => None,
+        Some(v) => cx.entry.module.int(v),
+        None => None,
     };
     match levels {
         None => return Err(malformed(IntrinsicError::ImmediateNotConstant)),

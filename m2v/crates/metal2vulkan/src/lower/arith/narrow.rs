@@ -7,34 +7,40 @@
 //! Vulkan spec (`RoundingModeRTE`, `DenormPreserve` and `SignedZeroInfNanPreserve` for 16 bits, and
 //! the modes the device's independence ties to them), it is that conversion and its widening, each
 //! decorated `NoContraction`, in an entry declaring those modes ([`QuantizeForm::Controlled`],
-//! [`controlled_modes`]), where the driver keeps the pair (not NVIDIA's,
-//! `DriverWorkaround::HalfConversionPairFolded`, whose round trip is the device's conversion,
-//! [`quantize_form`]): exact, with no fact and no note, but for the result of
-//! `float` arithmetic on a driver that fuses the operation into the narrowing (RADV's,
-//! `DriverWorkaround::HalfConversionFusedWithArithmetic`, [`rounds_arithmetic`]), which the module
-//! records as `PrecisionNote::NativeHalfConversion`. Elsewhere, where the
-//! profile has `shaderFloat16`, it is the device's conversion to 16 bits and its widening
-//! ([`QuantizeForm::Converted`]), recording `PrecisionNote::NativeHalfConversion`; without it, the
+//! [`controlled_modes`], [`quantize_form`]; on a device without `DenormPreserve` for 16 bits, the
+//! other two, a half denormal then the device's, [`flushes_half_denormals`],
+//! `PrecisionNote::DeviceHalfDenormals`): Metal's rounding by the Vulkan spec, but a driver's
+//! compiler may fold the pair (NVIDIA's does, even under those controls) or fuse the operation
+//! computing the value into the narrowing, so the module records
+//! `PrecisionNote::NativeHalfConversion` on every device, a static note of the rounding. Elsewhere, where the
+//! profile has `shaderFloat16`, it is the device's conversion to 16 bits and its widening, each
+//! decorated `NoContraction` too ([`QuantizeForm::Converted`]), recording
+//! `PrecisionNote::NativeHalfConversion`; without it, the
 //! device's `OpQuantizeToF16` alone ([`QuantizeForm::Device`]), whose result below the smallest
 //! normal half may be a zero, recording `PrecisionNote::NativeHalfQuantize` on every such profile
-//! ([`quantizes`]); a texel's `half` takes [`round`] and keeps the NaN the device decoded
+//! ([`HalfUse::quantizes`]); a texel's `half` takes [`round`] and keeps the NaN the device decoded
 //! ([`round_texel`]) unless the profile leaves NaN bits to the device under native half rounding
 //! or the float controls; `bfloat` rounds through an
-//! exact integer round-to-nearest-even of the `f32` bits. Where the device's 16-bit `+ - *`, kept
-//! apart, is Metal's `half` arithmetic and the profile has `shaderFloat16`, a `half` `+ - *` is
-//! that instruction between exact conversions instead, with no rounding here (`ops::f16_binary`):
-//! where it is measured to be (`DriverDeviation::MetalHalfArithmetic`), and under those float
-//! controls ([`half_controls`]), which make it so by the Vulkan spec and which the entry then
-//! declares ([`computes_in_16_bits`]), on a driver that folds the conversion's round trip too
-//! (NVIDIA's: the fold is the pair's, a 16-bit instruction keeps its rounding); there the emitted
+//! exact integer round-to-nearest-even of the `f32` bits. Where the profile has `shaderFloat16`
+//! ([`half_in_16_bits`]) a `half` `+ - *` is the device's 16-bit instruction between exact
+//! conversions instead, kept apart, with no rounding here (`ops::f16_binary`): Metal's `half`
+//! arithmetic by the Vulkan spec under those float controls ([`half_controls`]), the device's
+//! direction of rounding without 16-bit `RoundingModeRTE`, and on a driver that folds the
+//! conversion's round trip too (NVIDIA's: the fold is the pair's, a 16-bit instruction keeps its
+//! rounding). The entry declares those controls the device offers and Vulkan allows
+//! ([`controlled_modes`]). A driver's compiler
+//! may compute that 16-bit arithmetic in `float` and leave it unrounded all the same (Intel's
+//! Windows driver on a UHD Graphics 630 does), so a module holding a 16-bit `+ - *` or fused
+//! multiply-add records `PrecisionNote::NativeHalfConversion` on every device
+//! ([`HalfUse::arithmetic`]), a static note of the rounding. There the emitted
 //! module holds every exact `half` at 16 bits, its moves, minimums, maximums and clamps, its
 //! demotion variables and thread arrays, and its `dot` and `mix`, 16-bit instructions
-//! (`spirv::half_hold`); a `half` `/` and `sqrt` under those controls are the device's 16-bit
-//! `OpFDiv` and `Sqrt` between exact conversions too, within Vulkan's bounds for them
-//! (`super::divide`, `super::math`). For
+//! (`spirv::half_hold`); a `half` `sqrt` there is the device's 16-bit `Sqrt` between exact
+//! conversions too, within Vulkan's bound for it (`super::math`), and a `half` `/` is the device's
+//! `f32` one, rounded, on every device (`super::divide`). For
 //! `+ - * /` and square root the double rounding (the exact result to `f32`, then to the narrow format) is innocuous, because `f32`
 //! carries at least `2p + 2` significand bits for both formats; a `half` fused multiply-add's is
-//! not, so it is the device's 16-bit one where that is Metal's, and else the device's `f32` one
+//! not, so it is the device's 16-bit one with `shaderFloat16`, and else the device's `f32` one
 //! rounded to `half`, noted (`super::fma`), and a `bfloat` one is corrected ([`bf16_fma`]).
 //!
 //! A `half` read from its bits is the device's widening of them on every profile ([`from_bits`]):
@@ -42,11 +48,11 @@
 //! ([`device_from_bits`]), else `GLSL.std.450 UnpackHalf2x16` of the bits as the low half of a
 //! word ([`unpacked_from_bits`]), which needs no 16-bit type: the device's value of every `half`
 //! but a NaN's bits and, on a device that may flush 16-bit denormals, a denormal, each recorded
-//! ([`widens_bits`]). A `half`'s bits from its value, where they are not known from the bits it
+//! ([`HalfUse::widens`]). A `half`'s bits from its value, where they are not known from the bits it
 //! was read from, are the device's narrowing of it on every profile ([`to_bits`]): its conversion
 //! to a 16-bit float read as a word where the module can hold one ([`converted_bits`]), else
 //! `GLSL.std.450 PackHalf2x16` ([`packed_bits`]), the same two notes recorded
-//! ([`encodes_bits`]). Every other crossing is exact: a `bfloat`'s move between a value and its
+//! ([`HalfUse::encodes`]). Every other crossing is exact: a `bfloat`'s move between a value and its
 //! format bits with integer shifts (NaN payloads included); an integer converts to `half` through
 //! `f32` without
 //! double rounding (any integer the `f32` step rounds is at least `2^24`, far above the largest
@@ -56,21 +62,20 @@
 //! `f32` ([`f64_to_f32_odd`]), and a `bfloat` fused multiply-add corrects its one inexact case
 //! ([`bf16_fma`]), so the final rounding is the only one that counts.
 
-mod merges;
-
 use crate::budget::Meter;
-use crate::device::profile::{DriverWorkaround, Independence};
+use crate::device::profile::Independence;
 use crate::device::DeviceProfile;
 use crate::error::Error;
+use crate::float16::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::lower::arith::legal::{FloatFmt, Form, Held};
-use crate::lower::arith::ops::{fsplat, splat, ty};
+use crate::lower::arith::ops::{float_ty, fsplat, splat, ty};
 use crate::pipeline::artifact::PrecisionNote;
 use crate::spirv::builder::{FunctionBuilder, NarrowFmt, QuantizeForm};
 use crate::spirv::error::{BResult, BuildError, TypeRule};
 use crate::spirv::ids::Value;
 use crate::spirv::ir::{
-    BinOp, ConstBits, ConstKind, Constant, ConvOp, ExecMode, GlslOp, Inst, StorageClass,
-    Terminator, Type, TypedModule, UnOp, ValueOrigin,
+    BinOp, ConstKind, Constant, ConvOp, ExecMode, GlslOp, Inst, InstNode, Type, TypedModule, UnOp,
+    ValueOrigin,
 };
 
 /// The unsigned 32-bit integer form with `f`'s lanes.
@@ -115,16 +120,15 @@ pub fn round_words_in(q: QuantizeForm, f: Form) -> u32 {
 /// the quantize answer a zero for a magnitude too small for a normal half, and a device may (NIR's
 /// `fquantize2f16` flushes every one), where Metal answers the half denormal; Vulkan leaves its
 /// rounding mode to the device. The module records `PrecisionNote::NativeHalfQuantize`
-/// ([`quantizes`]).
+/// ([`HalfUse::quantizes`]).
 /// [`QuantizeForm::Converted`]: [`converted`]'s alone, the device's conversion.
-/// [`QuantizeForm::Controlled`]: [`controlled`]'s alone, Metal's value by the Vulkan spec.
+/// [`QuantizeForm::Controlled`]: [`converted`]'s alone, Metal's value by the Vulkan spec.
 pub fn round(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value> {
     match f.held {
         Held::Float(FloatFmt::Half) => {
             let wide = f.with(Held::Float(FloatFmt::F32));
             match fb.module().quantize_form() {
-                QuantizeForm::Converted => converted(fb, wide, x),
-                QuantizeForm::Controlled => controlled(fb, wide, x),
+                QuantizeForm::Converted | QuantizeForm::Controlled => converted(fb, wide, x),
                 QuantizeForm::Device => fb.unary(UnOp::QuantizeToF16, x),
             }
         }
@@ -142,14 +146,15 @@ pub fn round(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value> 
 
 /// How profile `p`'s modules round an `f32` to `half` ([`QuantizeForm`]): the device's conversion
 /// to 16 bits and back under the float controls that make it Metal's by the Vulkan spec where the
-/// profile computes under them ([`half_controls`]) and its driver keeps the pair, not one that
-/// folds it (`DriverWorkaround::HalfConversionPairFolded`, NVIDIA's) ([`QuantizeForm::Controlled`]),
-/// else that conversion as it is where the profile has `shaderFloat16`
-/// ([`QuantizeForm::Converted`]), else the device's `OpQuantizeToF16` ([`QuantizeForm::Device`]).
+/// profile computes under them ([`half_controls`]) ([`QuantizeForm::Controlled`]), else that
+/// conversion as it is where the profile has `shaderFloat16` ([`QuantizeForm::Converted`]), else
+/// the device's `OpQuantizeToF16` ([`QuantizeForm::Device`]). A driver's compiler may fold the
+/// controlled pair (NVIDIA's does): no query tells which, so the pair takes
+/// `PrecisionNote::NativeHalfConversion` on every device, whose bound is a result not rounded at
+/// all.
 pub fn quantize_form(p: &DeviceProfile) -> QuantizeForm {
     let float16 = p.fields().leaf.float16;
-    let folds = (p.fields().workarounds).contains(&DriverWorkaround::HalfConversionPairFolded);
-    if half_controls(p) && !folds {
+    if half_controls(p) {
         QuantizeForm::Controlled
     } else if float16 {
         QuantizeForm::Converted
@@ -171,368 +176,124 @@ pub fn native_rounding(form: QuantizeForm) -> Option<PrecisionNote> {
     }
 }
 
-/// `x` (`f32` lanes of form `wide`) rounded to `half` by the device's conversion to 16 bits,
-/// `OpFConvert`, and widened back ([`QuantizeForm::Converted`]), recorded as
-/// `PrecisionNote::NativeHalfConversion`. The device's compiler may fold the conversion into the
-/// instruction computing `x`: Metal's compiler then rounds toward zero (`a1_half_tanh_regimes`,
-/// case 27353187: 1,204 of its 16,384 halves one ulp toward zero on MoltenVK). NVIDIA's compiler
-/// (RTX 3090) drops the pair, and so does lavapipe's where measured, so there the value is not
-/// rounded at all (the note's stated bound), and the store's conversion to bits rounds it
-/// ([`converted_bits`]).
-fn converted(fb: &mut FunctionBuilder<'_>, wide: Form, x: Value) -> BResult<Value> {
-    converted_pair(fb, wide, x).map(|(_, w)| w)
-}
-
-/// [`converted`]'s pair: the narrowing to 16 bits and its widening back.
-fn converted_pair(fb: &mut FunctionBuilder<'_>, wide: Form, x: Value) -> BResult<(Value, Value)> {
-    let e = fb.module().ty(Type::Float { width: 16 })?;
-    let h = match wide.lanes {
-        1 => e,
-        len => fb.module().ty(Type::Vector { elem: e, len })?,
-    };
-    let w = ty(fb, wide)?;
-    let n = fb.convert(ConvOp::FConvert, x, h)?;
-    Ok((n, fb.convert(ConvOp::FConvert, n, w)?))
-}
-
-/// [`round`] of a `float` the function holds to `half` (an AIR `fptrunc` or `air.convert` of a
-/// `float`, [`resize`], and a texel's value, [`round_texel`]): the conversion Metal's compiler
-/// compiles from the AIR's own, which
-/// `DriverDeviation::MetalHalfConversion` measures to be Metal's `half(float)` whatever computed
-/// the `float` ([`rounds_unmeasured`]). In [`QuantizeForm::Converted`] the pair's narrowing is
-/// recorded as measured (`ModuleBuilder::note_measured_rounding`); every other form rounds as
-/// [`round`] does. A `half` an operation or a function computes in `float` is not this form:
-/// Metal computes it otherwise (its `half` `tanh`), and it takes [`round`].
-pub fn round_measured(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value> {
-    match (f.held, fb.module().quantize_form()) {
-        (Held::Float(FloatFmt::Half), QuantizeForm::Converted) => {
-            let (n, w) = converted_pair(fb, f.with(Held::Float(FloatFmt::F32)), x)?;
-            fb.module().note_measured_rounding(n);
-            Ok(w)
-        }
-        _ => round(fb, f, x),
-    }
-}
-
 /// `x` (`f32` lanes of form `wide`) rounded to `half` by the device's conversion to 16 bits and
-/// its widening, each an `OpFConvert` decorated `NoContraction` ([`QuantizeForm::Controlled`]),
-/// in an entry that declares [`controlled_modes`]: Metal's `half(float)` on every `f32` by the
-/// Vulkan spec. `NoContraction` keeps the pair: on a float operation without it Vulkan assumes
-/// `AllowTransform`, under which Mesa's compiler folds the widening of a narrowing into nothing and
-/// hands `x` on unrounded.
-fn controlled(fb: &mut FunctionBuilder<'_>, wide: Form, x: Value) -> BResult<Value> {
-    let e = fb.module().ty(Type::Float { width: 16 })?;
-    let h = match wide.lanes {
-        1 => e,
-        len => fb.module().ty(Type::Vector { elem: e, len })?,
-    };
+/// its widening, each an `OpFConvert` decorated `NoContraction`: on a float operation without it
+/// Vulkan assumes `AllowTransform`, under which Mesa's compiler folds the widening of a narrowing
+/// into nothing and hands `x` on unrounded (KosmicKrisp on an Apple M3 Max). The pair relies on
+/// Vulkan's environment rule ("Precision and Operation of SPIR-V Instructions": an operation not
+/// decorated `NoContraction` is assumed `AllowContract`, `AllowReassoc`, `AllowRecip` and
+/// `AllowTransform`), which reaches a conversion, where the SPIR-V specification words
+/// `NoContraction` for an arithmetic instruction only.
+///
+/// In an entry that declares [`controlled_modes`] ([`QuantizeForm::Controlled`]) it is Metal's
+/// `half(float)` on every `f32` by the Vulkan spec. In any other ([`QuantizeForm::Converted`]) the
+/// device's compiler may fold the conversion into the instruction computing `x`: Metal's compiler
+/// then rounds toward zero (`a1_half_tanh_regimes`, case 27353187: 1,204 of its 16,384 halves one
+/// ulp toward zero on MoltenVK). A driver whose compiler folds the decorated pair anyway (NVIDIA's
+/// folds the controlled one) leaves the value not rounded at all, the stated bound of
+/// `PrecisionNote::NativeHalfConversion`, which a module that rounds through the pair records, and
+/// the store's conversion to bits rounds it ([`converted_bits`]).
+fn converted(fb: &mut FunctionBuilder<'_>, wide: Form, x: Value) -> BResult<Value> {
+    let h = float_ty(fb, wide.lanes, 16)?;
     let w = ty(fb, wide)?;
     let n = fb.convert_no_contraction(x, h)?;
     fb.convert_no_contraction(n, w)
 }
 
-/// Whether profile `p`'s modules compute `half` under the 16-bit float controls: it has
-/// `shaderFloat16` and every mode of [`controlled_modes`]. Under them the device's 16-bit `+ - *`
-/// is Metal's `half` arithmetic and a single conversion between 16 and 32 bits Metal's by the
-/// Vulkan spec, so a `half` `+ - *`, `/`, `sqrt` and fused multiply-add are the device's 16-bit
-/// instructions (`super::f16_arithmetic`, `super::divide`, `super::math`, `super::fma`), the module
-/// holds its `half` values at 16 bits (`spirv::half_hold`), and a widening from bits or a narrowing
-/// to them records no note. Whether its `f32` results round through the conversion and its widening
-/// too is [`quantize_form`]'s: not on a driver that folds that pair
-/// (`DriverWorkaround::HalfConversionPairFolded`).
-pub fn half_controls(p: &DeviceProfile) -> bool {
-    p.fields().leaf.float16 && controlled_modes(p).is_some()
+/// Whether profile `p`'s modules compute `half` on the device's 16-bit instructions: it has
+/// `shaderFloat16`, and nothing else decides. A `half` `+ - *`, `/`, `sqrt` and fused multiply-add
+/// are then the device's 16-bit instructions (`super::f16_arithmetic`, `super::divide`,
+/// `super::math`, `super::fma`) and a module that holds one holds its `half` values at 16 bits
+/// (`spirv::half_hold`). Vulkan's precision table lists the 16-bit `+ - *`, like the conversion to
+/// 16 bits, as "Correctly rounded": to nearest even under `RoundingModeRTE`, and in a direction the
+/// device chooses without it, so a device without that mode has the same freedom in the
+/// instruction as in the conversion that would round a `float` one. The entry declares the controls
+/// the device offers ([`controlled_modes`]), and the module records a note for each it does not: the
+/// rounding's own (`PrecisionNote::NativeHalfConversion`), `PrecisionNote::DeviceHalfDenormals`
+/// ([`flushes_half_denormals`]) and, for an operation that must keep them,
+/// `PrecisionNote::DeviceSignedZeroInfNan`.
+pub fn half_in_16_bits(p: &DeviceProfile) -> bool {
+    p.fields().leaf.float16
 }
 
-/// The execution modes an entry declares to compute `half` under the 16-bit float controls on
-/// profile `p` ([`half_controls`], and to round to `half` in [`QuantizeForm::Controlled`]), or
-/// `None` where the profile lacks one: `RoundingModeRTE`, `DenormPreserve` and
-/// `SignedZeroInfNanPreserve` for 16 bits, which make an `OpFConvert` from 32 to 16 bits Metal's
-/// `half(float)`. The Vulkan spec ("Precision and Operation of SPIR-V Instructions"): conversions
+/// Whether profile `p`'s 16-bit float controls make the device's conversion of a `float` to 16
+/// bits Metal's `half(float)`, and its 16-bit `+ - *` Metal's `half` arithmetic, by the Vulkan
+/// spec: it has `shaderFloat16`, and its entries declare 16-bit `RoundingModeRTE` and
+/// `SignedZeroInfNanPreserve` ([`controlled_modes`]). A single conversion between 16 and 32 bits is
+/// then Metal's too, so a widening from bits or a narrowing to them records no note. Without
+/// `DenormPreserve` for 16 bits ([`flushes_half_denormals`]) the same holds but for a half
+/// denormal, which the device may flush to a zero.
+pub fn half_controls(p: &DeviceProfile) -> bool {
+    let modes = controlled_modes(p, false);
+    modes.contains(&ExecMode::RoundingModeRte { width: 16 })
+        && modes.contains(&ExecMode::SignedZeroInfNanPreserve { width: 16 })
+}
+
+/// Whether a 16-bit float operation, conversion, widening or narrowing of profile `p`'s modules may
+/// flush a half denormal, an operand or a result, to the zero of its sign, where Metal keeps it: it
+/// has `shaderFloat16`, and its entries declare no `DenormPreserve` for 16 bits
+/// ([`controlled_modes`]), so the Vulkan spec leaves a 16-bit denormal to the device. Such a module
+/// records `PrecisionNote::DeviceHalfDenormals`.
+pub fn flushes_half_denormals(p: &DeviceProfile) -> bool {
+    p.fields().leaf.float16
+        && !controlled_modes(p, false).contains(&ExecMode::DenormPreserve { width: 16 })
+}
+
+/// The 16-bit float controls an entry that computes, rounds, widens or narrows a `half` at 16 bits
+/// declares on profile `p`: each of `RoundingModeRTE`, `DenormPreserve` and
+/// `SignedZeroInfNanPreserve` for 16 bits that the device offers and the Vulkan spec lets the entry
+/// declare; none without `shaderFloat16`. `strict` says whether an operation of the entry must keep
+/// signed zeros, infinities and NaNs (`ArithPlan::preserve`). All three make an `OpFConvert` from
+/// 32 to 16 bits Metal's `half(float)`. The Vulkan spec ("Precision and Operation of SPIR-V Instructions"): conversions
 /// between types are "Correctly rounded", "according to IEEE 754 roundTiesToEven" where the entry
 /// declares `RoundingModeRTE`; under `DenormPreserve` "the denormalized result and any denormalized
 /// operands must be preserved"; and `OpFConvert` is among the operations that keep signed zeros,
 /// infinities and NaNs in an entry declaring `SignedZeroInfNanPreserve` for one of its widths.
-/// Then the modes the device's independence ties to them (RuntimeSpirv VUIDs 06289-06292):
+///
+/// With a mode come the ones the device's independence ties to it (RuntimeSpirv VUIDs 06289-06292),
+/// and a mode whose companions the device does not offer is not declared:
 /// `RoundingModeRTE` for 64 bits where rounding modes are independent for 32 bits only, and for 32
-/// and 64 bits where they are not independent; `DenormPreserve` for 64 bits where denormal modes
-/// are independent for 32 bits only. A device whose denormal modes are not independent at all
-/// would have to preserve `float` denormals with them, changing how the module's `float`
-/// arithmetic reads them (`PrecisionNote::DeviceDenormals`), so the form is not taken there.
-pub fn controlled_modes(p: &DeviceProfile) -> Option<Vec<ExecMode>> {
+/// and 64 bits where they are not independent (MoltenVK and KosmicKrisp, which offer no 64-bit one,
+/// so none is declared there); `DenormPreserve` for 64 bits where denormal modes are independent for
+/// 32 bits only. On a device whose denormal modes are not independent at all, `DenormPreserve` for
+/// 16 bits would preserve `float` denormals with it, changing how the module's `float` arithmetic
+/// reads them (`PrecisionNote::DeviceDenormals`), so it is not declared there. No denormal mode for
+/// 16 bits leaves none to tie to it, so the 64-bit one is not declared either.
+/// `SignedZeroInfNanPreserve` has no such rule. Beside `RoundingModeRTE` it completes the
+/// conversion's promise; without it no promise is complete, so the mode is declared only where
+/// `strict` asks for it: an entry all of whose operations are fast leaves zeros' signs, infinities
+/// and NaNs to the device, as Metal's fast math does, and a device's compiler that guards each
+/// multiplication under the mode (KosmicKrisp's) is not made to.
+pub fn controlled_modes(p: &DeviceProfile, strict: bool) -> Vec<ExecMode> {
     let fc = p.fields().float_controls;
-    let half = fc.f16;
-    if !(half.rounding_rte && half.denorm_preserve && half.signed_zero_inf_nan_preserve) {
-        return None;
+    if !p.fields().leaf.float16 {
+        return Vec::new();
     }
-    let mut modes = vec![
-        ExecMode::RoundingModeRte { width: 16 },
-        ExecMode::DenormPreserve { width: 16 },
-        ExecMode::SignedZeroInfNanPreserve { width: 16 },
-    ];
-    match fc.rounding_independence {
-        Independence::All => {}
-        Independence::Only32Bit if fc.f64.rounding_rte => {
-            modes.push(ExecMode::RoundingModeRte { width: 64 });
-        }
-        Independence::None if fc.f32.rounding_rte && fc.f64.rounding_rte => {
-            modes.push(ExecMode::RoundingModeRte { width: 32 });
-            modes.push(ExecMode::RoundingModeRte { width: 64 });
-        }
-        Independence::Only32Bit | Independence::None => return None,
+    let rounding: &[u8] = match fc.rounding_independence {
+        _ if !fc.f16.rounding_rte => &[],
+        Independence::All => &[16],
+        Independence::Only32Bit if fc.f64.rounding_rte => &[16, 64],
+        Independence::None if fc.f32.rounding_rte && fc.f64.rounding_rte => &[16, 32, 64],
+        Independence::Only32Bit | Independence::None => &[],
+    };
+    let denormals: &[u8] = match fc.denorm_independence {
+        _ if !fc.f16.denorm_preserve => &[],
+        Independence::All => &[16],
+        Independence::Only32Bit if fc.f64.denorm_preserve => &[16, 64],
+        Independence::Only32Bit | Independence::None => &[],
+    };
+    let rte = |w: &u8| ExecMode::RoundingModeRte { width: *w };
+    let preserve = |w: &u8| ExecMode::DenormPreserve { width: *w };
+    let mut modes = Vec::new();
+    // The modes for 16 bits, then the ones tied to them.
+    modes.extend(rounding.iter().take(1).map(rte));
+    modes.extend(denormals.iter().take(1).map(preserve));
+    if fc.f16.signed_zero_inf_nan_preserve && (strict || !rounding.is_empty()) {
+        modes.push(ExecMode::SignedZeroInfNanPreserve { width: 16 });
     }
-    match fc.denorm_independence {
-        Independence::All => {}
-        Independence::Only32Bit if fc.f64.denorm_preserve => {
-            modes.push(ExecMode::DenormPreserve { width: 64 });
-        }
-        Independence::Only32Bit | Independence::None => return None,
-    }
-    Some(modes)
-}
-
-/// Whether module `m` rounds to `half` through [`converted`] or [`controlled`]: an `OpFConvert` of
-/// an `f32` to 16 bits whose result another widens back. The module then records
-/// `PrecisionNote::NativeHalfConversion` ([`QuantizeForm::Converted`]) or declares
-/// [`controlled_modes`] ([`QuantizeForm::Controlled`]). A `half` fused multiply-add on the
-/// device's 16-bit `Fma` (`super::fma`) converts its operands, each a `half` already, exactly, and
-/// widens the `Fma`'s
-/// result, which is no such pair. Two passes over the instructions, with one bit per value of the
-/// module charged to `meter` while they run.
-pub fn rounds_by_conversion(m: &TypedModule, meter: &mut Meter) -> Result<bool, Error> {
-    // The width of `v`'s float lanes, if it is a float or a vector of floats.
-    let width = |v: Value| -> Option<u8> {
-        let ty = m.value(v).ok()?.ty;
-        let ty = match m.types().get(ty).ok()? {
-            Type::Vector { elem, .. } => *elem,
-            _ => ty,
-        };
-        match m.types().get(ty).ok()? {
-            Type::Float { width } => Some(*width),
-            _ => None,
-        }
-    };
-    let fconverts = || {
-        m.blocks()
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter_map(|n| match (&n.inst, n.result) {
-                (
-                    Inst::Convert {
-                        op: ConvOp::FConvert,
-                        a,
-                        ..
-                    },
-                    Some(r),
-                ) => Some((*a, r)),
-                _ => None,
-            })
-    };
-    let words = m.values().len().div_ceil(64);
-    meter.charge(8 * words)?;
-    let mut narrowed = vec![0u64; words];
-    let mut any = false;
-    for (a, r) in fconverts() {
-        if width(a) == Some(32) && width(r) == Some(16) {
-            if let Some(w) = narrowed.get_mut(r.index() / 64) {
-                *w |= 1 << (r.index() % 64);
-                any = true;
-            }
-        }
-    }
-    let is_narrowed = |v: Value| {
-        narrowed
-            .get(v.index() / 64)
-            .is_some_and(|w| w & (1 << (v.index() % 64)) != 0)
-    };
-    let found = any && fconverts().any(|(a, r)| is_narrowed(a) && width(r) == Some(32));
-    drop(narrowed);
-    meter.release(8 * words);
-    Ok(found)
-}
-
-/// Whether module `m` rounds a `half` through [`converted`] in a form
-/// `DriverDeviation::MetalHalfConversion` does not measure: a conversion pair (an `OpFConvert` of
-/// an `f32` to 16 bits whose result another widens back, as [`rounds_by_conversion`] finds them)
-/// whose narrowing is neither recorded as measured ([`round_measured`], [`round_texel`]) nor of a
-/// texel an image instruction hands back. A texel's pair is one whose `f32` is an image read, fetch, sample or
-/// gather's result (or a member of a sparse one's), or a parameter of a function every call of
-/// which passes such a texel there (the `half` texel routine, `texture::half`): Metal's compiler
-/// folds such a conversion into the image instruction, whose `half` is Metal's own. One pass over
-/// the instructions to find each value's definition, two over the conversions, and one over the
-/// calls of each routine a pair narrows a parameter of, with a word and a bit per value of the
-/// module charged to `meter` while they run.
-pub fn rounds_unmeasured(m: &TypedModule, meter: &mut Meter) -> Result<bool, Error> {
-    let width = |v: Value| -> Option<u8> {
-        let ty = m.value(v).ok()?.ty;
-        let ty = match m.types().get(ty).ok()? {
-            Type::Vector { elem, .. } => *elem,
-            _ => ty,
-        };
-        match m.types().get(ty).ok()? {
-            Type::Float { width } => Some(*width),
-            _ => None,
-        }
-    };
-    let words = m.values().len().div_ceil(64);
-    let bytes = 8 * m.values().len() + 8 * words;
-    meter.charge(bytes)?;
-    // Each instruction result's definition.
-    let mut def: Vec<Option<&Inst>> = vec![None; m.values().len()];
-    for n in m.blocks().iter().flat_map(|b| &b.insts) {
-        if let Some(slot) = n.result.and_then(|r| def.get_mut(r.index())) {
-            *slot = Some(&n.inst);
-        }
-    }
-    let image = |v: Value| -> bool {
-        let at = |v: Value| def.get(v.index()).copied().flatten();
-        let direct = |i: Option<&Inst>| {
-            matches!(
-                i,
-                Some(
-                    Inst::ImageFetch { .. }
-                        | Inst::ImageRead { .. }
-                        | Inst::ImageSample { .. }
-                        | Inst::ImageGather { .. }
-                        | Inst::ImageDrefGather { .. }
-                )
-            )
-        };
-        match at(v) {
-            Some(Inst::CompositeExtract { composite, .. }) => direct(at(*composite)),
-            i => direct(i),
-        }
-    };
-    let texel = |v: Value| -> bool {
-        if image(v) {
-            return true;
-        }
-        let Ok(ValueOrigin::Param { func, index }) = m.value(v).map(|d| d.origin) else {
-            return false;
-        };
-        let mut calls = m
-            .blocks()
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter_map(|n| match &n.inst {
-                Inst::Call { func: f, args } if *f == func => Some(args),
-                _ => None,
-            })
-            .peekable();
-        calls.peek().is_some()
-            && calls.all(|args| args.get(index as usize).is_some_and(|&a| image(a)))
-    };
-    let fconverts = || {
-        m.blocks()
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter_map(|n| match (&n.inst, n.result) {
-                (
-                    Inst::Convert {
-                        op: ConvOp::FConvert,
-                        a,
-                        ..
-                    },
-                    Some(r),
-                ) => Some((*a, r)),
-                _ => None,
-            })
-    };
-    // The narrowings some conversion widens back.
-    let mut widened = vec![0u64; words];
-    for (a, r) in fconverts() {
-        if width(a) == Some(16) && width(r) == Some(32) {
-            set_bit(&mut widened, a);
-        }
-    }
-    let found = fconverts().any(|(a, r)| {
-        width(a) == Some(32)
-            && width(r) == Some(16)
-            && has_bit(&widened, r)
-            && !m.measured_roundings().contains(&r)
-            && !texel(a)
-    });
-    drop((def, widened));
-    meter.release(bytes);
-    Ok(found)
-}
-
-/// Whether module `m` rounds to `half` the result of `float` arithmetic through a conversion pair
-/// (an `OpFConvert` of an `f32` to 16 bits whose result another widens back, as
-/// [`rounds_by_conversion`] finds them): an `f32` addition, subtraction, multiply or fused
-/// multiply-add (`OpFAdd`, `OpFSub`, `OpFMul`, `OpFmaKHR` or `GLSL.std.450 Fma`) whose result the
-/// pair narrows. A driver that fuses that operation into the narrowing
-/// (`DriverWorkaround::HalfConversionFusedWithArithmetic`) rounds its exact result to `half` once,
-/// where Metal rounds the `float` result: the neighbouring `half` where that result lies on a
-/// `half` midpoint, within `PrecisionNote::NativeHalfConversion`'s bound, which the module then
-/// records. One pass over the instructions to find each value's definition and two over the
-/// conversions, with a word and a bit per value of the module charged to `meter` while they run.
-pub fn rounds_arithmetic(m: &TypedModule, meter: &mut Meter) -> Result<bool, Error> {
-    let width = |v: Value| -> Option<u8> {
-        let ty = m.value(v).ok()?.ty;
-        let ty = match m.types().get(ty).ok()? {
-            Type::Vector { elem, .. } => *elem,
-            _ => ty,
-        };
-        match m.types().get(ty).ok()? {
-            Type::Float { width } => Some(*width),
-            _ => None,
-        }
-    };
-    let words = m.values().len().div_ceil(64);
-    let bytes = 8 * m.values().len() + 8 * words;
-    meter.charge(bytes)?;
-    // Each instruction result's definition.
-    let mut def: Vec<Option<&Inst>> = vec![None; m.values().len()];
-    for n in m.blocks().iter().flat_map(|b| &b.insts) {
-        if let Some(slot) = n.result.and_then(|r| def.get_mut(r.index())) {
-            *slot = Some(&n.inst);
-        }
-    }
-    let arithmetic = |v: Value| {
-        matches!(
-            def.get(v.index()).copied().flatten(),
-            Some(
-                Inst::Binary {
-                    op: BinOp::FAdd | BinOp::FSub | BinOp::FMul,
-                    ..
-                } | Inst::Fma { .. }
-                    | Inst::Glsl {
-                        op: GlslOp::Fma,
-                        ..
-                    }
-            )
-        )
-    };
-    let fconverts = || {
-        m.blocks()
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter_map(|n| match (&n.inst, n.result) {
-                (
-                    Inst::Convert {
-                        op: ConvOp::FConvert,
-                        a,
-                        ..
-                    },
-                    Some(r),
-                ) => Some((*a, r)),
-                _ => None,
-            })
-    };
-    // The narrowings some conversion widens back.
-    let mut widened = vec![0u64; words];
-    for (a, r) in fconverts() {
-        if width(a) == Some(16) && width(r) == Some(32) {
-            set_bit(&mut widened, a);
-        }
-    }
-    let found = fconverts().any(|(a, r)| {
-        width(a) == Some(32) && width(r) == Some(16) && has_bit(&widened, r) && arithmetic(a)
-    });
-    drop((def, widened));
-    meter.release(bytes);
-    Ok(found)
+    modes.extend(rounding.iter().skip(1).map(rte));
+    modes.extend(denormals.iter().skip(1).map(preserve));
+    modes
 }
 
 /// An upper estimate of the SPIR-V words of one [`round_texel`] on form `f`: [`round`]'s, and the
@@ -559,25 +320,21 @@ pub fn round_texel_words(f: Form) -> u32 {
 /// conversion keeps a NaN a NaN, its bits the device's, as the texel's decode is
 /// (`PrecisionNote::DeviceNanEncoding`, which the access records). Another form is [`round`]ed.
 ///
-/// A `half` texel rounds as [`round_measured`] rounds a `float` the function holds: in
-/// [`QuantizeForm::Converted`] the pair's narrowing is recorded as measured
-/// (`ModuleBuilder::note_measured_rounding`), the device's conversion of the texel's `f32` value,
-/// which `DriverDeviation::MetalHalfConversion` measures to be Metal's `half(float)` whatever
-/// computed it, so the module records no `PrecisionNote::NativeHalfConversion` for it there. That
-/// holds for a texel the module decodes itself (`extended_range::decode`) and for a merge of texels
-/// (a heap read's phi of its fetch and its decode routine's texel) as for an image instruction's.
-/// Where Metal's `half` texel is not that rounding of the texel's value, the access records its
+/// A `half` texel rounds as [`round`] rounds a `float` the function holds, in
+/// [`QuantizeForm::Converted`] by the device's conversion of the texel's `f32` value, which the
+/// module records as `PrecisionNote::NativeHalfConversion`. That holds for a texel the module
+/// decodes itself (`extended_range::decode`) and for a merge of texels (a heap read's phi of its
+/// fetch and its decode routine's texel) as for an image instruction's. Where Metal's `half` texel
+/// is not that rounding of the texel's value, the access records its
 /// own note: `PrecisionNote::HalfTexelConversion` (by the bound class at a slot; outright for a
 /// heap element and a depth texture) or, for a decoded texel, `PrecisionNote::DevicePackConversion`
 /// (whose bound states the `half`'s narrowing against Metal's rounding with ties away from zero).
 pub fn round_texel(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value> {
     let native = fb.module().native_half();
     match f.held {
-        Held::Float(FloatFmt::Half) if native || fb.module().native_half_nans() => {
-            round_measured(fb, f, x)
-        }
+        Held::Float(FloatFmt::Half) if native || fb.module().native_half_nans() => round(fb, f, x),
         Held::Float(FloatFmt::Half) => {
-            let r = round_measured(fb, f, x)?;
+            let r = round(fb, f, x)?;
             let u = u32_form(f);
             let ut = ty(fb, u)?;
             let b = fb.convert(ConvOp::Bitcast, x, ut)?;
@@ -589,6 +346,13 @@ pub fn round_texel(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<V
         }
         _ => round(fb, f, x),
     }
+}
+
+/// Whether every integer of form `from`, read as `signed` says, is a value of the `half` form `to`:
+/// a `half` keeps 11 significand bits, so it holds every integer of a magnitude up to `2^11`. The
+/// conversion to `f32` is then the `half` already, and takes no rounding.
+pub fn holds_integers(from: Form, signed: bool, to: Form) -> bool {
+    to.float_fmt() == Some(FloatFmt::Half) && from.bits() <= 11 + u8::from(signed)
 }
 
 /// An upper estimate of the SPIR-V words of one [`round_integer`] on form `f`: twelve instructions
@@ -649,24 +413,6 @@ pub fn round_integer(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult
     }
 }
 
-/// Whether module `m` rounds to `half` through `OpQuantizeToF16` ([`round`] and [`round_texel`]
-/// in [`QuantizeForm::Device`]): the module then records `PrecisionNote::NativeHalfQuantize`
-/// ([`native_rounding`]) on every profile: Vulkan leaves the quantize's rounding mode, and its
-/// result below the smallest normal half, to the device.
-pub fn quantizes(m: &TypedModule) -> bool {
-    m.blocks().iter().any(|b| {
-        b.insts.iter().any(|n| {
-            matches!(
-                n.inst,
-                Inst::Unary {
-                    op: UnOp::QuantizeToF16,
-                    ..
-                }
-            )
-        })
-    })
-}
-
 /// The `f32` bits `b` (form `u`) rounded to the nearest `bfloat` (ties to even), as `f32` bits
 /// with the low half clear. A NaN stays a NaN of its sign (quieted); a finite value that rounds
 /// past the largest `bfloat` becomes the infinity of its sign, as the carry into the exponent
@@ -706,7 +452,7 @@ pub fn bits_words(f: Form) -> u32 {
 /// The format bits (zero-extended in `u32` lanes) of narrow value `x` of form `f`. A `bfloat`'s
 /// are exact for every value of the format. A `half`'s are the device's narrowing of the value
 /// ([`encode`]): exact for every `half` value but a NaN's bits and, on a device that may flush
-/// 16-bit denormals, a denormal, each recorded ([`encodes_bits`]).
+/// 16-bit denormals, a denormal, each recorded ([`HalfUse::encodes`]).
 ///
 /// Bits already known are reused: see `known_bits`, so a `half` loaded and stored unchanged keeps
 /// its bits, a NaN's payload included; and a lane extract's bits are taken from its vector's when
@@ -755,20 +501,18 @@ pub fn to_bits(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value
 /// The format bits of `x` (form `f`, format `fmt`) when they are known without encoding the
 /// value ([`encode`]), cleared above each lane's 16 bits: the bits `x` was decoded from
 /// ([`from_bits`] notes them) or computed with earlier in the open block, a constant's bits
-/// computed at translation time ([`constant_bits`]), or, for a vector built by lane inserts
-/// ([`note_insert`]), the inserts repeated on the lanes' known bits. A member extracted from a
-/// struct the module built from it (a texel's `{T, i8}`, `FunctionBuilder::member_source`) is
-/// that value, and has its known bits. `None` otherwise.
+/// computed at translation time ([`constant_bits`]), or, for a vector the builder constructed of
+/// parts ([`constructed_bits`]), the construct of the parts' known bits, and for a vector built
+/// by lane inserts ([`note_insert`]), the inserts repeated on the lanes' known bits. A member
+/// extracted from a struct the module built from it (a texel's `{T, i8}`,
+/// `FunctionBuilder::member_source`) is that value, and has its known bits. `None` otherwise.
 fn known_bits(
     fb: &mut FunctionBuilder<'_>,
     fmt: NarrowFmt,
     f: Form,
     x: Value,
 ) -> BResult<Option<Value>> {
-    let mut x = x;
-    while let Some(member) = fb.member_source(x) {
-        x = member;
-    }
+    let x = member(fb, x);
     if let Some((bits, dirty)) = fb.bits_of(fmt, x) {
         return clean(fb, fmt, f, x, bits, dirty).map(Some);
     }
@@ -784,7 +528,20 @@ fn known_bits(
     Ok(None)
 }
 
-/// Where one part of a vector construct gets its bits from, for [`constructed_bits`].
+/// The value `x` was read from through the struct members the module built, else `x`.
+fn member(fb: &FunctionBuilder<'_>, mut x: Value) -> Value {
+    while let Some(member) = fb.member_source(x) {
+        x = member;
+    }
+    x
+}
+
+/// A bit for each of `lanes` lanes.
+fn every_lane(lanes: u8) -> u32 {
+    u32::MAX >> (32 - u32::from(lanes).clamp(1, 32))
+}
+
+/// Where one part of a vector gets its bits from.
 enum PartBits {
     /// Noted bits, and their dirty lanes.
     Noted(Value, u32),
@@ -792,6 +549,37 @@ enum PartBits {
     Const(Vec<u64>),
     /// Lane `.2` of a vector's noted bits (dirty in the lanes `.1` has a bit for).
     Of(Value, u32, u32),
+}
+
+impl PartBits {
+    /// The known bits of `p`, a value of form `part`, without emitting anything.
+    fn of(
+        fb: &mut FunctionBuilder<'_>,
+        fmt: NarrowFmt,
+        part: Form,
+        p: Value,
+    ) -> BResult<Option<PartBits>> {
+        if let Some((b, d)) = fb.bits_of(fmt, p) {
+            return Ok(Some(PartBits::Noted(b, d)));
+        }
+        if let Some(k) = constant_lanes(fb, part, p)? {
+            return Ok(Some(PartBits::Const(k)));
+        }
+        let lane = fb.lane_of(p).filter(|_| part.lanes == 1);
+        Ok(lane.and_then(|(w, j)| {
+            let (wb, wd) = fb.bits_of(fmt, w)?;
+            Some(PartBits::Of(wb, wd, j))
+        }))
+    }
+
+    /// The bits of the part of form `part`, and its dirty lanes.
+    fn emit(self, fb: &mut FunctionBuilder<'_>, part: Form) -> BResult<(Value, u32)> {
+        Ok(match self {
+            PartBits::Noted(b, d) => (b, d),
+            PartBits::Const(k) => (materialize(fb, part, &k)?, 0),
+            PartBits::Of(wb, wd, j) => (fb.composite_extract(wb, &[j])?, wd >> j & 1),
+        })
+    }
 }
 
 /// The bits of vector `x` (form `f`) built by one `OpCompositeConstruct` of parts
@@ -811,35 +599,19 @@ fn constructed_bits(
         return Ok(None);
     };
     let mut known = Vec::with_capacity(parts.len());
-    for mut p in parts {
-        while let Some(member) = fb.member_source(p) {
-            p = member;
-        }
+    for p in parts {
+        let p = member(fb, p);
         let lanes = vector_lanes(fb, p)?.unwrap_or(1);
         let part = Form { lanes, ..f };
-        let bits = if let Some((b, d)) = fb.bits_of(fmt, p) {
-            PartBits::Noted(b, d)
-        } else if let Some(k) = constant_lanes(fb, part, p)? {
-            PartBits::Const(k)
-        } else if let (1, Some((w, j))) = (lanes, fb.lane_of(p)) {
-            match fb.bits_of(fmt, w) {
-                Some((wb, wd)) => PartBits::Of(wb, wd, j),
-                None => return Ok(None),
-            }
-        } else {
+        let Some(bits) = PartBits::of(fb, fmt, part, p)? else {
             return Ok(None);
         };
         known.push((bits, part));
     }
     let (mut part_bits, mut dirty, mut at) = (Vec::with_capacity(known.len()), 0u32, 0u32);
     for (bits, part) in known {
-        let (b, d) = match bits {
-            PartBits::Noted(b, d) => (b, d),
-            PartBits::Const(k) => (materialize(fb, part, &k)?, 0),
-            PartBits::Of(wb, wd, j) => (fb.composite_extract(wb, &[j])?, wd >> j & 1),
-        };
-        let own = u32::MAX >> (32 - u32::from(part.lanes).clamp(1, 32));
-        dirty |= (d & own).checked_shl(at).unwrap_or(0);
+        let (b, d) = bits.emit(fb, part)?;
+        dirty |= (d & every_lane(part.lanes)).checked_shl(at).unwrap_or(0);
         at += u32::from(part.lanes);
         part_bits.push(b);
     }
@@ -872,16 +644,6 @@ fn clean(
 /// is encoded, [`encode`]).
 const MAX_INSERTS: usize = 16;
 
-/// Where a lane insert's bits come from.
-enum LaneBits {
-    /// Noted bits, dirty or not.
-    Noted(Value, bool),
-    /// A constant's bits.
-    Const(u64),
-    /// Lane `.2` of a vector's noted bits (dirty in the lanes `.1` has a bit for).
-    Of(Value, u32, u32),
-}
-
 /// Where the first vector of a chain of lane inserts gets its bits from.
 enum BaseBits {
     Noted(Value, u32),
@@ -901,8 +663,9 @@ fn inserted_bits(
     f: Form,
     x: Value,
 ) -> BResult<Option<Value>> {
-    let mut steps: Vec<(LaneBits, u32)> = Vec::new();
+    let mut steps: Vec<(PartBits, u32)> = Vec::new();
     let mut at = x;
+    let lane = Form { lanes: 1, ..f };
     let base = loop {
         if !steps.is_empty() {
             if let Some((b, d)) = fb.bits_of(fmt, at) {
@@ -921,23 +684,13 @@ fn inserted_bits(
         let Some((v, e, i)) = fb.insert_of(at) else {
             return Ok(None);
         };
-        let lane = Form { lanes: 1, ..f };
-        let e_bits = if let Some((b, d)) = fb.bits_of(fmt, e) {
-            LaneBits::Noted(b, d != 0)
-        } else if let Some(k) = constant_lanes(fb, lane, e)? {
-            LaneBits::Const(k.first().copied().unwrap_or(0))
-        } else if let Some((w, j)) = fb.lane_of(e) {
-            match fb.bits_of(fmt, w) {
-                Some((wb, wd)) => LaneBits::Of(wb, wd, j),
-                None => return Ok(None),
-            }
-        } else {
+        let Some(e_bits) = PartBits::of(fb, fmt, lane, e)? else {
             return Ok(None);
         };
         steps.push((e_bits, i));
         at = v;
     };
-    let all = u32::MAX >> (32 - u32::from(f.lanes).clamp(1, 32));
+    let all = every_lane(f.lanes);
     let (mut rb, mut dirty) = match base {
         BaseBits::Noted(b, d) => (b, d),
         BaseBits::Undef => {
@@ -947,14 +700,10 @@ fn inserted_bits(
         BaseBits::Const(k) => (materialize(fb, f, &k)?, 0),
     };
     for (e_bits, i) in steps.into_iter().rev() {
-        let (eb, d) = match e_bits {
-            LaneBits::Noted(b, d) => (b, d),
-            LaneBits::Const(k) => (splat(fb, u32_form(Form { lanes: 1, ..f }), k)?, false),
-            LaneBits::Of(wb, wd, j) => (fb.composite_extract(wb, &[j])?, wd >> j & 1 != 0),
-        };
+        let (eb, d) = e_bits.emit(fb, lane)?;
         rb = fb.composite_insert(eb, rb, &[i])?;
         let bit = 1u32.checked_shl(i).unwrap_or(0);
-        dirty = if d { dirty | bit } else { dirty & !bit };
+        dirty = if d != 0 { dirty | bit } else { dirty & !bit };
     }
     fb.note_bits(fmt, x, rb, dirty, false);
     clean(fb, fmt, f, x, rb, dirty).map(Some)
@@ -1020,7 +769,7 @@ fn decoded_insert(
             held: Held::Float(held),
             lanes: n,
         };
-        let all = u32::MAX >> (32 - u32::from(n).clamp(1, 32));
+        let all = every_lane(n);
         let (vb, vd) = if let Some(noted) = fb.decoded_from(fmt, v) {
             noted
         } else if fb.is_undef(v) {
@@ -1086,21 +835,19 @@ fn encode(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value> {
 
 /// The `half` bits of `x` (`f32` lanes of form `f`), zero-extended in `u32` lanes, by the device's
 /// conversion to 16 bits: the lanes converted at once, one `OpFConvert` (decorated `NoContraction`
-/// under the float controls, as [`controlled`]'s), and each beside a 16-bit zero read as a word
-/// (`OpBitcast` maps the lower-numbered component to a word's lower-ordered bits), two lanes at a
-/// time as four. Three instructions for one or two lanes, six for three or four.
+/// under the float controls, as [`QuantizeForm::Controlled`]'s), and each beside a 16-bit zero read
+/// as a word (`OpBitcast` maps the lower-numbered component to a word's lower-ordered bits), two
+/// lanes at a time as four. Three instructions for one or two lanes, six for three or four.
 ///
 /// Every `half` value converts to its own bits, by the Vulkan spec ("Precision and Operation of
 /// SPIR-V Instructions": a conversion is "Correctly rounded"), but a NaN, whose bits are the
 /// device's (the SPIR-V spec's `SignedZeroInfNanPreserve`: "Bit patterns for NaNs might not be
 /// preserved"), where Metal moves a `half` NaN with its bits, and a denormal, which the device may
 /// flush to the zero of its sign without `DenormPreserve` for 16 bits: kept under the float
-/// controls ([`QuantizeForm::Controlled`], [`controlled_modes`]), measured kept on MoltenVK
-/// (`DriverDeviation::MetalHalfArithmetic`, whose measurement narrows every `half`), and elsewhere
-/// within `PrecisionNote::NativeHalfConversion`'s bound; the module records
-/// `PrecisionNote::NativeNanEncoding` ([`encodes_bits`]). A value that is no `half` value (under
-/// native half rounding the device's compiler may fold [`converted`]'s pair and hand `x` on
-/// unrounded, as NVIDIA's and lavapipe's do) takes the device's rounding, within
+/// controls ([`QuantizeForm::Controlled`], [`controlled_modes`]), and elsewhere within `PrecisionNote::NativeHalfConversion`'s bound; the module records
+/// `PrecisionNote::NativeNanEncoding` ([`HalfUse::encodes`]). A value that is no `half` value (a
+/// driver's compiler may fold a decorated pair of [`converted`]'s and hand `x` on unrounded, as
+/// NVIDIA's does under [`QuantizeForm::Controlled`]) takes the device's rounding, within
 /// `PrecisionNote::NativeHalfConversion`'s bound, which that module records.
 fn converted_bits(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value> {
     let e = fb.module().ty(Type::Float { width: 16 })?;
@@ -1163,7 +910,7 @@ fn converted_bits(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Va
 /// moves a `half` NaN with its bits, and a denormal may be flushed to the zero of its sign without
 /// `DenormPreserve` for 16 bits, which such a module does not declare. The module records
 /// `PrecisionNote::NativeNanEncoding` and `PrecisionNote::NativeHalfConversion`
-/// ([`encodes_bits`]).
+/// ([`HalfUse::encodes`]).
 fn packed_bits(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value> {
     let wide = |lanes: u8| Form {
         held: Held::Float(FloatFmt::F32),
@@ -1187,100 +934,9 @@ fn packed_bits(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value
     fb.composite_construct(ut, &words)
 }
 
-/// Whether module `m` narrows a `half` to its bits by the device ([`to_bits`]): a
-/// `GLSL.std.450 PackHalf2x16` ([`packed_bits`], in [`QuantizeForm::Device`]), or an `OpBitcast`
-/// to integers of an `OpFConvert` from 32 to 16 bits, or of a construct or shuffle of one
-/// ([`converted_bits`]). It moves a `half` between its value and its bits as [`widens_bits`]'s
-/// widening does the other way, with the same notes: the module records
-/// `PrecisionNote::NativeNanEncoding` (a NaN's bits the device's); under the float controls
-/// ([`QuantizeForm::Controlled`]) its entry declares [`controlled_modes`], and elsewhere its
-/// denormals are the measured fact's (`DriverDeviation::MetalHalfArithmetic`) or the device's
-/// (`PrecisionNote::NativeHalfConversion`). At most three passes over the instructions, with two
-/// bits per value of the module charged to `meter` while they run.
-pub fn encodes_bits(m: &TypedModule, meter: &mut Meter) -> Result<bool, Error> {
-    let packs = m.blocks().iter().flat_map(|b| &b.insts).any(|n| {
-        matches!(
-            n.inst,
-            Inst::Glsl {
-                op: GlslOp::PackHalf2x16,
-                ..
-            }
-        )
-    });
-    if packs {
-        return Ok(true);
-    }
-    // The width of `v`'s float lanes, if it is a float or a vector of floats; integers are `0`.
-    let width = |v: Value| -> Option<u8> {
-        let ty = m.value(v).ok()?.ty;
-        let ty = match m.types().get(ty).ok()? {
-            Type::Vector { elem, .. } => *elem,
-            _ => ty,
-        };
-        match m.types().get(ty).ok()? {
-            Type::Float { width } => Some(*width),
-            Type::Int { .. } => Some(0),
-            _ => None,
-        }
-    };
-    let insts = || m.blocks().iter().flat_map(|b| &b.insts);
-    let words = m.values().len().div_ceil(64);
-    meter.charge(16 * words)?;
-    let mut narrowed = vec![0u64; words];
-    let mut gathered = vec![0u64; words];
-    let set = |bits: &mut [u64], v: Value| {
-        if let Some(w) = bits.get_mut(v.index() / 64) {
-            *w |= 1 << (v.index() % 64);
-        }
-    };
-    let has = |bits: &[u64], v: Value| {
-        bits.get(v.index() / 64)
-            .is_some_and(|w| w & (1 << (v.index() % 64)) != 0)
-    };
-    for n in insts() {
-        if let (
-            Inst::Convert {
-                op: ConvOp::FConvert,
-                a,
-                ..
-            },
-            Some(r),
-        ) = (&n.inst, n.result)
-        {
-            if width(*a) == Some(32) && width(r) == Some(16) {
-                set(&mut narrowed, r);
-            }
-        }
-    }
-    for n in insts() {
-        let taken = match &n.inst {
-            Inst::CompositeConstruct { parts } => parts.iter().any(|p| has(&narrowed, *p)),
-            Inst::VectorShuffle { a, b, .. } => has(&narrowed, *a) || has(&narrowed, *b),
-            _ => false,
-        };
-        if let (true, Some(r)) = (taken, n.result) {
-            set(&mut gathered, r);
-        }
-    }
-    let found = insts().any(|n| match (&n.inst, n.result) {
-        (
-            Inst::Convert {
-                op: ConvOp::Bitcast,
-                a,
-                ..
-            },
-            Some(r),
-        ) => (has(&narrowed, *a) || has(&gathered, *a)) && width(r) == Some(0),
-        _ => false,
-    });
-    drop((narrowed, gathered));
-    meter.release(16 * words);
-    Ok(found)
-}
-
 /// The format bits of `x` (form `f`) when `x` is a plain constant every lane of which is a
-/// value of the format, computed at translation time by [`half_bits_of_f32`] and checked by
-/// [`f32_of_half_bits`]: `None` for anything else (the device's narrowing then runs, [`encode`]).
+/// value of the format, computed at translation time by [`f32_to_f16_bits`] and checked by
+/// [`f16_bits_to_f32`]: `None` for anything else (the device's narrowing then runs, [`encode`]).
 /// A `null` is zero bits.
 pub fn constant_bits(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Option<Value>> {
     match constant_lanes(fb, f, x)? {
@@ -1298,8 +954,8 @@ fn constant_lanes(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Op
         let b = u32::try_from(bits).ok()?;
         match f.held {
             Held::Float(FloatFmt::Half) => {
-                let h = half_bits_of_f32(b);
-                (f32_of_half_bits(h) == b).then_some(u64::from(h))
+                let h = f32_to_f16_bits(f32::from_bits(b));
+                (f16_bits_to_f32(h).to_bits() == b).then_some(u64::from(h))
             }
             Held::Float(FloatFmt::BFloat) => (b & 0xFFFF == 0).then_some(u64::from(b >> 16)),
             _ => None,
@@ -1332,10 +988,7 @@ fn materialize(fb: &mut FunctionBuilder<'_>, f: Form, lanes: &[u64]) -> BResult<
     let e = ty(fb, Form { lanes: 1, ..u })?;
     let mut parts = Vec::with_capacity(lanes.len());
     for b in lanes {
-        parts.push(fb.module().constant(Constant::Scalar {
-            ty: e,
-            bits: ConstBits(*b),
-        })?);
+        parts.push(fb.module().scalar_const(e, *b)?);
     }
     let t = ty(fb, u)?;
     let k = fb.module().constant(Constant::Composite {
@@ -1343,46 +996,6 @@ fn materialize(fb: &mut FunctionBuilder<'_>, f: Form, lanes: &[u64]) -> BResult<
         parts: parts.into(),
     })?;
     fb.module().const_value(k)
-}
-
-/// The half bits of the `f32` with bits `b`, on the host, exact when `b` is a half value (a NaN's
-/// payload moved down under the all-ones exponent, quieted where its top bits are all zero): the
-/// bits [`constant_bits`] folds a constant to.
-pub fn half_bits_of_f32(b: u32) -> u32 {
-    let a = b & 0x7FFF_FFFF;
-    let sign = (b >> 16) & 0x8000;
-    let t = a >> 13;
-    let bias = if a >= 0x7F80_0000 {
-        224 << 10
-    } else {
-        112 << 10
-    };
-    let normal = if a.wrapping_sub(0x7F80_0001) < 0x1FFF {
-        0x7E00
-    } else {
-        t.wrapping_sub(bias)
-    };
-    let r = if a < 0x3880_0000 {
-        // `|x| · 2^24`, an integer below 2^10 for a half denormal or zero.
-        (f32::from_bits(a) * 16_777_216.0) as u32
-    } else {
-        normal
-    };
-    sign | r
-}
-
-/// The `f32` bits of the exact value of the half with bits `h` (its low 16 bits), on the host: a
-/// half's exponent and fraction moved up and rebiased, a denormal's integer times `2^-24`, an
-/// infinity's or NaN's payload moved up under the all-ones exponent.
-pub fn f32_of_half_bits(h: u32) -> u32 {
-    let em = h & 0x7FFF;
-    let bias = if em >= 0x7C00 { 224 << 23 } else { 112 << 23 };
-    let r = if em < 0x0400 {
-        (em as f32 * (1.0 / 16_777_216.0)).to_bits()
-    } else {
-        (em << 13).wrapping_add(bias)
-    };
-    ((h & 0x8000) << 16) | r
 }
 
 /// The narrow value (an `f32` of form `f`) of format bits `h`, the low 16 bits of each `u32`
@@ -1413,7 +1026,7 @@ pub fn from_bits(fb: &mut FunctionBuilder<'_>, f: Form, h: Value) -> BResult<Val
         }
     };
     if let Some(fmt) = narrow_fmt(f) {
-        let all = u32::MAX >> (32 - u32::from(f.lanes).clamp(1, 32));
+        let all = every_lane(f.lanes);
         fb.note_bits(fmt, x, h, all, true);
     }
     Ok(x)
@@ -1432,10 +1045,7 @@ pub fn select_zero(
     x: Value,
     zero: Value,
 ) -> BResult<Value> {
-    let mut at = x;
-    while let Some(member) = fb.member_source(at) {
-        at = member;
-    }
+    let at = member(fb, x);
     let decoded = narrow_fmt(f).and_then(|fmt| Some((fmt, fb.decoded_from(fmt, at)?)));
     let Some((fmt, (bits, dirty))) = decoded else {
         return fb.select(c, x, zero);
@@ -1455,10 +1065,7 @@ pub fn moved_bits(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Va
     let Some(fmt) = narrow_fmt(f) else {
         return to_bits(fb, f, x);
     };
-    let mut at = x;
-    while let Some(member) = fb.member_source(at) {
-        at = member;
-    }
+    let at = member(fb, x);
     match fb.bits_of(fmt, at) {
         Some((bits, _)) => Ok(bits),
         None => to_bits(fb, f, x),
@@ -1472,7 +1079,7 @@ pub fn moved_bits(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Va
 /// carried, a NaN's payload included.
 pub fn note_moved(fb: &mut FunctionBuilder<'_>, f: Form, x: Value, bits: Value) {
     if let Some(fmt) = narrow_fmt(f) {
-        let all = u32::MAX >> (32 - u32::from(f.lanes).clamp(1, 32));
+        let all = every_lane(f.lanes);
         fb.note_bits(fmt, x, bits, all, true);
     }
 }
@@ -1506,8 +1113,7 @@ pub fn from_word_halves(
         QuantizeForm::Device => unpacked_words(fb, f, words, first)?,
         QuantizeForm::Converted | QuantizeForm::Controlled => converted_words(fb, f, words, first)?,
     };
-    let all = u32::MAX >> (32 - lanes.clamp(1, 32));
-    fb.note_bits(NarrowFmt::Half, x, h, all, true);
+    fb.note_bits(NarrowFmt::Half, x, h, every_lane(f.lanes), true);
     Ok(x)
 }
 
@@ -1589,7 +1195,7 @@ fn unpacked_words(
 /// precision of its own ("implementation-defined"); every `half` is an `f32`, and the device's
 /// widening is its answer. A NaN widens to a NaN whose bits are the device's, where Metal widens
 /// every `half` NaN to `0x7FC00000` and moves one unwidened with its bits; the module records
-/// `PrecisionNote::NativeNanEncoding` ([`widens_bits`]). A denormal "obtained via unpacking an
+/// `PrecisionNote::NativeNanEncoding` ([`HalfUse::widens`]). A denormal "obtained via unpacking an
 /// integer into a vector of values with smaller bit width" may be flushed to the zero of its sign
 /// without `DenormPreserve` for 16 bits, which such a module does not declare, within
 /// `PrecisionNote::NativeHalfConversion`'s bound, which the module records.
@@ -1622,11 +1228,10 @@ fn unpacked_from_bits(fb: &mut FunctionBuilder<'_>, f: Form, h: Value) -> BResul
 /// every `half` is an `f32`. A NaN widens to a NaN whose bits are the device's (the SPIR-V spec's
 /// `SignedZeroInfNanPreserve`: "Bit patterns for NaNs might not be preserved"), where Metal widens
 /// every `half` NaN to `0x7FC00000` and moves one unwidened with its bits; the module records
-/// `PrecisionNote::NativeNanEncoding` ([`widens_bits`]). A denormal "obtained via unpacking an
+/// `PrecisionNote::NativeNanEncoding` ([`HalfUse::widens`]). A denormal "obtained via unpacking an
 /// integer into a vector of values with smaller bit width" is kept under `DenormPreserve` for 16
-/// bits, which the float controls declare ([`QuantizeForm::Controlled`], [`controlled_modes`]); on
-/// MoltenVK the measured `DriverDeviation::MetalHalfArithmetic` reads every `half` through this
-/// widening as Metal widens it, and the module requires that fact; elsewhere the device may flush
+/// bits, which the float controls declare ([`QuantizeForm::Controlled`], [`controlled_modes`]);
+/// elsewhere the device may flush
 /// it to the zero of its sign, within `PrecisionNote::NativeHalfConversion`'s bound, which the
 /// module records.
 fn device_from_bits(fb: &mut FunctionBuilder<'_>, f: Form, h: Value) -> BResult<Value> {
@@ -1671,351 +1276,192 @@ fn device_from_bits(fb: &mut FunctionBuilder<'_>, f: Form, h: Value) -> BResult<
     fb.convert(ConvOp::FConvert, gathered, wide)
 }
 
-/// Whether module `m` widens a `half` from its bits by the device ([`from_bits`],
-/// [`from_word_halves`]): a `GLSL.std.450 UnpackHalf2x16` ([`unpacked_from_bits`], in
-/// [`QuantizeForm::Device`]), or an `OpFConvert` to 32 bits of an `OpBitcast` to a 16-bit float or
-/// a vector of them, or of 16-bit floats taken from one by a component extract or a shuffle
-/// ([`device_from_bits`]). The module then records `PrecisionNote::NativeNanEncoding` (a NaN's
-/// bits the device's) unless the device's moves of a NaN are measured to be Metal's
-/// ([`moves_unfolded`]); under the float controls ([`QuantizeForm::Controlled`]) its entry
-/// declares [`controlled_modes`], and elsewhere its denormals are the measured fact's
-/// (`DriverDeviation::MetalHalfArithmetic`, which measures the conversion, not the unpack) or the
-/// device's (`PrecisionNote::NativeHalfConversion`). The device's 16-bit arithmetic and
-/// conversions widen what they compute, which no bitcast gives. At most four passes over the
-/// instructions, with three bits per value of the module charged to `meter` while they run.
-pub fn widens_bits(m: &TypedModule, meter: &mut Meter) -> Result<bool, Error> {
-    let words = m.values().len().div_ceil(64);
-    meter.charge(8 * words)?;
-    let found = widenings(m, meter).map(|w| w.iter().any(|&w| w != 0));
-    meter.release(8 * words);
-    found
+/// What a module does with `half` values on the device's own instructions, which decides the native
+/// notes it records and whether its entry declares the 16-bit float controls
+/// ([`controlled_modes`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HalfUse {
+    /// It rounds to `half` through `OpQuantizeToF16` ([`round`] and [`round_texel`] in
+    /// [`QuantizeForm::Device`]): it then records `PrecisionNote::NativeHalfQuantize`
+    /// ([`native_rounding`]) on every profile. Vulkan leaves the quantize's rounding mode, and its
+    /// result below the smallest normal half, to the device.
+    pub quantizes: bool,
+    /// It widens a `half` from its bits by the device ([`from_bits`], [`from_word_halves`]): a
+    /// `GLSL.std.450 UnpackHalf2x16` ([`unpacked_from_bits`], in [`QuantizeForm::Device`]), or an
+    /// `OpFConvert` to 32 bits of an `OpBitcast` to a 16-bit float or a vector of them, or of 16-bit
+    /// floats taken from one by a component extract or a shuffle ([`device_from_bits`]). It then
+    /// records `PrecisionNote::NativeNanEncoding` (a NaN's bits the device's); under the float
+    /// controls ([`QuantizeForm::Controlled`]) its entry declares [`controlled_modes`], and
+    /// elsewhere its denormals are the device's (`PrecisionNote::NativeHalfConversion`). The
+    /// device's 16-bit arithmetic and conversions widen what they compute, which no bitcast gives.
+    pub widens: bool,
+    /// It narrows a `half` to its bits by the device ([`to_bits`]): a `GLSL.std.450 PackHalf2x16`
+    /// ([`packed_bits`], in [`QuantizeForm::Device`]), or an `OpBitcast` to integers of an
+    /// `OpFConvert` from 32 to 16 bits, or of a construct or shuffle of one ([`converted_bits`]):
+    /// the other way of [`HalfUse::widens`], with its notes and modes.
+    pub encodes: bool,
+    /// It rounds to `half` through [`converted`]: an `OpFConvert` of an `f32` to 16 bits whose
+    /// result another widens back. It then records `PrecisionNote::NativeHalfConversion`
+    /// ([`QuantizeForm::Converted`]) or declares [`controlled_modes`]
+    /// ([`QuantizeForm::Controlled`]). A `half` fused multiply-add on the device's 16-bit `Fma`
+    /// (`super::fma`) converts its operands, each a `half` already, exactly, and widens the `Fma`'s
+    /// result, which is no such pair.
+    pub rounds: bool,
+    /// It computes in 16-bit floats, the device's own `half` arithmetic (`super::ops::f16_binary`,
+    /// `super::fma`, `super::math`'s `sqrt`): an `OpFAdd`, `OpFSub` or `OpFMul`, or a
+    /// `GLSL.std.450 Fma` or `Sqrt`, whose result is a 16-bit float or a vector of them. Its entry
+    /// then declares [`controlled_modes`], all three of which make that arithmetic Metal's.
+    pub computes: bool,
+    /// It computes a `half` `+`, `-`, `*` or fused multiply-add on those instructions
+    /// ([`HalfUse::computes`] with an `OpVectorTimesScalar` and without a `Sqrt`). Metal's by the
+    /// Vulkan spec under the controls the entry declares, but a driver's compiler may compute it in
+    /// `float` between its operands' narrowing and its result's widening and leave it unrounded
+    /// (Intel's Windows driver 101.2145 on a UHD Graphics 630 does), so the module records
+    /// `PrecisionNote::NativeHalfConversion` on every device, a static note of the rounding.
+    pub arithmetic: bool,
 }
 
-/// The values of module `m` that widen a `half` from its bits by the device ([`widens_bits`]),
-/// one bit per value: each `UnpackHalf2x16` and each such `OpFConvert`. Two more bits per value
-/// charged to `meter` while it runs.
-fn widenings(m: &TypedModule, meter: &mut Meter) -> Result<Vec<u64>, Error> {
-    let words = m.values().len().div_ceil(64);
-    let mut found = vec![0u64; words];
-    // Whether `ty` is a 16-bit float or a vector of them (`halves`), or a 32-bit one.
-    let is = |ty, halves: bool| -> bool {
-        let lane = match m.types().get(ty) {
-            Ok(Type::Vector { elem, .. }) => *elem,
-            _ => ty,
-        };
-        let width = if halves { 16 } else { 32 };
-        matches!(m.types().get(lane), Ok(Type::Float { width: w }) if *w == width)
-    };
-    let insts = || m.blocks().iter().flat_map(|b| &b.insts);
-    meter.charge(16 * words)?;
-    let mut halves = vec![0u64; words];
-    let mut lanes = vec![0u64; words];
-    for n in insts() {
-        match (&n.inst, n.result) {
-            (
-                Inst::Glsl {
-                    op: GlslOp::UnpackHalf2x16,
-                    ..
+/// A 16-bit float made by an `OpBitcast`, and a component or a shuffle of one.
+const FROM_BITS: u8 = 1;
+const FROM_BITS_LANE: u8 = 2;
+/// A 16-bit float made by an `OpFConvert` from 32 bits, and a construct or a shuffle of one.
+const NARROWED: u8 = 4;
+const NARROWED_LANE: u8 = 8;
+
+impl HalfUse {
+    /// What module `m` does. One pass over the instructions, and two more where one of them makes a
+    /// 16-bit float of its bits or of an `f32`; one byte per value of the module charged to `meter`
+    /// while they run.
+    pub fn of(m: &TypedModule, meter: &mut Meter) -> Result<HalfUse, Error> {
+        let bytes = m.values().len();
+        meter.charge(bytes)?;
+        let mut of = HalfUse::default();
+        of.passes(m, &mut vec![0; bytes]);
+        meter.release(bytes);
+        Ok(of)
+    }
+
+    fn passes(&mut self, m: &TypedModule, made: &mut [u8]) {
+        let insts = || m.blocks().iter().flat_map(|b| &b.insts);
+        let mut any = false;
+        for n in insts() {
+            self.arithmetic(m, n);
+            let how = match (&n.inst, n.result) {
+                (Inst::Unary { op, .. }, _) => {
+                    self.quantizes |= *op == UnOp::QuantizeToF16;
+                    continue;
+                }
+                (Inst::Glsl { op, .. }, _) => {
+                    self.widens |= *op == GlslOp::UnpackHalf2x16;
+                    self.encodes |= *op == GlslOp::PackHalf2x16;
+                    continue;
+                }
+                (Inst::Convert { op, a, .. }, Some(r)) if holds_floats(m, r, 16) => match op {
+                    ConvOp::Bitcast => (r, FROM_BITS),
+                    ConvOp::FConvert if holds_floats(m, *a, 32) => (r, NARROWED),
+                    _ => continue,
                 },
-                Some(r),
-            ) => set_bit(&mut found, r),
-            (
-                Inst::Convert {
-                    op: ConvOp::Bitcast,
-                    ..
-                },
-                Some(r),
-            ) if m.value(r).is_ok_and(|v| is(v.ty, true)) => set_bit(&mut halves, r),
-            _ => {}
-        }
-    }
-    for n in insts() {
-        let taken = match &n.inst {
-            Inst::CompositeExtract { composite, .. } => has_bit(&halves, *composite),
-            Inst::VectorShuffle { a, b, .. } => has_bit(&halves, *a) || has_bit(&halves, *b),
-            _ => false,
-        };
-        if let (true, Some(r)) = (taken, n.result) {
-            set_bit(&mut lanes, r);
-        }
-    }
-    for n in insts() {
-        if let (
-            Inst::Convert {
-                op: ConvOp::FConvert,
-                a,
-                ..
-            },
-            Some(r),
-        ) = (&n.inst, n.result)
-        {
-            let from = has_bit(&lanes, *a) || has_bit(&halves, *a);
-            if from && m.value(r).is_ok_and(|v| is(v.ty, false)) {
-                set_bit(&mut found, r);
-            }
-        }
-    }
-    drop((halves, lanes));
-    meter.release(16 * words);
-    Ok(found)
-}
-
-/// Set value `v`'s bit in `bits`.
-fn set_bit(bits: &mut [u64], v: Value) {
-    if let Some(w) = bits.get_mut(v.index() / 64) {
-        *w |= 1 << (v.index() % 64);
-    }
-}
-
-/// Whether value `v`'s bit is set in `bits`.
-fn has_bit(bits: &[u64], v: Value) -> bool {
-    bits.get(v.index() / 64)
-        .is_some_and(|w| w & (1 << (v.index() % 64)) != 0)
-}
-
-/// Whether module `m` moves a `half` NaN where the device's compiler is not measured to fold the
-/// widening and the narrowing that hold it (`DriverDeviation::MetalNanMoves`), so that its bits
-/// stay the device's. A value a `half` read from its bits widens to ([`widens_bits`]), moved
-/// through phis, selects, copies, composites and a function's scalar or vector `float` variable
-/// (stored and loaded, which the driver's compiler keeps in the registers), may reach a
-/// conversion (its bits, by a bitcast, only as stored to a buffer or to workgroup memory), an
-/// arithmetic or comparison instruction, a fused multiply-add, a derivative, a `GLSL.std.450`
-/// function other than `FrexpStruct`, `ModfStruct` and `Ldexp`, each of which computes a value
-/// whose NaN Metal answers from the widened value's or its own note records, and a store to a
-/// buffer or to workgroup memory, which holds a `float` there, and a texture write's store of it
-/// as its texel (`TypedModule::stored_texels`), whose stored NaN the write's own notes account for
-/// under the format it stores (`lower::texture::half_write_nans` and `half_storage_facts`);
-/// anything else (a store to another class, a call, a return, an atomic, a group or another image
-/// operation, or its bits read) carries the widened `float` out of the registers or reads its bits
-/// before any narrowing. The module holding a 32-bit float constant that is a NaN other than
-/// `0x7FC00000`, such as a `half` NaN constant held widened with its payload, which no conversion
-/// of the device made, is unfolded too, and so is a module that merges a widened value a select
-/// took against a value it does not hold widened with another widened value, member by member
-/// where composites carry them (`merges::merges_mixed_selects`), which Metal's compiler does not
-/// fold. The measurement covers moves through the registers, and `half` values held as the
-/// device's conversions made them. One pass over the constants, then a pass over the instructions
-/// per round of the moves' closure and two more, with eight bits per value of the module charged
-/// to `meter` while it runs (and the merges' records while they run).
-pub fn moves_unfolded(m: &TypedModule, meter: &mut Meter) -> Result<bool, Error> {
-    let float32 = |ty| matches!(m.types().get(ty), Ok(Type::Float { width: 32 }));
-    let payload = m.consts().iter().any(|(_, c)| match &c.kind {
-        ConstKind::Plain(Constant::Scalar { ty, bits }) if float32(*ty) => {
-            let b = bits.0 as u32;
-            b & 0x7F80_0000 == 0x7F80_0000 && b & 0x007F_FFFF != 0 && b != 0x7FC0_0000
-        }
-        _ => false,
-    });
-    if payload {
-        return Ok(true);
-    }
-    let words = m.values().len().div_ceil(64);
-    // The class of pointer `ptr`, and the type it points to.
-    let pointer = |ptr| {
-        m.value(ptr).ok().and_then(|v| match m.types().get(v.ty) {
-            Ok(Type::Pointer { class, pointee }) => Some((*class, *pointee)),
-            _ => None,
-        })
-    };
-    // Whether pointer `ptr` is to a function's scalar or vector `float` variable.
-    let local_float = |ptr| match pointer(ptr) {
-        Some((StorageClass::Function, pointee)) => {
-            let lane = match m.types().get(pointee) {
-                Ok(Type::Vector { elem, .. }) => *elem,
-                _ => pointee,
+                _ => continue,
             };
-            float32(lane)
+            mark(made, how);
+            any = true;
         }
-        _ => false,
-    };
-    meter.charge(48 * words)?;
-    let carried = widenings(m, meter).and_then(|mut widened| {
-        // The widened values' bits, by a bitcast and the moves.
-        let mut bits = vec![0u64; words];
-        // The moves' closure: a phi, a select, a copy or a composite of a widened value is one,
-        // and of its bits.
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for b in m.blocks() {
-                for phi in &b.phis {
-                    for set in [&mut widened, &mut bits] {
-                        if !has_bit(set, phi.result)
-                            && phi.incoming.iter().any(|(v, _)| has_bit(set, *v))
-                        {
-                            set_bit(set, phi.result);
-                            grew = true;
-                        }
-                    }
+        if !any {
+            return;
+        }
+        for n in insts() {
+            let Some(r) = n.result else { continue };
+            let from = match &n.inst {
+                Inst::CompositeExtract { composite, .. } => marks(made, *composite) & FROM_BITS,
+                Inst::VectorShuffle { a, b, .. } => marks(made, *a) | marks(made, *b),
+                Inst::CompositeConstruct { parts } => {
+                    parts.iter().fold(0, |f, p| f | marks(made, *p)) & NARROWED
                 }
-                for n in &b.insts {
-                    // A function's `float` variable a widened value is stored to holds one.
-                    if let Inst::Store { ptr, value, .. } = &n.inst {
-                        if has_bit(&widened, *value)
-                            && local_float(*ptr)
-                            && !has_bit(&widened, *ptr)
-                        {
-                            set_bit(&mut widened, *ptr);
-                            grew = true;
-                        }
-                        continue;
-                    }
-                    let Some(r) = n.result else { continue };
-                    if let Inst::Load { ptr, .. } = &n.inst {
-                        if has_bit(&widened, *ptr) && !has_bit(&widened, r) {
-                            set_bit(&mut widened, r);
-                            grew = true;
-                        }
-                        continue;
-                    }
-                    if let Inst::Convert {
-                        op: ConvOp::Bitcast,
-                        a,
-                        ..
-                    } = &n.inst
-                    {
-                        if has_bit(&widened, *a) && !has_bit(&bits, r) {
-                            set_bit(&mut bits, r);
-                            grew = true;
-                        }
-                        continue;
-                    }
-                    if !moves(&n.inst) {
-                        continue;
-                    }
-                    for set in [&mut widened, &mut bits] {
-                        let mut from = false;
-                        n.inst.for_each_value(|v| from |= has_bit(set, v));
-                        if from && !has_bit(set, r) {
-                            set_bit(set, r);
-                            grew = true;
-                        }
-                    }
-                }
+                _ => continue,
+            };
+            // One step from the bitcast or the conversion.
+            if from & FROM_BITS != 0 {
+                mark(made, (r, FROM_BITS_LANE));
+            }
+            if from & NARROWED != 0 {
+                mark(made, (r, NARROWED_LANE));
             }
         }
-        // A merge of a widened value a select took against a value it does not hold widened
-        // (the translation's bounds check selects a read against `0`) with another widened value,
-        // by a phi or by stores to one function variable, the two in a composite's members too:
-        // Metal's compiler widens and narrows the NaN there, where it folds each of the two moves
-        // alone (measured).
-        if merges::merges_mixed_selects(m, &widened, &local_float, meter)? {
-            return Ok(true);
+        for n in insts() {
+            let (Inst::Convert { op, a, .. }, Some(r)) = (&n.inst, n.result) else {
+                continue;
+            };
+            let from = marks(made, *a);
+            match op {
+                ConvOp::FConvert if holds_floats(m, r, 32) => {
+                    self.widens |= from & (FROM_BITS | FROM_BITS_LANE) != 0;
+                    self.rounds |= from & NARROWED != 0;
+                }
+                ConvOp::Bitcast if matches!(lane_type(m, r), Some(Type::Int { .. })) => {
+                    self.encodes |= from & (NARROWED | NARROWED_LANE) != 0;
+                }
+                _ => {}
+            }
         }
-        // Whether pointer `ptr` is to a buffer or to workgroup memory.
-        let held_as_float = |ptr| {
-            matches!(
-                pointer(ptr),
-                Some((
-                    StorageClass::StorageBuffer
-                        | StorageClass::PhysicalStorageBuffer
-                        | StorageClass::Workgroup,
-                    _
-                ))
-            )
-        };
-        Ok(m.blocks().iter().any(|b| {
-            let returned = matches!(
-                b.term,
-                Terminator::ReturnValue(v) if has_bit(&widened, v) || has_bit(&bits, v)
-            );
-            returned
-                || b.insts.iter().filter(|n| !moves(&n.inst)).any(|n| {
-                    let (mut from, mut read) = (false, false);
-                    n.inst.for_each_value(|v| {
-                        from |= has_bit(&widened, v);
-                        read |= has_bit(&bits, v);
-                    });
-                    match &n.inst {
-                        Inst::Store { ptr, value, .. } => {
-                            has_bit(&bits, *ptr)
-                                || (has_bit(&widened, *value)
-                                    && !held_as_float(*ptr)
-                                    && !local_float(*ptr))
-                                || (has_bit(&bits, *value) && !held_as_float(*ptr))
-                        }
-                        Inst::Load { .. } => false,
-                        Inst::ImageWrite { texel, .. } => {
-                            read || (from
-                                && !(has_bit(&widened, *texel)
-                                    && m.stored_texels().contains(texel)))
-                        }
-                        Inst::AtomicStore { ptr, .. } => {
-                            from || has_bit(&widened, *ptr) || has_bit(&bits, *ptr)
-                        }
-                        Inst::Convert {
-                            op: ConvOp::Bitcast,
-                            ..
-                        } => read,
-                        inst => read || (from && !computes(inst)),
-                    }
-                })
-        }))
-    });
-    meter.release(48 * words);
-    carried
-}
+    }
 
-/// Whether `inst` moves its operands' values into its result unchanged ([`moves_unfolded`]).
-fn moves(inst: &Inst) -> bool {
-    matches!(
-        inst,
-        Inst::Select { .. }
-            | Inst::Unary {
-                op: UnOp::CopyObject,
+    /// Record `n` where it is 16-bit float arithmetic.
+    fn arithmetic(&mut self, m: &TypedModule, n: &InstNode) {
+        let (computes, arithmetic) = match &n.inst {
+            Inst::Binary {
+                op: BinOp::FAdd | BinOp::FSub | BinOp::FMul,
                 ..
             }
-            | Inst::CompositeConstruct { .. }
-            | Inst::CompositeExtract { .. }
-            | Inst::CompositeInsert { .. }
-            | Inst::VectorExtractDynamic { .. }
-            | Inst::VectorInsertDynamic { .. }
-            | Inst::VectorShuffle { .. }
-    )
-}
-
-/// Whether `inst` computes a value from its operands' in the registers, whose NaN Metal answers
-/// from the widened value's or its own note records ([`moves_unfolded`]).
-fn computes(inst: &Inst) -> bool {
-    match inst {
-        Inst::Convert { op, .. } => *op != ConvOp::Bitcast,
-        Inst::Glsl { op, .. } => {
-            !matches!(op, GlslOp::FrexpStruct | GlslOp::ModfStruct | GlslOp::Ldexp)
-        }
-        Inst::Unary { .. } | Inst::Binary { .. } | Inst::Fma { .. } | Inst::Derivative { .. } => {
-            true
-        }
-        _ => false,
+            | Inst::Glsl {
+                op: GlslOp::Fma, ..
+            } => (true, true),
+            Inst::Glsl {
+                op: GlslOp::Sqrt, ..
+            } => (true, false),
+            Inst::Binary {
+                op: BinOp::VectorTimesScalar,
+                ..
+            } => (false, true),
+            _ => return,
+        };
+        let half = n.result.is_some_and(|r| holds_floats(m, r, 16));
+        self.computes |= half && computes;
+        self.arithmetic |= half && arithmetic;
     }
 }
 
-/// Whether module `m` computes in 16-bit floats: an `OpFAdd`, `OpFSub`, `OpFMul` or `OpFDiv`, an
-/// `OpFmaKHR`, or a `GLSL.std.450 Fma` or `Sqrt` whose result is a 16-bit float or a vector of
-/// them, the device's own `half` arithmetic (`super::ops::f16_binary`, `super::fma`,
-/// `super::divide`, `super::math`'s `sqrt`). Under the 16-bit float controls
-/// ([`QuantizeForm::Controlled`]) the entry then declares [`controlled_modes`], which make that
-/// arithmetic Metal's. One pass over the instructions.
+/// Whether module `m` computes in 16-bit floats ([`HalfUse::computes`]), alone.
 pub fn computes_in_16_bits(m: &TypedModule) -> bool {
-    let half = |v: Value| -> bool {
-        let Ok(ty) = m.value(v).map(|v| v.ty) else {
-            return false;
-        };
-        let ty = match m.types().get(ty) {
-            Ok(Type::Vector { elem, .. }) => *elem,
-            _ => ty,
-        };
-        matches!(m.types().get(ty), Ok(Type::Float { width: 16 }))
-    };
+    let mut of = HalfUse::default();
     m.blocks().iter().flat_map(|b| &b.insts).any(|n| {
-        let arithmetic = match &n.inst {
-            Inst::Binary { op, .. } => {
-                matches!(op, BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv)
-            }
-            Inst::Fma { .. } => true,
-            Inst::Glsl { op, .. } => matches!(op, GlslOp::Fma | GlslOp::Sqrt),
-            _ => false,
-        };
-        arithmetic && n.result.is_some_and(half)
+        of.arithmetic(m, n);
+        of.computes
     })
+}
+
+/// Add the mark to its value's.
+fn mark(made: &mut [u8], (v, how): (Value, u8)) {
+    if let Some(m) = made.get_mut(v.index()) {
+        *m |= how;
+    }
+}
+
+/// How value `v` is made.
+fn marks(made: &[u8], v: Value) -> u8 {
+    made.get(v.index()).copied().unwrap_or(0)
+}
+
+/// The type of `v`'s lanes: its own, or its elements' where it is a vector.
+fn lane_type(m: &TypedModule, v: Value) -> Option<&Type> {
+    match m.types().get(m.value(v).ok()?.ty).ok()? {
+        Type::Vector { elem, .. } => m.types().get(*elem).ok(),
+        ty => Some(ty),
+    }
+}
+
+/// Whether `v` is a float of `bits` bits or a vector of them.
+fn holds_floats(m: &TypedModule, v: Value, bits: u8) -> bool {
+    matches!(lane_type(m, v), Some(Type::Float { width }) if *width == bits)
 }
 
 /// `x` (`double` lanes of form `from`) converted to `f32` rounding to odd: the result is
@@ -2198,8 +1644,6 @@ pub fn resize(fb: &mut FunctionBuilder<'_>, from: Form, to: Form, x: Value) -> B
     );
     if widening {
         Ok(x)
-    } else if (src, dst) == (FloatFmt::F32, FloatFmt::Half) {
-        round_measured(fb, to, x)
     } else {
         round(fb, to, x)
     }
@@ -2228,10 +1672,6 @@ pub struct Fp8Layout {
     pub man: u32,
     pub bias: u32,
     pub specials: Fp8Specials,
-    /// The device's own 8-bit float the format widens through ([`fp8_native`]), where the device
-    /// has one of its encoding ([`Fp8Layout::on`]): then that widening is the only form (rule 1),
-    /// its answers the device's.
-    pub native: Option<crate::spv::FPEncoding>,
 }
 
 impl Fp8Layout {
@@ -2250,27 +1690,6 @@ impl Fp8Layout {
             man,
             bias,
             specials,
-            native: None,
-        }
-    }
-
-    /// The layout of format `f` on profile `p`: through the device's own 8-bit float where `p`
-    /// has `shaderFloat8` and an encoding of the format's fields (`Float8E4M3EXT` for `f8e4m3fn`
-    /// and a tensor's `e4m3`, `Float8E5M2EXT` for `f8e5m2` and a tensor's `e5m2`; none for the
-    /// IEEE-like `f8e4m3`), else as [`Fp8Layout::of`]. The device's encoding is OCP's: a tensor's
-    /// `e4m3` reads `0x7F` and `0xFF` as NaN there, where Metal reads 480 and -480, and a NaN's
-    /// bits are the device's (`PrecisionNote::NativeFloat8`).
-    pub fn on(f: crate::air::intrinsics::Fp8, p: &DeviceProfile) -> Fp8Layout {
-        use crate::air::intrinsics::Fp8;
-        use crate::spv::FPEncoding;
-        let encoding = match f {
-            Fp8::E4M3 => None,
-            Fp8::E4M3Fn | Fp8::TensorE4M3 => Some(FPEncoding::Float8E4M3EXT),
-            Fp8::E5M2 | Fp8::TensorE5M2 => Some(FPEncoding::Float8E5M2EXT),
-        };
-        Fp8Layout {
-            native: encoding.filter(|_| p.fields().leaf.float8),
-            ..Fp8Layout::of(f)
         }
     }
 
@@ -2303,8 +1722,8 @@ impl Fp8Layout {
 
 /// The value (an `f32` of form `to`'s lanes) of 8-bit float bits `b` (zero-extended in `u32`
 /// lanes of form `u`). Exact: every 8-bit float value is an `f32` (and a `half` and a `bfloat`)
-/// value. Through the device's own 8-bit float where the layout names one ([`fp8_native`]), else
-/// by integer arithmetic on the fields, so no device needs an 8-bit or 16-bit float type for it.
+/// value. By integer arithmetic on the fields, on every device, so no device needs an 8-bit or
+/// 16-bit float type for it.
 pub fn fp8_to_f32(
     fb: &mut FunctionBuilder<'_>,
     l: Fp8Layout,
@@ -2312,9 +1731,6 @@ pub fn fp8_to_f32(
     to: Form,
     b: Value,
 ) -> BResult<Value> {
-    if let Some(encoding) = l.native {
-        return fp8_native(fb, encoding, u, to, b);
-    }
     let c = |fb: &mut FunctionBuilder<'_>, k: u64| splat(fb, u, k);
     let top = u64::from((1u32 << l.exp) - 1);
     let mmax = u64::from((1u32 << l.man) - 1);
@@ -2376,43 +1792,4 @@ pub fn fp8_to_f32(
     }
     let ft = ty(fb, to.with(Held::Float(FloatFmt::F32)))?;
     fb.convert(ConvOp::Bitcast, r, ft)
-}
-
-/// The value (an `f32` of form `to`'s lanes) of 8-bit float bits `b` (zero-extended in `u32` lanes
-/// of form `u`) through the device's own 8-bit float of `encoding` (`SPV_EXT_float8`): each lane's
-/// word reinterpreted as four 8-bit floats, of which the first, the word's low byte (`OpBitcast`
-/// maps a component's lower-order bits to the lower-numbered components), widens by `OpFConvert`.
-/// No 8-bit integer type is needed. Exact: every value of either encoding is an `f32` value; a NaN's
-/// bits are the device's.
-pub fn fp8_native(
-    fb: &mut FunctionBuilder<'_>,
-    encoding: crate::spv::FPEncoding,
-    u: Form,
-    to: Form,
-    b: Value,
-) -> BResult<Value> {
-    let f8 = fb.module().ty(Type::Float8 { encoding })?;
-    let quad = fb.module().ty(Type::Vector { elem: f8, len: 4 })?;
-    let f32_ = ty(
-        fb,
-        Form {
-            held: Held::Float(FloatFmt::F32),
-            lanes: 1,
-        },
-    )?;
-    let widen = |fb: &mut FunctionBuilder<'_>, word: Value| -> BResult<Value> {
-        let bytes = fb.convert(ConvOp::Bitcast, word, quad)?;
-        let low = fb.composite_extract(bytes, &[0])?;
-        fb.convert(ConvOp::FConvert, low, f32_)
-    };
-    if u.lanes == 1 {
-        return widen(fb, b);
-    }
-    let mut lanes = Vec::with_capacity(usize::from(u.lanes));
-    for i in 0..u32::from(u.lanes) {
-        let word = fb.composite_extract(b, &[i])?;
-        lanes.push(widen(fb, word)?);
-    }
-    let ft = ty(fb, to.with(Held::Float(FloatFmt::F32)))?;
-    fb.composite_construct(ft, &lanes)
 }

@@ -26,6 +26,7 @@ fn normalise(err: &str) -> String {
 }
 
 #[test]
+#[ignore = "requires METALLIB pointing at an external .metallib file"]
 fn metallib_coverage() {
     let path = std::env::var("METALLIB").expect("set METALLIB to a .metallib");
     let bytes = std::fs::read(&path).expect("read metallib");

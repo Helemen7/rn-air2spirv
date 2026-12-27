@@ -12,41 +12,33 @@
 //! module runs on the interpreter at every subgroup width the profile's kernel stage may run with
 //! ([`widths`]), in both scheduling orders, all of which must agree.
 //!
-//! This module plays the binder's part for the one shape the generators produce -- one
+//! This module plays the consumer's part for the one shape the generators produce -- one
 //! threadgroup of [`Target::threads`] threads over plain `device` buffers bound at their start:
-//! buffer `i` backs `ResourceSlot { Kernel, Buffer, i }`, every `SlotBindOffset` residual is
-//! zero, and the local-size specialization constants are set to the dispatch. Every buffer is
-//! also reachable at a device address and resident at its guest address ([`guest_address`]): a
-//! function that reads the root table (`RootTableAddress`) gets one with an entry `2 + i` for
-//! buffer `i` and every buffer in the resident set, and a function that counts resident-set misses
-//! gets the `ExecutionStatus` at its device address. A static-root slot's `SlotGuestBase` (a
-//! pointer compare) is its buffer's guest address, and a pointer-table input ([`Input::Addresses`])
-//! holds the listed buffers' guest addresses. Any other push field is a failure, not a guess.
-//!
-//! **Every status word is checked** ([`check_status`]): after the run the `ExecutionStatus`
-//! buffer must hold exactly what a run that misses nothing leaves, every word 0. No execution
-//! bound stops a run: the interpreter's [`STEP_LIMIT`] is what fails a program that does not
-//! terminate.
+//! buffer `i` backs `ResourceSlot { Kernel, Buffer, i }` and is reachable at its device address
+//! ([`host_address`]), every `SlotBindOffset` residual is zero, and the local-size specialization
+//! constants are set to the dispatch. Under the identity domains a slot's `SlotGuestBase` is its
+//! buffer's device address's word and its `SlotBounds` the buffer's length
+//! (`tests::identity_harness`), and a pointer-table input ([`Input::Addresses`]) holds the listed
+//! buffers' device addresses, Metal's addresses there. Any other push field is a failure, not a
+//! guess. No execution bound stops a run: the interpreter's [`STEP_LIMIT`] is what fails a program
+//! that does not terminate.
 
 use std::collections::BTreeMap;
 
-use crate::bind::ExecutionStatus;
 use crate::budget::SPIRV_WORDS;
-use crate::device::{DevicePolicy, DeviceProfile, SubgroupSizes};
+use crate::device::{DeviceProfile, SubgroupSizes};
 use crate::pipeline::compile::compile_bitcode_kept;
-use crate::pipeline::testing::{link_and_validate, meter, profile};
-use crate::pipeline::{
-    Axis, EntryRef, LoweringInputs, PushField, PushLoc, ResourceKind, ResourceSlot, SlotClass,
-    SlotRef, SpecKey, Stage,
-};
+use crate::pipeline::testing::{buffer_slot, link_and_validate, meter, profile};
+use crate::pipeline::{EntryRef, LoweringInputs, PushField, PushLoc, SlotClass, SlotRef};
 use crate::spirv::interp::{
     run, BarrierRule, Buffer, Config, Order, Outcome, Resources, SubgroupSize,
 };
+use crate::tests::identity_harness;
 use metal2vulkan_devtools::fuzz::{
     access, bytes_words, inline, irreducible, pointer_select, structured, word_bytes, workgroup,
     Execute, Input, Kernel, Run, Target, GATE_SEEDS, THREADS, THREAD_COUNTS,
 };
-use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+use metal2vulkan_devtools::try_llvm_assemble_text;
 
 /// The committed device profile the ordinary gate compiles the generated programs for: a
 /// desktop-class profile with 8/16/64-bit integers, so a refusal names a missing lowering rather
@@ -58,19 +50,8 @@ pub(super) const PROFILE: &str = "moltenvk-m3";
 /// takes far fewer; a program that reaches it does not terminate and fails.
 const STEP_LIMIT: u64 = 1 << 26;
 
-/// Device addresses of the stand-in binder's address-backed objects.
-const TABLE: u64 = 0x0000_0010_0000_0000;
-const SINK: u64 = 0x0000_0011_0000_0000;
-const STATUS: u64 = 0x0000_0012_0000_0000;
-
-/// The Metal (guest) address of kernel buffer `buffer` (0 is the output, `1..` the inputs) in
-/// this binder stand-in: every buffer is resident at this address, so a program that loads it
-/// from a pointer table reaches that buffer through the resident-set search.
-fn guest_address(buffer: usize) -> u64 {
-    0x0000_0001_0000_0000 + (buffer as u64) * 0x0100_0000
-}
-
-/// The device address of kernel buffer `buffer`.
+/// Device addresses of the stand-in consumer's address-backed objects. The device address of kernel
+/// buffer `buffer`.
 fn host_address(buffer: usize) -> u64 {
     0x0000_0020_0000_0000 + (buffer as u64) * 0x1_0000_0000
 }
@@ -81,44 +62,21 @@ fn padded(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-/// The root table of `sizes` (padded buffer sizes by kernel buffer): entry 0 null, entry 1 the
-/// sink with the resident range, `2 + i` buffer `i`, then every buffer again as the resident set
-/// (sorted by guest address, which rises with `i`).
-fn root_table(sizes: &[usize]) -> Vec<u8> {
-    let first = 2 + sizes.len();
-    let mut table = vec![0u8; 32 * (first + sizes.len())];
-    let mut put = |root: usize, field: usize, value: u64| {
-        let at = 32 * root + 8 * field;
-        table[at..at + 8].copy_from_slice(&value.to_le_bytes());
-    };
-    put(1, 0, SINK);
-    put(1, 1, first as u64);
-    put(1, 2, sizes.len() as u64);
-    for (i, size) in sizes.iter().enumerate() {
-        for root in [2 + i, first + i] {
-            put(root, 0, host_address(i));
-            put(root, 1, guest_address(i));
-            put(root, 2, *size as u64);
-        }
-    }
-    table
-}
-
-/// The bytes of input `input` in this binder stand-in.
+/// The bytes of input `input` in this stand-in consumer.
 fn input_bytes(input: &Input) -> Vec<u8> {
     match input {
         Input::Words(words) => word_bytes(words),
         Input::Addresses(buffers) => buffers
             .iter()
-            .flat_map(|&buffer| guest_address(buffer).to_le_bytes())
+            .flat_map(|&buffer| host_address(buffer).to_le_bytes())
             .collect(),
     }
 }
 
 /// The subgroup widths the interpreter runs a module at: the width its requirement pins, else every
 /// width the profile's kernel stage may run with (`sizes`, the powers of two from `min` to `max`)
-/// that the interpreter models (8 to 64). A stage whose sizes are all narrower than 8 (`vk12-floor`
-/// reports 1, SwiftShader 4) runs at the narrowest modelled width, `W8`; a pinned width the
+/// that the interpreter models (8 to 64). A stage whose sizes are all narrower than 8 (SwiftShader
+/// reports 4) runs at the narrowest modelled width, `W8`; a pinned width the
 /// interpreter does not model is an error.
 fn widths(sizes: SubgroupSizes, pinned: Option<u32>) -> Result<Vec<SubgroupSize>, String> {
     const MODELLED: [SubgroupSize; 4] = [
@@ -147,26 +105,6 @@ fn widths(sizes: SubgroupSizes, pinned: Option<u32>) -> Result<Vec<SubgroupSize>
     )
 }
 
-/// Check every word of the `ExecutionStatus` buffer `bytes` after a run: a run that misses
-/// nothing leaves every word 0 (no status bit, no resident-set miss, reserved words untouched).
-/// Any other value fails the run.
-fn check_status(bytes: &[u8]) -> Result<(), String> {
-    let words = bytes_words(bytes);
-    if words.len() != ExecutionStatus::WORDS {
-        return Err(format!(
-            "the status buffer holds {} words, wanted {}",
-            words.len(),
-            ExecutionStatus::WORDS
-        ));
-    }
-    if words.iter().any(|&word| word != 0) {
-        return Err(format!(
-            "status words {words:?}: a run that misses nothing leaves every word 0"
-        ));
-    }
-    Ok(())
-}
-
 /// Runs the engine's output on the CPU interpreter.
 pub(super) struct CpuInterp {
     profile: DeviceProfile,
@@ -174,23 +112,13 @@ pub(super) struct CpuInterp {
 }
 
 impl CpuInterp {
-    /// The executor for committed profile `stem` (`validation/profiles/<stem>.json`, derived
-    /// under the default policy), dispatching [`THREADS`] threads. `Ok(None)` when `llvm-as` is
-    /// not installed: the caller skips visibly, because there is no way to turn generated text
-    /// into bitcode.
-    pub(super) fn new(stem: &str) -> Result<Option<CpuInterp>, String> {
-        let profile = profile(stem, DevicePolicy::default())?;
-        match llvm_assemble_text("define void @probe() {\n  ret void\n}\n") {
-            Ok(_) => Ok(Some(CpuInterp {
-                profile,
-                threads: THREADS,
-            })),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                Ok(None)
-            }
-            Err(AssembleError::Rejected(why)) => Err(format!("llvm-as probe: {why}")),
-        }
+    /// The executor for committed profile `stem` (`validation/profiles/<stem>.json`, derived by
+    /// `Device::from_queries`), dispatching [`THREADS`] threads.
+    pub(super) fn new(stem: &str) -> Result<CpuInterp, String> {
+        Ok(CpuInterp {
+            profile: profile(stem)?,
+            threads: THREADS,
+        })
     }
 
     /// This executor dispatching `threads` threads, one of [`THREAD_COUNTS`].
@@ -204,19 +132,9 @@ impl CpuInterp {
     }
 
     fn assemble(&self, kernel: &Kernel<'_>) -> Result<Vec<u8>, String> {
-        llvm_assemble_text(kernel.air).map_err(|error| match error {
-            AssembleError::Missing(why) => format!("llvm-as: {why}"),
-            // The generator wrote text LLVM rejects: a generator bug, reported as such.
-            AssembleError::Rejected(why) => format!("llvm-as rejected the generated text: {why}"),
-        })
-    }
-}
-
-fn slot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
+        // A text LLVM rejects is a generator bug, reported as such.
+        try_llvm_assemble_text(kernel.air)
+            .map_err(|e| format!("llvm-as rejected the generated text: {}", e.rejection()))
     }
 }
 
@@ -224,7 +142,6 @@ impl Execute for CpuInterp {
     fn target(&self) -> Target {
         Target {
             threads: self.threads,
-            addressed: self.profile.addressed_needs().is_empty(),
         }
     }
 
@@ -242,6 +159,7 @@ impl Execute for CpuInterp {
         let (compiled, plan, module) = compile_bitcode_kept(
             &bitcode,
             EntryRef::Name(kernel.entry),
+            &crate::library::FunctionConstantValues::defaults(),
             profile,
             &LoweringInputs::new(),
             &mut meter(),
@@ -254,64 +172,8 @@ impl Execute for CpuInterp {
             compiled.required_subgroup_size(),
         )?;
 
-        let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-        let mut reads_table = false;
-        let mut status_by_address = false;
-        for field in &plan.push.fields {
-            let address = match (field.field, field.loc) {
-                (PushField::RootTableAddress, PushLoc::Push { offset }) => {
-                    reads_table = true;
-                    (offset, TABLE)
-                }
-                (PushField::ExecutionStatusAddress, PushLoc::Push { offset }) => {
-                    status_by_address = true;
-                    (offset, STATUS)
-                }
-                _ => continue,
-            };
-            let at = address.0 as usize;
-            push.get_mut(at..at + 8)
-                .ok_or_else(|| format!("address at {at} outside the push range"))?
-                .copy_from_slice(&address.1.to_le_bytes());
-        }
-        for field in &plan.push.fields {
-            match (field.field, field.loc) {
-                (
-                    PushField::RootTableAddress | PushField::ExecutionStatusAddress,
-                    PushLoc::Push { .. },
-                ) => {}
-                // Every buffer is bound at its start: a zero residual.
-                (PushField::SlotBindOffset(_), PushLoc::Push { offset }) => {
-                    let at = offset as usize;
-                    push.get_mut(at..at + 4)
-                        .ok_or_else(|| format!("residual at {at} outside the push range"))?
-                        .fill(0);
-                }
-                // A static-root slot's guest base: its buffer's guest address, bound at its start.
-                (
-                    PushField::SlotGuestBase(SlotRef {
-                        stage: Stage::Kernel,
-                        class: SlotClass::Buffer,
-                        index,
-                    }),
-                    PushLoc::Push { offset },
-                ) if (index as usize) <= kernel.inputs.len() => {
-                    let at = offset as usize;
-                    push.get_mut(at..at + 8)
-                        .ok_or_else(|| format!("guest base at {at} outside the push range"))?
-                        .copy_from_slice(&guest_address(index as usize).to_le_bytes());
-                }
-                // A single-region dispatch: `SpecKey::MultiRegion` keeps its default 0, so the
-                // region words are never read.
-                (PushField::DispatchRegion, PushLoc::Push { .. }) => {}
-                other => return Err(format!("unexpected push field {other:?}")),
-            }
-        }
         let mut spec = BTreeMap::new();
-        spec.insert(SpecKey::LocalSize(Axis::X), u64::from(self.threads));
-        spec.insert(SpecKey::LocalSize(Axis::Y), 1);
-        spec.insert(SpecKey::LocalSize(Axis::Z), 1);
-        spec.insert(SpecKey::FlatLocalSize, u64::from(self.threads));
+        spec.extend(crate::pipeline::threadgroup_constants([self.threads, 1, 1]));
 
         // Every kernel buffer backs its slot and is reachable at its device address.
         let contents = std::iter::once(kernel.output_init.clone())
@@ -320,36 +182,47 @@ impl Execute for CpuInterp {
         let mut buffers = Vec::new();
         for (index, bytes) in contents.enumerate() {
             buffers.push(Buffer {
-                slot: Some(slot(
+                slot: Some(buffer_slot(
                     u32::try_from(index).map_err(|error| error.to_string())?,
                 )),
                 address: Some(host_address(index)),
                 bytes,
             });
         }
-        if reads_table {
-            let sizes: Vec<usize> = buffers.iter().map(|b| b.bytes.len()).collect();
-            buffers.push(Buffer {
-                slot: None,
-                address: Some(TABLE),
-                bytes: root_table(&sizes),
-            });
-            buffers.push(Buffer {
-                slot: None,
-                address: Some(SINK),
-                bytes: vec![0; 64],
-            });
+        let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
+        for field in &plan.push.fields {
+            match (field.field, field.loc) {
+                // Every buffer is bound at its start: a zero residual.
+                (PushField::SlotBindOffset(_), PushLoc::Push { offset }) => {
+                    let at = offset as usize;
+                    push.get_mut(at..at + 4)
+                        .ok_or_else(|| format!("residual at {at} outside the push range"))?
+                        .fill(0);
+                }
+                // A buffer slot's guest base and bounds, and the zero range, under the identity
+                // domains.
+                (
+                    f @ (PushField::SlotGuestBase(SlotRef {
+                        class: SlotClass::Buffer,
+                        ..
+                    })
+                    | PushField::SlotBounds(_)
+                    | PushField::ZeroAddress),
+                    PushLoc::Push { offset },
+                ) => {
+                    let bytes = identity_harness::field(f, &buffers, &BTreeMap::new())
+                        .ok_or_else(|| format!("no value for {f:?}"))?;
+                    let at = offset as usize;
+                    push.get_mut(at..at + bytes.len())
+                        .ok_or_else(|| format!("{f:?} at {at} outside the push range"))?
+                        .copy_from_slice(&bytes);
+                }
+                // A single-region dispatch: `SpecKey::MultiRegion` keeps its default 0, so the
+                // region words are never read.
+                (PushField::DispatchRegion, PushLoc::Push { .. }) => {}
+                other => return Err(format!("unexpected push field {other:?}")),
+            }
         }
-        // A module that counts resident-set misses reads its `ExecutionStatus` by device address;
-        // every word is checked below.
-        let status = status_by_address.then(|| {
-            buffers.push(Buffer {
-                slot: None,
-                address: Some(STATUS),
-                bytes: ExecutionStatus::initial().to_vec(),
-            });
-            buffers.len() - 1
-        });
         let resources = Resources {
             buffers,
             push,
@@ -390,9 +263,6 @@ impl Execute for CpuInterp {
                 profile.subgroups().kernel.sizes
             ));
         };
-        if let Some(at) = status {
-            check_status(&buffers[at])?;
-        }
         let mut output = buffers.into_iter().next().unwrap_or_default();
         output.truncate(kernel.output_init.len());
         if output.len() != kernel.output_init.len() {
@@ -408,9 +278,8 @@ impl Execute for CpuInterp {
     }
 }
 
-/// The executor for [`PROFILE`] at [`THREADS`] threads, or `None` (after a visible `SKIPPED`
-/// line) when `llvm-as` is not installed.
-fn gate_executor() -> Option<CpuInterp> {
+/// The executor for [`PROFILE`] at [`THREADS`] threads.
+fn gate_executor() -> CpuInterp {
     CpuInterp::new(PROFILE).expect("the CPU-interpreter executor")
 }
 
@@ -419,9 +288,7 @@ fn gate_executor() -> Option<CpuInterp> {
 /// edge, each compared against the program interpreted in Rust.
 #[test]
 fn generated_structured_control_flow_computes_what_the_program_says_on_the_cpu_interpreter() {
-    let Some(mut executor) = gate_executor() else {
-        return;
-    };
+    let mut executor = gate_executor();
     structured::check(&mut executor, GATE_SEEDS).assert_clean("structured (CpuInterp)", 12);
 }
 
@@ -429,9 +296,7 @@ fn generated_structured_control_flow_computes_what_the_program_says_on_the_cpu_i
 /// entered at every one of its blocks, compared against the automaton stepped in Rust.
 #[test]
 fn generated_irreducible_cycles_step_the_same_automaton_on_the_cpu_interpreter() {
-    let Some(mut executor) = gate_executor() else {
-        return;
-    };
+    let mut executor = gate_executor();
     irreducible::check(&mut executor, GATE_SEEDS).assert_clean("irreducible (CpuInterp)", 12);
 }
 
@@ -439,9 +304,7 @@ fn generated_irreducible_cycles_step_the_same_automaton_on_the_cpu_interpreter()
 /// against the computation done in Rust.
 #[test]
 fn a_helper_computes_what_the_same_body_written_flat_computes_on_the_cpu_interpreter() {
-    let Some(mut executor) = gate_executor() else {
-        return;
-    };
+    let mut executor = gate_executor();
     inline::check(&mut executor, GATE_SEEDS).assert_clean("inline (CpuInterp)", 12);
 }
 
@@ -449,9 +312,7 @@ fn a_helper_computes_what_the_same_body_written_flat_computes_on_the_cpu_interpr
 /// same rounds computed in Rust.
 #[test]
 fn a_threadgroup_slot_holds_what_its_own_thread_wrote_on_the_cpu_interpreter() {
-    let Some(mut executor) = gate_executor() else {
-        return;
-    };
+    let mut executor = gate_executor();
     workgroup::check(&mut executor, GATE_SEEDS).assert_clean("workgroup (CpuInterp)", 12);
 }
 
@@ -459,27 +320,21 @@ fn a_threadgroup_slot_holds_what_its_own_thread_wrote_on_the_cpu_interpreter() {
 /// byte for byte against the layout rules computed in Rust.
 #[test]
 fn a_typed_access_chain_and_a_raw_byte_offset_name_the_same_word_on_the_cpu_interpreter() {
-    let Some(mut executor) = gate_executor() else {
-        return;
-    };
+    let mut executor = gate_executor();
     access::check_load(&mut executor, GATE_SEEDS).assert_clean("access load (CpuInterp)", 12);
 }
 
 /// The whole-buffer store check (`fuzz::access`).
 #[test]
 fn a_stored_leaf_lands_on_its_own_bytes_and_no_others_on_the_cpu_interpreter() {
-    let Some(mut executor) = gate_executor() else {
-        return;
-    };
+    let mut executor = gate_executor();
     access::check_store(&mut executor, GATE_SEEDS).assert_clean("access store (CpuInterp)", 12);
 }
 
 /// The sub-word store race (`fuzz::access`).
 #[test]
 fn one_threads_subword_store_does_not_erase_another_threads_on_the_cpu_interpreter() {
-    let Some(mut executor) = gate_executor() else {
-        return;
-    };
+    let mut executor = gate_executor();
     access::check_race(&mut executor).assert_clean("access race (CpuInterp)", 12);
 }
 
@@ -488,26 +343,8 @@ fn one_threads_subword_store_does_not_erase_another_threads_on_the_cpu_interpret
 /// word over the whole output buffer against the chain resolved in Rust.
 #[test]
 fn a_selected_pointer_reads_and_writes_where_the_choice_says_on_the_cpu_interpreter() {
-    let Some(mut executor) = gate_executor() else {
-        return;
-    };
+    let mut executor = gate_executor();
     pointer_select::check(&mut executor, GATE_SEEDS).assert_clean("pointer select (CpuInterp)", 12);
-}
-
-/// Every word of the status buffer is checked: one nonzero word, whichever, fails the run.
-#[test]
-fn a_run_fails_on_any_nonzero_status_word() {
-    let clean = [0u32; ExecutionStatus::WORDS];
-    check_status(&word_bytes(&clean)).unwrap();
-    for word in 0..ExecutionStatus::WORDS {
-        let mut bad = clean;
-        bad[word] = 1 << 7;
-        assert!(
-            check_status(&word_bytes(&bad)).is_err(),
-            "word {word} is not checked"
-        );
-    }
-    assert!(check_status(&word_bytes(&clean[1..])).is_err());
 }
 
 #[test]
@@ -531,7 +368,7 @@ fn the_interpreter_runs_every_modelled_width_the_stage_may_run_with() {
 #[test]
 fn the_soak_profiles_run_at_their_devices_widths() {
     let lanes = |stem: &str| {
-        let profile = profile(stem, DevicePolicy::default()).unwrap();
+        let profile = profile(stem).unwrap();
         widths(profile.subgroups().kernel.sizes, None)
             .unwrap()
             .iter()
@@ -539,7 +376,7 @@ fn the_soak_profiles_run_at_their_devices_widths() {
             .collect::<Vec<_>>()
     };
     assert_eq!(lanes("moltenvk-m3"), [32]);
-    assert_eq!(lanes("amd-rdna3-radv"), [32, 64]);
+    assert_eq!(lanes("amd-780m-radv"), [32, 64]);
     assert_eq!(lanes("lavapipe"), [8]);
-    assert_eq!(lanes("vk12-floor"), [8]);
+    assert_eq!(lanes("runtime-floor"), [8]);
 }

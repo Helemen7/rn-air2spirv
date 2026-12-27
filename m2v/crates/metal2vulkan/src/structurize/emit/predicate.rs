@@ -14,9 +14,10 @@
 //!   the loop's per-invocation `brk`/`cont` flags, the next iteration's `live` is `cont`, and after
 //!   the loop `live` is `brk`;
 //! - `Return` and `Unreachable` clear `live` (a returned invocation never becomes live again);
-//! - a block runs through [`CodeEmitter::block_live`]: its instructions only where `live` holds,
-//!   its synchronizations everywhere with `live` as the lane's active flag (every lane is active
-//!   in a block `uniform::Uniformity` proves uniform, where every invocation is live or none is).
+//! - a block's instructions run only where `live` holds ([`CodeEmitter::segment`]), and its
+//!   synchronizations everywhere with `live` as the lane's active flag ([`CodeEmitter::sync`];
+//!   every lane is active in a block `uniform::Uniformity` proves uniform, where every invocation
+//!   is live or none is).
 //!
 //! Every condition and selector is combined with `live` by `OpSelect` (never `OpLogicalAnd`), so
 //! a value a non-live invocation never computed does not reach a branch.
@@ -25,6 +26,12 @@
 //! present invocation may not be live, and, when it can leave itself (`Return`, or a `Break` or
 //! `Continue` of an enclosing loop), with real divergent branches and the same flags instead of
 //! real exits, since a real exit would skip a later synchronization.
+//!
+//! `live` changes only where a construct that is walked begins or ends and where an invocation
+//! leaves. So what runs between two such points and two synchronizations, the stretches of blocks
+//! and the constructs that run as they are ([`Piece`]), stands under one `if live`, where a value
+//! one of them stores in a variable dominates the others' loads of it, and a stretch that emits
+//! nothing takes no guard.
 //!
 //! **Uniform positions.** The walk tracks statically whether every invocation of the workgroup
 //! executes the current point (`all`) and whether every invocation executing it is live
@@ -44,7 +51,7 @@
 
 use std::cell::Cell;
 
-use super::{emit_loop, list, CodeEmitter, Cx};
+use super::{emit_loop, list, CodeEmitter, Cx, Segment};
 use crate::air::ir::BlockId;
 use crate::budget::{Meter, CONSTRUCT_NESTING};
 use crate::error::{Error, Limit};
@@ -52,7 +59,7 @@ use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopCtx, LoopFn, LoopSpec
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, ControlRule};
 use crate::spirv::ids::{Value, VarId};
-use crate::spirv::ir::{BinOp, ConstBits, Constant, MemAccess, Type, UnOp, Unrolling};
+use crate::spirv::ir::{BinOp, MemAccess, Type, UnOp, Unrolling};
 
 use super::super::tree::{Stmt, StmtId, StructTree};
 
@@ -107,7 +114,7 @@ impl Facts {
 /// The facts of the tree of `cx` ([`facts_of`]).
 fn facts<E: CodeEmitter>(cx: &mut Cx<'_, E>) -> Result<Facts, Error> {
     let c = &*cx.c;
-    facts_of(cx.tree, |b| c.syncs(b), cx.meter)
+    facts_of(cx.tree, |b| c.syncs(b), cx.poll.meter)
 }
 
 /// The facts of `tree` (children precede parents in the arena) whose blocks synchronize where
@@ -154,12 +161,13 @@ fn facts_of(
                 }
             }
         }
-        // Construct nesting, parents first.
+        // Construct nesting, parents first. A predicated dispatch runs its arms one after another,
+        // never as switches of switches.
         let mut depth = vec![0u32; n];
         for (id, st) in tree.stmts().rev() {
             meter.tick(1)?;
             let d = depth.get(id.index()).copied().unwrap_or(0);
-            let inner = d.saturating_add(u32::from(super::is_construct(st)));
+            let inner = d.saturating_add(super::constructs(st).min(1));
             if u64::from(inner) > CONSTRUCT_NESTING / 2 {
                 return Err(Error::LimitExceeded(Limit::ConstructNesting));
             }
@@ -184,103 +192,6 @@ fn facts_of(
     }
 }
 
-/// A bound of the SPIR-V words the predicated walk of `tree` (whose blocks synchronize where
-/// `syncs` holds) emits for its statements beyond what the plain walk emits for them, each the
-/// worst case of the code below that emits it. The walk's `Code` statements, one per AIR block,
-/// are charged with the plan (`lower::simd::divergent::extra_words`). The walk visits what
-/// [`walk`] visits: the statements of a sequence and of a one-arm dispatch, and the arms and body
-/// of a statement that synchronizes or escapes; any other statement runs as the plain walk emits
-/// it ([`plain`]), so only its guard counts.
-///
-/// - A statement run as it is ([`plain`]), not a block: its `live` load and `if live` selection.
-/// - `SetSel`, `SetPending`, `ClearPending`: [`W::store_live`]'s `live` load, old value load and
-///   select beside the plain store.
-/// - `Break`, `Continue`: the flag's [`W::store_live`] and the store clearing `live`.
-/// - `Return`, `Unreachable` in a divergent position: the store clearing `live`.
-/// - `If`, `GuardPending`, `Switch`, a dispatch of several arms: the reload of an `If`'s condition
-///   or a `Switch`'s selector (`lower::emit`'s `cond` and `selector`, after a guarded block),
-///   [`matches()`]'s literal constants, comparisons and disjunctions, the negation, and
-///   [`branches_opt`]'s `live` load, per arm the select of its condition and either its `if` (no
-///   synchronization) or its `live` store and reload and their disjunction (with one), and the
-///   final `live` store.
-/// - `Loop`: [`predicated_loop`]'s two flag variables, their first stores and the `live` load, per
-///   iteration the `cont` load, the `live` and `cont` stores, the workgroup vote
-///   (`lower::simd::workgroup::vote`: a scratch access chain, the atomic clear, set and read, three
-///   barriers, the select and the comparison), the negation and the `if` leaving the loop, and
-///   after it the `brk` load and the `live` store.
-pub(crate) fn construct_words(
-    tree: &StructTree,
-    syncs: impl Fn(BlockId) -> bool,
-    meter: &mut Meter,
-) -> Result<u64, Error> {
-    use crate::lower::simd::divergent::{IF, LOAD, STORE};
-    const SELECT: u64 = 6;
-    const NOT: u64 = 4;
-    const OR: u64 = 5;
-    const EQUAL: u64 = 5;
-    const CONSTANT: u64 = 4;
-    const VARIABLE: u64 = 4;
-    const BRANCH: u64 = 2;
-    const STORE_LIVE: u64 = LOAD + LOAD + SELECT;
-    const ARM: u64 = SELECT
-        + if IF > STORE + LOAD + OR {
-            IF
-        } else {
-            STORE + LOAD + OR
-        };
-    const LITERAL: u64 = CONSTANT + EQUAL + OR;
-    const VOTE: u64 = (4 + 2) + 5 + 3 * 4 + SELECT + 7 + 6 + EQUAL;
-    const LOOP: u64 = 2 * VARIABLE
-        + LOAD
-        + 2 * STORE
-        + (LOAD + 2 * STORE + VOTE + NOT + IF + BRANCH)
-        + LOAD
-        + STORE;
-    let f = facts_of(tree, syncs, meter)?;
-    let r = (|| -> Result<u64, Error> {
-        let mut words = 0u64;
-        let mut stack = vec![tree.root()];
-        while let Some(id) = stack.pop() {
-            meter.tick(1)?;
-            let st = tree.stmt(id)?;
-            let walked = f.hot(id) || f.escapes(id);
-            let branches = |arms: u64| LOAD + arms * ARM + STORE;
-            let (own, descend) = match st {
-                Stmt::Seq(_) | Stmt::Code(_) => (0, true),
-                Stmt::Dispatch { arms, .. } if arms.len() == 1 => (0, true),
-                Stmt::SetSel { .. } | Stmt::SetPending(_) | Stmt::ClearPending(_) => {
-                    (STORE_LIVE, false)
-                }
-                Stmt::Break | Stmt::Continue => (STORE_LIVE + STORE + STORE, false),
-                Stmt::Return(_) | Stmt::Unreachable => (STORE, false),
-                _ if !walked => (LOAD + IF, false),
-                // The walk refuses these (`ControlRule::NoCurrentBlock`).
-                Stmt::Block { .. } | Stmt::Jump(_) => (0, true),
-                Stmt::If { .. } => (LOAD + NOT + branches(2), true),
-                Stmt::GuardPending(_) => (NOT + branches(2), true),
-                Stmt::Switch { cases, .. } => {
-                    let literals: u64 = cases.iter().map(|(l, _)| l.len() as u64).sum();
-                    let n = cases.len() as u64;
-                    let lits = LITERAL * literals + OR * n + NOT;
-                    (LOAD + lits + branches(n + 1), true)
-                }
-                Stmt::Dispatch { arms, .. } => {
-                    let n = arms.len() as u64;
-                    ((LITERAL + OR) * n + NOT + branches(n), true)
-                }
-                Stmt::Loop { .. } => (LOOP, true),
-            };
-            words = words.saturating_add(own);
-            if descend {
-                stack.extend(st.children());
-            }
-        }
-        Ok(words)
-    })();
-    meter.release(f.bytes());
-    r
-}
-
 /// The flags and exits of the innermost walked loop.
 #[derive(Clone, Copy, Debug)]
 struct Flags<'l> {
@@ -299,11 +210,7 @@ struct W<'f> {
 
 impl W<'_> {
     fn konst(&self, fb: &mut FunctionBuilder<'_>, v: bool) -> BResult<Value> {
-        let c = fb.module().constant(Constant::Scalar {
-            ty: self.bool_ty,
-            bits: ConstBits(u64::from(v)),
-        })?;
-        fb.module().const_value(c)
+        fb.scalar_value(self.bool_ty, u64::from(v))
     }
 
     fn load(&self, fb: &mut FunctionBuilder<'_>, v: VarId) -> BResult<Value> {
@@ -381,9 +288,9 @@ pub(super) fn walk_root<E: CodeEmitter>(
             // Every invocation that returned in a divergent position ends here.
             cx.c.on_return(None, fb)?;
         }
-        cx.poll(fb)
+        cx.poll.charge(fb)
     })();
-    cx.meter.release(facts.bytes());
+    cx.poll.meter.release(facts.bytes());
     r.map_err(Error::from)
 }
 
@@ -425,6 +332,7 @@ fn walk<E: CodeEmitter>(
     let mut frames: Vec<&[StmtId]> = vec![&root];
     let tree = cx.tree;
     let mut st = Some(st);
+    let mut run: Vec<Piece> = Vec::new();
     while let Some(frame) = frames.last_mut() {
         let Some((&id, rest)) = frame.split_first() else {
             frames.pop();
@@ -453,7 +361,16 @@ fn walk<E: CodeEmitter>(
                 frames.push(arms);
                 Some(now)
             }
+            Stmt::Code(b) if !now.live => {
+                code_live(cx, fb, w, *b, now, &mut run)?;
+                Some(now)
+            }
+            _ if !now.live && !w.facts.hot(id) && !w.facts.escapes(id) => {
+                run.push(Piece::Plain { id, next });
+                Some(now)
+            }
             _ => {
+                guarded(cx, fb, w, &mut run)?;
                 let r = stmt(cx, fb, w, id, s, next, now, flags)?;
                 if !matches!(s, Stmt::Code(_)) {
                     // Values bound inside the statement's constructs do not dominate what follows.
@@ -463,7 +380,105 @@ fn walk<E: CodeEmitter>(
             }
         };
     }
+    guarded(cx, fb, w, &mut run)?;
     Ok(st)
+}
+
+/// What runs as it is for the live invocations, and holds no synchronization.
+#[derive(Clone, Copy, Debug)]
+enum Piece {
+    /// A stretch of a block.
+    Segment(Segment),
+    /// A statement that no invocation leaves early, with the one after it.
+    Plain { id: StmtId, next: Option<StmtId> },
+}
+
+/// Block `b` where some present invocation may not be live: its segments join `run`, and each of
+/// its synchronizations runs everywhere, after what stands before it.
+fn code_live<E: CodeEmitter>(
+    cx: &mut Cx<'_, E>,
+    fb: &mut FunctionBuilder<'_>,
+    w: &W<'_>,
+    b: BlockId,
+    st: St,
+    run: &mut Vec<Piece>,
+) -> BResult<()> {
+    if run.is_empty() {
+        cx.c.forget();
+    }
+    for s in cx.c.segments(b)? {
+        if !s.empty {
+            run.push(Piece::Segment(s));
+        }
+        if s.sync {
+            if !st.all {
+                // A synchronization outside workgroup-uniform control flow: the walk never gets
+                // here.
+                return Err(BuildError::Control(ControlRule::NoCurrentBlock));
+            }
+            guarded(cx, fb, w, run)?;
+            let l = w.load(fb, w.live)?;
+            cx.c.sync(&s, l, fb, &mut cx.poll)?;
+            cx.poll.charge(fb)?;
+        }
+    }
+    Ok(())
+}
+
+/// The pieces of `run`, which it leaves empty, under one `if live`.
+fn guarded<E: CodeEmitter>(
+    cx: &mut Cx<'_, E>,
+    fb: &mut FunctionBuilder<'_>,
+    w: &W<'_>,
+    run: &mut Vec<Piece>,
+) -> BResult<()> {
+    if run.is_empty() {
+        return Ok(());
+    }
+    let l = w.load(fb, w.live)?;
+    let mark = cx.c.mark();
+    let pieces = &*run;
+    fb.if_(
+        cx,
+        l,
+        Box::new(move |fb, cx| {
+            for (i, p) in pieces.iter().enumerate() {
+                if fb.current_block().is_none() {
+                    // A loop without an exit: nothing after it runs.
+                    break;
+                }
+                match (i, pieces.first(), p) {
+                    (0, ..) => {}
+                    // The construct a block's end opens may read the result of the block's last
+                    // synchronization, which stands outside the guard and has no variable.
+                    (1, Some(Piece::Segment(_)), Piece::Plain { .. }) => cx.c.unwind(mark, fb),
+                    // Each piece reads what the ones before it defined from its variables.
+                    _ => cx.c.forget(),
+                }
+                match *p {
+                    Piece::Segment(s) => {
+                        cx.c.segment(&s, fb, &mut cx.poll)?;
+                        cx.poll.charge(fb)?;
+                    }
+                    Piece::Plain { id, next } => plain(cx, fb, id, next)?,
+                }
+            }
+            Ok(if fb.current_block().is_some() {
+                ArmEnd::FallThrough(Vec::new())
+            } else {
+                ArmEnd::Exits
+            })
+        }),
+        None,
+    )?;
+    if matches!(run.as_slice(), [Piece::Segment(_)]) {
+        // What the block bound outside the guard stays.
+        cx.c.unwind(mark, fb);
+    } else {
+        cx.c.forget();
+    }
+    run.clear();
+    Ok(())
 }
 
 /// One statement that is not a sequence.
@@ -480,25 +495,13 @@ fn stmt<E: CodeEmitter>(
 ) -> BResult<Option<St>> {
     let (hot, escapes) = (w.facts.hot(id), w.facts.escapes(id));
     match s {
-        Stmt::Code(b) => code(cx, fb, w, *b, st).map(Some),
-        Stmt::SetSel { sel, value } => {
-            let ptr = cx.sel_ptr(fb, *sel)?;
-            let k = cx.konst(fb, *value)?;
-            w.store_live(fb, st, ptr, k)?;
-            Ok(Some(st))
-        }
-        Stmt::SetPending(label) => {
-            let ptr = cx.pending_ptr(fb)?;
-            let k = cx.konst(fb, label.pending_value())?;
-            w.store_live(fb, st, ptr, k)?;
-            Ok(Some(st))
-        }
-        Stmt::ClearPending(label) => {
-            let (eq, p) = cx.pending_is(fb, label.pending_value())?;
-            let zero = cx.konst(fb, 0)?;
-            let cleared = fb.select(eq, zero, p)?;
-            let ptr = cx.pending_ptr(fb)?;
-            w.store_live(fb, st, ptr, cleared)?;
+        Stmt::Code(b) => {
+            // Every present invocation is live here ([`code_live`] takes the others).
+            if cx.c.syncs(*b) && !st.all {
+                return Err(BuildError::Control(ControlRule::NoCurrentBlock));
+            }
+            cx.c.block(*b, fb, &mut cx.poll)?;
+            cx.poll.charge(fb)?;
             Ok(Some(st))
         }
         Stmt::Break | Stmt::Continue => {
@@ -541,9 +544,9 @@ fn stmt<E: CodeEmitter>(
         // A kernel returns no value; a value returned in a divergent position has nowhere to go.
         Stmt::Return(Some(_)) => Err(BuildError::Control(ControlRule::ReturnType)),
         _ if !hot && !escapes => {
-            // Runs as it is, where live. A loop without an exit leaves no block open where every
-            // present invocation runs it.
-            plain(cx, fb, w, id, s, next, st)?;
+            // Runs as it is, every present invocation live. A loop without an exit leaves no block
+            // open.
+            plain(cx, fb, id, next)?;
             Ok(fb.current_block().map(|_| st))
         }
         Stmt::If {
@@ -604,74 +607,29 @@ fn stmt<E: CodeEmitter>(
         Stmt::Loop { body, unrolling } => {
             predicated_loop(cx, fb, w, id, (*body, *unrolling), next, st)
         }
-        Stmt::Seq(_) | Stmt::Block { .. } | Stmt::Jump(_) => {
-            Err(BuildError::Control(ControlRule::NoCurrentBlock))
-        }
+        // The walk opens the first; the next two exist before the tree is lowered alone; the rest
+        // are never hot and never escape.
+        Stmt::Seq(_)
+        | Stmt::Block { .. }
+        | Stmt::Jump(_)
+        | Stmt::SetSel { .. }
+        | Stmt::SetPending(_)
+        | Stmt::ClearPending(_) => Err(BuildError::Control(ControlRule::NoCurrentBlock)),
     }
 }
 
-/// Block `b` from state `st`.
-fn code<E: CodeEmitter>(
-    cx: &mut Cx<'_, E>,
-    fb: &mut FunctionBuilder<'_>,
-    w: &W<'_>,
-    b: BlockId,
-    st: St,
-) -> BResult<St> {
-    let syncs = cx.c.syncs(b);
-    if syncs && !st.all {
-        // A synchronization outside workgroup-uniform control flow: the walk never gets here.
-        return Err(BuildError::Control(ControlRule::NoCurrentBlock));
-    }
-    if st.live {
-        cx.c.block(b, fb)?;
-    } else {
-        let l = w.load(fb, w.live)?;
-        cx.c.block_live(b, Some(l), fb)?;
-    }
-    cx.poll(fb)?;
-    Ok(st)
-}
-
-/// A statement without synchronization or escape, run as the plain walk emits it, guarded by
-/// `live` where some present invocation may not be live.
+/// A statement without synchronization or escape, run as the plain walk emits it.
 fn plain<E: CodeEmitter>(
     cx: &mut Cx<'_, E>,
     fb: &mut FunctionBuilder<'_>,
-    w: &W<'_>,
     id: StmtId,
-    s: &Stmt,
     next: Option<StmtId>,
-    st: St,
 ) -> BResult<()> {
-    if let Stmt::Code(b) = s {
-        return code(cx, fb, w, *b, st).map(|_| ());
+    match cx.tree.stmt(id) {
+        // A loop takes the exit selector of the dispatch after it (P5).
+        Ok(Stmt::Loop { body, unrolling }) => emit_loop(cx, fb, *body, *unrolling, next),
+        _ => list(cx, fb, id, None),
     }
-    let run = move |fb: &mut FunctionBuilder<'_>, cx: &mut Cx<'_, E>| -> BResult<()> {
-        match cx.tree.stmt(id) {
-            // A loop takes the exit selector of the dispatch after it (P5).
-            Ok(Stmt::Loop { body, unrolling }) => emit_loop(cx, fb, *body, *unrolling, next),
-            _ => list(cx, fb, id, None),
-        }
-    };
-    if st.live {
-        return run(fb, cx);
-    }
-    let l = w.load(fb, w.live)?;
-    fb.if_(
-        cx,
-        l,
-        Box::new(move |fb, cx| {
-            run(fb, cx)?;
-            Ok(if fb.current_block().is_some() {
-                ArmEnd::FallThrough(Vec::new())
-            } else {
-                ArmEnd::Exits
-            })
-        }),
-        None,
-    )?;
-    Ok(())
 }
 
 /// A walked arm of a real construct, recording its end state in `end`.
@@ -777,11 +735,7 @@ fn matches<E: CodeEmitter>(
         Some(h) => fb.unary(UnOp::LogicalNot, h)?,
         None => {
             let b = fb.module().ty(Type::Bool)?;
-            let c = fb.module().constant(Constant::Scalar {
-                ty: b,
-                bits: ConstBits(1),
-            })?;
-            fb.module().const_value(c)?
+            fb.scalar_value(b, 1)?
         }
     };
     out.push((none, default));

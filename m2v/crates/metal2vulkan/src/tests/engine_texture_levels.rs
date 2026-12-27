@@ -3,7 +3,7 @@
 //! A storage slot read, written, slice-written, or size-queried at a level other than the
 //! constant 0 is declared as its level views: an array of single-level storage views, element
 //! `i` the bound texture's level `i` and every element past its last level the neutral, as many
-//! elements as the device's largest texture of the slot's type has levels. The binder pushes the
+//! elements as the device's largest texture of the slot's type has levels. The consumer pushes the
 //! bound level count (`PushField::TextureLevels`), which also answers `get_num_mip_levels` of a
 //! storage texture. A write at a level past the count is out of bounds and dropped, as Metal
 //! ignores it (MSL 4.1 §6.13); a read there is Metal's out-of-bounds texel, zero components with
@@ -12,85 +12,43 @@
 //! texture's level count is always 0.
 //!
 //! The fixtures (`validation/fixtures/public/engine/txt_level_*.metal`) run on the CPU
-//! interpreter's image model with the views bound as the binder binds them, in both scheduling
-//! orders; every compiled module passes `spirv-val` under its profile (`G-val`). The binder
-//! itself is checked end to end on two devices: the plan's level views and pushed count drive the
-//! interpreter run.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
+//! interpreter's image model with the views bound as the consumer binds them, in both scheduling
+//! orders; every compiled module passes `spirv-val` under its profile .
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::air::intrinsics::ImageDim;
-use crate::bind::{BindState, BoundBuffer, BoundTexture, Dispatch, StageTable, TextureFacts};
-use crate::bind::{BindingPlan, FieldLocation, PlanDiagnostic, WriteSource};
-use crate::budget::Budget;
-use crate::device::profile::{Containment, DeviceProfile, GuestIsolation};
+use crate::device::profile::DeviceProfile;
 use crate::device::requirements::VkFeature;
 use crate::device::requirements::VkLimit;
-use crate::device::{ContainmentPolicy, Device, DeviceDescription, DevicePolicy};
-use crate::error::{BindError, Capability, Error, Feature, LowerFamily, Unsupported};
-use crate::library::{FunctionArtifact, Library};
+use crate::error::{
+    Capability, Cause, Error, Feature, IdentityCause, LowerFamily, Needs, Unsupported,
+};
+use crate::library::FunctionArtifact;
 use crate::lower::select::Plan;
 use crate::lower::texture::max_levels;
-use crate::metal::{PixelFormat, TextureType, TextureUsage};
+use crate::metal::resource_word::TextureWord;
+use crate::metal::PixelFormat;
 use crate::pipeline::facts::RuntimeFact;
-use crate::pipeline::interface::PushLoc;
-use crate::pipeline::layout::BindingSource;
-use crate::pipeline::sym::{
-    Axis, PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, SpecKey, Stage,
-};
+use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, SlotRef, SpecKey, Stage};
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, profile, typed_module, AssembleError,
-};
-use crate::pipeline::{
-    ComputePipeline, ComputePipelineDescriptor, FunctionDescriptor, StageSource,
+    compile, engine_fixture, le_words, link_and_validate, llvm_assemble_text, profile,
+    profile_without, texture_ref, texture_slot, typed_module, uses, DATALAYOUT,
 };
 use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Order, Resources};
 use crate::spirv::ir::TypedModule;
 use crate::spirv::testing::committed_profiles;
+use crate::spirv::testing::threadgroup_profiles;
+use crate::tests::identity_harness;
 
 // ---- Harness ----
 
-fn fixture(stem: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{stem}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {stem}.ll: {why}"),
-    }
-}
-
-const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
-
 /// A synthetic kernel's bitcode.
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+fn assemble(body: &str) -> Vec<u8> {
     let text = format!(
         "target datalayout = \"{DATALAYOUT}\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n{body}"
     );
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-texture-levels-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, &text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
+    llvm_assemble_text(&text)
 }
 
 /// The refusal of a dynamic level on a device that cannot index storage-image arrays by a
@@ -110,8 +68,26 @@ fn is(e: &Error, want: &Unsupported) -> bool {
     matches!(e, Error::Unsupported(u) if (&u.feature, &u.needs) == (&want.feature, &want.needs))
 }
 
-/// The module of `entry` on `p`, compiled and validated (L3), or `None` when `p` needs a runtime
-/// input for it (a storage format) or cannot index the level views by a dynamic level.
+/// Whether `e` refuses a stage's level views past the device's storage images a stage
+/// (`maxPerStageDescriptorStorageImages`: the runtime's floor has Vulkan's minimum, 4, fewer than
+/// the levels of its largest texture).
+fn too_few_storage_images(e: &Error) -> bool {
+    let limit = |c: &Capability| {
+        matches!(
+            c,
+            Capability::Limit {
+                limit: VkLimit::MaxPerStageDescriptorStorageImages,
+                ..
+            }
+        )
+    };
+    matches!(e, Error::Unsupported(u) if u.feature == Feature::DescriptorCount
+        && matches!(&u.needs, Needs::AnyOf(alts) if alts.iter().flatten().any(limit)))
+}
+
+/// The module of `entry` on `p`, compiled and validated (L3), or `None` when `p` cannot read a
+/// storage texture without its format (`IdentityCause::StorageTextureFormat`), cannot index the
+/// level views by a dynamic level, or has fewer storage images a stage than they take.
 fn module(bc: &[u8], entry: &str, stem: &str, p: &DeviceProfile) -> Option<(Plan, TypedModule)> {
     match typed_module(bc, entry, p) {
         Ok(m) => {
@@ -119,36 +95,25 @@ fn module(bc: &[u8], entry: &str, stem: &str, p: &DeviceProfile) -> Option<(Plan
             link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: {entry}: L3: {e}"));
             Some(m)
         }
-        Err(Error::NeedsInput(_)) => None,
+        Err(Error::Unsupported(u))
+            if u.cause == Some(Cause::Identity(IdentityCause::StorageTextureFormat)) =>
+        {
+            None
+        }
         Err(e) if is(&e, &no_non_uniform()) && !non_uniform(p) => None,
+        Err(e) if too_few_storage_images(&e) => None,
         Err(e) => panic!("{stem}: {entry}: {e}"),
-    }
-}
-
-fn texture(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Texture,
-        index,
-    }
-}
-
-fn tslot(index: u32) -> SlotRef {
-    SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Texture,
-        index,
     }
 }
 
 /// A texel the kernels never write.
 const POISON: [u32; 4] = [0xDEAD_0001, 0xDEAD_0002, 0xDEAD_0003, 0xDEAD_0004];
 
-/// The `n` level views of slot `index` as the binder binds them: element `i < levels` is level
+/// The `n` level views of slot `index` as the consumer binds them: element `i < levels` is level
 /// `i` of an `extent` texture of `layers` layers alone, every later element the 1x1 neutral.
 /// Every texel holds [`POISON`].
 fn views(index: u32, extent: [u32; 3], layers: u32, levels: u32, n: u32) -> Vec<Image> {
-    let whole = Image::new(texture(index), extent, layers, levels, 1);
+    let whole = Image::new(texture_slot(index), extent, layers, levels, 1);
     (0..n)
         .map(|i| {
             let e = if i < levels {
@@ -156,7 +121,7 @@ fn views(index: u32, extent: [u32; 3], layers: u32, levels: u32, n: u32) -> Vec<
             } else {
                 [1, 1, 1]
             };
-            let mut img = Image::new(texture(index), e, layers, 1, 1).at_element(i);
+            let mut img = Image::new(texture_slot(index), e, layers, 1, 1).at_element(i);
             img.texels.fill(POISON);
             img
         })
@@ -164,14 +129,16 @@ fn views(index: u32, extent: [u32; 3], layers: u32, levels: u32, n: u32) -> Vec<
 }
 
 /// One dispatch: `[[buffer(i)]]` holds `buffers[i]`, slot `s` has level count `n` for each
-/// `(s, n)` of `levels`, `grid` threadgroups of `local` threads, and `spec` beyond the local
-/// size.
+/// `(s, n)` of `levels`, `grid` threadgroups of `local` threads, `spec` beyond the local size,
+/// and every texture's resource ID carrying `word` (by default a four-channel format's, whose
+/// out-of-bounds alpha is 0).
 struct Run<'a> {
     buffers: &'a [Vec<u8>],
     levels: &'a [(u32, u32)],
     grid: [u32; 3],
     local: [u32; 3],
     spec: &'a [(SpecKey, u64)],
+    word: u32,
 }
 
 impl Run<'_> {
@@ -182,30 +149,43 @@ impl Run<'_> {
             grid,
             local: [1, 1, 1],
             spec: &[],
+            word: identity_harness::word(PixelFormat::RGBA32Float),
         }
     }
 }
 
-/// The push bytes of `plan`: each slot's level count at its field, every bind offset 0.
-fn push_bytes(plan: &Plan, levels: &[(u32, u32)]) -> Vec<u8> {
-    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        match (f.field, f.loc) {
-            (PushField::TextureLevels(slot), PushLoc::Push { offset }) => {
-                let n = levels
-                    .iter()
-                    .find(|(s, _)| *s == slot.index)
-                    .map(|(_, n)| *n)
-                    .unwrap_or_else(|| panic!("no level count for {slot:?}"));
-                push[offset as usize..offset as usize + 4].copy_from_slice(&n.to_le_bytes());
-            }
-            (PushField::SlotBindOffset(_) | PushField::DispatchRegion, PushLoc::Push { .. }) => {}
-            // A bound value read as data, which the interpreter writes from `spec`.
-            (PushField::Specialized(_), PushLoc::Push { .. }) => {}
-            other => panic!("unexpected push field {other:?}"),
+/// The push bytes of `plan`: each slot's level count at its field, its level views' first
+/// element `placed.base` names, the size of its level 0, and the fields `identity_harness::fills` names, over `buffers`
+/// and the resource IDs `ids`.
+fn push_bytes(
+    plan: &Plan,
+    levels: &[(u32, u32)],
+    placed: &identity_harness::Placed,
+    buffers: &[Buffer],
+    ids: &BTreeMap<SlotRef, u64>,
+) -> Vec<u8> {
+    super::identity_harness::push_block(plan, |field| match field {
+        PushField::TextureLevels(slot) => {
+            let n = levels
+                .iter()
+                .find(|(s, _)| *s == slot.index)
+                .map(|(_, n)| *n)
+                .unwrap_or_else(|| panic!("no level count for {slot:?}"));
+            Some(n.to_le_bytes().to_vec())
         }
-    }
-    push
+        PushField::TextureLevelBase(slot) => {
+            let base = placed.base.get(&slot.index).copied().unwrap_or(0);
+            Some(base.to_le_bytes().to_vec())
+        }
+        PushField::TextureSize(slot) => Some(placed.size(slot.index).to_le_bytes().to_vec()),
+        field if identity_harness::fills(field) => Some(
+            identity_harness::field(field, buffers, ids)
+                .expect("filled")
+                .to_vec(),
+        ),
+        PushField::DispatchRegion => Some(vec![0; 32]),
+        _ => None,
+    })
 }
 
 /// Run `m` in both scheduling orders (which must agree): the buffers and images after.
@@ -216,15 +196,9 @@ fn run(
     images: &[Image],
 ) -> Result<(Vec<Vec<u8>>, Vec<Image>), String> {
     let mut spec = BTreeMap::new();
-    for (axis, n) in [Axis::X, Axis::Y, Axis::Z].into_iter().zip(r.local) {
-        spec.insert(SpecKey::LocalSize(axis), u64::from(n));
-    }
-    spec.insert(
-        SpecKey::FlatLocalSize,
-        u64::from(r.local.iter().product::<u32>()),
-    );
+    spec.extend(crate::pipeline::threadgroup_constants(r.local));
     spec.extend(r.spec.iter().copied());
-    let buffers: Vec<Buffer> = r
+    let mut buffers: Vec<Buffer> = r
         .buffers
         .iter()
         .enumerate()
@@ -238,9 +212,13 @@ fn run(
             bytes: b.clone(),
         })
         .collect();
+    identity_harness::address(&mut buffers);
+    let placed = identity_harness::place(plan, images);
+    let ids = placed.ids(Stage::Kernel, |_| r.word);
+    let push = push_bytes(plan, r.levels, &placed, &buffers, &ids);
     let res = Resources {
         buffers,
-        push: push_bytes(plan, r.levels),
+        push,
         spec,
     };
     let mut outs = Vec::new();
@@ -250,9 +228,9 @@ fn run(
             order,
             ..Config::default()
         };
-        let (o, imgs) =
-            run_with_images(m, &cfg, res.clone(), images.to_vec()).map_err(|e| format!("{e:?}"))?;
-        outs.push((o.buffers, imgs));
+        let (o, imgs) = run_with_images(m, &cfg, res.clone(), placed.images.clone())
+            .map_err(|e| format!("{e:?}"))?;
+        outs.push((o.buffers, placed.unplace(imgs)));
     }
     assert_eq!(outs[0], outs[1], "scheduling orders disagree");
     Ok(outs.swap_remove(0))
@@ -268,15 +246,6 @@ fn lod_bytes(lod: u32) -> Vec<u8> {
 
 fn fl(x: f32) -> u32 {
     x.to_bits()
-}
-
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
 }
 
 /// Every texel of `img` (`layer`, `(x, y)`) is `want(layer, x, y)`.
@@ -296,10 +265,6 @@ fn texels(img: &Image, want: impl Fn(u32, u32, u32) -> [u32; 4], what: &str) {
     }
 }
 
-fn uses(a: &FunctionArtifact, name: &str) -> u32 {
-    a.strategies.entries.get(name).map_or(0, |u| u.uses)
-}
-
 // ---- Writes, queries, reads, slices ----
 
 /// `txt_level_write`: a `texture2d<half, write>` written at `gid` of the level `buffer(0)` holds.
@@ -307,9 +272,7 @@ fn uses(a: &FunctionArtifact, name: &str) -> u32 {
 /// (3, and 0 of the unbound slot whose count is 0) writes nothing.
 #[test]
 fn a_write_lands_on_its_level_alone() {
-    let Some(bc) = fixture("txt_level_write") else {
-        return;
-    };
+    let bc = engine_fixture("txt_level_write");
     let (mut ran, mut refused) = (0, 0);
     for (stem, p) in committed_profiles().expect("profiles") {
         let Some((plan, m)) = module(&bc, "txt_level_write", &stem, &p) else {
@@ -349,7 +312,7 @@ fn a_write_lands_on_its_level_alone() {
         assert_eq!(out, imgs, "{stem}: the neutral is not written");
         ran += 1;
     }
-    assert!(ran > 0 && refused > 0, "ran {ran}, refused {refused}");
+    assert!(ran > 0, "ran {ran}, refused {refused}");
 }
 
 /// `txt_level_queries`: `get_num_mip_levels` of a storage texture reads the pushed count (of a 2D
@@ -358,9 +321,7 @@ fn a_write_lands_on_its_level_alone() {
 /// too; a slot bound to nothing answers its neutral's.
 #[test]
 fn storage_level_queries_read_the_bound_levels() {
-    let Some(bc) = fixture("txt_level_queries") else {
-        return;
-    };
+    let bc = engine_fixture("txt_level_queries");
     let mut ran = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let Some((plan, m)) = module(&bc, "txt_level_queries", &stem, &p) else {
@@ -372,12 +333,12 @@ fn storage_level_queries_read_the_bound_levels() {
             if t.1 == 0 {
                 imgs = views(0, [1, 1, 1], 1, 0, n);
             }
-            imgs.push(Image::new(texture(1), [2, 2, 1], 6, c.max(1), 1));
+            imgs.push(Image::new(texture_slot(1), [2, 2, 1], 6, c.max(1), 1));
             let bufs = [lod_bytes(lod), vec![0; 16]];
             let counts = [(0, t.1), (1, c)];
             let r = Run::new(&bufs, &counts, [1, 1, 1]);
             let (out, _) = run(&plan, &m, &r, &imgs).unwrap_or_else(|e| panic!("{stem}: {e}"));
-            words(&out[1])
+            le_words(&out[1])
         };
         assert_eq!(at(0, (8, 3), 2), [3, 8, 4, 2], "{stem} lod 0");
         assert_eq!(at(1, (8, 3), 2), [3, 4, 2, 2], "{stem} lod 1");
@@ -402,9 +363,7 @@ fn storage_level_queries_read_the_bound_levels() {
 /// on that face of that level's view.
 #[test]
 fn a_cube_write_lands_on_the_face_of_its_level() {
-    let Some(bc) = fixture("txt_level_cube_write") else {
-        return;
-    };
+    let bc = engine_fixture("txt_level_cube_write");
     let mut ran = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let Some((plan, m)) = module(&bc, "txt_level_cube_write", &stem, &p) else {
@@ -441,9 +400,7 @@ fn a_cube_write_lands_on_the_face_of_its_level() {
 /// `a_read_at_a_missing_level_is_metals_out_of_bounds_texel`'s).
 #[test]
 fn a_read_write_texture_reads_and_writes_its_level() {
-    let Some(bc) = fixture("txt_level_read_write") else {
-        return;
-    };
+    let bc = engine_fixture("txt_level_read_write");
     let mut ran = 0;
     let seed = |e: u32, x: u32, y: u32| [fl((10 * e + x) as f32), fl(y as f32), fl(0.0), fl(1.0)];
     for (stem, p) in committed_profiles().expect("profiles") {
@@ -489,11 +446,9 @@ fn a_read_write_texture_reads_and_writes_its_level() {
 /// lands on that level alone; past the count it is dropped.
 #[test]
 fn a_slice_lands_on_its_level() {
-    let Some(bc) = fixture("txt_level_slice") else {
-        return;
-    };
+    let bc = engine_fixture("txt_level_slice");
     let mut ran = 0;
-    for (stem, p) in committed_profiles().expect("profiles") {
+    for (stem, p) in threadgroup_profiles().expect("profiles") {
         let Some((plan, m)) = module(&bc, "txt_level_slice", &stem, &p) else {
             continue;
         };
@@ -675,67 +630,36 @@ declare { <4 x float>, i8 } @air.read_texture_cube.v4f32(ptr addrspace(1), ptr a
 !21 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texturecube<float, read_write>", !"air.arg_name", !"t"}
 "#;
 
-/// `stem` with the robustness features in `drop` removed.
-fn without(stem: &str, drop: &[VkFeature]) -> DeviceProfile {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    for f in drop {
-        desc.features.remove(f);
-    }
-    Device::new(desc, DevicePolicy::default())
-        .expect("device")
-        .profile()
-        .clone()
-}
-
-/// How a profile contains an image read out of bounds: the device reads Metal's texel
-/// (`robustImageAccess2`), the shader checks reads under `robustImageAccess` alone, the shader
-/// checks reads with no robustness, or nothing is contained (`ContainmentPolicy::UnsafeOff`).
+/// How a profile bounds an image read out of bounds: the device reads Metal's texel
+/// (`robustImageAccess2`), the shader checks reads under `robustImageAccess` alone, or the shader
+/// checks reads with no robustness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Class {
     Device,
     ShaderReads,
     Shader,
-    Off,
 }
 
 /// Every committed profile, `moltenvk-m3` without `robustImageAccess2`, `moltenvk-m3` and
-/// `lavapipe` without any robustness (as `src/tests/engine_texture_oob.rs` runs them), and
-/// `moltenvk-m3` and `lavapipe` without containment, with each one's class.
+/// `lavapipe` without any robustness (as `src/tests/engine_texture_oob.rs` runs them), with each
+/// one's class.
 fn classed_profiles() -> Vec<(String, DeviceProfile, Class)> {
     let mut out = committed_profiles().expect("profiles");
     out.push((
         "moltenvk-m3 robust1".into(),
-        without("moltenvk-m3", &[VkFeature::RobustImageAccess2]),
+        profile_without("moltenvk-m3", &[VkFeature::RobustImageAccess2]).expect("profile"),
     ));
-    let all = [
-        VkFeature::RobustImageAccess,
-        VkFeature::RobustImageAccess2,
-        VkFeature::RobustBufferAccess,
-        VkFeature::RobustBufferAccess2,
-    ];
-    for stem in ["moltenvk-m3", "lavapipe"] {
-        out.push((format!("{stem} unrobust"), without(stem, &all)));
-    }
-    let unsafe_off = DevicePolicy {
-        containment: ContainmentPolicy::UnsafeOff,
-        isolation: GuestIsolation::Off,
-        ..Default::default()
-    };
+    let all = [VkFeature::RobustImageAccess, VkFeature::RobustImageAccess2];
     for stem in ["moltenvk-m3", "lavapipe"] {
         out.push((
-            format!("{stem} unsafe-off"),
-            profile(stem, unsafe_off).expect("profile"),
+            format!("{stem} unrobust"),
+            profile_without(stem, &all).expect("profile"),
         ));
     }
     out.into_iter()
         .map(|(stem, p)| {
             let f = p.fields();
-            let class = match f.containment {
-                Containment::UnsafeOff => Class::Off,
+            let class = match () {
                 _ if f.images.robust_image_access2 => Class::Device,
                 _ if f.images.robust_image_access => Class::ShaderReads,
                 _ => Class::Shader,
@@ -777,7 +701,7 @@ impl Lanes {
 }
 
 /// A level read's texture: its type, its level-0 extent and layers, and the layers of the
-/// neutral the binder binds past its last level (one per view layer: 6 for a cube's 2D-array
+/// neutral the consumer binds past its last level (one per view layer: 6 for a cube's 2D-array
 /// view).
 #[derive(Clone, Copy, Debug)]
 struct Tex {
@@ -821,12 +745,12 @@ fn seeded_views(
     n: u32,
     robust: Option<[u32; 4]>,
 ) -> Vec<Image> {
-    let whole = Image::new(texture(0), tex.extent, tex.layers, levels.max(1), 1);
+    let whole = Image::new(texture_slot(0), tex.extent, tex.layers, levels.max(1), 1);
     (0..n)
         .map(|e| {
             let mut img = if e < levels {
-                let mut img =
-                    Image::new(texture(0), whole.level_extent(e), tex.layers, 1, 1).at_element(e);
+                let mut img = Image::new(texture_slot(0), whole.level_extent(e), tex.layers, 1, 1)
+                    .at_element(e);
                 let [w, h, d] = img.extent;
                 for layer in 0..tex.layers {
                     for z in 0..d {
@@ -841,7 +765,7 @@ fn seeded_views(
                 img
             } else {
                 let mut img =
-                    Image::new(texture(0), [1, 1, 1], tex.neutral_layers, 1, 1).at_element(e);
+                    Image::new(texture_slot(0), [1, 1, 1], tex.neutral_layers, 1, 1).at_element(e);
                 img.texels.fill(POISON);
                 img
             };
@@ -851,18 +775,16 @@ fn seeded_views(
         .collect()
 }
 
-/// A thread's `p[i]`, the texel its read takes (level, layer, `xyz`; `None`: Metal's read is out
-/// of bounds), and whether every coordinate is inside each element the read can reach (only
-/// those rows run without containment, where nothing contains a coordinate).
+/// A thread's `p[i]` and the texel its read takes (level, layer, `xyz`; `None`: Metal's read is out
+/// of bounds).
 #[derive(Clone, Copy, Debug)]
 struct Row {
     p: [u32; 4],
     at: Option<(u32, u32, [u32; 3])>,
-    inside: bool,
 }
 
-fn row(p: [u32; 4], at: Option<(u32, u32, [u32; 3])>, inside: bool) -> Row {
-    Row { p, at, inside }
+fn row(p: [u32; 4], at: Option<(u32, u32, [u32; 3])>) -> Row {
+    Row { p, at }
 }
 
 /// A level-read kernel: its entry, texel class, whether it observes its alpha, its texture, and
@@ -881,22 +803,19 @@ fn cases_2d(n: u32) -> Vec<(u32, Vec<Row>)> {
         (
             3,
             vec![
-                row([1, 2, 0, 0], Some((0, 0, [1, 2, 0])), true),
-                row([1, 1, 1, 0], Some((1, 0, [1, 1, 0])), true),
-                row([0, 0, 2, 0], Some((2, 0, [0, 0, 0])), true),
-                row([0, 0, 3, 0], None, true),
-                row([1, 0, 5, 0], None, false),
-                row([0, 0, n - 1, 0], None, true),
-                row([0, 0, u32::MAX, 0], None, true),
-                row([3, 3, 7, 0], None, false),
-                row([4, 0, 0, 0], None, false),
-                row([1, 1, 2, 0], None, false),
+                row([1, 2, 0, 0], Some((0, 0, [1, 2, 0]))),
+                row([1, 1, 1, 0], Some((1, 0, [1, 1, 0]))),
+                row([0, 0, 2, 0], Some((2, 0, [0, 0, 0]))),
+                row([0, 0, 3, 0], None),
+                row([1, 0, 5, 0], None),
+                row([0, 0, n - 1, 0], None),
+                row([0, 0, u32::MAX, 0], None),
+                row([3, 3, 7, 0], None),
+                row([4, 0, 0, 0], None),
+                row([1, 1, 2, 0], None),
             ],
         ),
-        (
-            0,
-            vec![row([0, 0, 0, 0], None, true), row([0, 0, 1, 0], None, true)],
-        ),
+        (0, vec![row([0, 0, 0, 0], None), row([0, 0, 1, 0], None)]),
     ]
 }
 
@@ -906,17 +825,11 @@ fn cases_level_two(_: u32) -> Vec<(u32, Vec<Row>)> {
         (
             3,
             vec![
-                row([0, 0, 0, 0], Some((2, 0, [0, 0, 0])), true),
-                row([1, 0, 0, 0], None, false),
+                row([0, 0, 0, 0], Some((2, 0, [0, 0, 0]))),
+                row([1, 0, 0, 0], None),
             ],
         ),
-        (
-            2,
-            vec![
-                row([0, 0, 0, 0], None, true),
-                row([1, 1, 0, 0], None, false),
-            ],
-        ),
+        (2, vec![row([0, 0, 0, 0], None), row([1, 1, 0, 0], None)]),
     ]
 }
 
@@ -926,23 +839,17 @@ fn cases_array(n: u32) -> Vec<(u32, Vec<Row>)> {
         (
             3,
             vec![
-                row([1, 2, 1, 0], Some((0, 1, [1, 2, 0])), true),
-                row([1, 1, 0, 1], Some((1, 0, [1, 1, 0])), true),
-                row([0, 0, 1, 2], Some((2, 1, [0, 0, 0])), true),
-                row([0, 0, 1, 3], None, true),
-                row([0, 0, 0, n - 1], None, true),
-                row([0, 0, 1, u32::MAX], None, true),
-                row([0, 0, 2, 0], None, false),
-                row([2, 1, 5, 4], None, false),
+                row([1, 2, 1, 0], Some((0, 1, [1, 2, 0]))),
+                row([1, 1, 0, 1], Some((1, 0, [1, 1, 0]))),
+                row([0, 0, 1, 2], Some((2, 1, [0, 0, 0]))),
+                row([0, 0, 1, 3], None),
+                row([0, 0, 0, n - 1], None),
+                row([0, 0, 1, u32::MAX], None),
+                row([0, 0, 2, 0], None),
+                row([2, 1, 5, 4], None),
             ],
         ),
-        (
-            0,
-            vec![
-                row([0, 0, 0, 0], None, true),
-                row([0, 0, 1, 1], None, false),
-            ],
-        ),
+        (0, vec![row([0, 0, 0, 0], None), row([0, 0, 1, 1], None)]),
     ]
 }
 
@@ -952,19 +859,16 @@ fn cases_3d(n: u32) -> Vec<(u32, Vec<Row>)> {
         (
             3,
             vec![
-                row([1, 2, 3, 0], Some((0, 0, [1, 2, 3])), true),
-                row([1, 1, 1, 1], Some((1, 0, [1, 1, 1])), true),
-                row([0, 0, 0, 2], Some((2, 0, [0, 0, 0])), true),
-                row([0, 0, 0, 3], None, true),
-                row([0, 0, 0, n - 1], None, true),
-                row([0, 0, 1, 2], None, false),
-                row([3, 3, 3, 9], None, false),
+                row([1, 2, 3, 0], Some((0, 0, [1, 2, 3]))),
+                row([1, 1, 1, 1], Some((1, 0, [1, 1, 1]))),
+                row([0, 0, 0, 2], Some((2, 0, [0, 0, 0]))),
+                row([0, 0, 0, 3], None),
+                row([0, 0, 0, n - 1], None),
+                row([0, 0, 1, 2], None),
+                row([3, 3, 3, 9], None),
             ],
         ),
-        (
-            0,
-            vec![row([0, 0, 0, 0], None, true), row([0, 0, 0, 2], None, true)],
-        ),
+        (0, vec![row([0, 0, 0, 0], None), row([0, 0, 0, 2], None)]),
     ]
 }
 
@@ -974,19 +878,16 @@ fn cases_cube(n: u32) -> Vec<(u32, Vec<Row>)> {
         (
             3,
             vec![
-                row([1, 2, 5, 0], Some((0, 5, [1, 2, 0])), true),
-                row([1, 1, 3, 1], Some((1, 3, [1, 1, 0])), true),
-                row([0, 0, 0, 2], Some((2, 0, [0, 0, 0])), true),
-                row([0, 0, 4, 3], None, true),
-                row([0, 0, 2, n - 1], None, true),
-                row([0, 0, 2, u32::MAX], None, true),
-                row([1, 0, 1, 2], None, false),
+                row([1, 2, 5, 0], Some((0, 5, [1, 2, 0]))),
+                row([1, 1, 3, 1], Some((1, 3, [1, 1, 0]))),
+                row([0, 0, 0, 2], Some((2, 0, [0, 0, 0]))),
+                row([0, 0, 4, 3], None),
+                row([0, 0, 2, n - 1], None),
+                row([0, 0, 2, u32::MAX], None),
+                row([1, 0, 1, 2], None),
             ],
         ),
-        (
-            0,
-            vec![row([0, 0, 3, 0], None, true), row([0, 0, 0, 1], None, true)],
-        ),
+        (0, vec![row([0, 0, 3, 0], None), row([0, 0, 0, 1], None)]),
     ]
 }
 
@@ -1050,14 +951,10 @@ const LEVEL_READ_KERNELS: [LevelRead; 7] = [
 /// observed and on none where it is not. 2D, 2D-array, 3D, and cube textures are read at a dynamic
 /// level (at the count, past it, at the views' last element, at `u32::MAX`, and with nothing
 /// bound), and a 2D texture at the constant level 2 (a 2-level texture's neutral). Coordinates past
-/// an existing level stay as before; without containment only rows whose coordinates are inside
-/// every element they can reach run.
+/// an existing level stay as before.
 #[test]
 fn a_read_at_a_missing_level_is_metals_out_of_bounds_texel() {
-    let Some(bc) = assemble("level_reads", LEVEL_READS) else {
-        return;
-    };
-    let fact = RuntimeFact::OutOfBoundsAlpha { slot: tslot(0) };
+    let bc = assemble(LEVEL_READS);
     let mut ran: BTreeMap<&str, Vec<Class>> = BTreeMap::new();
     for (stem, p, class) in classed_profiles() {
         for k in &LEVEL_READ_KERNELS {
@@ -1076,18 +973,13 @@ fn a_read_at_a_missing_level_is_metals_out_of_bounds_texel() {
             };
             let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{stem}: {entry}: {e}"));
             link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: {entry}: L3: {e}"));
-            assert_eq!(plan.facts.contains(&fact), k.observed, "{stem}: {entry}");
             let n = max_levels(&p, k.tex.dim);
             for (levels, rows) in (k.cases)(n) {
-                let rows: Vec<Row> = rows
-                    .into_iter()
-                    .filter(|r| class != Class::Off || r.inside)
-                    .collect();
                 for alpha in [0, k.lanes.one()] {
                     let robust = match class {
                         Class::Device => Some([0, 0, 0, alpha]),
                         Class::ShaderReads => Some([0xDEAD_BEEF; 4]),
-                        Class::Shader | Class::Off => None,
+                        Class::Shader => None,
                     };
                     let imgs = seeded_views(k.lanes, k.tex, levels, n, robust);
                     let p_rows: Vec<u8> = rows
@@ -1097,11 +989,11 @@ fn a_read_at_a_missing_level_is_metals_out_of_bounds_texel() {
                         .collect();
                     let bufs = [p_rows, vec![0; 16 * rows.len()]];
                     let counts = [(0, levels)];
-                    let spec = [(SpecKey::OutOfBoundsAlpha(tslot(0)), u64::from(alpha != 0))];
-                    let r = Run {
-                        spec: &spec,
-                        ..Run::new(&bufs, &counts, [rows.len() as u32, 1, 1])
-                    };
+                    let mut r = Run::new(&bufs, &counts, [rows.len() as u32, 1, 1]);
+                    // The shader reads the word's out-of-bounds alpha bit alone.
+                    if alpha != 0 {
+                        r.word |= TextureWord::OUT_OF_BOUNDS_ALPHA_ONE;
+                    }
                     let (out, after) =
                         run(&plan, &m, &r, &imgs).unwrap_or_else(|e| panic!("{stem}: {e}"));
                     assert_eq!(after, imgs, "{stem}: {entry} writes nothing");
@@ -1114,7 +1006,7 @@ fn a_read_at_a_missing_level_is_metals_out_of_bounds_texel() {
                             want[3] = fl(2.0);
                         }
                         assert_eq!(
-                            words(&out[1][16 * i..16 * i + 16]),
+                            le_words(&out[1][16 * i..16 * i + 16]),
                             want,
                             "{stem} ({class:?}): {entry} {levels} levels, p {:?}, alpha {alpha:#x}",
                             r.p
@@ -1131,7 +1023,7 @@ fn a_read_at_a_missing_level_is_metals_out_of_bounds_texel() {
         classes.dedup();
         assert_eq!(
             classes,
-            [Class::Device, Class::ShaderReads, Class::Shader, Class::Off],
+            [Class::Device, Class::ShaderReads, Class::Shader],
             "{} ran on every class",
             k.entry
         );
@@ -1140,49 +1032,45 @@ fn a_read_at_a_missing_level_is_metals_out_of_bounds_texel() {
 
 // ---- Declarations, facts, and refusals ----
 
-/// A level-view slot (`txt_level_write`, written at a level from a buffer) declares one storage
-/// descriptor per level the device's largest texture of its type has, with both facts and the
-/// level-count push field; profiles that cannot index storage arrays by a non-uniform value refuse
-/// its dynamic level, typed. A slot whose level count alone is read, or whose size is queried at a
-/// level (`txt_level_queries`), keeps one descriptor and has the count, on every profile: the
-/// query answers from the first level.
+/// A level-view slot (`txt_level_write`, written at a level from a buffer) has the level-count and
+/// run-base push fields (its views are a run of set 1's storage array, `lower::texture`'s storage
+/// levels); a device that cannot index storage arrays by a non-uniform value (the runtime's floor
+/// without `shaderStorageImageArrayNonUniformIndexing`, below that floor) refuses its dynamic
+/// level, typed. A slot whose level count alone is read, or whose size
+/// is queried at a level (`txt_level_queries`), has the count and no run base, on every profile:
+/// the query answers from the first level.
 #[test]
 fn level_views_declare_every_level_of_the_largest_texture() {
-    let (Some(write), Some(queries)) = (fixture("txt_level_write"), fixture("txt_level_queries"))
-    else {
-        return;
-    };
+    let (write, queries) = (
+        engine_fixture("txt_level_write"),
+        engine_fixture("txt_level_queries"),
+    );
     let (mut ok, mut refused) = (0, 0);
-    for (stem, p) in committed_profiles().expect("profiles") {
-        let has_push = |a: &FunctionArtifact, s: u32| {
-            a.interface
-                .push
-                .fields
-                .iter()
-                .any(|f| f.field == PushField::TextureLevels(tslot(s)))
-        };
-        let count = |a: &FunctionArtifact, index: u32| {
-            a.interface
-                .descriptors
-                .iter()
-                .find(|d| d.slot == texture(index))
-                .map(|d| d.count)
+    let mut profiles = committed_profiles().expect("profiles");
+    let uniform_only = crate::pipeline::testing::profile_without(
+        "runtime-floor",
+        &[VkFeature::ShaderStorageImageArrayNonUniformIndexing],
+    )
+    .expect("profile");
+    profiles.push((
+        "runtime-floor without shaderStorageImageArrayNonUniformIndexing".to_string(),
+        uniform_only,
+    ));
+    for (stem, p) in profiles {
+        let pushes = |a: &FunctionArtifact, field: PushField| {
+            (a.interface.push.fields.iter()).any(|f| f.field == field)
         };
         match compile(&queries, "txt_level_queries", &p) {
             Ok(a) => {
                 for s in [0, 1] {
-                    assert_eq!(count(&a, s), Some(1), "{stem}: slot {s}");
                     assert!(
-                        a.facts
-                            .contains(&RuntimeFact::StorageTextureLevels { slot: tslot(s) }),
+                        pushes(&a, PushField::TextureLevels(texture_ref(s))),
                         "{stem}: slot {s}"
                     );
                     assert!(
-                        !a.facts
-                            .contains(&RuntimeFact::StorageTextureLevelViews { slot: tslot(s) }),
+                        !pushes(&a, PushField::TextureLevelBase(texture_ref(s))),
                         "{stem}: slot {s}"
                     );
-                    assert!(has_push(&a, s), "{stem}: slot {s}");
                 }
             }
             Err(Error::NeedsInput(_)) => {}
@@ -1196,23 +1084,21 @@ fn level_views_declare_every_level_of_the_largest_texture() {
                 continue;
             }
             Err(Error::NeedsInput(_)) => continue,
+            Err(e) if too_few_storage_images(&e) => continue,
             Err(e) => panic!("{stem}: {e}"),
         };
         assert!(
             non_uniform(&p),
             "{stem}: compiled without non-uniform indexing"
         );
-        assert_eq!(count(&a, 0), Some(max_levels(&p, ImageDim::D2)), "{stem}");
-        let has = |f: RuntimeFact| a.facts.contains(&f);
         assert!(
-            has(RuntimeFact::StorageTextureLevels { slot: tslot(0) }),
+            pushes(&a, PushField::TextureLevels(texture_ref(0))),
             "{stem}"
         );
         assert!(
-            has(RuntimeFact::StorageTextureLevelViews { slot: tslot(0) }),
+            pushes(&a, PushField::TextureLevelBase(texture_ref(0))),
             "{stem}"
         );
-        assert!(has_push(&a, 0), "{stem}");
         ok += 1;
     }
     assert!(ok > 0 && refused > 0, "ok {ok}, refused {refused}");
@@ -1238,9 +1124,7 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
 /// 2-level texture is written, of a 1-level texture nothing is.
 #[test]
 fn a_constant_level_indexes_its_view_directly() {
-    let Some(bc) = assemble("constant_level", CONSTANT_LEVEL) else {
-        return;
-    };
+    let bc = assemble(CONSTANT_LEVEL);
     let mut ran = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let (plan, m) = match typed_module(&bc, "k", &p) {
@@ -1306,10 +1190,8 @@ declare void @air.write_texture_2d.u.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32
 /// atomically and accessed at a level stays the typed refusal.
 #[test]
 fn an_atomic_slot_with_level_views_is_refused() {
-    let Some(bc) = assemble("atomic_and_level", ATOMIC_AND_LEVEL) else {
-        return;
-    };
-    let p = profile("moltenvk-m3", DevicePolicy::default()).expect("profile");
+    let bc = assemble(ATOMIC_AND_LEVEL);
+    let p = profile("moltenvk-m3").expect("profile");
     let want = Unsupported::not_implemented(Feature::Lowering(LowerFamily::Texture));
     match compile(&bc, "k", &p) {
         Err(e) if is(&e, &want) => {}
@@ -1336,14 +1218,22 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
 
 /// A constant level at or past the level views' count indexes them as a dynamic level does
 /// (clamped, `NonUniform`), so it needs `shaderStorageImageArrayNonUniformIndexing` like one:
-/// typed where the profile lacks it, and on every other profile a write that is dropped.
+/// typed where the profile lacks it (`runtime-floor` without it, below the runtime's floor), and
+/// on every other profile a write that is dropped.
 #[test]
 fn a_constant_level_past_every_texture_is_indexed_as_a_dynamic_one() {
-    let Some(bc) = assemble("past_every_level", PAST_EVERY_LEVEL) else {
-        return;
-    };
+    let bc = assemble(PAST_EVERY_LEVEL);
     let (mut ran, mut refused) = (0, 0);
-    for (stem, p) in committed_profiles().expect("profiles") {
+    let mut profiles = committed_profiles().expect("profiles");
+    profiles.push((
+        "runtime-floor without shaderStorageImageArrayNonUniformIndexing".into(),
+        crate::pipeline::testing::profile_without(
+            "runtime-floor",
+            &[crate::device::requirements::VkFeature::ShaderStorageImageArrayNonUniformIndexing],
+        )
+        .expect("below the runtime's floor"),
+    ));
+    for (stem, p) in profiles {
         let Some((plan, m)) = module(&bc, "k", &stem, &p) else {
             if !non_uniform(&p) {
                 assert!(
@@ -1393,539 +1283,45 @@ declare i32 @air.get_num_mip_levels_texture_1d_array(ptr addrspace(1))
 "#;
 
 /// Metal has no mipmapped 1D textures: `get_num_mip_levels` of a 1D texture or 1D texture array
-/// always returns 0 (MSL 4.1), sampled or storage, whatever the bound image's level count, and
-/// the storage slot asks the binder for no level count.
+/// always returns 0 (MSL 4.1), sampled or storage, whatever the bound image's level count.
 #[test]
 fn one_d_textures_have_no_levels() {
-    let Some(bc) = assemble("one_d_levels", ONE_D_LEVELS) else {
-        return;
-    };
+    let bc = assemble(ONE_D_LEVELS);
     let mut ran = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let Some((plan, m)) = module(&bc, "k", &stem, &p) else {
             continue;
         };
-        assert!(
-            !plan
-                .facts
-                .iter()
-                .any(|f| matches!(f, RuntimeFact::StorageTextureLevels { .. })),
-            "{stem}"
-        );
         let imgs = [
-            Image::new(texture(0), [4, 1, 1], 1, 3, 1),
-            Image::new(texture(1), [4, 1, 1], 2, 3, 1),
-            Image::new(texture(2), [4, 1, 1], 1, 1, 1),
+            Image::new(texture_slot(0), [4, 1, 1], 1, 3, 1),
+            Image::new(texture_slot(1), [4, 1, 1], 2, 3, 1),
+            Image::new(texture_slot(2), [4, 1, 1], 1, 1, 1),
         ];
         let bufs = [vec![0xFF; 16]];
         let r = Run::new(&bufs, &[(2, 1)], [1, 1, 1]);
         let (out, _) = run(&plan, &m, &r, &imgs).unwrap_or_else(|e| panic!("{stem}: {e}"));
-        assert_eq!(words(&out[0])[..3], [0, 0, 0], "{stem}");
+        assert_eq!(le_words(&out[0])[..3], [0, 0, 0], "{stem}");
         ran += 1;
     }
     assert!(ran > 0);
 }
 
-// ---- The binder, end to end ----
+// ---- Under the identity domains ----
 
-fn device(stem: &str) -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::new(desc, DevicePolicy::default()).expect("device")
-}
-
-fn pipeline(dev: &Device, bc: &[u8], entry: &str) -> ComputePipeline {
-    let lib = Library::from_air(bc).expect("library");
-    let f = FunctionDescriptor::new(lib.function(entry).expect("function"));
-    let d = ComputePipelineDescriptor::new(StageSource::Function(f));
-    dev.compile_compute_pipeline(&d, &Budget::standard())
-        .unwrap_or_else(|e| panic!("{entry}: {e}"))
-}
-
-/// A bind state of `txt_level_write`: two bytes of level at buffer 0 and, when `levels` is
-/// `Some`, a 2D `RGBA16Float` texture of that many levels at texture 0.
-fn state(levels: Option<u32>) -> BindState {
-    let mut t = StageTable::default();
-    t.buffers.insert(
-        0,
-        BoundBuffer::Bytes {
-            len: 2,
-            attribute_stride: None,
-        },
-    );
-    if let Some(n) = levels {
-        let mut facts = TextureFacts::new(TextureType::Type2D, PixelFormat::RGBA16Float);
-        facts.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
-        facts.mipmap_level_count = n;
-        t.textures.insert(
-            0,
-            BoundTexture::Texture {
-                facts,
-                resource_id: None,
-            },
-        );
-    }
-    let mut s = BindState::default();
-    s.stages.insert(Stage::Kernel, t);
-    s
-}
-
-/// The binder plans `txt_level_write`'s level views (one write per element: element `i` a view
-/// of level `i` alone, the neutral past the last level or for an unbound slot) and pushes the
-/// bound level count; running the module over exactly those writes and push bytes writes the
-/// level the buffer names and nothing past the count. Plans of textures with different level
-/// counts differ (the shape carries the count).
+/// Under the identity domains a storage slot written at a level read from a buffer
+/// (`txt_level_write`) is lowered: it pushes the bound level count beside the slot's resource ID,
+/// and passes L3.
 #[test]
-fn the_binder_binds_each_level_and_pushes_the_count() {
-    let Some(bc) = fixture("txt_level_write") else {
-        return;
-    };
-    for stem in ["moltenvk-m3", "lavapipe"] {
-        let dev = device(stem);
-        let p = profile(stem, DevicePolicy::default()).expect("profile");
-        let pipe = pipeline(&dev, &bc, "txt_level_write");
-        let (_, m) = typed_module(&bc, "txt_level_write", &p).expect("module");
-        let n = max_levels(&p, ImageDim::D2);
-        let binding = pipe
-            .layout
-            .sets
-            .iter()
-            .flat_map(|s| s.bindings.iter().map(move |b| (s.set, b)))
-            .find(|(_, b)| b.source == BindingSource::Texture(tslot(0)))
-            .map(|(set, b)| (set, b.binding))
-            .expect("the texture binding");
-        assert_ne!(state(Some(3)).shape(), state(Some(2)).shape(), "{stem}");
-        for (levels, lod) in [(Some(3), 2u16), (Some(3), 3), (Some(1), 0), (None, 0)] {
-            let what = format!("{stem}: {levels:?} levels, lod {lod}");
-            let s = state(levels);
-            let plan = pipe.plan(&dev, &s.shape()).expect("plan");
-            let writes: Vec<_> = plan
-                .descriptors
-                .iter()
-                .filter(|w| (w.set, w.binding) == binding)
-                .collect();
-            assert_eq!(writes.len(), n as usize, "{what}");
-            let bound = levels.unwrap_or(0);
-            let mut imgs = Vec::new();
-            for (i, w) in writes.iter().enumerate() {
-                let i = i as u32;
-                assert_eq!(w.array_element, i, "{what}");
-                let extent = match &w.source {
-                    WriteSource::Texture { view, .. } => {
-                        assert!(i < bound, "{what}: element {i}");
-                        assert_eq!(view.level, Some(i), "{what}");
-                        [4 >> i, 4 >> i, 1]
-                    }
-                    WriteSource::Neutral(_) => {
-                        assert!(i >= bound, "{what}: element {i}");
-                        [1, 1, 1]
-                    }
-                    other => panic!("{what}: {other:?}"),
-                };
-                let mut img = Image::new(texture(0), extent, 1, 1, 1).at_element(i);
-                img.texels.fill(POISON);
-                imgs.push(img);
-            }
-            let (push, spec) = bound_inputs(&pipe, &plan, &s, [1, 1, 1]);
-            let res = Resources {
-                buffers: vec![Buffer {
-                    slot: Some(ResourceSlot {
-                        stage: Stage::Kernel,
-                        kind: ResourceKind::Buffer,
-                        index: 0,
-                    }),
-                    address: None,
-                    bytes: lod_bytes(u32::from(lod)),
-                }],
-                push,
-                spec,
-            };
-            let cfg = Config {
-                workgroups: [1, 1, 1],
-                ..Config::default()
-            };
-            let (_, out) = run_with_images(&m, &cfg, res, imgs).expect("run");
-            for img in &out {
-                let want = if u32::from(lod) < bound && img.element == u32::from(lod) {
-                    [fl(0.0), fl(0.0), fl(1.0), fl(0.5)]
-                } else {
-                    POISON
-                };
-                assert_eq!(img.texels[0], want, "{what}: element {}", img.element);
-            }
-        }
+fn under_the_identity_domains_a_write_at_a_run_time_level_is_lowered() {
+    let bc = engine_fixture("txt_level_write");
+    for stem in ["lavapipe", "runtime-floor"] {
+        let p = profile(stem).unwrap_or_else(|e| panic!("{e}"));
+        let a = compile(&bc, "txt_level_write", &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
+        let pushed = |field| (a.interface.push.fields.iter()).any(|f| f.field == field);
+        assert!(pushed(PushField::TextureLevels(texture_ref(0))), "{stem}");
+        assert!(pushed(PushField::SlotGuestBase(texture_ref(0))), "{stem}");
     }
 }
 
-/// The push bytes and specialization values `plan` instantiates for `s` (a dispatch of `groups`
-/// one-thread threadgroups), each value by its key.
-fn bound_inputs(
-    pipe: &ComputePipeline,
-    plan: &BindingPlan,
-    s: &BindState,
-    groups: [u32; 3],
-) -> (Vec<u8>, BTreeMap<SpecKey, u64>) {
-    let cmds = plan
-        .instantiate_dispatch(
-            s,
-            &Dispatch::Threadgroups {
-                groups,
-                threads_per_group: [1, 1, 1],
-            },
-        )
-        .expect("instantiate");
-    let region = &cmds.regions[0];
-    let mut push = Vec::new();
-    if let Some(w) = region.push_constants.first() {
-        push = vec![0u8; w.offset as usize + w.bytes.len()];
-        push[w.offset as usize..].copy_from_slice(&w.bytes);
-    }
-    let ids: BTreeMap<u32, SpecKey> = pipe
-        .stage
-        .specialization
-        .constants
-        .iter()
-        .map(|c| (c.id, c.key))
-        .collect();
-    let mut spec = BTreeMap::new();
-    for e in &region.specialization.entries {
-        let at = e.offset as usize;
-        let mut v = [0u8; 8];
-        v[..e.size as usize].copy_from_slice(&region.specialization.data[at..at + e.size as usize]);
-        spec.insert(ids[&e.constant_id], u64::from_le_bytes(v));
-    }
-    // The values the binder pushes for the keys the function reads as data.
-    for placement in &pipe.interface.push {
-        spec.extend(placement.pushed_values(&push));
-    }
-    (push, spec)
-}
-
-/// The binder specializes a level-view read's out-of-bounds alpha from the bound texture's
-/// format, as it does a checked read's, on profiles whose robustness leaves the coordinates to the
-/// device: 1 for `R32Float`, which has no alpha, 0 for `RGBA32Float` and an unbound slot. Running
-/// `read_level` over the binder's level views, push bytes, and specialization reads Metal's
-/// out-of-bounds texel at a missing level, `(0, 0, 0, 1)` exactly for the format without alpha, and
-/// the bound level below the count.
-#[test]
-fn the_binder_specializes_a_level_reads_alpha_from_the_bound_format() {
-    let Some(bc) = assemble("level_reads", LEVEL_READS) else {
-        return;
-    };
-    let key = SpecKey::OutOfBoundsAlpha(tslot(0));
-    // p[0] reads (1, 1) of level 1, p[1] (0, 0) of the missing level 5.
-    let rows: Vec<u8> = [[1u32, 1, 1, 0], [0, 0, 5, 0]]
-        .iter()
-        .flatten()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-    let texel = [fl(1.0), fl(2.0), fl(3.0), fl(4.0)];
-    for stem in ["moltenvk-m3", "lavapipe"] {
-        let dev = device(stem);
-        let p = profile(stem, DevicePolicy::default()).expect("profile");
-        assert!(p.fields().images.robust_image_access2, "{stem}");
-        let pipe = pipeline(&dev, &bc, "read_level");
-        let (_, m) = typed_module(&bc, "read_level", &p).expect("module");
-        assert!(pipe
-            .stage
-            .specialization
-            .constants
-            .iter()
-            .any(|c| c.key == key));
-        let n = max_levels(&p, ImageDim::D2);
-        for (format, alpha) in [
-            (Some(PixelFormat::R32Float), fl(1.0)),
-            (Some(PixelFormat::RGBA32Float), 0),
-            (None, 0),
-        ] {
-            let what = format!("{stem}: {format:?}");
-            let mut t = StageTable::default();
-            t.buffers.insert(
-                0,
-                BoundBuffer::Bytes {
-                    len: 32,
-                    attribute_stride: None,
-                },
-            );
-            t.buffers.insert(
-                1,
-                BoundBuffer::Bytes {
-                    len: 32,
-                    attribute_stride: None,
-                },
-            );
-            if let Some(f) = format {
-                let mut facts = TextureFacts::new(TextureType::Type2D, f);
-                facts.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
-                facts.mipmap_level_count = 3;
-                t.textures.insert(
-                    0,
-                    BoundTexture::Texture {
-                        facts,
-                        resource_id: None,
-                    },
-                );
-            }
-            let mut s = BindState::default();
-            s.stages.insert(Stage::Kernel, t);
-            let plan = pipe.plan(&dev, &s.shape()).expect("plan");
-            let (push, spec) = bound_inputs(&pipe, &plan, &s, [2, 1, 1]);
-            assert_eq!(spec.get(&key), Some(&u64::from(alpha != 0)), "{what}");
-            let mut imgs = Vec::new();
-            for w in plan
-                .descriptors
-                .iter()
-                .filter(|w| matches!(w.ty, crate::vk::DescriptorType::STORAGE_IMAGE))
-            {
-                let i = w.array_element;
-                let extent = match &w.source {
-                    WriteSource::Texture { view, .. } => {
-                        assert_eq!(view.level, Some(i), "{what}");
-                        [4 >> i, 4 >> i, 1]
-                    }
-                    WriteSource::Neutral(_) => [1, 1, 1],
-                    other => panic!("{what}: {other:?}"),
-                };
-                let mut img = Image::new(texture(0), extent, 1, 1, 1).at_element(i);
-                img.texels.fill(if i == 1 && format.is_some() {
-                    texel
-                } else {
-                    POISON
-                });
-                img.robust = Some([0, 0, 0, alpha]);
-                imgs.push(img);
-            }
-            assert_eq!(imgs.len(), n as usize, "{what}");
-            let res = Resources {
-                buffers: [rows.clone(), vec![0; 32]]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, bytes)| Buffer {
-                        slot: Some(ResourceSlot {
-                            stage: Stage::Kernel,
-                            kind: ResourceKind::Buffer,
-                            index: i as u32,
-                        }),
-                        address: None,
-                        bytes,
-                    })
-                    .collect(),
-                push,
-                spec,
-            };
-            let cfg = Config {
-                workgroups: [2, 1, 1],
-                ..Config::default()
-            };
-            let (out, _) = run_with_images(&m, &cfg, res, imgs).expect("run");
-            let first = if format.is_some() {
-                texel
-            } else {
-                [0, 0, 0, 0]
-            };
-            assert_eq!(words(&out.buffers[1][..16]), first, "{what}: level 1");
-            assert_eq!(
-                words(&out.buffers[1][16..]),
-                [0, 0, 0, alpha],
-                "{what}: level 5"
-            );
-        }
-    }
-}
-
-/// The pushed level count of `plan`'s texture slot 0, as instantiated for `s`.
-fn pushed_levels(plan: &BindingPlan, s: &BindState) -> u32 {
-    let at = plan
-        .push
-        .fields
-        .iter()
-        .find(|f| f.field == PushField::TextureLevels(tslot(0)))
-        .map(|f| match f.location {
-            FieldLocation::PushWindow { offset } => offset as usize,
-            other => panic!("{other:?}"),
-        })
-        .expect("a level-count field");
-    let cmds = plan
-        .instantiate_dispatch(
-            s,
-            &Dispatch::Threadgroups {
-                groups: [1, 1, 1],
-                threads_per_group: [1, 1, 1],
-            },
-        )
-        .expect("instantiate");
-    let w = cmds.regions[0].push_constants.first().expect("push bytes");
-    let i = at - w.offset as usize;
-    u32::from_le_bytes(w.bytes[i..i + 4].try_into().expect("u32"))
-}
-
-/// A plan's key keeps a bound texture's level count only at a slot whose levels the pipeline
-/// reads (`StorageTextureLevels` or `StorageTextureLevelViews`): a texture another slot samples,
-/// and a used texture (a heap array views level 0 alone), key one level, and a shape with nothing
-/// to project is borrowed.
-#[test]
-fn a_plan_s_key_keeps_levels_only_where_the_pipeline_reads_them() {
-    use crate::bind::{TextureShape, UsedClass, UsedShape};
-    use crate::pipeline::artifact::RuntimeDependency;
-    use crate::pipeline::facts::Mechanism;
-    use std::borrow::Cow;
-
-    let levels = |shape: &TextureShape| match shape {
-        TextureShape::Texture {
-            mipmap_level_count, ..
-        } => *mipmap_level_count,
-        other => panic!("{other:?}"),
-    };
-    let texture = |n: u32| {
-        let mut facts = TextureFacts::new(TextureType::Type2D, PixelFormat::RGBA16Float);
-        facts.usage = TextureUsage::SHADER_READ;
-        facts.mipmap_level_count = n;
-        facts
-    };
-    let mut s = state(Some(3));
-    let table = s.stages.get_mut(&Stage::Kernel).expect("kernel table");
-    table.textures.insert(
-        1,
-        BoundTexture::Texture {
-            facts: texture(5),
-            resource_id: None,
-        },
-    );
-    let mut shape = s.shape();
-    shape.used.insert(
-        7,
-        UsedShape {
-            class: UsedClass::Texture(texture(4).shape()),
-            usage: crate::metal::ResourceUsage::empty(),
-            stages: crate::metal::RenderStages::empty(),
-        },
-    );
-    let at = |shape: &crate::bind::BindShape, index: u32| {
-        levels(&shape.stages[&Stage::Kernel].textures[&index])
-    };
-    let used = |shape: &crate::bind::BindShape| match &shape.used[&7].class {
-        UsedClass::Texture(t) => levels(t),
-        other => panic!("{other:?}"),
-    };
-    assert_eq!((at(&shape, 0), at(&shape, 1), used(&shape)), (3, 5, 4));
-
-    for fact in [
-        RuntimeFact::StorageTextureLevels { slot: tslot(0) },
-        RuntimeFact::StorageTextureLevelViews { slot: tslot(0) },
-    ] {
-        let deps = [RuntimeDependency::new(fact, Mechanism::PushConstant)];
-        let key = shape.for_plan(&deps);
-        assert!(matches!(key, Cow::Owned(_)), "{fact:?}");
-        assert_eq!(
-            (at(&key, 0), at(&key, 1), used(&key)),
-            (3, 1, 1),
-            "{fact:?}"
-        );
-        assert_eq!(key.for_plan(&deps), Cow::Borrowed(key.as_ref()), "{fact:?}");
-    }
-    let key = shape.for_plan(&[]);
-    assert_eq!((at(&key, 0), at(&key, 1), used(&key)), (1, 1, 1));
-    let one = state(Some(1)).shape();
-    assert!(matches!(one.for_plan(&[]), Cow::Borrowed(_)));
-}
-
-/// A level slot binds a texture of any usage at its levels: plain Metal writes a texture made
-/// without `ShaderWrite` at every level, through every write form, as one made with it
-/// (CoreAnimation's blur textures are `ShaderRead | RenderTarget | BlockWritesOnly`),
-/// where the binder bound the neutral there and dropped the writes. Its shape states its levels
-/// whatever the usage, and the plan's key (`BindShape::for_plan`) keeps them only where the
-/// pipeline reads them. A texture with more levels than the views hold is larger than the device's
-/// largest 2D image: refused, naming `maxImageDimension2D`.
-#[test]
-fn level_slots_bind_textures_of_every_usage_the_device_can_hold() {
-    let Some(bc) = fixture("txt_level_write") else {
-        return;
-    };
-    let stem = "moltenvk-m3";
-    let dev = device(stem);
-    let p = profile(stem, DevicePolicy::default()).expect("profile");
-    let pipe = pipeline(&dev, &bc, "txt_level_write");
-    let n = max_levels(&p, ImageDim::D2);
-    let with_usage = |levels: Option<u32>, usage: TextureUsage| {
-        let mut s = state(levels);
-        if let Some(BoundTexture::Texture { facts, .. }) = s
-            .stages
-            .get_mut(&Stage::Kernel)
-            .and_then(|t| t.textures.get_mut(&0))
-        {
-            facts.usage = usage;
-        }
-        s
-    };
-    let private =
-        TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET | TextureUsage::BLOCK_WRITES_ONLY;
-    for usage in [
-        TextureUsage::SHADER_READ,
-        TextureUsage::RENDER_TARGET,
-        TextureUsage::BLOCK_WRITES_ONLY,
-        private,
-        TextureUsage::empty(),
-    ] {
-        let what = format!("{usage:?}");
-        let (three, one) = (with_usage(Some(3), usage), with_usage(Some(1), usage));
-        assert_ne!(three.shape(), one.shape(), "{what}");
-        assert_ne!(
-            three.shape().for_plan(&pipe.dependencies),
-            one.shape().for_plan(&pipe.dependencies),
-            "{what}: the pipeline reads the slot's levels"
-        );
-        assert_eq!(
-            three.shape().for_plan(&[]),
-            one.shape().for_plan(&[]),
-            "{what}: a pipeline that reads no levels"
-        );
-
-        let plan = pipe.plan(&dev, &three.shape()).expect("plan");
-        let writes: Vec<_> = plan
-            .descriptors
-            .iter()
-            .filter(|w| matches!(w.ty, crate::vk::DescriptorType::STORAGE_IMAGE))
-            .collect();
-        assert_eq!(writes.len(), n as usize, "{what}");
-        for (i, w) in writes.iter().enumerate() {
-            match &w.source {
-                WriteSource::Texture { view, .. } => {
-                    assert!(i < 3, "{what}: element {i}");
-                    assert_eq!(view.level, Some(i as u32), "{what}");
-                }
-                WriteSource::Neutral(_) => assert!(i >= 3, "{what}: element {i}"),
-                other => panic!("{what}: {other:?}"),
-            }
-        }
-        assert!(
-            !plan.diagnostics.iter().any(
-                |d| matches!(d, PlanDiagnostic::IncompatibleBinding { slot, .. } if *slot == tslot(0))
-            ),
-            "{what}: {:?}",
-            plan.diagnostics
-        );
-        assert_eq!(pushed_levels(&plan, &three), 3, "{what}");
-    }
-
-    let s = state(Some(3));
-    let plan = pipe.plan(&dev, &s.shape()).expect("plan");
-    assert_eq!(pushed_levels(&plan, &s), 3);
-
-    let want = Unsupported::needs(
-        Feature::Lowering(LowerFamily::Texture),
-        Capability::Limit {
-            limit: VkLimit::MaxImageDimension2D,
-            required: 1 << n,
-            available: u64::from(p.fields().limits.max_image_dimension_2d),
-        },
-    );
-    match pipe.plan(&dev, &state(Some(n + 1)).shape()) {
-        Err(BindError::Unsupported(u)) => {
-            assert_eq!((u.feature, u.needs), (want.feature, want.needs))
-        }
-        other => panic!("{:?}", other.map(|_| ())),
-    }
-}
+// ---- End to end ----

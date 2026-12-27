@@ -6,8 +6,12 @@
 //! block (LLVM writes metadata reachable from only one function there): its ids continue after
 //! the module's, it is decoded into a separate arena with that base, and it is dropped with the
 //! function once its attachments are typed. Debug-info records are kept as [`Md::Debug`]
-//! leaves only so numbering stays aligned with the bitcode. Instruction attachment kinds are
-//! resolved from the two stable LLVM kind names the IR keeps (`llvm.loop`, `range`).
+//! leaves only so numbering stays aligned with the bitcode. In a function's block a `VALUE` may
+//! name one of the function's arguments or instructions (`LocalAsMetadata`, the location a debug
+//! marker names), kept as an [`Md::Local`] leaf: the function says whether the value is its own
+//! and of the type the record gives, and an instruction its body has not reached yet is listed
+//! ([`MdCx::ahead`]) for the function to check once its body is read. Instruction attachment
+//! kinds are resolved from the two stable LLVM kind names the IR keeps (`llvm.loop`, `range`).
 //!
 //! The module's `METADATA` block may also hold the records older LLVM writers wrote there (Apple's
 //! AIR 1.8 among them), each read as LLVM's `MetadataLoader` reads it
@@ -41,12 +45,12 @@
 use std::collections::{HashMap, HashSet};
 
 use super::codes::*;
-use super::stream::Stream;
-use super::types::grow;
+use super::stream::{spells, Stream};
+use crate::bitstream::Cursor;
 use crate::budget::Meter;
 use crate::error::BitcodeError;
 use crate::error::{Error, Feature, Limit};
-use crate::ir::{Arena, ConstId, Md, MdId, NamedMd, Symbols};
+use crate::ir::{Arena, ConstId, Md, MdId, NamedMd, Symbols, TypeId};
 
 /// The attachment kinds the IR keeps, by their module-local kind id.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -100,6 +104,10 @@ pub(crate) struct MdCx<'c> {
     pub ids: MdIds,
     /// The module's kinds, for a module block; `None` in a function's.
     pub kinds: Option<&'c mut KindTable>,
+    /// In a function's block, the values it names ahead of their definitions
+    /// ([`MdValue::Ahead`]), for the function to check once its body is read; `None` in the
+    /// module's.
+    pub ahead: Option<&'c mut Vec<(u32, TypeId)>>,
 }
 
 /// What a `METADATA_VALUE` operand resolves to.
@@ -107,8 +115,13 @@ pub(crate) struct MdCx<'c> {
 pub(crate) enum MdValue {
     /// A constant of the requested type.
     Const(ConstId),
-    /// A function-local argument or instruction (`LocalAsMetadata`), which the IR does not model.
+    /// A function-local argument or instruction of the requested type (`LocalAsMetadata`), which
+    /// the IR does not model ([`Md::Local`]).
     Local,
+    /// A function-local value the body has not defined yet, by value id and requested type: LLVM
+    /// writes a function's metadata before its instructions, so a debug marker's location is
+    /// one. The function checks that an instruction of that type defines it.
+    Ahead(u32, TypeId),
     /// No value of that type.
     Bad,
 }
@@ -156,8 +169,7 @@ pub(crate) fn decode(
         match code {
             METADATA_STRINGS => strings(s, cx, blob, m),
             METADATA_STRING_OLD => {
-                let chars = s.chars(m, B, code, 0)?;
-                let sym = cx.symbols.intern(&chars, m)?;
+                let sym = s.symbol(cx.symbols, m, B, code, 0)?;
                 push(s, cx, Md::String(sym), m)
             }
             METADATA_KIND => match cx.kinds.as_deref_mut() {
@@ -180,7 +192,7 @@ pub(crate) fn decode(
                         .ok_or_else(|| s.malformed(B, code))?,
                 );
                 let mut refs = Vec::new();
-                m.reserve(&mut refs, ops.len() / 2)?;
+                m.reserve_exact(&mut refs, ops.len() / 2)?;
                 for (pos, &[ty, v]) in ops.as_chunks::<2>().0.iter().enumerate() {
                     m.tick(1)?;
                     refs.push(
@@ -190,7 +202,7 @@ pub(crate) fn decode(
                             OperandType::Value => {
                                 let c = match value(ty, v) {
                                     MdValue::Const(c) => c,
-                                    MdValue::Local => {
+                                    MdValue::Local | MdValue::Ahead(..) => {
                                         return Err(s.unsupported(Feature::BitcodeRecord {
                                             block: B,
                                             code,
@@ -204,7 +216,7 @@ pub(crate) fn decode(
                                         s.unsupported(Feature::BitcodeRecord { block: B, code })
                                     );
                                 }
-                                grow(m, &mut old_values)?;
+                                m.grow(&mut old_values, 1)?;
                                 old_values.push((node, pos, c));
                                 None
                             }
@@ -222,19 +234,18 @@ pub(crate) fn decode(
                 )
             }
             METADATA_NAME => {
-                let name = s.chars(m, B, code, 0)?;
-                pending_name = Some(cx.symbols.intern(&name, m)?);
+                pending_name = Some(s.symbol(cx.symbols, m, B, code, 0)?);
                 Ok(())
             }
             METADATA_NAMED_NODE => {
                 let name = pending_name.take().ok_or_else(|| s.malformed(B, code))?;
                 let ops = s.ops();
                 let mut nodes = Vec::new();
-                m.reserve(&mut nodes, ops.len())?;
+                m.reserve_exact(&mut nodes, ops.len())?;
                 for &op in ops {
                     nodes.push(md_id(s, code, op)?);
                 }
-                grow(m, cx.named)?;
+                m.grow(cx.named, 1)?;
                 cx.named.push(NamedMd {
                     name,
                     ops: nodes.into_boxed_slice(),
@@ -244,7 +255,7 @@ pub(crate) fn decode(
             METADATA_NODE | METADATA_DISTINCT_NODE => {
                 let ops = s.ops();
                 let mut refs = Vec::new();
-                m.reserve(&mut refs, ops.len())?;
+                m.reserve_exact(&mut refs, ops.len())?;
                 for &op in ops {
                     // Operand ids are `id + 1`; 0 is null.
                     refs.push(match op.checked_sub(1) {
@@ -267,7 +278,16 @@ pub(crate) fn decode(
                 let v = s.op(B, code, 1)?;
                 match value(ty, v) {
                     MdValue::Const(c) => push(s, cx, Md::Value(c), m),
-                    MdValue::Local => Err(s.unsupported(Feature::BitcodeRecord { block: B, code })),
+                    MdValue::Local => push(s, cx, Md::Local, m),
+                    MdValue::Ahead(id, want) => {
+                        let ahead = cx
+                            .ahead
+                            .as_deref_mut()
+                            .ok_or_else(|| s.err(BitcodeError::BadValueRef))?;
+                        m.grow(ahead, 1)?;
+                        ahead.push((id, want));
+                        push(s, cx, Md::Local, m)
+                    }
                     MdValue::Bad => Err(s.err(BitcodeError::BadValueRef)),
                 }
             }
@@ -377,16 +397,16 @@ fn kind(s: &Stream<'_>, block: u32, table: &mut KindTable, m: &mut Meter) -> Res
         return Err(s.malformed(block, code));
     }
     let id = s.op(block, code, 0)?;
-    let name = s.chars(m, block, code, 1)?;
+    let name = s.text(block, code, 1)?;
     m.charge(std::mem::size_of::<u64>().saturating_mul(2))?;
     if !table.seen.insert(id) {
         return Err(s.malformed(block, code));
     }
     // Stable LLVM attachment-kind names (ABI, not guest identifiers).
-    match name.as_slice() {
-        b"llvm.loop" => table.kinds.loop_hints = Some(id),
-        b"range" => table.kinds.range = Some(id),
-        _ => {}
+    if spells(name, b"llvm.loop") {
+        table.kinds.loop_hints = Some(id);
+    } else if spells(name, b"range") {
+        table.kinds.range = Some(id);
     }
     Ok(())
 }
@@ -425,13 +445,10 @@ fn strings(
         Limit::MetadataNodes,
         (u64::from(cx.base) + cx.metadata.len() as u64).saturating_add(count),
     )?;
-    let mut bits = Vbr6 {
-        bytes: lengths,
-        pos: 0,
-    };
+    let mut bits = Cursor::new(lengths);
     for _ in 0..count {
         m.tick(1)?;
-        let len = bits.next().ok_or_else(bad)?;
+        let len = bits.vbr(6).map_err(|_| bad())?;
         let len = usize::try_from(len).map_err(|_| bad())?;
         if len > chars.len() {
             return Err(bad());
@@ -442,47 +459,6 @@ fn strings(
         push(s, cx, Md::String(sym), m)?;
     }
     Ok(())
-}
-
-/// A VBR6 reader over a little-endian, LSB-first bit sequence.
-struct Vbr6<'b> {
-    bytes: &'b [u8],
-    pos: u64,
-}
-
-impl Vbr6<'_> {
-    fn bit(&mut self) -> Option<u64> {
-        let byte = self.bytes.get(usize::try_from(self.pos / 8).ok()?)?;
-        let b = (byte >> (self.pos % 8)) & 1;
-        self.pos += 1;
-        Some(u64::from(b))
-    }
-
-    fn chunk(&mut self) -> Option<u64> {
-        let mut v = 0;
-        for i in 0..6 {
-            v |= self.bit()? << i;
-        }
-        Some(v)
-    }
-
-    fn next(&mut self) -> Option<u64> {
-        let mut value = 0u64;
-        let mut shift = 0u32;
-        loop {
-            let chunk = self.chunk()?;
-            let payload = chunk & 0x1F;
-            let part = payload.checked_shl(shift)?;
-            if part >> shift != payload {
-                return None;
-            }
-            value |= part;
-            if chunk & 0x20 == 0 {
-                return Some(value);
-            }
-            shift += 5;
-        }
-    }
 }
 
 /// Decode a `METADATA_KIND` block that was just entered.

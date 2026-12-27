@@ -6,6 +6,7 @@ use rn_air2spirv::{rn_air_kernel_info, rn_air_translate_stage};
 use std::ffi::{CStr, CString};
 
 #[test]
+#[ignore = "requires AIR_STAGE/AIR_ENTRY pointing at an external .bc file"]
 fn stage_translation() {
     let path = std::env::var("AIR_STAGE").expect("set AIR_STAGE to a .bc file");
     let code = std::fs::read(&path).expect("read bitcode");

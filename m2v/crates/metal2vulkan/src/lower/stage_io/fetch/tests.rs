@@ -1,16 +1,19 @@
 //! The pulled fetch on the CPU interpreter: the element offset of every step, the decode of every
-//! Metal vertex format against [`reference`], unaligned offsets, and containment, through a storage
-//! view and through a device address.
+//! Metal vertex format against [`reference`], unaligned offsets, and containment, through the
+//! source buffer's device address.
 //!
 //! A compute harness stands in for the vertex stage (the interpreter runs compute entries): it
-//! reads the element inputs (index, base instance, stride, bind residual) from a parameter buffer
-//! where the vertex stage reads builtins and push fields, then runs the same `divided`,
-//! `displacement`, `access::pulled::{view_read, psb_read}`, and `fetch_from` the stage emits.
+//! reads the element inputs (index, base instance, stride, bind offset) and the buffer's length
+//! from a parameter buffer where the vertex stage reads builtins and push fields, then runs the
+//! same `divided`, `displacement`, the device-address read of `access::pulled` (`psb::prepare_at`,
+//! checked as a slot's load is by `psb::in_buffer` against the zero range), and `fetch_from` the
+//! stage emits.
 
 use super::*;
+use crate::lower::access::psb;
 use crate::lower::arith::legal::{f16_to_f64, f64_to_f16};
-use crate::memory::views::{self, ViewKind};
-use crate::pipeline::sym::{ResourceKind, ResourceSlot};
+use crate::memory::views;
+use crate::pipeline::testing::buffer_slot;
 use crate::spirv::builder::ModuleBuilder;
 use crate::spirv::interp::{self, Buffer, Config, Resources};
 use crate::spirv::ir::{ExecMode, ExecModel, Type, TypedModule};
@@ -26,89 +29,81 @@ enum Elem {
     Constant,
 }
 
-/// Where the harness reads the data: the storage view `kslot(0)` at the residual parameter plus
-/// the displacement, or `[[buffer(PSB_BUFFER)]]` by device address through the root table at
-/// [`TABLE`] (`access::pulled::psb_read`), contained or not.
-#[derive(Clone, Copy, Debug)]
-enum Source {
-    View(Check),
-    Psb { contained: bool },
-}
-
-/// The device addresses of the root table, the data, and the sink.
-const TABLE: u64 = 0x1000_0000;
+/// The device addresses of the data's buffer and of the zero range a checked read outside it
+/// reads.
 const DATA: u64 = 0x2000_0000;
-const SINK: u64 = 0x3000_0000;
-/// The Metal buffer index the device-address harness reads (root `2 + 5`).
-const PSB_BUFFER: u32 = 5;
+const ZERO: u64 = 0x3000_0000;
 
-fn kslot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
-    }
+/// A compute module fetching `encoding` into `form`, checked, from the data at [`DATA`] bound at
+/// the bind offset of buffer 1's parameters (`index`, `base`, `stride`, bind offset, the data's
+/// length), writing each lane's bits to buffer 2.
+fn module(encoding: Encoding, form: Form, elem: Elem, offset: u32) -> TypedModule {
+    module_from(true, encoding, form, elem, offset)
 }
 
-/// A compute module fetching `encoding` into `form` from buffer 0 with the parameters of
-/// buffer 1 (`index`, `base`, `stride`, `residual`), writing each lane's bits to buffer 2.
-fn module(encoding: Encoding, form: Form, elem: Elem, offset: u32, check: Check) -> TypedModule {
-    module_from(Source::View(check), encoding, form, elem, offset)
-}
-
-/// [`module`] reading from `source`.
+/// [`module`], its read checked where `checked`.
 fn module_from(
-    source: Source,
+    checked: bool,
     encoding: Encoding,
     form: Form,
     elem: Elem,
     offset: u32,
 ) -> TypedModule {
     let mut mb = ModuleBuilder::new();
-    let data = views::declare_at(&mut mb, kslot(0), ViewKind::Storage).expect("data");
-    let params = views::declare_at(&mut mb, kslot(1), ViewKind::Storage).expect("params");
-    let out = views::declare_at(&mut mb, kslot(2), ViewKind::Storage).expect("out");
+    let params = views::declare_at(&mut mb, buffer_slot(1)).expect("params");
+    let out = views::declare_at(&mut mb, buffer_slot(2)).expect("out");
     let void = mb.ty(Type::Void).expect("void");
     let mut f = mb.function(void).expect("function");
     let fb = &mut f;
     let p = |fb: &mut FunctionBuilder<'_>, i: u32| -> SValue {
-        let w = k32(fb, i).expect("k");
+        let w = fb.u32_value(i).expect("k");
         views::read_word(fb, params, w).expect("param")
     };
-    let (index, base, stride, residual) = (p(fb, 0), p(fb, 1), p(fb, 2), p(fb, 3));
+    let (index, base, stride, bind) = (p(fb, 0), p(fb, 1), p(fb, 2), p(fb, 3));
+    let length = p(fb, 4);
     let element = match elem {
         Elem::Direct => Some(index),
         Elem::Divided(rate) => Some(divided(fb, index, base, rate).expect("divided")),
         Elem::Constant => None,
     };
     let m = displacement(fb, element.map(|e| (e, stride)), offset).expect("displacement");
-    let v = match source {
-        Source::View(check) => {
-            let read = pulled::view_read(fb, data, check, residual, m, encoding.bytes())
-                .expect("view read");
-            fetch_from(fb, read, encoding, form).expect("fetch")
-        }
-        Source::Psb { contained } => {
-            let u64_ = fb
-                .module()
-                .ty(Type::Int {
-                    width: 64,
-                    signed: false,
-                })
-                .expect("u64");
-            let table = fb
-                .module()
-                .constant(crate::spirv::ir::Constant::Scalar {
-                    ty: u64_,
-                    bits: crate::spirv::ir::ConstBits(TABLE),
-                })
-                .expect("table");
-            let table = fb.module().const_value(table).expect("table");
-            let read = pulled::psb_read(fb, table, PSB_BUFFER, m, 0, encoding.bytes(), contained)
-                .expect("psb read");
-            fetch_from(fb, read, encoding, form).expect("fetch")
-        }
+    let u64_ = fb
+        .module()
+        .ty(Type::Int {
+            width: 64,
+            signed: false,
+        })
+        .expect("u64");
+    let u64_const = |fb: &mut FunctionBuilder<'_>, bits: u64| -> SValue {
+        let c = fb
+            .module()
+            .constant(crate::spirv::ir::Constant::Scalar {
+                ty: u64_,
+                bits: crate::spirv::ir::ConstBits(bits),
+            })
+            .expect("u64 constant");
+        fb.module().const_value(c).expect("u64 value")
     };
+    // The slot's own device address: the buffer's plus the bind offset.
+    let data = u64_const(fb, DATA);
+    let bind64 = fb.convert(ConvOp::UConvert, bind, u64_).expect("bind");
+    let address = fb.binary(BinOp::IAdd, data, bind64).expect("address");
+    let read = psb::prepare_at(fb, address, m).expect("read");
+    let mem = match checked {
+        true => {
+            let limit = psb::limit(fb, length, encoding.bytes()).expect("limit");
+            let inb = psb::in_buffer(fb, m, (bind, limit)).expect("in buffer");
+            let zero = u64_const(fb, ZERO);
+            read.mem.outside(inb, zero)
+        }
+        false => read.mem,
+    };
+    let read = SourceRead {
+        mem: pulled::SourceMem(mem),
+        off: read.off,
+        inb: None,
+    };
+    let v = fetch_from(fb, read, encoding, form).expect("fetch");
     let u32_ = ops::ty(fb, u32_scalar()).expect("u32");
     for i in 0..u32::from(form.lanes) {
         let x = if form.lanes == 1 {
@@ -121,8 +116,8 @@ fn module_from(
         } else {
             x
         };
-        let w = k32(fb, i).expect("k");
-        let ptr = views::word_ptr(fb, out, w).expect("ptr").expect("storage");
+        let w = fb.u32_value(i).expect("k");
+        let ptr = views::word_ptr(fb, out, w).expect("ptr");
         fb.store(ptr, x, MemAccess::default()).expect("store");
     }
     f.ret(None).expect("ret");
@@ -136,82 +131,34 @@ fn module_from(
     mb.finalize().expect("finalize")
 }
 
-/// Run the module over `data` with parameters `params`; the output lanes' bits.
+/// Run the module over `data` with parameters `params` (`index`, `base`, `stride`, bind offset;
+/// the data's length follows them); the output lanes' bits.
 fn run(m: &TypedModule, data: &[u8], params: [u32; 4], lanes: u8) -> Vec<u32> {
-    run_with(m, data, params, lanes, Vec::new())
-}
-
-/// The root table of the device-address harness: the sink at root 1 and the data at
-/// `2 + PSB_BUFFER`, bound at `bind_offset` with its allocation size.
-fn root_table(data_len: usize, bind_offset: u64) -> Vec<u8> {
-    let mut t = vec![0u8; 32 * (PSB_BUFFER as usize + 3)];
-    let mut entry = |root: usize, fields: [u64; 4]| {
-        for (k, f) in fields.iter().enumerate() {
-            let at = 32 * root + 8 * k;
-            t[at..at + 8].copy_from_slice(&f.to_le_bytes());
-        }
-    };
-    entry(1, [SINK, 0, 64, 0]);
-    entry(
-        PSB_BUFFER as usize + 2,
-        [DATA, 0, data_len as u64, bind_offset],
-    );
-    t
-}
-
-/// Run a device-address module over `data` bound at `bind_offset`.
-fn run_psb(
-    m: &TypedModule,
-    data: &[u8],
-    bind_offset: u64,
-    params: [u32; 4],
-    lanes: u8,
-) -> Vec<u32> {
-    let extra = vec![
-        Buffer {
-            slot: None,
-            address: Some(TABLE),
-            bytes: root_table(data.len(), bind_offset),
-        },
+    let length = u32::try_from(data.len()).expect("length");
+    let buffers = vec![
         Buffer {
             slot: None,
             address: Some(DATA),
             bytes: data.to_vec(),
         },
         Buffer {
-            slot: None,
-            address: Some(SINK),
-            bytes: vec![0xA5; 64],
-        },
-    ];
-    run_with(m, &[0; 16], params, lanes, extra)
-}
-
-fn run_with(
-    m: &TypedModule,
-    data: &[u8],
-    params: [u32; 4],
-    lanes: u8,
-    extra: Vec<Buffer>,
-) -> Vec<u32> {
-    let mut buffers = vec![
-        Buffer {
-            slot: Some(kslot(0)),
+            slot: Some(buffer_slot(1)),
             address: None,
-            bytes: data.to_vec(),
+            bytes: (params.iter().chain([&length]))
+                .flat_map(|w| w.to_le_bytes())
+                .collect(),
         },
         Buffer {
-            slot: Some(kslot(1)),
-            address: None,
-            bytes: params.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        },
-        Buffer {
-            slot: Some(kslot(2)),
+            slot: Some(buffer_slot(2)),
             address: None,
             bytes: vec![0; 16],
         },
+        Buffer {
+            slot: None,
+            address: Some(ZERO),
+            bytes: vec![0; 16],
+        },
     ];
-    buffers.extend(extra);
     let res = Resources {
         buffers,
         push: Vec::new(),
@@ -293,7 +240,7 @@ fn pattern(n: usize, seed: u32) -> Vec<u8> {
 }
 
 /// Every Metal vertex format decodes exactly as the reference, at an unaligned byte offset
-/// (index 3, stride 18, residual 5, attribute offset 2: byte 61), into four lanes of its class
+/// (index 3, stride 18, bind offset 5, attribute offset 2: byte 61), into four lanes of its class
 /// (the missing components are `(0, 0, 0, 1)`) and into fewer, narrower lanes.
 #[test]
 fn every_format_decodes_exactly_at_an_unaligned_offset() {
@@ -312,11 +259,9 @@ fn every_format_decodes_exactly_at_an_unaligned_offset() {
             [int(32, 4), int(8, 3)]
         };
         for form in forms {
-            for check in [Check::None, Check::InShader] {
-                let m = module(e, form, Elem::Direct, 2, check);
-                let got = run(&m, &data, [3, 0, 18, 5], form.lanes);
-                check_lanes(&format!("{format:?} {form:?} {check:?}"), form, &got, want);
-            }
+            let m = module(e, form, Elem::Direct, 2);
+            let got = run(&m, &data, [3, 0, 18, 5], form.lanes);
+            check_lanes(&format!("{format:?} {form:?}"), form, &got, want);
         }
     }
 }
@@ -338,7 +283,7 @@ fn a_half_parameter_rounds_float_formats() {
     ] {
         let e = encoding(format).expect("encoding");
         let form = half_form(2);
-        let m = module(e, form, Elem::Constant, at as u32, Check::InShader);
+        let m = module(e, form, Elem::Constant, at as u32);
         let got = run(&m, &data, [0, 0, 0, 0], 2);
         let want = reference(e, &data[at..]);
         if format == VertexFormat::Half2 {
@@ -415,17 +360,10 @@ fn integer_formats_read_into_float_parameters_take_their_values() {
         }
         data.resize(data.len() + 16, 0xEE);
         for form in [float(4), half_form(4), float(2)] {
-            for check in [Check::None, Check::InShader] {
-                let m = module(e, form, Elem::Direct, 0, check);
-                for (r, want) in rows.iter().enumerate() {
-                    let got = run(&m, &data, [r as u32, 0, stride as u32, 0], form.lanes);
-                    check_lanes(
-                        &format!("{format:?} {form:?} {check:?} row {r}"),
-                        form,
-                        &got,
-                        *want,
-                    );
-                }
+            let m = module(e, form, Elem::Direct, 0);
+            for (r, want) in rows.iter().enumerate() {
+                let got = run(&m, &data, [r as u32, 0, stride as u32, 0], form.lanes);
+                check_lanes(&format!("{format:?} {form:?} row {r}"), form, &got, *want);
             }
         }
     }
@@ -436,7 +374,7 @@ fn integer_formats_read_into_float_parameters_take_their_values() {
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    let m = module(e, half_form(4), Elem::Constant, 0, Check::InShader);
+    let m = module(e, half_form(4), Elem::Constant, 0);
     let got = run(&m, &data, [0, 0, 0, 0], 4);
     assert_eq!(
         got,
@@ -453,8 +391,8 @@ fn each_step_fetches_its_element() {
     let e = encoding(VertexFormat::UInt).expect("encoding");
     let form = int(32, 1);
     let word = |byte: u32| 1000 + byte / 4;
-    // [index, base, stride, residual], attribute offset, expected byte.
-    let direct = module(e, form, Elem::Direct, 4, Check::InShader);
+    // [index, base, stride, bind offset], attribute offset, expected byte.
+    let direct = module(e, form, Elem::Direct, 4);
     assert_eq!(
         run(&direct, &data, [5, 0, 12, 8], 1),
         [word(8 + 5 * 12 + 4)]
@@ -468,14 +406,14 @@ fn each_step_fetches_its_element() {
         (2, 7, 0, 3),
         (4, 13, 1, 4),
     ] {
-        let m = module(e, form, Elem::Divided(rate), 0, Check::InShader);
+        let m = module(e, form, Elem::Divided(rate), 0);
         assert_eq!(
             run(&m, &data, [instance, base, 8, 0], 1),
             [word(element * 8)],
             "rate {rate} instance {instance} base {base}"
         );
     }
-    let constant = module(e, form, Elem::Constant, 20, Check::InShader);
+    let constant = module(e, form, Elem::Constant, 20);
     for index in [0, 3, 1000] {
         assert_eq!(run(&constant, &data, [index, 5, 8, 4], 1), [word(24)]);
     }
@@ -489,73 +427,66 @@ fn an_out_of_bounds_element_reads_zero() {
     let data = pattern(32, 9);
     let e = encoding(VertexFormat::Float3).expect("encoding");
     let form = float(4);
-    let m = module(e, form, Elem::Direct, 0, Check::InShader);
+    let m = module(e, form, Elem::Direct, 0);
     let zero = reference(e, &[0; 12]);
-    for (index, stride, residual) in [
+    for (index, stride, bind) in [
         (2u32, 12u32, 0u32),
         (1, 21, 0),
         (0, 0, 21),
         (0x1555_5556, 12, 0),
         (1, 0xFFFF_FFF8, 0),
     ] {
-        let got = run(&m, &data, [index, 0, stride, residual], 4);
-        let at = residual.wrapping_add(index.wrapping_mul(stride)) as usize;
+        let got = run(&m, &data, [index, 0, stride, bind], 4);
+        let at = bind.wrapping_add(index.wrapping_mul(stride)) as usize;
         let want = if at <= 32 - 12 {
             reference(e, &data[at..])
         } else {
             zero
         };
-        check_lanes(&format!("{index} {stride} {residual}"), form, &got, want);
+        check_lanes(&format!("{index} {stride} {bind}"), form, &got, want);
     }
     // The last in-bounds element.
     let got = run(&m, &data, [1, 0, 20, 0], 4);
     check_lanes("last", form, &got, reference(e, &data[20..]));
 }
 
-/// Through a device address (a source buffer in a `BufferRangeLimit` variant, the descriptor-limit
-/// fallback, or a shared argument's device address) every format decodes as the reference at an
-/// unaligned bind offset and element, without and with containment, and the displacement starts at
-/// the root entry's bind offset (no residual is added).
+/// Through the device address every format decodes as the reference at an unaligned bind offset
+/// and element, unchecked and checked, the displacement starting at the bind offset.
 #[test]
 fn every_format_decodes_through_a_device_address() {
-    let (bind, at) = (5u64, 5 + 3 * 18 + 2);
+    let (bind, at) = (5u32, 5 + 3 * 18 + 2);
     for (n, &format) in VertexFormat::ALL.iter().enumerate() {
         let Ok(e) = encoding(format) else { continue };
         let data = pattern(96, n as u32 + 101);
         let want = reference(e, &data[at..]);
         let form = if e.is_float() { float(4) } else { int(32, 4) };
-        for contained in [false, true] {
-            let m = module_from(Source::Psb { contained }, e, form, Elem::Direct, 2);
-            // The residual parameter is not read.
-            let got = run_psb(&m, &data, bind, [3, 0, 18, 0xDEAD], form.lanes);
-            check_lanes(
-                &format!("{format:?} contained={contained}"),
-                form,
-                &got,
-                want,
-            );
+        for checked in [false, true] {
+            let m = module_from(checked, e, form, Elem::Direct, 2);
+            let got = run(&m, &data, [3, 0, 18, bind], form.lanes);
+            check_lanes(&format!("{format:?} checked={checked}"), form, &got, want);
         }
     }
 }
 
-/// For device addresses: a read past the allocation is redirected to the sink and yields zero,
-/// including a displacement that wraps `u32` and one starting inside the allocation's last bytes.
+/// A checked read past the buffer from a bind offset inside it reads the zero range and yields
+/// zero, including a displacement that wraps `u32` and one starting inside the buffer's last
+/// bytes.
 #[test]
 fn an_out_of_bounds_device_address_read_is_zero() {
     let data = pattern(40, 17);
     let e = encoding(VertexFormat::Float3).expect("encoding");
     let form = float(4);
-    let m = module_from(Source::Psb { contained: true }, e, form, Elem::Direct, 0);
+    let m = module(e, form, Elem::Direct, 0);
     let zero = reference(e, &[0; 12]);
     for (index, stride, bind) in [
-        (2u32, 12u32, 8u64),
+        (2u32, 12u32, 8u32),
         (1, 21, 8),
         (0, 0, 29),
         (0x1555_5556, 12, 0),
         (1, 0xFFFF_FFF8, 0),
     ] {
-        let got = run_psb(&m, &data, bind, [index, 0, stride, 0], 4);
-        let at = bind + u64::from(index.wrapping_mul(stride));
+        let got = run(&m, &data, [index, 0, stride, bind], 4);
+        let at = u64::from(bind) + u64::from(index.wrapping_mul(stride));
         let want = if at + 12 <= 40 {
             reference(e, &data[at as usize..])
         } else {
@@ -563,7 +494,7 @@ fn an_out_of_bounds_device_address_read_is_zero() {
         };
         check_lanes(&format!("{index} {stride} {bind}"), form, &got, want);
     }
-    let got = run_psb(&m, &data, 4, [2, 0, 12, 0], 4);
+    let got = run(&m, &data, [2, 0, 12, 4], 4);
     check_lanes("last", form, &got, reference(e, &data[28..]));
 }
 
@@ -601,18 +532,22 @@ fn encodings_agree_with_the_vulkan_vertex_formats() {
     }
 }
 
-/// The opcode of every instruction in a module's words.
-fn opcodes(m: TypedModule) -> Vec<u32> {
+/// The opcode of every instruction in a module's words, and how many are a `Fma`.
+fn opcodes(m: TypedModule) -> (Vec<u32>, usize) {
     let words = crate::spirv::serialize::serialize(m)
         .expect("serialize")
         .words;
     let mut at = 5;
-    let mut ops = Vec::new();
+    let (mut ops, mut fmas) = (Vec::new(), 0);
     while let Some(w) = words.get(at) {
         ops.push(w & 0xFFFF);
+        fmas += usize::from(
+            w & 0xFFFF == crate::spv::Op::ExtInst as u32
+                && words.get(at + 4) == Some(&(crate::spv::GlslStd450Op::Fma as u32)),
+        );
         at += (w >> 16).max(1) as usize;
     }
-    ops
+    (ops, fmas)
 }
 
 /// The normalized encodings: integer fields over `2^b - 1` (or `2^(b-1) - 1`).
@@ -633,23 +568,27 @@ fn normalized_encodings() -> Vec<(VertexFormat, Encoding)> {
         .collect()
 }
 
-/// A normalized decode is the device's product of the code and its maximum's reciprocal: an
-/// `OpFMul`, with neither an integer division sequence (`OpUDiv`) nor an `OpFDiv`.
+/// A normalized decode is the device's product of the code and its maximum's reciprocal, an
+/// unsigned 10-bit field's of 1025 times its code: one `OpFMul` a component, with neither an
+/// integer division sequence (`OpUDiv`) nor an `OpFDiv`, a `Fma` or an `OpFAdd`.
 #[test]
 fn a_normalized_decode_is_a_product_by_the_reciprocal() {
     let formats = normalized_encodings();
     assert_eq!(formats.len(), 19, "{formats:?}");
     for (format, e) in formats {
-        for check in [Check::None, Check::InShader] {
-            let m = module(e, float(4), Elem::Direct, 0, check);
-            let ops = opcodes(m);
-            assert!(ops.contains(&(crate::spv::Op::FMul as u32)), "{format:?}");
-            for op in [crate::spv::Op::UDiv, crate::spv::Op::FDiv] {
-                assert!(
-                    !ops.contains(&(op as u32)),
-                    "{format:?} {check:?} decodes with {op:?}"
-                );
-            }
+        let m = module(e, float(4), Elem::Direct, 0);
+        let (ops, fmas) = opcodes(m);
+        assert!(ops.contains(&(crate::spv::Op::FMul as u32)), "{format:?}");
+        assert_eq!(fmas, 0, "{format:?}");
+        for op in [
+            crate::spv::Op::UDiv,
+            crate::spv::Op::FDiv,
+            crate::spv::Op::FAdd,
+        ] {
+            assert!(
+                !ops.contains(&(op as u32)),
+                "{format:?} decodes with {op:?}"
+            );
         }
     }
 }
@@ -666,6 +605,44 @@ fn product(c: i64, d: u32) -> f64 {
     f64::from(((c as f32) * (1.0 / d as f32)).max(-1.0))
 }
 
+/// The decode's one product gives every 10-bit code its correctly rounded quotient, the constant and
+/// the converted `1025 · c` exact, whether a device answers it as a product or as a multiply-add of
+/// zero. The sum of the code's products with two parts of `1 / 1023`, the first of 14 significant
+/// bits so that its product is exact, is that value too where the device keeps the two products,
+/// fused with the sum or not; where it joins them into one, by the parts' sum, the 24 codes the
+/// reciprocal product misses are missed, code 17 as Intel's Windows driver for the UHD Graphics 630
+/// (101.2140) answered it, under `NoContraction` on both.
+#[test]
+fn one_product_gives_every_ten_bit_code_its_quotient_where_two_joined_do_not() {
+    let r = RECIPROCAL_OF_1023_TIMES_1025;
+    assert_eq!(f64::from(r), 2f64.powi(-20) + 2f64.powi(-40));
+    let reciprocal = 1.0 / 1023.0f64;
+    let hi = f32::from_bits((reciprocal as f32).to_bits() & !0x3FF);
+    let lo = (reciprocal - f64::from(hi)) as f32;
+    let mut missed = Vec::new();
+    for c in 0..=1023u16 {
+        let want = exact_quotient(i64::from(c), 1023);
+        let n = (1025 * u32::from(c)) as f32;
+        assert_eq!(f64::from(n), f64::from(1025 * u32::from(c)), "{c}");
+        assert_eq!(f64::from(n * r), want, "{c}");
+        assert_eq!(f64::from(n.mul_add(r, 0.0)), want, "{c}");
+        let n = f32::from(c);
+        assert_eq!(f64::from(n * hi + n * lo), want, "{c}");
+        assert_eq!(f64::from(n.mul_add(hi, n * lo)), want, "{c}");
+        if f64::from(n * (hi + lo)) != want {
+            missed.push(c);
+        }
+    }
+    let product_misses =
+        |&c: &u16| product(i64::from(c), 1023) != exact_quotient(i64::from(c), 1023);
+    assert_eq!(
+        missed,
+        (0..=1023).filter(product_misses).collect::<Vec<_>>()
+    );
+    assert_eq!((missed.len(), missed[0]), (24, 17));
+    assert_eq!((17.0 * (hi + lo)).to_bits(), 1_015_554_568);
+}
+
 /// Every byte decodes as UNORM8 / SNORM8 (and BGRA8's reordered UNORM8) to the reciprocal
 /// product, which is Metal's correctly rounded quotient but at 126 unsigned codes (one ulp high)
 /// and 16 signed ones (one ulp toward zero).
@@ -678,7 +655,7 @@ fn every_normalized_byte_is_the_reciprocal_product() {
         (VertexFormat::UChar4NormalizedBGRA, false, [2, 1, 0, 3]),
     ] {
         let e = encoding(format).expect("encoding");
-        let m = module(e, float(4), Elem::Direct, 0, Check::InShader);
+        let m = module(e, float(4), Elem::Direct, 0);
         for i in 0..64u32 {
             let got = run(&m, &data, [i, 0, 4, 0], 4);
             let want = order.map(|k| {
@@ -702,12 +679,13 @@ fn every_normalized_byte_is_the_reciprocal_product() {
     assert_eq!((off(0..=255, 255), off(-128..=127, 127)), (126, 16));
 }
 
-/// Every 10-bit and 2-bit code of the packed 10:10:10:2 formats decodes to the reciprocal
-/// product: Metal's own answer for a signed 10-bit field, which Metal computes so (an ULP toward
-/// zero of the quotient at 96 of the 1,024 codes), and Metal's correctly rounded quotient but at
-/// 24 unsigned 10-bit codes (one ulp low); every 2-bit code is exact.
+/// Every 10-bit and 2-bit code of the packed 10:10:10:2 formats decodes to Metal's value: a signed
+/// 10-bit field to the reciprocal product, which Metal computes so (an ULP toward zero of the
+/// quotient at 96 of the 1,024 codes), an unsigned one to the correctly rounded quotient, which the
+/// reciprocal product misses at 24 codes (one ulp low), and a 2-bit field to its product, exact at
+/// every code.
 #[test]
-fn every_ten_and_two_bit_code_is_the_reciprocal_product() {
+fn every_ten_and_two_bit_code_decodes_as_metal_s() {
     let n = 1024u32.div_ceil(3);
     let words: Vec<u32> = (0..n)
         .map(|i| {
@@ -721,7 +699,7 @@ fn every_ten_and_two_bit_code_is_the_reciprocal_product() {
         (VertexFormat::Int1010102Normalized, true),
     ] {
         let e = encoding(format).expect("encoding");
-        let m = module(e, float(4), Elem::Direct, 0, Check::InShader);
+        let m = module(e, float(4), Elem::Direct, 0);
         for (i, w) in words.iter().enumerate() {
             let got = run(&m, &data, [i as u32, 0, 4, 0], 4);
             let want = [(0, 10u32), (10, 10), (20, 10), (30, 2)].map(|(at, bits)| {
@@ -730,7 +708,7 @@ fn every_ten_and_two_bit_code_is_the_reciprocal_product() {
                     let s = 32 - bits;
                     product(i64::from(((c << s) as i32) >> s), (1 << (bits - 1)) - 1)
                 } else {
-                    product(i64::from(c), (1 << bits) - 1)
+                    exact_quotient(i64::from(c), (1 << bits) - 1)
                 }
             });
             assert_eq!(want, reference(e, &data[4 * i..]), "{format:?}");
@@ -756,7 +734,7 @@ fn every_ten_and_two_bit_code_is_the_reciprocal_product() {
 /// `decode_notes` records `DeviceVertexConversion` for exactly the reads whose product misses
 /// Metal's fetch at some code, over every code of every normalized format's fields: into a
 /// `float`, every format but `Int1010102Normalized` (whose 10-bit fields Metal computes as the
-/// product); into a `half`, the 16-bit formats alone, at codes 65455 and 65519 unsigned and
+/// product) and `UInt1010102Normalized` (whose 10-bit fields decode to the quotient); into a `half`, the 16-bit formats alone, at codes 65455 and 65519 unsigned and
 /// -32759 and 32759 signed (Metal rounds the quotient once to `half`).
 #[test]
 fn the_conversion_note_marks_the_reads_whose_product_misses_metal_s() {
@@ -778,7 +756,11 @@ fn the_conversion_note_marks_the_reads_whose_product_misses_metal_s() {
                 false => (0, (1u32 << bits) - 1),
             };
             for c in lo..=i64::from(d) {
-                let ours = product(c, d);
+                // An unsigned 10-bit field's decode is no product.
+                let ours = match (bits, signed) {
+                    (10, false) => exact_quotient(c, d),
+                    _ => product(c, d),
+                };
                 // Metal's `float`: the quotient, but a signed 10-bit field's product.
                 let metal = match e == (Encoding::Rgb10A2 { signed: true }) && bits == 10 {
                     true => product(c, d),
@@ -809,7 +791,7 @@ fn the_conversion_note_marks_the_reads_whose_product_misses_metal_s() {
             assert_eq!(misses[1], codes, "{format:?}");
         }
     }
-    assert_eq!(noted, [18, 8]);
+    assert_eq!(noted, [17, 8]);
 }
 
 /// A `half` field's widening to a `float` or `half` parameter, and a `FloatRG11B10` field's (a
@@ -845,24 +827,40 @@ fn a_narrow_floats_widening_carries_the_fields_nan_bits() {
     // mantissa: two 11-bit fields of six mantissa bits and a 10-bit one of five.
     let rg11b10 = 0x7FFu32 | 0x7FF << 11 | 0x3FF << 22;
     data[8..12].copy_from_slice(&rg11b10.to_le_bytes());
-    for check in [Check::None, Check::InShader] {
-        let e = encoding(VertexFormat::Half4).expect("encoding");
-        let m = module(e, float(4), Elem::Constant, 0, check);
-        let got = run(&m, &data, [0, 0, 0, 0], 4);
-        let want = halves.map(widened);
-        assert!(widens(&got, &want), "Half4 into float4 {check:?}: {got:x?}");
-        // The same codes into a `half` parameter, held widened.
-        let m = module(e, half_form(4), Elem::Constant, 0, check);
-        let got = run(&m, &data, [0, 0, 0, 0], 4);
-        assert!(widens(&got, &want), "Half4 into half4 {check:?}: {got:x?}");
-        let e = encoding(VertexFormat::FloatRG11B10).expect("encoding");
-        let m = module(e, float(4), Elem::Constant, 8, check);
-        let got = run(&m, &data, [0, 0, 0, 0], 4);
-        // Each field's mantissa in the top of the `f32` one: six bits, six, then five.
-        let want = [0x7FFE_0000, 0x7FFE_0000, 0x7FFC_0000, 1.0f32.to_bits()];
-        assert!(
-            widens(&got, &want),
-            "FloatRG11B10 into float4 {check:?}: {got:x?}"
-        );
+    let e = encoding(VertexFormat::Half4).expect("encoding");
+    let m = module(e, float(4), Elem::Constant, 0);
+    let got = run(&m, &data, [0, 0, 0, 0], 4);
+    let want = halves.map(widened);
+    assert!(widens(&got, &want), "Half4 into float4: {got:x?}");
+    // The same codes into a `half` parameter, held widened.
+    let m = module(e, half_form(4), Elem::Constant, 0);
+    let got = run(&m, &data, [0, 0, 0, 0], 4);
+    assert!(widens(&got, &want), "Half4 into half4: {got:x?}");
+    let e = encoding(VertexFormat::FloatRG11B10).expect("encoding");
+    let m = module(e, float(4), Elem::Constant, 8);
+    let got = run(&m, &data, [0, 0, 0, 0], 4);
+    // Each field's mantissa in the top of the `f32` one: six bits, six, then five.
+    let want = [0x7FFE_0000, 0x7FFE_0000, 0x7FFC_0000, 1.0f32.to_bits()];
+    assert!(widens(&got, &want), "FloatRG11B10 into float4: {got:x?}");
+}
+
+/// A float-class format (float, half, normalized, packed) read into an integer attribute is not a
+/// conversion whose Metal meaning is established: refused naming its cause, `AttributeClass`, for
+/// every such format; into a float attribute it is the format's own class.
+#[test]
+fn a_float_class_format_into_an_integer_attribute_names_its_cause() {
+    let refused: Error = Unsupported::stage_io(StageIoCause::AttributeClass).into();
+    let mut checked = 0;
+    for &format in VertexFormat::ALL {
+        let Ok(e) = encoding(format) else {
+            continue;
+        };
+        if !e.is_float() {
+            continue;
+        }
+        assert_eq!(class_match(e, true, 3), Ok(ClassMatch::Same), "{format:?}");
+        assert_eq!(class_match(e, false, 3), Err(refused.clone()), "{format:?}");
+        checked += 1;
     }
+    assert!(checked > 20, "{checked}");
 }

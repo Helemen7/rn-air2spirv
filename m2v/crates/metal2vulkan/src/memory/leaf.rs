@@ -17,8 +17,8 @@
 //! and the register value goes chunk by chunk.
 //!
 //! No narrow storage type is used: a leaf is composed from the 32-bit words covering it. The
-//! **path** depends only on the access's alignment `a` and, for an 8- or 16-byte leaf, the alignment
-//! its offset is proven to have ([`Path`]):
+//! **path** depends only on the access's alignment `a` and the alignment its offset is proven to
+//! have ([`Path`]):
 //!
 //! - [`Path::Vec4`] (`n == 16`, `a >= 16`, and the offset proven a multiple of 16): the leaf is
 //!   `uvec4` unit `off/16` where the memory has one ([`Units::vec4`]), else [`Path::Aligned`]'s
@@ -26,8 +26,8 @@
 //! - [`Path::Vec2`] (`n == 8`, `a >= 8`, and the offset proven a multiple of 8): the leaf is
 //!   `uvec2` unit `off/8` where the memory has one ([`Units::vec2`]), else [`Path::Aligned`]'s two
 //!   words.
-//! - [`Path::Aligned`] (`a >= 4`): the offset is a multiple of 4, so the leaf is words
-//!   `off/4 .. off/4 + ceil(n/4)`.
+//! - [`Path::Aligned`] (`a >= 4`, or the offset proven a multiple of 4 and the leaf not
+//!   [`Path::OneWord`]): the leaf is words `off/4 .. off/4 + ceil(n/4)`.
 //! - [`Path::OneWord`] (`n <= 2` and `a >= n`): the leaf lies inside one word at a dynamic byte
 //!   shift.
 //! - [`Path::Bytes`] (anything less aligned): the `ceil(n/4)` words at the offset's word and bit
@@ -41,10 +41,23 @@
 //! Every word read or written holds at least one byte of the leaf, so an in-bounds leaf never
 //! touches a word past the padded range (sizes are multiples of 16).
 //!
+//! **Whole words**. A memory at a device address ([`WordMem::whole`]: a `PhysicalStorageBuffer`
+//! place, `lower::access::psb`) moves a [`Path::Vec4`], [`Path::Vec2`] or [`Path::Aligned`] leaf's
+//! words in one access per 16 bytes, not one per word: a leaf whose register value is its words'
+//! bits in 32-bit lanes (a `float`, an `int`, or a vector of 2 to 4 of them) is loaded and stored
+//! as that type, any other as one `u32` or `uvecN` converted as its words are. The access reads or
+//! writes exactly the words the word path does, at the word holding the leaf's first byte (the
+//! multiple of 4 at or below its offset, the placement below), and its `Aligned` operand is what
+//! the offset is proven to be: 16 or 8 for [`Path::Vec4`] and [`Path::Vec2`] where the memory's
+//! base is the slot's own address, 4 otherwise. Vulkan asks an `Aligned` operand to be a multiple
+//! of the access type's widest scalar (`VUID-StandaloneSpirv-PhysicalStorageBuffer64-06314`),
+//! which 4 is for every type the form uses (a 64-bit lane goes through a `uvecN`). A store whose
+//! bytes end inside a word keeps the word path, which merges that word.
+//!
 //! **Size**. Address arithmetic on translation-time constants is folded ([`u32_op`]), so a constant
-//! offset costs no instruction; a vector's lanes are converted to or from their words as one vector
-//! (one bitcast, one exact narrow-float conversion, one shift placing sub-word lanes), not lane by
-//! lane.
+//! offset costs no instruction. A vector's lanes are converted to or from their words as one
+//! vector (a bitcast, an exact narrow-float conversion, a shift placing sub-word lanes), except
+//! that the builder splits each 64-bit integer lane into its two words by conversion and shift.
 //!
 //! **Sub-word stores** without a narrow unit replace only the leaf's bits of a word through
 //! [`WordMem::write_bits`]: two relaxed word atomics in shared memory, `and(~mask | v)` then
@@ -70,15 +83,21 @@
 //!
 //! **Vector units**. A word memory may also load and store 16-byte units through a typed `uvec4`
 //! view and 8-byte units through a typed `uvec2` view ([`WordMem::read_vec`]; a descriptor slot's
-//! `{ uvec4[] }` and `{ uvec2[] }` views, or its uniform view's own vectors, `memory::views`).
+//! `{ uvec4[] }` and `{ uvec2[] }` views, `memory::views`).
 //! There a [`Path::Vec4`] leaf is one unit at index `off / 16` and a [`Path::Vec2`] leaf one at
-//! `off / 8`, its register value one bitcast of the vector (32-bit lanes, or 64-bit ones) or the
-//! composition of its words: one load or store where the aligned path moves four or two words. A
+//! `off / 8`. The builder converts between the register value and the vector of words on either
+//! side of one load or store where the aligned path moves four or two words. A
 //! device that merges neighbouring word accesses only where it can prove the wider alignment
 //! (RADV under `robustBufferAccess2`, Mesa 26.2.6) then moves the leaf in one access, not two or
 //! four.
 //! The unit holds exactly the leaf's bytes, so no byte outside the leaf is read or written, as on
 //! the word path.
+//!
+//! **Tested 16-byte stores**. A memory that stores 16-byte units also answers, for each invocation,
+//! whether the 16 bytes at a byte offset are one such unit ([`WordMem::sixteen`]: a descriptor
+//! slot's `uvec4` view tests the offset, a device address its low word) and stores one there
+//! ([`WordMem::write_sixteen`]). Only four word stores of one block at consecutive words ask
+//! (`lower::access::quad`): no leaf of the AIR's is stored on a test of its offset.
 //!
 //! **Volatile**. A volatile access is the same leaf through a word memory whose [`WordOps`] carry
 //! `volatile`: every word or unit it loads or stores has the `Volatile` memory operand.
@@ -99,21 +118,22 @@
 //! Metal's API validation fails that last bind ("must be a multiple of 16"): a buffer's bind
 //! offset is a multiple of its argument's `air.arg_type_align_size`. An alignment of at least 4
 //! carries to the offset in a word memory, because every word memory's base is 4-byte aligned in
-//! the Metal address space (the binder's descriptor bases are): the words at `off/4` are those
+//! the Metal address space (the consumer's descriptor bases are): the words at `off/4` are those
 //! Metal reads, for each row of the table. A `uvec4` unit at `off/16` is exact only where `off` is
 //! a multiple of 16, and a `uvec2` unit at `off/8` only where it is a multiple of 8, which the
 //! access's `align` does not say (the `half4` row), so each is taken only where the offset is
 //! proven one (`MemoryPlan::proven_align`: the structure of the pointer's offset and its roots'
 //! bases, a buffer's from its argument's alignment); elsewhere the leaf is its words at `off/4`.
+//! Where the offset is proven a multiple of 4, those words are the leaf's own bytes whatever
+//! alignment the access states.
 
 use crate::air::ir::{Type, TypeId as AirTypeId, TypeLayouts};
 use crate::air::Entry;
 use crate::device::DeviceProfile;
-use crate::error::{Error, Feature, LowerFamily, Unsupported};
-use crate::lower::arith::legal::{self, wide_form_on};
+use crate::error::{AccessCause, Error, Unsupported};
+use crate::lower::arith::legal::{self, form_on};
 use crate::lower::arith::narrow;
 use crate::lower::arith::ops;
-use crate::lower::arith::wide;
 use crate::lower::arith::{FloatFmt, Form, Held};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
 use crate::spirv::builder::FunctionBuilder;
@@ -208,8 +228,9 @@ impl WordOps {
     }
 }
 
-fn not_lowered() -> Error {
-    Unsupported::not_implemented(Feature::Lowering(LowerFamily::Access)).into()
+/// The access family's refusal of the structure `cause` names.
+fn not_lowered(cause: AccessCause) -> Error {
+    Unsupported::access(cause).into()
 }
 
 /// How a leaf is composed from words.
@@ -244,6 +265,16 @@ impl Leaf {
     /// The words the leaf's bytes occupy when composed from offset 0.
     pub fn words(&self) -> u32 {
         self.bytes.div_ceil(4)
+    }
+
+    /// Whether the leaf is whole, aligned `float` words: a `float` or a vector of 2 to 4 of them
+    /// at an offset its alignment makes a multiple of 4 (an arena of `float` words holds it as
+    /// they are, `memory::arena::TgWords`).
+    pub fn float_words(&self) -> bool {
+        self.form.held == Held::Float(FloatFmt::F32)
+            && (1..=4).contains(&self.form.lanes)
+            && self.bytes == 4 * u32::from(self.form.lanes)
+            && matches!(self.path, Path::Vec4 | Path::Vec2 | Path::Aligned)
     }
 
     /// Whether the value is a chunked vector.
@@ -316,29 +347,32 @@ pub fn leaf_of(
     align: u64,
     proven: u64,
 ) -> Result<Leaf, Error> {
-    // A 64-bit integer is two words on a profile without `shaderInt64`, in a chunk too.
+    // An aggregate that holds a pointer, which no form holds: refused naming its load.
+    crate::lower::arith::aggregate::refuse_load(e.module.types(), ty)?;
     let form = match legal::chunked(e.module.types(), ty) {
         Some((held, lanes)) => Form {
             held: legal::held_on(p, held)?,
             lanes: u8::try_from(lanes)
                 .ok()
                 .filter(|l| *l > 4)
-                .ok_or_else(not_lowered)?,
+                .ok_or_else(|| not_lowered(AccessCause::AccessType))?,
         },
-        None => wide_form_on(e, p, ty)?,
+        None => form_on(e, p, ty)?,
     };
-    let bytes = layouts.store_size(ty).ok_or_else(not_lowered)?;
-    let bytes = u32::try_from(bytes).map_err(|_| not_lowered())?;
+    let bytes = layouts
+        .store_size(ty)
+        .ok_or_else(|| not_lowered(AccessCause::AccessType))?;
+    let bytes = u32::try_from(bytes).map_err(|_| not_lowered(AccessCause::AccessType))?;
     if form.lanes > 1 {
         let lane_bits = match form.held {
-            Held::Int { bits, .. } | Held::Wide { bits } => bits,
+            Held::Int { bits, .. } => bits,
             Held::Float(f) => f.bits(),
-            Held::Bool => return Err(not_lowered()),
+            Held::Bool => return Err(not_lowered(AccessCause::AccessType)),
         };
         if !matches!(lane_bits, 8 | 16 | 32 | 64)
             || u32::from(lane_bits / 8) * u32::from(form.lanes) != bytes
         {
-            return Err(not_lowered());
+            return Err(not_lowered(AccessCause::AccessType));
         }
     } else {
         let bits = form.bits();
@@ -346,7 +380,7 @@ pub fn leaf_of(
             || bytes > 8
             || (form.held != Held::Bool && u32::from(bits).div_ceil(8) != bytes)
         {
-            return Err(not_lowered());
+            return Err(not_lowered(AccessCause::AccessType));
         }
     }
     // Refuse a non-scalar AIR type that `form_on` accepted (it only accepts scalars and vectors).
@@ -361,7 +395,7 @@ pub fn leaf_of(
                 | Type::Vector { .. }
         )
     ) {
-        return Err(not_lowered());
+        return Err(not_lowered(AccessCause::AccessType));
     }
     let path = if bytes == 16 && align >= 16 && proven >= 16 {
         Path::Vec4
@@ -371,6 +405,8 @@ pub fn leaf_of(
         Path::Aligned
     } else if bytes <= 2 && u64::from(bytes) <= align {
         Path::OneWord
+    } else if proven >= 4 {
+        Path::Aligned
     } else {
         Path::Bytes
     };
@@ -580,17 +616,28 @@ pub trait WordMem {
     ) -> BResult<()> {
         Err(dangling())
     }
-}
-
-/// A `u32` constant.
-pub fn k32(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<Value> {
-    let c = fb.u32_const(v)?;
-    fb.module().const_value(c)
+    /// The test, run by each invocation, of whether the 16 bytes at byte offset `off` are one
+    /// 16-byte unit this memory stores in one access ([`WordMem::write_sixteen`]): a `bool` that
+    /// holds where the unit's index or device address is a multiple of 16. `None` where the memory
+    /// has no such unit.
+    fn sixteen(&mut self, _fb: &mut FunctionBuilder<'_>, _off: Value) -> BResult<Option<Value>> {
+        Ok(None)
+    }
+    /// Store `value`, a `uvec4`, as the 16 bytes at byte offset `off`, where
+    /// [`WordMem::sixteen`]'s test holds.
+    fn write_sixteen(
+        &mut self,
+        _fb: &mut FunctionBuilder<'_>,
+        _off: Value,
+        _value: Value,
+    ) -> BResult<()> {
+        Err(dangling())
+    }
 }
 
 /// A `uvecN` constant of `lanes` (2 to 4 of them).
 fn kvec(fb: &mut FunctionBuilder<'_>, lanes: &[u32]) -> BResult<Value> {
-    let u = u32_ty(fb)?;
+    let u = fb.uint_ty(32)?;
     let len = u8::try_from(lanes.len()).map_err(|_| dangling())?;
     let ty = fb.module().ty(SType::Vector { elem: u, len })?;
     let mut parts = Vec::with_capacity(lanes.len());
@@ -625,31 +672,11 @@ pub fn known(fb: &mut FunctionBuilder<'_>, v: Value) -> BResult<Option<u32>> {
     })
 }
 
-/// `a op b` of two known `u32`s, for the operations whose result SPIR-V defines for every
-/// operand (a shift by 32 or more is undefined, so it is never folded).
-fn fold(op: BinOp, a: u32, b: u32) -> Option<u32> {
-    Some(match op {
-        BinOp::IAdd => a.wrapping_add(b),
-        BinOp::ISub => a.wrapping_sub(b),
-        BinOp::IMul => a.wrapping_mul(b),
-        BinOp::BitwiseAnd => a & b,
-        BinOp::BitwiseOr => a | b,
-        BinOp::BitwiseXor => a ^ b,
-        BinOp::ShiftLeftLogical if b < 32 => a << b,
-        BinOp::ShiftRightLogical if b < 32 => a >> b,
-        _ => return None,
-    })
-}
-
-/// `a op b` on `u32` values: a constant when both are known, an operand when the other is the
-/// operation's identity (or its absorbing zero), and the instruction otherwise.
+/// `a op b` on `u32` values: an operand when the other is the operation's identity, zero when the
+/// other is its absorbing zero, and otherwise the builder's answer, which is a constant when both
+/// are known.
 pub fn u32_op(fb: &mut FunctionBuilder<'_>, op: BinOp, a: Value, b: Value) -> BResult<Value> {
     let (x, y) = (known(fb, a)?, known(fb, b)?);
-    if let (Some(x), Some(y)) = (x, y) {
-        if let Some(r) = fold(op, x, y) {
-            return k32(fb, r);
-        }
-    }
     let shift = matches!(op, BinOp::ShiftLeftLogical | BinOp::ShiftRightLogical);
     match (op, x, y) {
         (BinOp::IAdd | BinOp::ISub | BinOp::BitwiseOr | BinOp::BitwiseXor, _, Some(0)) => Ok(a),
@@ -659,37 +686,38 @@ pub fn u32_op(fb: &mut FunctionBuilder<'_>, op: BinOp, a: Value, b: Value) -> BR
         (BinOp::IMul, _, Some(1)) | (BinOp::BitwiseAnd, _, Some(u32::MAX)) => Ok(a),
         (BinOp::IMul, Some(1), _) | (BinOp::BitwiseAnd, Some(u32::MAX), _) => Ok(b),
         (BinOp::IMul | BinOp::BitwiseAnd, Some(0), _)
-        | (BinOp::IMul | BinOp::BitwiseAnd, _, Some(0)) => k32(fb, 0),
+        | (BinOp::IMul | BinOp::BitwiseAnd, _, Some(0)) => fb.u32_value(0),
+        // A sum of a value and a constant is noted, for a consumer that folds the constant
+        // (`psb`'s biased offsets).
+        (BinOp::IAdd, None, Some(c)) | (BinOp::IAdd, Some(c), None) => {
+            let x = if y.is_some() { a } else { b };
+            let r = fb.binary(op, a, b)?;
+            fb.note_sum(r, x, c);
+            Ok(r)
+        }
         _ => fb.binary(op, a, b),
     }
 }
 
-fn u32_ty(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
-    fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })
-}
-
 fn uvec_ty(fb: &mut FunctionBuilder<'_>, len: u8) -> BResult<TypeId> {
-    let u = u32_ty(fb)?;
+    let u = fb.uint_ty(32)?;
     fb.module().ty(SType::Vector { elem: u, len })
 }
 
 /// `x >> by` (logical), omitted for 0.
 fn shr(fb: &mut FunctionBuilder<'_>, x: Value, by: u32) -> BResult<Value> {
-    let s = k32(fb, by)?;
+    let s = fb.u32_value(by)?;
     u32_op(fb, BinOp::ShiftRightLogical, x, s)
 }
 
 /// `x << by`, omitted for 0.
 fn shl(fb: &mut FunctionBuilder<'_>, x: Value, by: u32) -> BResult<Value> {
-    let s = k32(fb, by)?;
+    let s = fb.u32_value(by)?;
     u32_op(fb, BinOp::ShiftLeftLogical, x, s)
 }
 
 fn and(fb: &mut FunctionBuilder<'_>, x: Value, m: u32) -> BResult<Value> {
-    let m = k32(fb, m)?;
+    let m = fb.u32_value(m)?;
     u32_op(fb, BinOp::BitwiseAnd, x, m)
 }
 
@@ -766,10 +794,6 @@ pub fn value_of(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, words: &[Value]) -> B
         let ty = chunked_ty(fb, form)?;
         return fb.composite_construct(ty, &parts);
     }
-    if form.is_wide() {
-        // Two words per lane, low first.
-        return wide::from_words(fb, form, words);
-    }
     if form.lanes > 1 {
         if let Some(v) = vector_of(fb, form, words)? {
             return Ok(v);
@@ -781,7 +805,7 @@ pub fn value_of(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, words: &[Value]) -> B
         match form.held {
             Held::Bool => {
                 let b = and(fb, word(words, 0)?, 0xFF)?;
-                let zero = k32(fb, 0)?;
+                let zero = fb.u32_value(0)?;
                 fb.binary(BinOp::INotEqual, b, zero)
             }
             Held::Int {
@@ -808,7 +832,7 @@ pub fn value_of(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, words: &[Value]) -> B
                 let lo = word(words, at)?;
                 let hi = match words.get(at + 1) {
                     Some(h) => *h,
-                    None => k32(fb, 0)?,
+                    None => fb.u32_value(0)?,
                 };
                 let hi_bits = u32::from(bits.saturating_sub(32));
                 let hi = if hi_bits >= 32 {
@@ -818,7 +842,6 @@ pub fn value_of(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, words: &[Value]) -> B
                 };
                 join64(fb, lo, hi, elem)
             }
-            Held::Wide { .. } => Err(dangling()),
             Held::Float(FloatFmt::Half | FloatFmt::BFloat) => {
                 // A narrow float is held widened: its 16 format bits (`from_bits` reads only the
                 // low 16 bits), a `half` widened from its word where the device widens it.
@@ -935,12 +958,6 @@ pub fn words_of(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, v: Value) -> BResult<
         }
         return Ok(out);
     }
-    if form.is_wide() {
-        // Its words are the value's; an `i33..i63` high word covers fewer bytes.
-        let mut ws = wide::to_words(fb, form, v)?;
-        ws.truncate(leaf.words() as usize);
-        return Ok(ws);
-    }
     if form.lanes > 1 {
         if let Some(ws) = vector_words(fb, leaf, v)? {
             return Ok(ws);
@@ -960,8 +977,8 @@ pub fn words_of(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, v: Value) -> BResult<
         let x = lane_of(fb, i)?;
         match form.held {
             Held::Bool => {
-                let one = k32(fb, 1)?;
-                let zero = k32(fb, 0)?;
+                let one = fb.u32_value(1)?;
+                let zero = fb.u32_value(0)?;
                 let b = fb.select(x, one, zero)?;
                 put(fb, &mut out, 0, b)?;
             }
@@ -977,7 +994,6 @@ pub fn words_of(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, v: Value) -> BResult<
                 let x = ops::mask(fb, scalar, x)?;
                 put(fb, &mut out, i * lane_bytes, x)?;
             }
-            Held::Wide { .. } => return Err(dangling()),
             Held::Int { .. } | Held::Float(FloatFmt::F64) => {
                 let x = ops::mask(fb, scalar, x)?;
                 let (lo, hi) = split64(fb, x)?;
@@ -993,7 +1009,7 @@ pub fn words_of(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, v: Value) -> BResult<
                 put(fb, &mut out, 2 * i, w)?;
             }
             Held::Float(FloatFmt::F32) => {
-                let u = u32_ty(fb)?;
+                let u = fb.uint_ty(32)?;
                 let w = fb.convert(ConvOp::Bitcast, x, u)?;
                 put(fb, &mut out, 4 * i, w)?;
             }
@@ -1022,7 +1038,7 @@ fn filled(fb: &mut FunctionBuilder<'_>, out: Vec<Option<Value>>) -> BResult<Vec<
     for w in out {
         words.push(match w {
             Some(w) => w,
-            None => k32(fb, 0)?,
+            None => fb.u32_value(0)?,
         });
     }
     Ok(words)
@@ -1093,12 +1109,11 @@ fn vector_words(
 }
 
 /// Whether a vector unit's leaf (8 or 16 bytes) has a register value of the `uvecN`'s bits:
-/// 32-bit lanes, or 64-bit ones, filling its bytes, held natively (not chunked, nor as word pairs).
+/// 32-bit lanes, or 64-bit ones, filling its bytes, held natively (not chunked).
 fn vec_bits(leaf: &Leaf) -> bool {
     let form = leaf.form;
     let lanes = u32::from(form.lanes);
     !leaf.chunked()
-        && !form.is_wide()
         && match form.held {
             Held::Int {
                 bits: 32,
@@ -1114,7 +1129,8 @@ fn vec_bits(leaf: &Leaf) -> bool {
         }
 }
 
-/// `v` as type `to` of the same bits: itself, or one bitcast.
+/// `v` as type `to` of the same bits. The builder splits 64-bit integer lanes into words
+/// with a shift and two conversions per lane.
 fn as_bits(fb: &mut FunctionBuilder<'_>, v: Value, to: TypeId) -> BResult<Value> {
     if fb.value_ty(v)? == to {
         return Ok(v);
@@ -1138,7 +1154,7 @@ fn value_of_vec(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, v: Value) -> BResult<
 }
 
 /// The `uvec2` or `uvec4` of 8- or 16-byte `leaf`'s register value `v`, its little-endian words:
-/// one bitcast where its bits are the vector's ([`vec_bits`]), else [`words_of`] gathered.
+/// [`as_bits`] where its bits are the vector's ([`vec_bits`]), else [`words_of`] gathered.
 fn vec_of(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, v: Value) -> BResult<Value> {
     let lanes = u8::try_from(leaf.words()).map_err(|_| dangling())?;
     let ty = uvec_ty(fb, lanes)?;
@@ -1151,7 +1167,7 @@ fn vec_of(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, v: Value) -> BResult<Value>
 
 /// `off + c` in `u32`, omitted for 0.
 fn add(fb: &mut FunctionBuilder<'_>, off: Value, c: u32) -> BResult<Value> {
-    let c = k32(fb, c)?;
+    let c = fb.u32_value(c)?;
     u32_op(fb, BinOp::IAdd, off, c)
 }
 
@@ -1162,8 +1178,8 @@ fn unit_index(fb: &mut FunctionBuilder<'_>, off: Value, bytes: u32) -> BResult<V
 
 /// `(word index, bit shift)` of byte offset `off`.
 fn locate(fb: &mut FunctionBuilder<'_>, off: Value) -> BResult<(Value, Value)> {
-    let two = k32(fb, 2)?;
-    let three = k32(fb, 3)?;
+    let two = fb.u32_value(2)?;
+    let three = fb.u32_value(3)?;
     let w = u32_op(fb, BinOp::ShiftRightLogical, off, two)?;
     let b = u32_op(fb, BinOp::BitwiseAnd, off, three)?;
     let s = u32_op(fb, BinOp::ShiftLeftLogical, b, three)?;
@@ -1196,7 +1212,7 @@ fn reaches(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, sh: Value) -> BResult<Reac
             Reach::Never
         });
     }
-    let limit = k32(fb, 8 * slack)?;
+    let limit = fb.u32_value(8 * slack)?;
     Ok(Reach::When(fb.binary(BinOp::UGreaterThan, sh, limit)?))
 }
 
@@ -1213,7 +1229,7 @@ fn funnel_down(fb: &mut FunctionBuilder<'_>, lo: Value, hi: Value, sh: Value) ->
     }
     let x = u32_op(fb, BinOp::ShiftRightLogical, lo, sh)?;
     let y = shl(fb, hi, 1)?;
-    let k31 = k32(fb, 31)?;
+    let k31 = fb.u32_value(31)?;
     let back = fb.binary(BinOp::ISub, k31, sh)?;
     let y = u32_op(fb, BinOp::ShiftLeftLogical, y, back)?;
     or(fb, x, y)
@@ -1232,7 +1248,7 @@ fn funnel_up(fb: &mut FunctionBuilder<'_>, prev: Value, cur: Value, sh: Value) -
     }
     let x = u32_op(fb, BinOp::ShiftLeftLogical, cur, sh)?;
     let y = shr(fb, prev, 1)?;
-    let k31 = k32(fb, 31)?;
+    let k31 = fb.u32_value(31)?;
     let back = fb.binary(BinOp::ISub, k31, sh)?;
     let y = u32_op(fb, BinOp::ShiftRightLogical, y, back)?;
     or(fb, x, y)
@@ -1264,7 +1280,7 @@ fn pieces(words: u32) -> impl Iterator<Item = (u32, u32)> {
 /// The type of a piece of `n` words (1 to 4): `u32` or `uvecN`.
 fn piece_ty(fb: &mut FunctionBuilder<'_>, n: u32) -> BResult<TypeId> {
     match n {
-        1 => u32_ty(fb),
+        1 => fb.uint_ty(32),
         n => uvec_ty(fb, u8::try_from(n).map_err(|_| dangling())?),
     }
 }
@@ -1355,7 +1371,7 @@ pub fn load(
             return value_of_vec(fb, leaf, v);
         }
         Path::Vec4 | Path::Vec2 | Path::Aligned => {
-            let two = k32(fb, 2)?;
+            let two = fb.u32_value(2)?;
             let w = u32_op(fb, BinOp::ShiftRightLogical, off, two)?;
             let mut words = Vec::with_capacity(leaf.words() as usize);
             for j in 0..leaf.words() {
@@ -1386,14 +1402,14 @@ pub fn load(
             }
             let at = add(fb, w0, k)?;
             let last = match reaches(fb, leaf, sh)? {
-                Reach::Never => k32(fb, 0)?,
+                Reach::Never => fb.u32_value(0)?,
                 Reach::Always => mem.read(fb, at)?,
                 Reach::When(c) => {
                     let then: ArmFn<'_, Mem<'_>> = Box::new(move |fb, mem| {
                         Ok(ArmEnd::FallThrough(vec![mem.0.read(fb, at)?]))
                     });
                     let otherwise: ArmFn<'_, Mem<'_>> =
-                        Box::new(|fb, _| Ok(ArmEnd::FallThrough(vec![k32(fb, 0)?])));
+                        Box::new(|fb, _| Ok(ArmEnd::FallThrough(vec![fb.u32_value(0)?])));
                     let merged = fb.if_(&mut Mem(mem), c, then, Some(otherwise))?;
                     merged.0.first().copied().ok_or_else(dangling)?
                 }
@@ -1439,7 +1455,7 @@ pub fn store(
     let words = words_of(fb, leaf, v)?;
     match leaf.path {
         Path::Vec4 | Path::Vec2 | Path::Aligned => {
-            let two = k32(fb, 2)?;
+            let two = fb.u32_value(2)?;
             let w = u32_op(fb, BinOp::ShiftRightLogical, off, two)?;
             let units = mem.units().intersect(leaf_units(leaf, true));
             for j in 0..leaf.words() {
@@ -1462,7 +1478,7 @@ pub fn store(
                         }
                     }
                 } else {
-                    let m = k32(fb, byte_mask(covered))?;
+                    let m = fb.u32_value(byte_mask(covered))?;
                     mem.write_bits(fb, at, m, x)?;
                     merged = true;
                 }
@@ -1475,7 +1491,7 @@ pub fn store(
         }
         Path::OneWord => {
             let (w, s) = locate(fb, off)?;
-            let m = k32(fb, byte_mask(leaf.bytes))?;
+            let m = fb.u32_value(byte_mask(leaf.bytes))?;
             let x = word(&words, 0)?;
             let x = u32_op(fb, BinOp::BitwiseAnd, x, m)?;
             let mask = u32_op(fb, BinOp::ShiftLeftLogical, m, s)?;
@@ -1490,12 +1506,12 @@ pub fn store(
             let (w0, sh) = locate(fb, off)?;
             let k = leaf.words();
             let reach = reaches(fb, leaf, sh)?;
-            let zero = k32(fb, 0)?;
+            let zero = fb.u32_value(0)?;
             let part = |fb: &mut FunctionBuilder<'_>, j: u32| -> BResult<(Value, Value)> {
                 if j >= k {
                     return Ok((zero, zero));
                 }
-                let m = k32(fb, byte_mask(leaf.bytes - 4 * j))?;
+                let m = fb.u32_value(byte_mask(leaf.bytes - 4 * j))?;
                 Ok((word(&words, j as usize)?, m))
             };
             for j in 0..=k {

@@ -2,14 +2,15 @@
 //!
 //! A transform decides *what* to change from its own analysis; the edit checks that each change
 //! names what it claims to (the right opcode on the right variable of the right function) and
-//! applies it whole, then re-derives the entry interface and requirements. Everything else, such as
-//! dominance, stays the transform's argument and the finalize verifier's check.
+//! applies it whole. The entry interface and requirements the module records are then those of the
+//! module before the edit: whoever edits a module records them again once, after its last edit
+//! ([`TypedModule::rederive`]), and the verifier refuses a module that records others. Everything
+//! else, such as dominance, stays the transform's argument and the verifier's check.
 
 use crate::spirv::error::{BResult, BuildError, Dangling, OperandRule};
 use crate::spirv::ids::{BlockId, ConstId, FuncId, TypeId, Value, VarId};
 use crate::spirv::ir::{
-    ConstKind, Decl, ExecMode, Inst, InstNode, Merge, Shape, Type, TypedModule, UnOp, ValueDef,
-    ValueOrigin,
+    Decl, ExecMode, Inst, InstNode, Merge, TypedModule, UnOp, ValueDef, ValueOrigin,
 };
 use crate::spirv::requirements::{interface, recorded, ModuleView};
 
@@ -39,9 +40,7 @@ impl TypedModule {
     /// once; its store and loads must be an `OpStore`/`OpLoad` through the variable's pointer in
     /// blocks of that function; and its type must be one `OpCopyObject` accepts. The caller
     /// guarantees that each store dominates its loads; the verifier checks the result. Nothing
-    /// changes when a check fails. The entry interface and requirements are recorded again once,
-    /// from the changed module and the module's own subgroup requirement
-    /// (`requirements::recorded`), so the plan's subgroup facts survive the edit.
+    /// changes when a check fails.
     pub fn apply_promotions(&mut self, promotions: &[Promotion]) -> BResult<()> {
         let mut vars: Vec<(FuncId, VarId)> = promotions.iter().map(|p| (p.func, p.var)).collect();
         vars.sort_unstable();
@@ -63,11 +62,7 @@ impl TypedModule {
                 return Err(BuildError::Dangling(Dangling::Var(p.var)));
             }
             let facts = self.types.facts(var.pointee)?;
-            if !matches!(
-                facts.shape,
-                Shape::Plain | Shape::Implicit | Shape::Explicit
-            ) || facts.runtime_sized
-            {
+            if !facts.whole_data() {
                 return Err(operand(crate::spv::Op::CopyObject));
             }
             let value = match &self.inst_in(p.func, p.store)?.inst {
@@ -110,8 +105,7 @@ impl TypedModule {
             }
             i += n;
         }
-        // Loads become copies in place (indices do not move); stores are removed afterwards,
-        // highest index first within each block.
+        // Loads become copies in place (indices do not move); stores are removed afterwards.
         let mut removals = Vec::with_capacity(promotions.len());
         for (p, value) in promotions.iter().zip(&stored) {
             for at in &p.loads {
@@ -123,32 +117,22 @@ impl TypedModule {
             removals.push(p.store);
         }
         removals.sort_unstable();
-        for at in removals.iter().rev() {
-            let block = self
-                .blocks
-                .get_mut(at.block.index())
-                .ok_or(BuildError::Dangling(Dangling::Block(at.block)))?;
-            if at.index >= block.insts.len() {
-                return Err(BuildError::Dangling(Dangling::Block(at.block)));
-            }
-            block.insts.remove(at.index);
-        }
+        self.drop_insts(&removals)?;
         for (fi, f) in self.functions.iter_mut().enumerate() {
             let func = FuncId::new(u32::try_from(fi).unwrap_or(u32::MAX));
             if vars.binary_search_by_key(&func, |x| x.0).is_ok() {
                 f.vars.retain(|v| vars.binary_search(&(func, *v)).is_err());
             }
         }
-        self.rederive()
+        Ok(())
     }
 
     /// Replace each instruction of `copies` by `OpCopyObject` of its value, then remove the
     /// instructions at `insts`, the phis at `phis` (block, index), the declarations of the
-    /// constants `consts` and of the vector and function types `types`, and the functions `funcs`,
-    /// each named once. A replaced instruction must be one
-    /// [`removable`](crate::spirv::dead::removable) names, with a result of the value's type, and
-    /// is not removed. Every removed instruction must have a result and be one
-    /// [`removable`](crate::spirv::dead::removable) names or a call of a function
+    /// constants `consts` and of the types `types`, and the functions `funcs`, each named once. A
+    /// replaced instruction must be one [`removable`](crate::spirv::dead::removable) names, with
+    /// a result of the value's type, and is not removed. Every removed instruction must have a
+    /// result and be one [`removable`](crate::spirv::dead::removable) names or a call of a function
     /// [`pure_functions`](crate::spirv::dead::pure_functions) names pure; every constant must be a
     /// declared one [`removable_const`](crate::spirv::dead::removable_const) names. A removed
     /// constant is no longer interned ([`Consts::forget`](crate::spirv::ir::Consts::forget)), so
@@ -159,8 +143,7 @@ impl TypedModule {
     /// module serializes as if the function had never been built. Its parameters, variables, and
     /// results keep their values, now of origin [`ValueOrigin::Removed`]. The caller guarantees
     /// that nothing outside the removed set reads a removed result or constant; the verifier and
-    /// the serializer check the result. Nothing changes when a check fails. The entry interface
-    /// and requirements are recorded again once, as after [`TypedModule::apply_promotions`].
+    /// the serializer check the result. Nothing changes when a check fails.
     pub fn remove_dead(
         &mut self,
         insts: &[InstAt],
@@ -236,11 +219,7 @@ impl TypedModule {
             let facts = self.types.facts(ty)?;
             if !crate::spirv::dead::removable(&node.inst)
                 || self.value(*to)?.ty != ty
-                || !matches!(
-                    facts.shape,
-                    Shape::Plain | Shape::Implicit | Shape::Explicit
-                )
-                || facts.runtime_sized
+                || !facts.whole_data()
             {
                 return Err(operand(crate::spv::Op::CopyObject));
             }
@@ -290,15 +269,10 @@ impl TypedModule {
                 a: *to,
             };
         }
-        // Highest index first within each block, so the lower indices do not move.
-        for at in insts.iter().rev() {
-            if let Some(b) = self.blocks.get_mut(at.block.index()) {
-                b.insts.remove(at.index);
-            }
-        }
-        for (block, index) in phis.iter().rev() {
-            if let Some(b) = self.blocks.get_mut(block.index()) {
-                b.phis.remove(*index);
+        self.drop_insts(&insts)?;
+        for gone in phis.chunk_by(|a, b| a.0 == b.0) {
+            if let Some(b) = (gone.first()).and_then(|(b, _)| self.blocks.get_mut(b.index())) {
+                drop_at(&mut b.phis, gone.iter().map(|(_, index)| *index));
             }
         }
         if !consts.is_empty() {
@@ -318,7 +292,23 @@ impl TypedModule {
         if !funcs.is_empty() {
             self.drop_functions(&funcs);
         }
-        self.rederive()
+        Ok(())
+    }
+
+    /// Remove the instructions at `insts`, sorted, each named once.
+    fn drop_insts(&mut self, insts: &[InstAt]) -> BResult<()> {
+        for gone in insts.chunk_by(|a, b| a.block == b.block) {
+            let Some(first) = gone.first() else { continue };
+            let block = self
+                .blocks
+                .get_mut(first.block.index())
+                .ok_or(BuildError::Dangling(Dangling::Block(first.block)))?;
+            if (gone.last()).is_some_and(|at| at.index >= block.insts.len()) {
+                return Err(BuildError::Dangling(Dangling::Block(first.block)));
+            }
+            drop_at(&mut block.insts, gone.iter().map(|at| at.index));
+        }
+        Ok(())
     }
 
     /// Remove the functions `funcs` (sorted, checked by [`TypedModule::remove_dead`]) with
@@ -397,8 +387,6 @@ impl TypedModule {
         };
         let values = &self.values;
         self.non_uniform.retain(|v| !removed(v, values));
-        self.measured_roundings.retain(|v| !removed(v, values));
-        self.stored_texels.retain(|v| !removed(v, values));
         self.loops.retain(|l| at(&bmap, l.header.index()).is_some());
         for l in &mut self.loops {
             l.header = block(l.header);
@@ -475,161 +463,19 @@ impl TypedModule {
         self.entry.func = func(self.entry.func);
     }
 
-    /// Read specialization constants as data in function `func`: every operand of `func`'s phis,
-    /// instructions, and terminators that reads the value of a constant of `local` reads the value
-    /// it maps to instead, a value of the constant's type that an instruction of `func` defines
-    /// where it dominates every such read (the caller's guarantee; the verifier checks the result).
-    /// Then the declarations of `local`'s constants that nothing in the module reads any more leave
-    /// it, an operation over others before its operands, so a binder no longer specializes them; a
-    /// constant another function or a module-scope part still reads stays, and reads the value the
-    /// data carries. Each constant of `local` must be a specialization constant or a
-    /// specialization-constant operation, named once. Nothing changes when a check fails. The entry
-    /// interface and requirements are recorded again once, as after
-    /// [`TypedModule::apply_promotions`].
-    pub fn localize_specs(&mut self, func: FuncId, local: &[(ConstId, Value)]) -> BResult<()> {
-        if local.is_empty() {
-            return Ok(());
-        }
-        let mut map: std::collections::HashMap<Value, Value> =
-            std::collections::HashMap::with_capacity(local.len());
-        for &(c, to) in local {
-            let def = self.consts.get(c)?;
-            if !matches!(def.kind, ConstKind::Spec { .. } | ConstKind::SpecOp { .. }) {
-                return Err(operand(crate::spv::Op::SpecConstantOperation));
-            }
-            let at = self.value(to)?;
-            let ValueOrigin::Inst(b) = at.origin else {
-                return Err(BuildError::Dangling(Dangling::Value(to)));
-            };
-            if at.ty != def.ty || self.blocks.get(b.index()).map(|blk| blk.func) != Some(func) {
-                return Err(BuildError::Dangling(Dangling::Value(to)));
-            }
-            if map.insert(self.const_value(c)?, to).is_some() {
-                return Err(operand(crate::spv::Op::SpecConstantOperation));
-            }
-        }
-        let swap = |v: &mut Value| {
-            if let Some(t) = map.get(v) {
-                *v = *t;
-            }
-        };
-        for b in self.blocks.iter_mut().filter(|b| b.func == func) {
-            for phi in &mut b.phis {
-                for (v, _) in &mut phi.incoming {
-                    swap(v);
-                }
-            }
-            for node in &mut b.insts {
-                node.inst.for_each_value_mut(swap);
-            }
-            b.term.for_each_value_mut(swap);
-        }
-        // What still reads each constant of `local`: an instruction anywhere (an SSA operand or a
-        // constant operand), a module-scope part, an initializer, or an array length.
-        let mut uses: std::collections::HashMap<Value, usize> =
-            map.keys().map(|v| (*v, 0)).collect();
-        let mut count = |v: Value| {
-            if let Some(u) = uses.get_mut(&v) {
-                *u = u.saturating_add(1);
-            }
-        };
-        let const_values = &self.const_values;
-        let of = |c: ConstId| const_values.get(c.index()).copied();
-        for b in &self.blocks {
-            for phi in &b.phis {
-                for (v, _) in &phi.incoming {
-                    count(*v);
-                }
-            }
-            for node in &b.insts {
-                node.inst.for_each_value(&mut count);
-                node.inst.for_each_const(|c| {
-                    if let Some(v) = of(c) {
-                        count(v);
-                    }
-                });
-            }
-            b.term.for_each_value(&mut count);
-        }
-        for d in &self.decls {
-            let Decl::Const(c) = d else { continue };
-            match &self.consts.get(*c)?.kind {
-                ConstKind::Plain(crate::spirv::ir::Constant::Composite { parts, .. }) => {
-                    parts.iter().filter_map(|p| of(*p)).for_each(&mut count);
-                }
-                ConstKind::WorkgroupSize { parts } => {
-                    parts.iter().filter_map(|p| of(*p)).for_each(&mut count);
-                }
-                ConstKind::SpecOp { operands, .. } => {
-                    operands.iter().filter_map(|p| of(*p)).for_each(&mut count);
-                }
-                ConstKind::Plain(_) | ConstKind::Spec { .. } => {}
-            }
-        }
-        let inits = self.globals.iter().filter_map(|g| g.init);
-        for c in inits.chain(self.vars.iter().filter_map(|v| v.init)) {
-            if let Some(v) = of(c) {
-                count(v);
-            }
-        }
-        for (_, t) in self.types.iter() {
-            if let Type::Array { len, .. } = t {
-                if let Some(v) = of(*len) {
-                    count(v);
-                }
-            }
-        }
-        // An operation is declared after its operands, so the latest first releases them.
-        let mut order: Vec<ConstId> = local.iter().map(|(c, _)| *c).collect();
-        order.sort_unstable();
-        let mut gone = Vec::new();
-        for &c in order.iter().rev() {
-            let v = self.const_value(c)?;
-            if uses.get(&v).copied().unwrap_or(0) != 0 {
-                continue;
-            }
-            gone.push(c);
-            if let ConstKind::SpecOp { operands, .. } = &self.consts.get(c)?.kind {
-                for o in operands.iter() {
-                    if let Some(u) = of(*o).and_then(|ov| uses.get_mut(&ov)) {
-                        *u = u.saturating_sub(1);
-                    }
-                }
-            }
-        }
-        if !gone.is_empty() {
-            gone.sort_unstable();
-            self.decls
-                .retain(|d| !matches!(d, Decl::Const(c) if gone.binary_search(c).is_ok()));
-            for c in &gone {
-                self.consts.forget(*c);
-            }
-        }
-        self.rederive()
-    }
-
-    /// Declare execution modes `modes` on the entry, each one it does not declare yet, in order;
-    /// then record the entry interface and requirements again once, as after
-    /// [`TypedModule::apply_promotions`], so the modes' capabilities, properties and independence
-    /// become the module's requirements.
-    pub fn declare_modes(&mut self, modes: &[ExecMode]) -> BResult<()> {
-        let mut added = false;
+    /// Declare execution modes `modes` on the entry, each one it does not declare yet, in order.
+    pub fn declare_modes(&mut self, modes: &[ExecMode]) {
         for mode in modes {
             if !self.entry.modes.contains(mode) {
                 self.entry.modes.push(*mode);
-                added = true;
             }
         }
-        if added {
-            self.rederive()?;
-        }
-        Ok(())
     }
 
     /// Record the entry interface and requirements again from the module as it now is, and the
-    /// module's own subgroup requirement (`requirements::recorded`), as every edit does once it has
-    /// changed the module.
-    pub(in crate::spirv) fn rederive(&mut self) -> BResult<()> {
+    /// module's own subgroup requirement (`requirements::recorded`): what follows the last edit of a
+    /// module, before it is verified.
+    pub(crate) fn rederive(&mut self) -> BResult<()> {
         let view = ModuleView {
             types: &self.types,
             consts: &self.consts,
@@ -640,7 +486,6 @@ impl TypedModule {
             entry: &self.entry,
             enabling: &self.enabling,
             per_primitive: &self.per_primitive,
-            offsets_from_seven_sixteenths: self.offsets_from_seven_sixteenths,
         };
         let (iface, reqs) = (interface(&view)?, recorded(&view, &self.subgroup)?);
         self.interface = iface;
@@ -673,5 +518,40 @@ fn operand(op: crate::spv::Op) -> BuildError {
     BuildError::Operand {
         op,
         rule: OperandRule::Category(0),
+    }
+}
+
+/// Remove the elements of `list` at the ascending indices `gone`, in one pass: an element that
+/// stays moves once at most, however many leave before it.
+fn drop_at<T>(list: &mut Vec<T>, gone: impl IntoIterator<Item = usize>) {
+    let mut gone = gone.into_iter().peekable();
+    let mut at = 0usize;
+    list.retain(|_| {
+        let stays = gone.next_if_eq(&at).is_none();
+        at += 1;
+        stays
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drop_at;
+
+    /// The elements named leave, first, last and neighbours included; the others keep their order.
+    #[test]
+    fn drop_at_removes_the_named_elements() {
+        for gone in [
+            &[][..],
+            &[0],
+            &[9],
+            &[0, 1, 2],
+            &[3, 5, 6, 9],
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        ] {
+            let mut list: Vec<usize> = (0..10).collect();
+            drop_at(&mut list, gone.iter().copied());
+            let want: Vec<usize> = (0..10).filter(|i| !gone.contains(i)).collect();
+            assert_eq!(list, want, "{gone:?}");
+        }
     }
 }

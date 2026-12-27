@@ -4,7 +4,6 @@ use std::hash::{Hash, Hasher};
 
 use super::{
     BorderColor, CompareOp, ComponentSwizzle, Filter, SamplerAddressMode, SamplerMipmapMode,
-    SamplerReductionMode,
 };
 
 /// `VkSpecializationMapEntry`, with `size` narrowed to `u32` (entries are scalars of at most
@@ -200,7 +199,8 @@ impl Default for ComponentMapping {
     }
 }
 
-/// The translation-relevant subset of `VkSamplerCreateInfo`.
+/// The translation-relevant subset of `VkSamplerCreateInfo`. Its reduction is the weighted average,
+/// Vulkan's default, whatever Metal's `reductionMode` says (`metal::sampler::vk_sampler`).
 ///
 /// Floating-point fields compare and hash by bit pattern, so a descriptor is a usable map key
 /// (`-0.0` and `0.0` are distinct keys; both are valid Vulkan values).
@@ -222,57 +222,6 @@ pub struct SamplerDesc {
     pub min_lod: f32,
     pub max_lod: f32,
     pub border_color: BorderColor,
-    /// `VkSamplerReductionModeCreateInfo::reductionMode`.
-    pub reduction: SamplerReductionMode,
-    /// `VkSamplerBorderColorComponentMappingCreateInfoEXT::components` (`srgb` false), chained
-    /// when set: the image view's component mapping, which an opaque-black border needs on a
-    /// device with `borderColorSwizzle` and without `borderColorSwizzleFromImage` to read through
-    /// a view of another mapping as any texel does. The sampler then reads only views of this
-    /// mapping. Never set for a layout's immutable sampler.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub border_components: Option<ComponentMapping>,
-    /// The device's sampler Y′CbCr conversion the sampler enables
-    /// (`VkSamplerYcbcrConversionInfo`), a planes image's ([`SamplerDesc::ycbcr`],
-    /// `ResourceKind::YCbCrPlanes`): the consumer makes the conversion of this (its format, the
-    /// matrix's model, the range, midpoint chroma offsets and a linear chroma filter) and chains it,
-    /// and views the image with the same conversion. Only a layout's immutable sampler sets it.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub ycbcr: Option<crate::bind::YCbCrPlanesSampler>,
-    /// `unnormalizedCoordinates`: the sampler reads a Metal pixel sampler's coordinate in texels
-    /// (`metal::sampler::SamplerUse::unnormalized`). Vulkan's limits hold for such a sampler: equal
-    /// filters, the nearest mip mode, the level clamp `[0, 0]`, clamp to the edge or a border on
-    /// the `u` and `v` axes, no anisotropy and no comparison; the image views it reads have one
-    /// level and one layer, of a 1D or 2D type.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub unnormalized: bool,
-}
-
-impl SamplerDesc {
-    /// The immutable sampler of a planes image's binding (`ResourceKind::YCbCrPlanes`): the
-    /// device's conversion `ycbcr`, through a linear filter (a conversion's linear chroma filter
-    /// asks it, `VUID-VkSamplerCreateInfo-minFilter-01645`), clamped to the edge on every axis, no
-    /// anisotropy or comparison and the weighted average (`VUID-VkSamplerCreateInfo-addressModeU-
-    /// 01646`, `VUID-VkSamplerCreateInfo-None-01647`), level 0 alone.
-    pub fn ycbcr(ycbcr: crate::bind::YCbCrPlanesSampler) -> SamplerDesc {
-        SamplerDesc {
-            mag_filter: Filter::LINEAR,
-            min_filter: Filter::LINEAR,
-            mipmap_mode: SamplerMipmapMode::NEAREST,
-            address_mode_u: SamplerAddressMode::CLAMP_TO_EDGE,
-            address_mode_v: SamplerAddressMode::CLAMP_TO_EDGE,
-            address_mode_w: SamplerAddressMode::CLAMP_TO_EDGE,
-            mip_lod_bias: 0.0,
-            max_anisotropy: None,
-            compare: None,
-            min_lod: 0.0,
-            max_lod: 0.0,
-            border_color: BorderColor::FLOAT_TRANSPARENT_BLACK,
-            reduction: SamplerReductionMode::WEIGHTED_AVERAGE,
-            border_components: None,
-            ycbcr: Some(ycbcr),
-            unnormalized: false,
-        }
-    }
 }
 
 /// A [`SamplerDesc`] with floats as bit patterns, so equality is total.
@@ -286,10 +235,6 @@ struct SamplerKey {
     compare: Option<CompareOp>,
     lods: [u32; 2],
     border_color: BorderColor,
-    reduction: SamplerReductionMode,
-    border_components: Option<ComponentMapping>,
-    ycbcr: Option<crate::bind::YCbCrPlanesSampler>,
-    unnormalized: bool,
 }
 
 impl SamplerDesc {
@@ -307,10 +252,6 @@ impl SamplerDesc {
             compare: self.compare,
             lods: [self.min_lod.to_bits(), self.max_lod.to_bits()],
             border_color: self.border_color,
-            reduction: self.reduction,
-            border_components: self.border_components,
-            ycbcr: self.ycbcr,
-            unnormalized: self.unnormalized,
         }
     }
 }

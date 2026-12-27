@@ -8,13 +8,9 @@
 //! emulation as one routine that 256 sites call, declared `DontInline`, made in 0.39 s on the RTX
 //! 3090 where the 256 inlined copies took 10.2 s.
 //!
-//! **What a routine holds.** One per shape ([`Shape`]):
-//! - [`Filter`]: Metal's anisotropic filter emulated (`anisotropic`): the level-0 size and level
-//!   count, the sampler's degree and mip filter, the footprint, and the taps' samples at explicit
-//!   levels and their sum.
-//! - [`Extended`]: an extended-range texture's sample (`extended`): the levels its mip filter
-//!   reads, the filter's footprint and addressing, the fetches and their decodes, the sums' calls,
-//!   the border and the swizzle.
+//! **What a routine holds.** One per shape ([`Shape`]): [`Extended`], an extended-range texture's
+//! sample (`extended`): the levels its mip filter reads, the filter's footprint and addressing,
+//! the fetches and their decodes, and the border.
 //!
 //! The routine reads its binding's image and sampler variables and its slots' specialization
 //! constants (the runtime sampler's word, the offset tests) itself, so no image handle crosses a
@@ -22,48 +18,36 @@
 //! keeps the word's tests, the device's sample with its level, bias or gradients, and the texel's
 //! conversion: no implicit level crosses a call, so every answer is the one the inline code gave.
 //!
-//! An anisotropic sample's call passes its coordinate (a cube's direction, its ties broken), its
-//! gradients (a cube's on its face) and a cube's face steps, the array layer and the
-//! `min_lod_clamp`, and its texel offset, constant or dynamic, where the profile admits the
-//! `Offset` operand on a sample (`maintenance8` and `shaderImageGatherExtended`), which the taps'
-//! samples take, so the samples at every offset call one routine; elsewhere a constant offset is
-//! the shape's, as the taps' `ConstOffset`. The site keeps the gradients (no implicit derivative
-//! crosses a call), the word's test, the plain arm and the texel's conversion of the sum. An
-//! extended-range sample's call passes its coordinate, the array layer and the level its mip
+//! An extended-range sample's call passes its coordinate and the level its mip
 //! filter reads at (an explicit level, or the level of detail its site takes from derivatives or
 //! gradients), and its constant texel offset, which the routine places on each lane, so the
 //! samples at every offset call one routine; the site keeps the result's status word.
 //!
-//! **Not routines.** A heap image's sample (an argument buffer's), whose `NonUniform` handle a
-//! call would carry (a later step's check); an extended-range sample on a profile whose driver is
-//! not known to keep a `DontInline` call a call (`extended::Sample::routine`), where the routine
-//! measured slower to make than the site code; a switch-at-use's shared emulation
-//! (`sampler::shared_value`), which runs once already; a gather's fetches; an anisotropic sample
-//! at a dynamic texel offset on a profile without the `Offset` operand on a sample, whose arms its
-//! site's access reads; and the bicubic filter's site code.
+//! A padded photo plane reached through a handle ([`Padded`]) passes its handle, the coordinate,
+//! the sampler's word, the filter its level chooses, and any texel offset: the routine indexes the
+//! unsigned image array itself, its access `NonUniform` there, so the handle crosses as a plain
+//! integer and the many sites of a function lowered for such planes each add a call.
 //!
-//! **The call's control.** A sampling routine is started by
-//! `ModuleBuilder::sampling_routine`: `DontInline` where the profile states that its driver keeps
-//! such a call a call (`DriverWorkaround::DontInlineKeepsCalls`, a cost fact keyed on the driver
-//! release and GPU measured) or that it inlines every function at each call
-//! (`DriverWorkaround::FunctionsInlinedAtEveryCall`, MoltenVK's); no control elsewhere, the
-//! default, whose code and answers are the same. Mesa's drivers inline every function whatever it
-//! states, so there the module is smaller and the pipeline the same.
+//! **Not routines.** A heap image's other samples; a switch-at-use's shared emulation
+//! (`sampler::shared_value`), which runs once already; a gather's fetches; and the bicubic filter's
+//! site code.
+//!
+//! **The call's control.** A sampling routine is a kept routine (`ModuleBuilder::kept_routine`),
+//! declared `DontInline` on every device: a driver that honours the control (NVIDIA's) compiles
+//! it once, and Mesa's drivers inline every function whatever it states, so there the module is
+//! smaller and the pipeline the same.
 //!
 //! **Census**. An extended-range sample's routine is counted once per shape the plan notes
 //! ([`note_extended`], `sampler::routine_words`), under `sampler.extended_range.routine`
-//! (`extended::Sample::words` its site's). The census counts no anisotropic emulation, at its
-//! sites or in a routine.
+//! (`extended::Sample::words` its site's).
 
 use std::collections::HashMap;
 
 use crate::metal::format::ExtendedRange;
 use crate::spirv::ids::{FuncId, TypeId};
 
-use super::anisotropic::Anisotropic;
-use super::bicubic::Bicubic;
 use super::extended;
-use super::{BindingKey, SamplerPlan};
+use super::SamplerPlan;
 
 /// The estimated words a routine adds besides its body: `OpFunction`, its parameters, the entry
 /// label, the return, and `OpFunctionEnd`.
@@ -77,62 +61,33 @@ pub const CALL_WORDS: u32 = 32;
 /// argument types.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Shape {
-    /// Metal's anisotropic filter emulated (`anisotropic`).
-    Anisotropic(Filter),
     /// An extended-range texture's sample (`extended`).
     Extended(Box<Extended>),
+    /// A padded photo plane's sample or gather through a handle.
+    Padded(Padded),
 }
 
 impl Shape {
     /// The census name of the shape's routines.
     pub fn census_name(&self) -> &'static str {
         match self {
-            Shape::Anisotropic(_) => "sampler.anisotropic.routine",
             Shape::Extended(_) => "sampler.extended_range.routine",
+            Shape::Padded(_) => "sampler.padded_plane.routine",
         }
     }
 
-    /// An upper estimate of the routine's words: its body's, which the site counted previously, and
-    /// the function's own.
+    /// An upper estimate of the routine's words: its body's, which the site counted, and the
+    /// function's own.
     pub fn words(&self) -> u32 {
         match self {
-            Shape::Anisotropic(_) => FILTER_WORDS + ROUTINE_WORDS,
             Shape::Extended(e) => e.words + ROUTINE_WORDS,
+            Shape::Padded(r) => extended::padded_words(*r) + ROUTINE_WORDS,
         }
     }
-}
-
-/// The estimated words of an anisotropic emulation's body (`anisotropic`), its taps past the first
-/// in one loop: about 2,100 measured on a runtime slot's.
-pub const FILTER_WORDS: u32 = 2_400;
-
-/// Metal's anisotropic filter emulated (`anisotropic`), as a sample of a texture slot through its
-/// combined binding takes it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Filter {
-    /// The sample's combined binding.
-    pub binding: BindingKey,
-    /// The sampler's degree, mip filter and the device's anisotropy.
-    pub filter: Anisotropic,
-    /// The coordinate's plane lanes (2; a cube direction's 3).
-    pub lanes: u8,
-    /// The sample reads a cube: its call passes the face's steps.
-    pub cube: bool,
-    /// The sample reads an array's layer.
-    pub layer: bool,
-    /// The sample states a `min_lod_clamp`.
-    pub min_lod: bool,
-    /// The constant texel offset the taps' samples take as `ConstOffset`, where the sample has one
-    /// and the profile admits no `Offset` operand on a sample.
-    pub offset: Option<Vec<i32>>,
-    /// The call passes the sample's texel offset, constant or dynamic, which the taps' samples
-    /// take as their `Offset` operand: on a profile that admits it on a sample (`maintenance8`
-    /// and `shaderImageGatherExtended`), so the samples at every offset call one routine.
-    pub passed_offset: bool,
 }
 
 /// An extended-range texture's sample (`extended::Sample`) without the operands its call passes:
-/// its coordinate, layer and the level its mip filter reads at.
+/// its coordinate and the level its mip filter reads at.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Extended {
     /// The texture slot, whose variant binds [`form`](Self::form).
@@ -141,20 +96,10 @@ pub struct Extended {
     pub form: ExtendedRange,
     /// The sampler's state the sample follows.
     pub state: extended::State,
-    /// Metal's bicubic filter of the decoded texels, where the sampler's state is cubic.
-    pub cubic: Option<Bicubic>,
     /// A gather of this component instead of a sample.
     pub gather: Option<u32>,
-    /// The sample swizzles its decoded texel under the slot's `TextureSwizzle` specialization.
-    pub swizzle: bool,
     /// The lanes of the sample's constant texel offset, which the call passes, where it has one.
     pub offset: Option<u8>,
-    /// The offset is placed by the slot's `SpecKey::OffsetBaseAxes` tests.
-    pub offset_base: bool,
-    /// A 3D texture: the sample reads three plane axes.
-    pub volume: bool,
-    /// The sample reads an array's layer, which the call passes.
-    pub layer: bool,
     /// The mip filter the level is read by; a level the call passes but at the base level.
     pub level: extended::Mip,
     /// The result is `half`, else `float`.
@@ -170,31 +115,47 @@ impl Extended {
             texture: e.texture,
             form: e.form,
             state: e.state.clone(),
-            cubic: e.cubic.clone(),
             gather: e.gather,
-            swizzle: e.swizzle,
             offset: e.offset.as_ref().map(|o| o.len() as u8),
-            offset_base: e.offset_base,
-            volume: e.volume,
-            layer: e.layer.is_some(),
             level: e.level.mip(),
             half: e.half,
             words: e.body_words(),
         }
     }
+}
 
-    /// The plane axes the sample reads: a 2D texture's two, a 3D texture's three.
-    pub(super) fn axes(&self) -> usize {
-        match self.volume {
-            true => 3,
-            false => extended::AXES,
-        }
-    }
+/// The texels a sample or gather of a padded plane reads through a handle
+/// (`LoweringInputs::padded_handles`), by its operation and its sampler's filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PlaneTaps {
+    /// A gather of this component: the four texels of the linear footprint.
+    Gather(u32),
+    /// One texel: a pixel fetch, or a constexpr sampler's nearest filters.
+    Nearest,
+    /// The linear footprint: a constexpr sampler's linear filters.
+    Linear,
+    /// Either, as the call's `bool` says: a sampler read in the function, or a constexpr one that
+    /// minifies and magnifies with different filters.
+    Either,
+}
+
+/// A padded plane's sample or gather through a handle, without the operands its call passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Padded {
+    pub taps: PlaneTaps,
+    /// The result is `half`, else `float`.
+    pub half: bool,
+    /// The call passes a texel offset.
+    pub offset: bool,
 }
 
 /// Note the routine of extended-range sample `e` in `plan`, its shape once, for the census.
 pub(super) fn note_extended(plan: &mut SamplerPlan, e: &extended::Sample) {
-    let shape = Shape::Extended(Box::new(Extended::of(e)));
+    note(plan, Shape::Extended(Box::new(Extended::of(e))));
+}
+
+/// Count each distinct routine body once.
+pub(super) fn note(plan: &mut SamplerPlan, shape: Shape) {
     if !plan.routines.contains(&shape) {
         plan.routines.push(shape);
     }

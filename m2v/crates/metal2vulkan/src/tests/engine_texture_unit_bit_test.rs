@@ -5,33 +5,25 @@
 
 use crate::air::ir::print::print;
 use crate::budget::Budget;
-use crate::device::{Device, DevicePolicy};
+use crate::device::Device;
 use crate::library::{FunctionConstantValues, Library};
 use crate::pipeline::testing::{
-    description, fixtures_dir, llvm_assemble, meter, profile, specialized_entry, AssembleError,
+    description, fixtures_dir, llvm_assemble, meter, specialized_entry,
 };
 use crate::pipeline::{ComputePipelineDescriptor, FunctionDescriptor, StageSource};
 
 const ENTRY: &str = "kernel_texture_unit_bit_test";
 
-const PROFILES: [&str; 3] = ["lavapipe", "amd-rdna3-radv", "moltenvk-m3"];
+const PROFILES: [&str; 3] = ["lavapipe", "amd-780m-radv", "moltenvk-m3"];
 
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&fixtures_dir().join(format!("{ENTRY}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {ENTRY}.ll: {why}"),
-    }
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&fixtures_dir().join(format!("{ENTRY}.ll")))
 }
 
-/// The fixture's kernel as the compile specializes it for profile `stem`, printed.
-fn specialized(bc: &[u8], stem: &str) -> String {
-    let p = profile(stem, DevicePolicy::default()).expect("profile");
+/// The fixture's kernel as the compile specializes it, printed: the same on every profile.
+fn specialized(bc: &[u8]) -> String {
     let none = FunctionConstantValues::defaults();
-    match specialized_entry(bc, ENTRY, &p, &none, &[], &mut meter()) {
+    match specialized_entry(bc, ENTRY, &none, &[], &mut meter()) {
         Ok(e) => print(&e.module),
         Err(e) => format!("not specialized: {e}"),
     }
@@ -41,15 +33,12 @@ fn specialized(bc: &[u8], stem: &str) -> String {
 /// kernel's pipeline compiles on every profile.
 #[test]
 fn a_cube_sample_no_picked_unit_reaches_is_deleted() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let library = Library::from_air(&bc).expect("library");
+    let text = specialized(&bc);
     for stem in PROFILES {
-        let text = specialized(&bc, stem);
-        let dev = Device::new(
-            description(stem).expect("committed description"),
-            DevicePolicy::default(),
-        )
-        .expect("device");
+        let dev = Device::from_queries(description(stem).expect("committed description"))
+            .expect("device");
         let d = ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
             library.function(ENTRY).expect("entry"),
         )));

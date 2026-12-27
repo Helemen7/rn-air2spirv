@@ -23,7 +23,7 @@
 //! object) and `rem` the offset inside that element; a negative or wrapped index is a huge unsigned
 //! one.
 //!
-//! **Clamps** (`GuestIsolation::On`): an access never leaves its object. By construction, not a
+//! **Clamps**: an access never leaves its object. By construction, not a
 //! pass. An index within its level is used as is, so an in-range access is the access Metal makes.
 //! An index past its level's length (a negative or wrapped one is a huge unsigned one) is
 //! undefined in Metal, whose own answer is whatever its memory holds at the address:
@@ -50,15 +50,16 @@ use crate::air::ir::{Const, ConstId as AirConstId, Type, TypeId as AirTypeId, Ty
 use crate::air::Entry;
 use crate::budget::{tree_bytes, Meter};
 use crate::device::DeviceProfile;
-use crate::error::{Error, Feature, LowerFamily, Unsupported};
+use crate::error::{AccessCause, Error, Unsupported};
 use crate::lower::arith::{self, LoweredConst};
 use crate::spirv::builder::ModuleBuilder;
 use crate::spirv::error::{BResult, BuildError, Dangling};
 use crate::spirv::ids::{ConstId, DemoteTy, ScalarTy, TypeId};
-use crate::spirv::ir::{ConstBits, Constant, Type as SType};
+use crate::spirv::ir::{Constant, Type as SType};
 
-fn not_lowered() -> Error {
-    Unsupported::not_implemented(Feature::Lowering(LowerFamily::Access)).into()
+/// The access family's refusal of the structure `cause` names.
+fn not_lowered(cause: AccessCause) -> Error {
+    Unsupported::access(cause).into()
 }
 
 /// The deepest type nesting a typed object may have.
@@ -93,7 +94,7 @@ pub enum TypedNode {
 /// nested `d` deep has `2^d` paths through `d + 1` types. The shape keeps one [`TypedNode`] per
 /// distinct AIR type the type reaches, each after the members it refers to, and the type itself
 /// last. Building it ([`typed_ty`]), declaring its SPIR-V types ([`spirv_types`]), and reading and
-/// declaring an initializer ([`init_of`], [`declare_init`]) cost its types and member edges, never
+/// declaring an initializer ([`init_of`], [`declare_parts`]) cost its types and member edges, never
 /// its paths. Arrays stay arrays, so a dynamic index is an access-chain index.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TypedTy {
@@ -136,6 +137,37 @@ impl TypedTy {
         u32::try_from(self.nodes.len().checked_sub(1)?).ok()
     }
 
+    /// The elements of node `elem` that take a whole number of 16-byte rows: of a scalar or a
+    /// vector, the fewest; of an array or a struct, 16 of its smallest scalar's size.
+    fn row(&self, elem: u32) -> u32 {
+        /// A scalar's bytes, and those of `d` in whole, a power of two of them.
+        fn bytes(d: &DemoteTy) -> (u32, u32) {
+            let scalar = |s: &ScalarTy| match s {
+                ScalarTy::Bool => 1,
+                ScalarTy::Int { bits } | ScalarTy::Float { bits } => u32::from(bits.div_ceil(8)),
+            };
+            match d {
+                DemoteTy::Scalar(s) => (scalar(s), scalar(s)),
+                DemoteTy::Vector { elem, len } => {
+                    let one = scalar(elem);
+                    (one, one.saturating_mul(u32::from(*len).next_power_of_two()))
+                }
+                _ => (1, 1),
+            }
+        }
+        let whole = match self.nodes.get(elem as usize) {
+            Some(TypedNode::Leaf(d) | TypedNode::Fragment(d)) => bytes(d).1,
+            _ => (self.nodes.iter())
+                .filter_map(|n| match n {
+                    TypedNode::Leaf(d) | TypedNode::Fragment(d) => Some(bytes(d).0),
+                    _ => None,
+                })
+                .min()
+                .unwrap_or(1),
+        };
+        16 / whole.clamp(1, 16)
+    }
+
     /// An upper bound on the bytes one object of this shape takes, its leaves in their held forms
     /// (saturating): a scalar its width, at least 4 bytes (a `bool` too), a vector its scalar times
     /// its lanes rounded up to a power of two, an array its length times its element, and a struct
@@ -159,7 +191,8 @@ impl TypedTy {
                     let size = leaf(p);
                     round_to(sum, size.next_power_of_two().min(16)).saturating_add(size)
                 }),
-                DemoteTy::FatPtr { .. } => 16,
+                DemoteTy::FatPtr => 16,
+                DemoteTy::Address => 8,
                 DemoteTy::ArenaOffset | DemoteTy::HandleIndex => 4,
             }
         }
@@ -284,23 +317,23 @@ impl Shaper<'_> {
     ) -> Result<Result<Built, Error>, Error> {
         m.tick(1)?;
         if depth > MAX_DEPTH {
-            return Ok(Err(not_lowered()));
+            return Ok(Err(not_lowered(AccessCause::PrivateType)));
         }
         if let Some(b) = self.built.get(&ty) {
             // Its deepest member is `height - 1` types below it.
             return Ok(if depth + (b.height - 1) > MAX_DEPTH {
-                Err(not_lowered())
+                Err(not_lowered(AccessCause::PrivateType))
             } else {
                 Ok(*b)
             });
         }
         let Some(t) = self.e.module.types().get(ty) else {
-            return Ok(Err(not_lowered()));
+            return Ok(Err(not_lowered(AccessCause::PrivateType)));
         };
         let (node, height, size) = match t {
             Type::Array { elem, len } => {
                 let Some(len) = u32::try_from(*len).ok().filter(|n| *n > 0) else {
-                    return Ok(Err(not_lowered()));
+                    return Ok(Err(not_lowered(AccessCause::PrivateType)));
                 };
                 let elem = match self.at(*elem, depth + 1, m)? {
                     Ok(b) => b,
@@ -348,16 +381,16 @@ impl Shaper<'_> {
                 Ok(d) if self.fragments && fragment::is_matrix(self.e.module.types(), ty) => {
                     match fragment::fragment_form(&d) {
                         Some(f) => (TypedNode::Fragment(f), 1, 1),
-                        None => return Ok(Err(not_lowered())),
+                        None => return Ok(Err(not_lowered(AccessCause::PrivateType))),
                     }
                 }
-                Ok(_) => return Ok(Err(not_lowered())),
+                Ok(_) => return Ok(Err(not_lowered(AccessCause::PrivateType))),
                 Err(refusal) => return Ok(Err(refusal)),
             },
-            _ => return Ok(Err(not_lowered())),
+            _ => return Ok(Err(not_lowered(AccessCause::PrivateType))),
         };
         let Ok(index) = u32::try_from(self.nodes.len()) else {
-            return Ok(Err(not_lowered()));
+            return Ok(Err(not_lowered(AccessCause::OffsetWidth)));
         };
         let before = m.ledger();
         m.grow(&mut self.nodes, 1)?;
@@ -380,17 +413,6 @@ fn missing() -> BuildError {
     BuildError::Dangling(Dangling::Value(crate::spirv::ids::Value::new(u32::MAX)))
 }
 
-fn u32_const(mb: &mut ModuleBuilder, v: u32) -> BResult<ConstId> {
-    let ty = mb.ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    mb.constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(u64::from(v)),
-    })
-}
-
 /// The SPIR-V type of `t`, and of each of its nodes in their order (no explicit layout: the
 /// variables are `Private`). Each node is declared once, after its members.
 pub fn spirv_types(mb: &mut ModuleBuilder, t: &TypedTy) -> BResult<(TypeId, Vec<TypeId>)> {
@@ -402,7 +424,7 @@ pub fn spirv_types(mb: &mut ModuleBuilder, t: &TypedTy) -> BResult<(TypeId, Vec<
             }
             TypedNode::Array { elem, len } => {
                 let elem = *ids.get(*elem as usize).ok_or_else(missing)?;
-                let len = u32_const(mb, *len)?;
+                let len = mb.u32_const(*len)?;
                 mb.ty(SType::Array {
                     elem,
                     len,
@@ -474,7 +496,9 @@ struct InitReader<'a> {
 /// one work unit. The parts stay on the ledger while the plan holds them; the record of read parts
 /// is released on return, and everything on a refusal.
 pub fn init_of(e: &Entry, c: AirConstId, t: &TypedTy, m: &mut Meter) -> Result<Init, Error> {
-    let root = t.root().ok_or_else(not_lowered)?;
+    let root = t
+        .root()
+        .ok_or_else(|| not_lowered(AccessCause::PrivateType))?;
     let mut r = InitReader {
         e,
         t,
@@ -501,11 +525,18 @@ impl InitReader<'_> {
             return Ok(i);
         }
         let (e, t) = (self.e, self.t);
-        let k = e.module.consts().get(c).ok_or_else(not_lowered)?;
-        let shape = t.nodes.get(node as usize).ok_or_else(not_lowered)?;
+        let k = e
+            .module
+            .consts()
+            .get(c)
+            .ok_or_else(|| not_lowered(AccessCause::Initializer))?;
+        let shape = t
+            .nodes
+            .get(node as usize)
+            .ok_or_else(|| not_lowered(AccessCause::Initializer))?;
         let part = match (&k.value, shape) {
             // Only an alloca holds fragments, and an alloca has no initializer.
-            (_, TypedNode::Fragment(_)) => return Err(not_lowered()),
+            (_, TypedNode::Fragment(_)) => return Err(not_lowered(AccessCause::Initializer)),
             (Const::Null | Const::Undef | Const::Poison, _) => InitNode::Zero,
             (_, TypedNode::Leaf(d)) => {
                 // A vector's lanes are held while the part lives, charged before they are built.
@@ -522,24 +553,25 @@ impl InitReader<'_> {
                     Some(l @ (LoweredConst::Scalar { .. } | LoweredConst::Vector { .. })) => {
                         InitNode::Leaf(l)
                     }
-                    _ => return Err(not_lowered()),
+                    _ => return Err(not_lowered(AccessCause::Initializer)),
                 }
             }
             (Const::Aggregate(elems), TypedNode::Array { elem, len }) => {
                 if elems.len() != *len as usize {
-                    return Err(not_lowered());
+                    return Err(not_lowered(AccessCause::Initializer));
                 }
                 InitNode::Parts(self.parts(elems, |_| Some(*elem), m)?)
             }
             (Const::Aggregate(elems), TypedNode::Struct(members)) => {
                 if elems.len() != members.len() {
-                    return Err(not_lowered());
+                    return Err(not_lowered(AccessCause::Initializer));
                 }
                 InitNode::Parts(self.parts(elems, |i| members.get(i).copied(), m)?)
             }
-            _ => return Err(not_lowered()),
+            _ => return Err(not_lowered(AccessCause::Initializer)),
         };
-        let index = u32::try_from(self.nodes.len()).map_err(|_| not_lowered())?;
+        let index =
+            u32::try_from(self.nodes.len()).map_err(|_| not_lowered(AccessCause::OffsetWidth))?;
         let before = m.ledger();
         m.grow(&mut self.nodes, 1)?;
         let grown = usize::try_from(m.ledger().saturating_sub(before)).unwrap_or(usize::MAX);
@@ -562,39 +594,84 @@ impl InitReader<'_> {
         self.bytes = self.bytes.saturating_add(held);
         let mut parts = Vec::with_capacity(elems.len());
         for (i, x) in elems.iter().enumerate() {
-            let node = member(i).ok_or_else(not_lowered)?;
+            let node = member(i).ok_or_else(|| not_lowered(AccessCause::Initializer))?;
             parts.push(self.at(*x, node, m)?);
         }
         Ok(parts.into_boxed_slice())
     }
 }
 
-/// The SPIR-V constant of initializer `i` of shape `t`, whose nodes' types are `types` (from
-/// [`spirv_types`]). Each part is declared once, after its member parts.
-pub fn declare_init(
+/// The type and the SPIR-V constant of a constant table: initializer `i` of shape `t`, whose nodes'
+/// types are `types` (from [`spirv_types`]), and where the table is an array, its last element again
+/// up to a whole number of 16-byte rows ([`TypedTy::row`]). No access reaches those: a table's
+/// length is its shape's. A zero there would widen the table's range of values, by which Mesa packs a
+/// small table into a word (`nir_opt_large_constants`).
+///
+/// NVIDIA's compiler (615.71.09, an RTX 5080 Laptop GPU) lays a module's constant tables end to end
+/// and fetches four words side by side as one row, from 16-byte boundaries alone: a table that
+/// starts between two boundaries, behind one of 165 words, reads one word low.
+pub fn declare_table(
     mb: &mut ModuleBuilder,
     t: &TypedTy,
     types: &[TypeId],
     i: &Init,
-) -> BResult<ConstId> {
+) -> BResult<(TypeId, ConstId)> {
+    let ids = declare_parts(mb, t, types, i)?;
+    let whole = (
+        *types.last().ok_or_else(missing)?,
+        *ids.last().ok_or_else(missing)?,
+    );
+    let Some(TypedNode::Array { elem, len }) = t.nodes.last() else {
+        return Ok(whole);
+    };
+    let Some(padded) = len.checked_next_multiple_of(t.row(*elem)) else {
+        return Ok(whole);
+    };
+    if padded == *len {
+        return Ok(whole);
+    }
+    let elem = *types.get(*elem as usize).ok_or_else(missing)?;
+    let count = mb.u32_const(padded)?;
+    let ty = mb.ty(SType::Array {
+        elem,
+        len: count,
+        stride: None,
+    })?;
+    let init = match i.nodes.last() {
+        Some((_, InitNode::Parts(parts))) => {
+            let last = parts.last().ok_or_else(missing)?;
+            let parts = (parts.iter())
+                .chain((*len..padded).map(|_| last))
+                .map(|p| ids.get(*p as usize).copied().ok_or_else(missing))
+                .collect::<BResult<Box<[ConstId]>>>()?;
+            mb.constant(Constant::Composite { ty, parts })?
+        }
+        _ => mb.constant(Constant::Null { ty })?,
+    };
+    Ok((ty, init))
+}
+
+/// The SPIR-V constant of each part of initializer `i` of shape `t`, whose nodes' types are `types`
+/// (from [`spirv_types`]), in the parts' order: each is declared once, after its member parts.
+pub fn declare_parts(
+    mb: &mut ModuleBuilder,
+    t: &TypedTy,
+    types: &[TypeId],
+    i: &Init,
+) -> BResult<Vec<ConstId>> {
     let mut ids: Vec<ConstId> = Vec::with_capacity(i.nodes.len());
     for (node, part) in &i.nodes {
         let ty = *types.get(*node as usize).ok_or_else(missing)?;
         let id = match (part, t.nodes.get(*node as usize)) {
             (InitNode::Zero, _) => mb.constant(Constant::Null { ty })?,
-            (InitNode::Leaf(LoweredConst::Scalar { bits, .. }), Some(TypedNode::Leaf(_))) => mb
-                .constant(Constant::Scalar {
-                    ty,
-                    bits: ConstBits(*bits),
-                })?,
+            (InitNode::Leaf(LoweredConst::Scalar { bits, .. }), Some(TypedNode::Leaf(_))) => {
+                mb.scalar_const(ty, *bits)?
+            }
             (InitNode::Leaf(LoweredConst::Vector { elem, lanes }), Some(TypedNode::Leaf(_))) => {
                 let et = arith::spirv_type(mb, &DemoteTy::Scalar(*elem))?.ok_or_else(missing)?;
                 let mut parts = Vec::with_capacity(lanes.len());
                 for b in lanes.iter() {
-                    parts.push(mb.constant(Constant::Scalar {
-                        ty: et,
-                        bits: ConstBits(*b),
-                    })?);
+                    parts.push(mb.scalar_const(et, *b)?);
                 }
                 mb.constant(Constant::Composite {
                     ty,
@@ -612,7 +689,7 @@ pub fn declare_init(
         };
         ids.push(id);
     }
-    ids.last().copied().ok_or_else(missing)
+    Ok(ids)
 }
 
 /// The most dynamic indices an offset shape keeps: one per nested array level a typed access
@@ -628,6 +705,15 @@ impl Strides {
     /// The strides of one dynamic term.
     pub fn one(stride: u64) -> Option<Strides> {
         Strides([0; MAX_DYNAMIC]).with(stride)
+    }
+
+    /// The strides of `terms`, `Some(None)` where there is no term, or `None` for a zero stride or
+    /// more than [`MAX_DYNAMIC`].
+    pub fn of(terms: impl IntoIterator<Item = u64>) -> Option<Option<Strides>> {
+        (terms.into_iter()).try_fold(None, |acc: Option<Strides>, s| match acc {
+            None => Strides::one(s).map(Some),
+            Some(acc) => acc.with(s).map(Some),
+        })
     }
 
     /// These strides and `stride`, or `None` for a zero stride or more than [`MAX_DYNAMIC`].

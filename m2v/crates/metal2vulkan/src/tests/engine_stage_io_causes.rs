@@ -1,0 +1,146 @@
+//! A stage-interface refusal names the structure it met (`Cause::StageIo`), over the owned
+//! fixture `engine/stage_io` compiled under lowering inputs a pipeline would not give it, and over functions written here as text:
+//!
+//! - a rotated attachment's second output whose factor takes a lane the first output lacks is
+//!   `RotatedFactorLane`;
+//! - a `bool` vertex attribute is `InterfaceType`;
+//! - a kernel's built-in a vertex function reads through a program-scope variable is
+//!   `ForeignBuiltin`;
+//! - a fragment function's `[[position]]` read at the centroid is `BuiltinInterpolation`.
+//!
+//! No GPU is used.
+
+use crate::error::{Attachment, Cause, Error, StageIoCause};
+use crate::pipeline::lower_inputs::{ColorForm, FactorLane, LoweringInputs};
+use crate::pipeline::testing::{
+    compile, compile_with, engine_fixture, llvm_assemble_text, profile,
+};
+
+/// `r` is the stage interface's refusal of `cause`, tied to colour attachment `color` where one is
+/// named.
+fn assert_cause<T>(what: &str, r: Result<T, Error>, cause: StageIoCause, color: Option<u32>) {
+    match r {
+        Err(Error::Unsupported(u)) => {
+            assert_eq!(u.cause, Some(Cause::StageIo(cause)), "{what}: {u}");
+            if let Some(color) = color {
+                let at = u.location.as_ref().and_then(|l| l.attachment());
+                assert_eq!(at, Some(Attachment::Color(color)), "{what}: {u}");
+            }
+        }
+        Err(e) => panic!("{what}: {e}"),
+        Ok(_) => panic!("{what}: compiled"),
+    }
+}
+
+/// A rotated attachment's second output (`HeldColor::factors`) whose factor takes a
+/// lane past the first output's four is `RotatedFactorLane`, at the attachment; its factors from
+/// the output's own lanes compile.
+#[test]
+fn a_rotated_factor_past_the_output_is_rotated_factor_lane() {
+    let bc = engine_fixture("stage_io");
+    let p = profile("lavapipe").expect("profile");
+    let inputs = |first: u8| {
+        let mut inputs = LoweringInputs::new();
+        let held = inputs.held_colors.entry(0).or_default();
+        held.form = ColorForm::Rotated {
+            alpha_in_red: false,
+            inexact: false,
+        };
+        held.factors = Some([
+            FactorLane::Output(first),
+            FactorLane::Output(0),
+            FactorLane::Output(1),
+            FactorLane::Zero,
+        ]);
+        inputs
+    };
+    compile_with(&bc, "stage_io_fragment", &p, &inputs(3)).expect("factors of the output's lanes");
+    let r = compile_with(&bc, "stage_io_fragment", &p, &inputs(4));
+    assert_cause("lane 4", r, StageIoCause::RotatedFactorLane, Some(0));
+}
+
+/// A vertex function reading a `bool` attribute: no format fills one, and the interface holds no
+/// form for it, `InterfaceType`.
+#[test]
+fn a_bool_attribute_is_interface_type() {
+    let text = "target triple = \"air64-apple-macosx14.0.0\"\n\
+         define <4 x float> @vs(i1 %a) {\n\
+         \x20 %x = select i1 %a, float 1.0, float 0.0\n\
+         \x20 %p = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %x, i32 0\n\
+         \x20 ret <4 x float> %p\n\
+         }\n\
+         !air.vertex = !{!0}\n\
+         !0 = !{ptr @vs, !1, !3}\n\
+         !1 = !{!2}\n\
+         !2 = !{!\"air.position\", !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"position\"}\n\
+         !3 = !{!4}\n\
+         !4 = !{i32 0, !\"air.vertex_input\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_type_name\", !\"bool\", !\"air.arg_name\", !\"a\"}\n";
+    let bc = llvm_assemble_text(text);
+    let p = profile("lavapipe").expect("profile");
+    assert_cause(
+        "vs",
+        compile(&bc, "vs", &p),
+        StageIoCause::InterfaceType,
+        None,
+    );
+}
+
+/// A vertex function that reads a kernel's built-in through a program-scope variable
+/// (`air.get_global_id`, `[[thread_position_in_grid]]`) takes it as a parameter of that builtin,
+/// which a vertex stage has none of: `ForeignBuiltin`.
+#[test]
+fn a_kernel_builtin_read_in_a_vertex_function_is_foreign_builtin() {
+    let text = "target triple = \"air64-apple-macosx14.0.0\"\n\
+         declare i32 @air.get_global_id.i32(i32)\n\
+         define <4 x float> @vs() {\n\
+         \x20 %g = call i32 @air.get_global_id.i32(i32 0)\n\
+         \x20 %x = uitofp i32 %g to float\n\
+         \x20 %p = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %x, i32 0\n\
+         \x20 ret <4 x float> %p\n\
+         }\n\
+         !air.vertex = !{!0}\n\
+         !0 = !{ptr @vs, !1, !3}\n\
+         !1 = !{!2}\n\
+         !2 = !{!\"air.position\", !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"position\"}\n\
+         !3 = !{}\n";
+    let bc = llvm_assemble_text(text);
+    let p = profile("lavapipe").expect("profile");
+    assert_cause(
+        "vs",
+        compile(&bc, "vs", &p),
+        StageIoCause::ForeignBuiltin,
+        None,
+    );
+}
+
+/// A fragment function's `[[position]]` is Metal's pixel-center position; read under `centroid`
+/// it is `BuiltinInterpolation`, and under `center` it compiles.
+#[test]
+fn a_centroid_position_is_builtin_interpolation() {
+    let text = |sampling: &str| {
+        format!(
+            "target triple = \"air64-apple-macosx14.0.0\"\n\
+             define <4 x float> @fs(<4 x float> %pos) {{\n\
+             \x20 ret <4 x float> %pos\n\
+             }}\n\
+             !air.fragment = !{{!0}}\n\
+             !0 = !{{ptr @fs, !1, !3}}\n\
+             !1 = !{{!2}}\n\
+             !2 = !{{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"color\"}}\n\
+             !3 = !{{!4}}\n\
+             !4 = !{{i32 0, !\"air.position\", !\"air.{sampling}\", !\"air.no_perspective\", !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"position\"}}\n"
+        )
+    };
+    let (center, centroid) = (
+        llvm_assemble_text(&text("center")),
+        llvm_assemble_text(&text("centroid")),
+    );
+    let p = profile("lavapipe").expect("profile");
+    compile(&center, "fs", &p).expect("the center's position");
+    assert_cause(
+        "centroid",
+        compile(&centroid, "fs", &p),
+        StageIoCause::BuiltinInterpolation,
+        None,
+    );
+}

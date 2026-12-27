@@ -5,8 +5,8 @@
 //! must be indistinguishable from the single dispatch.
 
 use super::*;
-use crate::device::DevicePolicy;
-use crate::pipeline::sym::{Axis, ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::testing::spirv_insts;
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
 use crate::spirv::ir::{natural_layout, ExecModel, LayoutRule, StorageClass, TypedModule};
 use crate::spirv::testing::assert_valid;
@@ -30,14 +30,15 @@ fn plan(form: LocalSizeForm, multi_region: bool) -> DispatchPlan {
         params: Vec::new(),
         tile: false,
         tile_sized: false,
-        flat_grid: false,
-        call_threadgroups: false,
         keys: SpecKey::dispatch_keys(Stage::Kernel),
         folded_groups: false,
-        draw_pieces: false,
-        wrapper_groups: false,
-        object_grid: false,
         partial_groups: false,
+        grid_edge: false,
+        pinned_subgroup_size: None,
+        deep: false,
+        private_arena: false,
+        at_max: false,
+        threads: Some(1024),
     }
 }
 
@@ -48,7 +49,7 @@ fn plan(form: LocalSizeForm, multi_region: bool) -> DispatchPlan {
 /// invocation is live ([`KernelDecl::live`]).
 fn module(dp: &DispatchPlan) -> TypedModule {
     let mut mb = ModuleBuilder::new();
-    let decl = KernelDecl::declare(&mut mb, dp, &SpecDefaults::default()).expect("declare");
+    let decl = KernelDecl::declare(&mut mb, dp).expect("declare");
     let u32_ = mb
         .ty(Type::Int {
             width: 32,
@@ -82,12 +83,7 @@ fn module(dp: &DispatchPlan) -> TypedModule {
         .expect("resource");
     let push = if dp.multi_region {
         let v4 = mb.ty(Type::Vector { elem: u32_, len: 4 }).expect("uvec4");
-        let two = mb
-            .constant(Constant::Scalar {
-                ty: u32_,
-                bits: ConstBits(2),
-            })
-            .expect("2");
+        let two = mb.u32_const(2).expect("2");
         let arr = mb
             .ty(Type::Array {
                 elem: v4,
@@ -164,7 +160,7 @@ fn module(dp: &DispatchPlan) -> TypedModule {
         f.load(p, MemAccess::default())
     };
     if dp.partial_groups {
-        let live = decl
+        let (live, _) = decl
             .live(f, &mut region)
             .expect("live")
             .expect("a live flag");
@@ -193,7 +189,7 @@ fn module(dp: &DispatchPlan) -> TypedModule {
     mb.finalize().expect("finalize")
 }
 
-/// What the planner writes for one Vulkan dispatch of a Metal dispatch.
+/// What the consumer writes for one Vulkan dispatch of a Metal dispatch.
 #[derive(Clone, Copy, Debug)]
 struct Region {
     /// The exact local size (`sx, sy, sz`).
@@ -204,22 +200,14 @@ struct Region {
 }
 
 /// Run `m` for region `r`; returns each invocation's `(Vulkan workgroup, local index, record)`.
-fn run_region(
-    m: &TypedModule,
-    form: LocalSizeForm,
-    r: &Region,
-    sg: SubgroupSize,
-) -> Vec<([u32; 3], u32, Vec<u32>)> {
+fn run_region(m: &TypedModule, r: &Region, sg: SubgroupSize) -> Vec<([u32; 3], u32, Vec<u32>)> {
     let n = r.local.iter().product::<u32>();
     let groups = r.groups.iter().product::<u32>();
     let words = record_words();
     let mut spec = BTreeMap::new();
-    for (a, v) in [Axis::X, Axis::Y, Axis::Z].into_iter().zip(r.local) {
-        spec.insert(SpecKey::LocalSize(a), u64::from(v));
-    }
-    if form == LocalSizeForm::Flat {
-        spec.insert(SpecKey::FlatLocalSize, u64::from(n));
-    }
+    // A module that declares it runs a region deeper than `DEEP_THREADGROUP` as one row; any other
+    // reads no such key.
+    spec.extend(crate::pipeline::threadgroup_constants(r.local));
     let mut push = Vec::new();
     if let Some((base, threads, nominal)) = r.multi {
         spec.insert(SpecKey::MultiRegion, 1);
@@ -303,6 +291,7 @@ fn metal(p: [u32; 3], threads: [u32; 3], l: [u32; 3]) -> Vec<u32> {
             K::QuadgroupsPerThreadgroup => out.push(n.div_ceil(4)),
             K::DispatchThreadsPerThreadgroup => out.extend(l),
             K::DispatchSimdgroupsPerThreadgroup => out.push(nominal.div_ceil(32)),
+            K::DispatchQuadgroupsPerThreadgroup => out.push(nominal.div_ceil(4)),
             // Not a compute kernel's builtin (`ALL` leaves it out).
             K::RenderTargetArrayIndex => {}
         }
@@ -319,7 +308,6 @@ fn position(rec: &[u32]) -> [u32; 3] {
 /// the records cover each Metal thread exactly once with Metal's builtins.
 fn check_dispatch(
     m: &TypedModule,
-    form: LocalSizeForm,
     regions: &[Region],
     threads: [u32; 3],
     l: [u32; 3],
@@ -327,7 +315,7 @@ fn check_dispatch(
 ) {
     let mut seen: BTreeMap<[u32; 3], Vec<u32>> = BTreeMap::new();
     for r in regions {
-        for (wg, li, rec) in run_region(m, form, r, sg) {
+        for (wg, li, rec) in run_region(m, r, sg) {
             let p = position(&rec);
             assert!(
                 seen.insert(p, rec.clone()).is_none(),
@@ -372,14 +360,12 @@ fn thread_regions(threads: [u32; 3], l: [u32; 3]) -> Vec<Region> {
 }
 
 /// `MultiRegion = 0`: a `Threadgroups` dispatch reads `NumWorkgroups` and no push field, in both
-/// local-size forms and both modelled subgroup widths; so does an object function's grid
-/// (`DispatchPlan::object_grid`), whose threads per grid here wrap on no axis.
+/// local-size forms and both modelled subgroup widths.
 #[test]
 fn single_region_builtins_match_metal() {
     for form in [LocalSizeForm::Spec, LocalSizeForm::Flat] {
-        for (mr, object) in [(false, false), (true, false), (false, true), (true, true)] {
-            let mut dp = plan(form, mr);
-            dp.object_grid = object;
+        for mr in [false, true] {
+            let dp = plan(form, mr);
             let m = module(&dp);
             for sg in [SubgroupSize::W32, SubgroupSize::W64] {
                 // Flattened tiers need N % S = 0 (LocalSizeConstraint); 64 fits both widths.
@@ -390,8 +376,89 @@ fn single_region_builtins_match_metal() {
                         multi: None,
                     };
                     let threads = std::array::from_fn(|i| l[i] * groups[i]);
-                    check_dispatch(&m, form, &[r], threads, l, sg);
+                    check_dispatch(&m, &[r], threads, l, sg);
                 }
+            }
+        }
+    }
+}
+
+/// A kernel that declares `SpecKey::DeepThreadgroup` ([`DispatchPlan::deep`]) runs a region
+/// deeper than `DEEP_THREADGROUP` as one row of its threads, and every builtin keeps Metal's value:
+/// single regions 320 and 100 deep, with and without `MultiRegion`, at both modelled subgroup
+/// widths, and the regions of a `dispatchThreads` grid of threadgroups 128 deep whose edge along
+/// `z` is 60 deep, which runs at its own size. So does a region no deeper.
+#[test]
+fn a_deep_threadgroup_keeps_every_builtin() {
+    for mr in [false, true] {
+        let mut dp = plan(LocalSizeForm::Spec, mr);
+        dp.deep = true;
+        let m = module(&dp);
+        for sg in [SubgroupSize::W32, SubgroupSize::W64] {
+            for (l, groups) in [
+                ([1, 1, 320], [2, 1, 1]),
+                ([2, 3, 100], [1, 2, 1]),
+                ([8, 4, 2], [3, 2, 1]),
+            ] {
+                let r = Region {
+                    local: l,
+                    groups,
+                    multi: None,
+                };
+                let threads = std::array::from_fn(|i| l[i] * groups[i]);
+                check_dispatch(&m, &[r], threads, l, sg);
+            }
+        }
+    }
+    let mut dp = plan(LocalSizeForm::Spec, true);
+    dp.deep = true;
+    let m = module(&dp);
+    let (threads, l) = ([3, 5, 316], [2, 2, 128]);
+    let regions = thread_regions(threads, l);
+    check_dispatch(&m, &regions, threads, l, SubgroupSize::W32);
+}
+
+/// A flattened kernel whose pipeline pins its subgroup size reads no `SubgroupSize` builtin: its
+/// module declares none, and its `lin` takes the pinned size as a constant, so every builtin keeps
+/// Metal's value at either modelled width with and without regions. Unpinned, it declares and
+/// reads the builtin.
+#[test]
+fn a_pinned_subgroup_size_reads_no_subgroup_size_builtin() {
+    let declares_subgroup_size = |m: TypedModule| {
+        let words = crate::spirv::serialize::serialize(m)
+            .expect("serialize")
+            .words;
+        let mut found = false;
+        for inst in spirv_insts(&words) {
+            let op = inst[0] & 0xffff;
+            found |= op == crate::spv::Op::Decorate as u32
+                && inst.get(2) == Some(&(crate::spv::Decoration::BuiltIn as u32))
+                && inst.get(3) == Some(&(crate::spv::BuiltIn::SubgroupSize as u32));
+        }
+        found
+    };
+    for mr in [false, true] {
+        let dp = plan(LocalSizeForm::Flat, mr);
+        assert!(
+            declares_subgroup_size(module(&dp)),
+            "unpinned, MultiRegion {mr}"
+        );
+        for (size, sg) in [(32, SubgroupSize::W32), (64, SubgroupSize::W64)] {
+            let mut dp = plan(LocalSizeForm::Flat, mr);
+            dp.pinned_subgroup_size = Some(size);
+            assert!(
+                !declares_subgroup_size(module(&dp)),
+                "pinned {size}, MultiRegion {mr}"
+            );
+            let m = module(&dp);
+            for (l, groups) in [([8, 4, 2], [3, 2, 1]), ([64, 1, 1], [2, 1, 2])] {
+                let threads = std::array::from_fn(|i| l[i] * groups[i]);
+                let r = Region {
+                    local: l,
+                    groups,
+                    multi: None,
+                };
+                check_dispatch(&m, &[r], threads, l, sg);
             }
         }
     }
@@ -408,14 +475,7 @@ fn dispatch_threads_regions_match_metal() {
         ([5, 7, 3], [2, 3, 2]),
     ] {
         let regions = thread_regions(threads, l);
-        check_dispatch(
-            &m,
-            LocalSizeForm::Spec,
-            &regions,
-            threads,
-            l,
-            SubgroupSize::W32,
-        );
+        check_dispatch(&m, &regions, threads, l, SubgroupSize::W32);
     }
 }
 
@@ -442,17 +502,16 @@ fn group_count_splits_match_the_single_dispatch() {
                 });
             }
         }
-        check_dispatch(&m, form, &regions, threads, l, SubgroupSize::W64);
+        check_dispatch(&m, &regions, threads, l, SubgroupSize::W64);
     }
 }
 
 /// A partial object threadgroups module's run of a draw of `threads` threads in threadgroups of
 /// `l` (one dispatch of the threadgroups the threads fill, rounded up, each of `l` invocations,
-/// `MultiRegion` 1), its region flagged where `flagged` ([`partial_region_bytes`]): each
+/// `MultiRegion` 1), its region flagged where `flagged` ([`nonuniform_region_bytes`]): each
 /// invocation's live word and builtins.
 fn run_partial(
     m: &TypedModule,
-    form: LocalSizeForm,
     threads: [u32; 3],
     l: [u32; 3],
     flagged: bool,
@@ -463,15 +522,10 @@ fn run_partial(
     let count = groups.iter().product::<u32>() * n;
     let words = record_words() + 1;
     let mut spec = BTreeMap::new();
-    for (a, v) in [Axis::X, Axis::Y, Axis::Z].into_iter().zip(l) {
-        spec.insert(SpecKey::LocalSize(a), u64::from(v));
-    }
-    if form == LocalSizeForm::Flat {
-        spec.insert(SpecKey::FlatLocalSize, u64::from(n));
-    }
+    spec.extend(crate::pipeline::threadgroup_constants(l));
     spec.insert(SpecKey::MultiRegion, 1);
     let push = match flagged {
-        true => partial_region_bytes(threads, l),
+        true => nonuniform_region_bytes([0; 3], threads, l),
         false => region_bytes([0; 3], threads, l),
     };
     let res = Resources {
@@ -535,7 +589,7 @@ fn partial_object_threadgroups_match_metal() {
             for &(threads, l) in cases {
                 let mut seen: BTreeMap<[u32; 3], Vec<u32>> = BTreeMap::new();
                 let mut dead = 0;
-                for (live, rec) in run_partial(&m, form, threads, l, true, sg) {
+                for (live, rec) in run_partial(&m, threads, l, true, sg) {
                     if live == 0 {
                         dead += 1;
                         continue;
@@ -561,9 +615,124 @@ fn partial_object_threadgroups_match_metal() {
             }
             // Unflagged, of whole threadgroups: the uniform answers, every invocation live.
             let (threads, l) = ([64, 4, 2], [32, 2, 1]);
-            for (live, rec) in run_partial(&m, form, threads, l, false, sg) {
+            for (live, rec) in run_partial(&m, threads, l, false, sg) {
                 assert_eq!(live, 1);
                 assert_eq!(rec, metal(position(&rec), threads, l), "{form:?}");
+            }
+        }
+    }
+}
+
+/// A run of an at-maximum module (`DispatchPlan::at_max`) whose workgroup is `max` threads in one
+/// row: the threadgroups `threads` fill in threadgroups of `l`, rounded up, one workgroup each,
+/// the region stating `grid` as its threads per grid (all 0 for a mesh function's, whose grid is
+/// `NumWorkgroups`) and flagged `NONUNIFORM` where `flagged`. Each invocation's live word and
+/// builtins.
+fn run_at_max(
+    m: &TypedModule,
+    (threads, l, max): ([u32; 3], [u32; 3], u32),
+    grid: [u32; 3],
+    flagged: bool,
+    sg: SubgroupSize,
+) -> Vec<(u32, Vec<u32>)> {
+    let groups: [u32; 3] = std::array::from_fn(|i| threads[i].div_ceil(l[i]));
+    let count = groups.iter().product::<u32>() * max;
+    let words = record_words() + 1;
+    let mut spec = BTreeMap::new();
+    spec.extend(crate::pipeline::threadgroup_constants([max, 1, 1]));
+    spec.insert(SpecKey::MultiRegion, 1);
+    let push = match flagged {
+        true => nonuniform_region_bytes([0; 3], grid, l),
+        false => region_bytes([0; 3], grid, l),
+    };
+    let res = Resources {
+        buffers: vec![Buffer {
+            slot: Some(ResourceSlot {
+                stage: Stage::Kernel,
+                kind: ResourceKind::Buffer,
+                index: 0,
+            }),
+            address: None,
+            bytes: vec![0; count as usize * words * 4],
+        }],
+        push: push.expect("pack").to_vec(),
+        spec,
+    };
+    let cfg = Config {
+        workgroups: groups,
+        subgroup: sg,
+        ..Config::default()
+    };
+    let out = run(m, &cfg, res).expect("run");
+    let w: Vec<u32> = out.buffers[0]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    w.chunks(words)
+        .map(|rec| (rec[0], rec[1..].to_vec()))
+        .collect()
+}
+
+/// Threadgroups at the stated maximum (`DispatchPlan::at_max`): one module whose workgroup is 64
+/// threads runs draws of smaller threadgroups `L`, each Metal thread exactly once among its live
+/// invocations with Metal's builtins and the rest not live, in both local-size forms and both
+/// modelled subgroup widths: whole threadgroups with the region's grid stated (an object
+/// function's direct draw) or all 0 (a mesh function's, whose grid is `NumWorkgroups`), and an
+/// object function's partial threadgroups with the region flagged.
+#[test]
+fn threadgroups_at_the_stated_maximum_match_metal() {
+    const MAX: u32 = 64;
+    for form in [LocalSizeForm::Spec, LocalSizeForm::Flat] {
+        let mut dp = plan(form, true);
+        dp.partial_groups = true;
+        dp.at_max = true;
+        let m = module(&dp);
+        for sg in [SubgroupSize::W32, SubgroupSize::W64] {
+            let whole: &[([u32; 3], [u32; 3])] = &[
+                ([8, 2, 1], [4, 1, 1]),
+                ([12, 4, 2], [4, 2, 1]),
+                ([10, 6, 1], [5, 3, 1]),
+                ([64, 2, 1], [32, 1, 1]),
+                ([8, 8, 4], [8, 4, 2]),
+                ([3, 1, 1], [1, 1, 1]),
+            ];
+            let mut cases = Vec::new();
+            for &(threads, l) in whole {
+                cases.push((threads, l, threads, false));
+                cases.push((threads, l, [0; 3], false));
+            }
+            for (threads, l) in [([6, 1, 1], [4, 1, 1]), ([5, 3, 1], [4, 2, 1])] {
+                cases.push((threads, l, threads, true));
+            }
+            for (threads, l, grid, flagged) in cases {
+                let what = format!("{form:?} {sg:?} {threads:?} {l:?} grid {grid:?}");
+                let mut seen: BTreeMap<[u32; 3], Vec<u32>> = BTreeMap::new();
+                let mut dead = 0;
+                for (live, rec) in run_at_max(&m, (threads, l, MAX), grid, flagged, sg) {
+                    if live == 0 {
+                        dead += 1;
+                        continue;
+                    }
+                    let p = position(&rec);
+                    assert!(seen.insert(p, rec).is_none(), "{what}: {p:?} twice");
+                }
+                let total: u32 = threads.iter().product();
+                let groups: u32 = (0..3).map(|i| threads[i].div_ceil(l[i])).product();
+                assert_eq!(
+                    seen.len(),
+                    total as usize,
+                    "{what}: every Metal thread once"
+                );
+                assert_eq!(
+                    dead,
+                    groups * MAX - total,
+                    "{what}: the invocations past them"
+                );
+                for (p, rec) in seen {
+                    assert_eq!(rec, metal(p, threads, l), "{what}: {p:?}");
+                }
             }
         }
     }
@@ -615,6 +784,7 @@ fn builtin_facts_and_projections() {
             K::QuadgroupsPerThreadgroup => Builtin::QuadgroupsPerThreadgroup,
             K::DispatchThreadsPerThreadgroup => Builtin::DispatchThreadsPerThreadgroup,
             K::DispatchSimdgroupsPerThreadgroup => Builtin::DispatchSimdgroupsPerThreadgroup,
+            K::DispatchQuadgroupsPerThreadgroup => Builtin::DispatchQuadgroupsPerThreadgroup,
             K::RenderTargetArrayIndex => Builtin::RenderTargetArrayIndex,
         };
         assert_eq!(KernelBuiltin::of(&from_abi), Ok(b));
@@ -645,40 +815,28 @@ fn builtin_facts_and_projections() {
     let int = |bits| ScalarTy::Int { bits };
     let pos = K::ThreadPositionInGrid;
     let idx = K::ThreadIndexInThreadgroup;
-    assert_eq!(
-        Projection::of(pos, &DemoteTy::Scalar(int(32))),
-        Some(Projection::Scalar { bits: 32 })
-    );
-    assert_eq!(
-        Projection::of(idx, &DemoteTy::Scalar(int(16))),
-        Some(Projection::Scalar { bits: 16 })
-    );
+    let one = DemoteTy::Scalar(int(32));
+    assert_eq!(Projection::of(pos, &one), Some(Projection::Scalar));
+    assert_eq!(Projection::of(idx, &one), Some(Projection::Scalar));
     let v = |len| DemoteTy::Vector { elem: int(32), len };
-    assert_eq!(
-        Projection::of(pos, &v(2)),
-        Some(Projection::Vector { bits: 32, len: 2 })
-    );
+    for len in [2, 3] {
+        let lanes = Some(Projection::Vector { len });
+        assert_eq!(Projection::of(pos, &v(len)), lanes);
+    }
     assert_eq!(Projection::of(idx, &v(2)), None, "a scalar builtin");
     assert_eq!(Projection::of(pos, &v(4)), None);
-    assert_eq!(Projection::of(pos, &DemoteTy::Scalar(int(8))), None);
-    assert_eq!(
-        Projection::of(pos, &DemoteTy::Scalar(ScalarTy::Float { bits: 32 })),
-        None
-    );
-    for p in [
-        Projection::Scalar { bits: 16 },
-        Projection::Vector { bits: 32, len: 3 },
-    ] {
-        assert_eq!(Projection::of(pos, &p.lowered()), Some(p));
+    let float = ScalarTy::Float { bits: 32 };
+    for other in [int(16), int(64), float] {
+        assert_eq!(Projection::of(pos, &DemoteTy::Scalar(other)), None);
     }
 }
 
-/// G-val: both local-size forms, with and without regions, pass L3 on the committed profiles
+/// Both local-size forms, with and without regions, pass `spirv-val` on the committed profiles
 /// whose kernel stage has subgroups (the flattened form reads subgroup builtins).
 #[test]
 fn derivation_modules_are_valid() {
-    for stem in ["moltenvk-m3", "lunarg-desktop-baseline-2023"] {
-        let p = crate::pipeline::testing::profile(stem, DevicePolicy::default()).expect(stem);
+    for stem in ["moltenvk-m3", "runtime-floor"] {
+        let p = crate::pipeline::testing::profile(stem).expect(stem);
         for form in [LocalSizeForm::Spec, LocalSizeForm::Flat] {
             for mr in [false, true] {
                 assert_valid(module(&plan(form, mr)), &p);
@@ -690,149 +848,107 @@ fn derivation_modules_are_valid() {
     }
 }
 
-/// The flat variant's 64-bit arm divides a `u64` by a `u32` in 32-bit operations
-/// ([`KernelDecl::divmod_64_by_32`]): on the CPU interpreter its quotient and remainder are Rust's
-/// for dividends at and around every power-of-two boundary of interest (2^16, 2^32, 2^58, 2^63,
-/// 2^64 - 1) and a 1206 x 2622 grid's index range, and divisors 1, small, 1206 and 2622, and at
-/// both sides of 2^31 and 2^32 (where `2r + bit` carries past 32 bits).
-#[test]
-fn the_flat_variant_s_64_bit_division_is_exact() {
-    let mut cases: Vec<(u64, u32)> = Vec::new();
-    let ns = [
-        0u64,
-        1,
-        1 << 16,
-        3_162_132,
-        u64::from(u32::MAX),
-        1 << 32,
-        (1 << 32) + 1,
-        1 << 58,
-        1 << 63,
-        u64::MAX,
-    ];
-    let ds = [
-        1u32,
-        2,
-        3,
-        1206,
-        2622,
-        1 << 31,
-        (1 << 31) + 1,
-        u32::MAX - 1,
-        u32::MAX,
-    ];
-    for &n in &ns {
-        for k in [0u64, 1, 2] {
-            for &d in &ds {
-                cases.push((n.wrapping_sub(k), d));
-                cases.push((n.wrapping_add(k), d));
+/// [`grid_tile`]'s rule taken over every tile it may give: the sides `2^a, 2^b, 2^c` with
+/// `a + b + c = 8`, the least of each tile's key in its total order: the tiles launched, then the
+/// tiles partly past the grid, then the depth `c`, then where the grid has two rows or more the
+/// height's distance `|b - 1|` from 2, then the narrower last (`-a`).
+fn every_tile_rule(threads: [u32; 3]) -> [u32; 3] {
+    let rows = threads[1] >= 2;
+    let mut best: Option<([u32; 3], (u128, u128, u32, u32, i64))> = None;
+    for a in 0..=8u32 {
+        for b in 0..=8 - a {
+            let k = [a, b, 8 - a - b];
+            let tiles: u128 = (0..3)
+                .map(|i| u128::from(threads[i].div_ceil(1 << k[i])))
+                .product();
+            let whole: u128 = (0..3).map(|i| u128::from(threads[i] >> k[i])).product();
+            let height = if rows { b.abs_diff(1) } else { 0 };
+            let key = (tiles, tiles - whole, k[2], height, -i64::from(a));
+            if best.is_none_or(|(_, kept)| key < kept) {
+                best = Some((k, key));
             }
         }
     }
-    let mut mb = ModuleBuilder::new();
-    let u32_ = mb
-        .ty(Type::Int {
-            width: 32,
-            signed: false,
-        })
-        .expect("u32");
-    let rta = mb
-        .ty(Type::RuntimeArray {
-            elem: u32_,
-            stride: Some(4),
-        })
-        .expect("rta");
-    let layout = natural_layout(mb.types(), LayoutRule::Std430, true, &[rta]).expect("layout");
-    let block = mb
-        .ty(Type::Struct {
-            members: [rta].into(),
-            layout: Some(layout),
-        })
-        .expect("block");
-    let slot = ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index: 0,
-    };
-    let buf = mb
-        .resource(slot, StorageClass::StorageBuffer, block)
-        .expect("resource");
-    let uvec3 = mb.ty(Type::Vector { elem: u32_, len: 3 }).expect("uvec3");
-    let wg_var = mb
-        .builtin(crate::spv::BuiltIn::WorkgroupId, IoDir::Input, uvec3)
-        .expect("wg");
-    let void = mb.ty(Type::Void).expect("void");
-    let mut fb = mb.function(void).expect("function");
-    let f = &mut fb;
-    let k = |f: &mut FunctionBuilder<'_>, n: u32| {
-        let c = f.u32_const(n).expect("const");
-        f.module().const_value(c).expect("value")
-    };
-    // Case `i` (the workgroup's x) reads `[lo, hi, d]` at words `3i..` and writes
-    // `[q_lo, q_hi, r]` there.
-    let p = f.module().global_value(wg_var).expect("global");
-    let wg = f.load(p, MemAccess::default()).expect("load");
-    let i = f.composite_extract(wg, &[0]).expect("x");
-    let three = k(f, 3);
-    let at = f.binary(BinOp::IMul, i, three).expect("mul");
-    let base = f.module().global_value(buf).expect("buf");
-    let zero = k(f, 0);
-    let word = |f: &mut FunctionBuilder<'_>, j: u32| {
-        let j = k(f, j);
-        let a = f.binary(BinOp::IAdd, at, j).expect("add");
-        f.access_chain(base, &[zero, a]).expect("chain")
-    };
-    let (pl, ph, pd) = (word(f, 0), word(f, 1), word(f, 2));
-    let lo = f.load(pl, MemAccess::default()).expect("lo");
-    let hi = f.load(ph, MemAccess::default()).expect("hi");
-    let d = f.load(pd, MemAccess::default()).expect("d");
-    let (q_lo, q_hi, r) = KernelDecl::divmod_64_by_32(f, [lo, hi], d).expect("divide");
-    f.store(pl, q_lo, MemAccess::default()).expect("store");
-    f.store(ph, q_hi, MemAccess::default()).expect("store");
-    f.store(pd, r, MemAccess::default()).expect("store");
-    fb.ret(None).expect("ret");
-    let id = fb.finish().expect("finish");
-    mb.entry(
-        ExecModel::GLCompute,
-        id,
-        vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
-    )
-    .expect("entry");
-    let m = mb.finalize().expect("finalize");
-    let p = crate::pipeline::testing::profile("intel-arl-anv", DevicePolicy::default())
-        .expect("profile");
-    assert_valid(m.clone(), &p);
-    let bytes: Vec<u8> = cases
-        .iter()
-        .flat_map(|&(n, d)| [n as u32, (n >> 32) as u32, d])
-        .flat_map(u32::to_le_bytes)
-        .collect();
-    let res = Resources {
-        buffers: vec![Buffer {
-            slot: Some(slot),
-            address: None,
-            bytes,
-        }],
-        push: Vec::new(),
-        spec: BTreeMap::new(),
-    };
-    let cfg = Config {
-        workgroups: [cases.len() as u32, 1, 1],
-        ..Config::default()
-    };
-    let out = run(&m, &cfg, res).expect("run");
-    let w: Vec<u32> = out.buffers[0]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes(*c))
-        .collect();
-    for (j, &(n, d)) in cases.iter().enumerate() {
-        let q = u64::from(w[3 * j]) | (u64::from(w[3 * j + 1]) << 32);
+    best.expect("a tile").0.map(|k| 1 << k)
+}
+
+/// The tiles of grids the rule must place, in its total order over the 45 tiles: the fewest
+/// threads launched, then the fewest tiles partly past the grid, then the shallowest, then where
+/// the grid has two rows or more the height nearest 2, then the widest. Ragged rows of 8 x 8
+/// threadgroups (24x24x252 and 8x8x360 whole in 8x8x4, 8x8x22 in 8x8x4 at 24 planes for 22,
+/// 304x304 whole in 16x16); whole grids, which take the first tile that divides them (128x2 for
+/// square, wide and tall ones a 2-row tile divides, 64x4 for a cube of 64); ragged square, wide,
+/// tall and deep grids, where 1000x30 launches as many threads in 256x1 as in 128x2 and takes
+/// 128x2 for its fewer tiles partly past the grid; one-row grids, which take 256x1, and a column
+/// and a pillar of 300 and 1000 threads along their axis; and grids one tile holds, which take
+/// the first tile that holds them (8x8 in 32x8).
+#[test]
+fn grid_tiles_launch_the_fewest_threads_past_the_grid() {
+    let table: [([u32; 3], [u32; 3]); 25] = [
+        ([24, 24, 252], [8, 8, 4]),
+        ([8, 8, 360], [8, 8, 4]),
+        ([8, 8, 22], [8, 8, 4]),
+        ([304, 304, 1], [16, 16, 1]),
+        ([1024, 1024, 1], [128, 2, 1]),
+        ([5600, 4200, 1], [32, 8, 1]),
+        ([64, 64, 64], [64, 4, 1]),
+        ([4096, 256, 1], [128, 2, 1]),
+        ([256, 4096, 1], [128, 2, 1]),
+        ([16, 16, 1], [16, 16, 1]),
+        ([100, 100, 1], [16, 16, 1]),
+        ([1000, 30, 1], [128, 2, 1]),
+        ([30, 1000, 1], [2, 128, 1]),
+        ([255, 4095, 1], [1, 256, 1]),
+        ([33, 33, 33], [8, 8, 4]),
+        ([300, 1, 1], [256, 1, 1]),
+        ([1000, 1, 1], [256, 1, 1]),
+        ([1, 1000, 1], [1, 256, 1]),
+        ([1, 1, 300], [1, 1, 256]),
+        ([7, 5, 3], [8, 8, 4]),
+        ([1, 1, 1], [256, 1, 1]),
+        ([33, 1, 1], [256, 1, 1]),
+        ([3, 3, 1], [64, 4, 1]),
+        ([8, 8, 1], [32, 8, 1]),
+        ([2, 2, 1], [128, 2, 1]),
+    ];
+    for (threads, tile) in table {
+        assert_eq!(grid_tile(threads), tile, "{threads:?}");
         assert_eq!(
-            (q, w[3 * j + 2]),
-            (n / u64::from(d), (n % u64::from(d)) as u32),
-            "{n} / {d}"
+            tile.iter().product::<u32>(),
+            GRID_TILE_THREADS,
+            "{threads:?}"
         );
+    }
+}
+
+/// [`grid_tile`] gives the tile its rule takes over every tile, on every grid of extents 1 to 40
+/// per axis and on wide, tall and deep ones: its shortcuts, for grids its tile divides and grids
+/// one tile holds, take the tile the rule takes.
+#[test]
+fn grid_tiles_match_the_rule_over_every_tile() {
+    let mut grids: Vec<[u32; 3]> = Vec::new();
+    for x in 1..=40 {
+        for y in 1..=40 {
+            for z in [1, 2, 3, 5, 6, 8, 22, 40] {
+                grids.push([x, y, z]);
+            }
+        }
+    }
+    for n in [
+        255,
+        256,
+        257,
+        1023,
+        1366,
+        1920,
+        4097,
+        65_535,
+        1 << 20,
+        u32::MAX,
+    ] {
+        grids.extend([[n, 1, 1], [1, n, 1], [1, 1, n], [n, 768, 1], [n, 3, 5]]);
+    }
+    for threads in grids {
+        assert_eq!(grid_tile(threads), every_tile_rule(threads), "{threads:?}");
     }
 }

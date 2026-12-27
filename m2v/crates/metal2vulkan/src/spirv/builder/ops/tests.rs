@@ -9,9 +9,9 @@ use crate::spirv::ids::{TypeId, Value};
 use crate::spirv::ir::{
     natural_layout, AtomicOp, BinOp, ConstBits, Constant, Contraction, ConvOp, DerivOp, Dim,
     ExecMode, ExecModel, GlslOp, GroupArith, ImageOperandKind as K, ImageOperands, ImageQuery,
-    ImageType, ImageUsage, Inst, IoDir, LayoutRule, MemAccess, MemberLayout, MemoryOrder,
-    ModelNeed, QuadDirection, Scope, Semantics, ShuffleOp, StorageClass, StructLayout, TexelMemory,
-    Type, UnOp,
+    ImageType, ImageUsage, Inst, IoDir, LayoutRule, MemAccess, MemoryOrder, ModelNeed,
+    QuadDirection, Scope, Semantics, ShuffleOp, StorageClass, StructLayout, TexelMemory, Type,
+    UnOp,
 };
 
 use crate::spv::{ImageFormat, Op};
@@ -198,27 +198,6 @@ fn comparisons_derive_bool_of_the_component_count() {
             f.binary(BinOp::FOrdEqual, u, u),
             op_err(Op::FOrdEqual, OperandRule::Category(0))
         );
-    });
-}
-
-/// `OpFmaKHR` takes three operands of one 16- or 32-bit float scalar or vector type and gives that
-/// type; the core never emits it at another width (its feature is `shaderFmaFloat16` or
-/// `shaderFmaFloat32`).
-#[test]
-fn fma_khr_takes_three_floats_of_one_16_or_32_bit_type() {
-    in_fn(|f, t| {
-        let (x, v) = (p(f, t.f32_), p(f, t.vec4));
-        let r = f.fma(x, x, x).expect("scalar");
-        assert_eq!(ty(f, r), t.f32_);
-        let r = f.fma(v, v, v).expect("vector");
-        assert_eq!(ty(f, r), t.vec4);
-        let (h, d, u) = (p(f, t.f16), p(f, t.f64_), p(f, t.u32_));
-        let r = f.fma(h, h, h).expect("16-bit scalar");
-        assert_eq!(ty(f, r), t.f16);
-        assert_eq!(f.fma(d, d, d), op_err(Op::FmaKHR, OperandRule::Width(0)));
-        assert_eq!(f.fma(u, u, u), op_err(Op::FmaKHR, OperandRule::Category(0)));
-        assert_eq!(f.fma(x, v, x), op_err(Op::FmaKHR, OperandRule::Mismatch(1)));
-        assert_eq!(f.fma(x, x, v), op_err(Op::FmaKHR, OperandRule::Mismatch(2)));
     });
 }
 
@@ -703,42 +682,6 @@ fn access_chains_derive_pointers_and_check_indices() {
     assert_eq!(ty(f, r), want);
 }
 
-#[test]
-fn workgroup_blocks_yield_laid_out_member_pointers() {
-    let mut b = ModuleBuilder::new();
-    let t = tys(&mut b);
-    let n = uconst(&mut b, 8);
-    let arr = b
-        .ty(Type::Array {
-            elem: t.u32_,
-            len: n,
-            stride: Some(4),
-        })
-        .expect("strided array");
-    let layout = natural_layout(b.types(), LayoutRule::Std430, true, &[arr]).expect("layout");
-    let block = b
-        .ty(Type::Struct {
-            members: [arr].into(),
-            layout: Some(layout),
-        })
-        .expect("block");
-    let g = b
-        .plain_global(StorageClass::Workgroup, block, None)
-        .expect("workgroup block");
-    let base = b.global_value(g).expect("pointer");
-    let mut f = b.function(t.void).expect("function");
-    let zero = cval(&mut f, t.u32_, 0);
-    let r = f.access_chain(base, &[zero]).expect("member");
-    let want = mty(
-        &mut f,
-        Type::Pointer {
-            class: StorageClass::Workgroup,
-            pointee: arr,
-        },
-    );
-    assert_eq!(ty(&f, r), want);
-}
-
 /// The instruction defining `v` in the function under construction.
 fn def_of(f: &FunctionBuilder<'_>, v: Value) -> Inst {
     f.mb()
@@ -751,7 +694,7 @@ fn def_of(f: &FunctionBuilder<'_>, v: Value) -> Inst {
 }
 
 /// A device place is the access chain to member 0 of a one-member `Block { T }` at offset 0,
-/// reached by converting the address; the block takes the pointee's rule, at most std430.
+/// reached by converting the address; the block takes the pointee's rule.
 #[test]
 fn device_places_are_block_members_at_offset_zero() {
     in_fn(|f, t| {
@@ -760,11 +703,8 @@ fn device_places_are_block_members_at_offset_zero() {
             let layout = StructLayout {
                 rule,
                 block: true,
-                members: [MemberLayout {
-                    offset: 0,
-                    matrix_stride: None,
-                }]
-                .into(),
+                non_writable: false,
+                offsets: [0].into(),
             };
             mty(
                 f,
@@ -844,13 +784,13 @@ fn device_places_are_block_members_at_offset_zero() {
         let place = f.device_place(a64, t.f32_).expect("place");
         let one = cval(f, t.f32_, 0x3f80_0000);
         f.atomic(
-            AtomicOp::FAdd,
+            AtomicOp::Exchange,
             place,
             Scope::Device,
             Semantics::RELAXED,
             one,
         )
-        .expect("float add on a place");
+        .expect("float exchange on a place");
     });
 }
 
@@ -994,16 +934,6 @@ fn atomics_need_atomic_classes_and_matching_values() {
             i
         ),
         op_err(Op::AtomicIAdd, OperandRule::Mismatch(3))
-    );
-    assert_eq!(
-        f.atomic(
-            AtomicOp::FAdd,
-            counter,
-            Scope::Device,
-            Semantics::RELAXED,
-            u
-        ),
-        op_err(Op::AtomicFAddEXT, OperandRule::Category(0))
     );
     let local = f.local_var(t.u32_, None).expect("var");
     let local = f.var_ptr(local).expect("pointer");
@@ -1769,7 +1699,6 @@ fn texel_operands_belong_to_storage_accesses() {
         ];
         for mem in forms {
             f.read(st, c2, &none, mem).expect("read");
-            f.sparse_read(st, c2, &none, mem).expect("sparse read");
             f.write(st, c2, texel, &none, mem).expect("write");
         }
         let recorded: Vec<TexelMemory> = f
@@ -1782,7 +1711,7 @@ fn texel_operands_belong_to_storage_accesses() {
                 _ => None,
             })
             .collect();
-        let want: Vec<TexelMemory> = forms.iter().flat_map(|&m| [m; 3]).collect();
+        let want: Vec<TexelMemory> = forms.iter().flat_map(|&m| [m; 2]).collect();
         assert_eq!(recorded, want);
         assert_eq!(TexelMemory::made(device, true).made_scope(), Some(device));
         f.read(sp, origin, &none, TexelMemory::PRIVATE)
@@ -1832,7 +1761,7 @@ fn implicit_sample(f: &mut FunctionBuilder<'_>, t: Tys) {
     let tg = f
         .module()
         .resource(
-            slot(ResourceKind::Texture, 0),
+            slot(crate::spirv::testing::heap_image(), 0),
             StorageClass::UniformConstant,
             tex,
         )
@@ -1840,7 +1769,7 @@ fn implicit_sample(f: &mut FunctionBuilder<'_>, t: Tys) {
     let sg = f
         .module()
         .resource(
-            slot(ResourceKind::Sampler, 0),
+            slot(crate::spirv::testing::heap_sampler(), 0),
             StorageClass::UniformConstant,
             sampler,
         )
@@ -1952,8 +1881,8 @@ fn group_operations_derive_types_and_check_operands() {
         );
         f.group_shuffle(ShuffleOp::Xor, x, u).expect("shuffle xor");
         let r = f
-            .group_arith(GroupArith::FAdd, GroupMode::InclusiveScan, x)
-            .expect("scan");
+            .group_arith(GroupArith::FAdd, GroupMode::Reduce, x)
+            .expect("reduce");
         assert_eq!(ty(f, r), t.f32_);
         assert_eq!(
             f.group_arith(GroupArith::FAdd, GroupMode::Reduce, u),
@@ -2012,12 +1941,6 @@ fn glsl_instructions_check_their_contracts() {
         );
         let r = f.glsl(GlslOp::Length, &[v3]).expect("length");
         assert_eq!(ty(f, r), t.f32_);
-        let r = f.glsl(GlslOp::Cross, &[v3, v3]).expect("cross");
-        assert_eq!(ty(f, r), t.vec3);
-        assert_eq!(
-            f.glsl(GlslOp::Cross, &[v2, v2]),
-            ext_err(GlslOp::Cross, OperandRule::Category(0))
-        );
         assert_eq!(
             f.glsl(GlslOp::FindUMsb, &[u16v]),
             ext_err(GlslOp::FindUMsb, OperandRule::Width(0))
@@ -2043,20 +1966,6 @@ fn glsl_instructions_check_their_contracts() {
             },
         );
         assert_eq!(ty(f, r), want);
-        let r = f.glsl(GlslOp::Refract, &[v3, v3, x]).expect("refract");
-        assert_eq!(ty(f, r), t.vec3);
-        let m32 = mty(
-            f,
-            Type::Matrix {
-                col: t.vec3,
-                cols: 2,
-            },
-        );
-        let m = p(f, m32);
-        assert_eq!(
-            f.glsl(GlslOp::Determinant, &[m]),
-            ext_err(GlslOp::Determinant, OperandRule::Category(0))
-        );
         let priv_ptr = mty(
             f,
             Type::Pointer {
@@ -2120,15 +2029,9 @@ fn undef_takes_data_types() {
 
 mod folding {
     use super::*;
+    use crate::pipeline::testing::buffer_slot;
     use crate::spirv::interp::{run, Buffer, Config, Resources};
-
-    fn slot(index: u32) -> ResourceSlot {
-        ResourceSlot {
-            stage: Stage::Kernel,
-            kind: ResourceKind::Buffer,
-            index,
-        }
-    }
+    use crate::spirv::ir::TypedModule;
 
     /// A `u32` storage buffer at `slot(index)`.
     fn buffer(b: &mut ModuleBuilder, index: u32) -> crate::spirv::ids::GlobalId {
@@ -2146,7 +2049,7 @@ mod folding {
                 layout: Some(layout),
             })
             .expect("block");
-        b.resource(slot(index), StorageClass::StorageBuffer, block)
+        b.resource(buffer_slot(index), StorageClass::StorageBuffer, block)
             .expect("resource")
     }
 
@@ -2239,6 +2142,13 @@ mod folding {
         input: &[u32],
         body: &dyn Fn(&mut FunctionBuilder<'_>, crate::spirv::ids::GlobalId, Value) -> Vec<Value>,
     ) -> Vec<u32> {
+        run_kernel(&kernel(body), runs, words, input)
+    }
+
+    /// The compute module of [`outputs`]' kernel of `body`.
+    fn kernel(
+        body: &dyn Fn(&mut FunctionBuilder<'_>, crate::spirv::ids::GlobalId, Value) -> Vec<Value>,
+    ) -> TypedModule {
         let mut b = ModuleBuilder::new();
         let out = buffer(&mut b, 0);
         let inp = buffer(&mut b, 1);
@@ -2270,16 +2180,20 @@ mod folding {
             vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
         )
         .expect("entry");
-        let m = b.finalize().expect("finalize");
+        b.finalize().expect("finalize")
+    }
+
+    /// The `words` words module `m` (a [`kernel`]) stores over `runs` invocations of `input`.
+    fn run_kernel(m: &TypedModule, runs: u32, words: u32, input: &[u32]) -> Vec<u32> {
         let res = Resources {
             buffers: vec![
                 Buffer {
-                    slot: Some(slot(0)),
+                    slot: Some(buffer_slot(0)),
                     address: None,
                     bytes: vec![0; 4 * words as usize],
                 },
                 Buffer {
-                    slot: Some(slot(1)),
+                    slot: Some(buffer_slot(1)),
                     address: None,
                     bytes: input.iter().flat_map(|w| w.to_le_bytes()).collect(),
                 },
@@ -2291,13 +2205,231 @@ mod folding {
             workgroups: [runs, 1, 1],
             ..Config::default()
         };
-        let o = run(&m, &cfg, res).expect("run");
+        let o = run(m, &cfg, res).expect("run");
         o.buffers
             .first()
             .expect("output")
             .chunks(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
+    }
+
+    /// A 64-bit integer lane stored as two words keeps all 32 bits of each, the low word first.
+    /// Check both lane counts and signednesses, words of unsigned, signed and float lanes, and
+    /// that no bitcast splits a wide lane.
+    #[test]
+    fn integer_lanes_keep_both_words() {
+        let input = [0x0403_0201, 0x8807_0605, 0xffff_ffff, 0x1234_fedc];
+        for lanes in [1u8, 2] {
+            for signed in [false, true] {
+                // The words' lanes: unsigned, signed, float.
+                for words_of in 0..3 {
+                    let count = 2 * lanes;
+                    let m = kernel(&|fb, inp, _| {
+                        let parts: Vec<_> = (0..count)
+                            .map(|i| {
+                                let at = k(fb, u32::from(i));
+                                let p = word(fb, inp, at);
+                                fb.load(p, MemAccess::default()).expect("word")
+                            })
+                            .collect();
+                        let u = uint(fb, 32);
+                        let words = vec(fb.module(), u, count);
+                        let v = fb.composite_construct(words, &parts).expect("words");
+                        let lane = int(fb.module(), 64, signed);
+                        let wide = fb.vec_of(lane, lanes).expect("lanes");
+                        let packed = fb.convert(ConvOp::Bitcast, v, wide).expect("pack");
+                        let w = match words_of {
+                            0 => u,
+                            1 => int(fb.module(), 32, true),
+                            _ => float(fb.module(), 32),
+                        };
+                        let to = vec(fb.module(), w, count);
+                        let split = fb.convert(ConvOp::Bitcast, packed, to).expect("split");
+                        let raw = match words_of {
+                            0 => split,
+                            _ => fb.convert(ConvOp::Bitcast, split, words).expect("bits"),
+                        };
+                        (0..count)
+                            .map(|i| fb.composite_extract(raw, &[u32::from(i)]).expect("word"))
+                            .collect()
+                    });
+                    for node in m.blocks.iter().flat_map(|b| &b.insts) {
+                        if let Inst::Convert {
+                            op: ConvOp::Bitcast,
+                            a,
+                            ..
+                        } = &node.inst
+                        {
+                            let ty = m.values[a.index()].ty;
+                            let elem = match m.types.get(ty).expect("type") {
+                                Type::Vector { elem, .. } => *elem,
+                                _ => ty,
+                            };
+                            assert!(!matches!(
+                                m.types.get(elem),
+                                Ok(Type::Int { width: 64, .. })
+                            ));
+                        }
+                    }
+                    let n = u32::from(count);
+                    assert_eq!(run_kernel(&m, 1, n, &input), input[..usize::from(count)]);
+                }
+            }
+        }
+    }
+
+    /// `OpUMulExtended` and `OpSMulExtended` of 64-bit lanes, which the builder emits from the
+    /// operands' 32-bit halves (`mul_extended_from_halves`), give the exact 128-bit product, its
+    /// low and high words, of every pair of edge operands (0, 1, 2, -1, `i64::MIN`, `i64::MAX`,
+    /// `u64::MAX`, 32-bit boundaries and mixed signs), in a scalar and in each lane of a
+    /// two-lane vector (whose second lane squares the first operand); and no module holds a 64-bit
+    /// `MulExtended`, only the 32-bit ones of the halves.
+    #[test]
+    fn sixty_four_bit_extended_products_are_exact_from_halves() {
+        let vals: [u64; 11] = [
+            0,
+            1,
+            2,
+            u64::MAX,
+            i64::MIN as u64,
+            i64::MAX as u64,
+            0xffff_ffff,
+            0x1_0000_0000,
+            0x1_0000_0001,
+            0x1234_5678_9abc_def0,
+            0xfedc_ba98_7654_3210,
+        ];
+        let pairs: Vec<(u64, u64)> = vals
+            .iter()
+            .flat_map(|x| vals.iter().map(move |y| (*x, *y)))
+            .collect();
+        let n = pairs.len() as u32;
+        let input: Vec<u32> = pairs
+            .iter()
+            .flat_map(|(x, y)| [*x as u32, (*x >> 32) as u32, *y as u32, (*y >> 32) as u32])
+            .collect();
+        // The 128-bit product's low and high words, as `u32`s, low first.
+        let exact = |signed: bool, x: u64, y: u64| -> [u32; 4] {
+            let p = match signed {
+                true => (i128::from(x as i64) * i128::from(y as i64)) as u128,
+                false => u128::from(x) * u128::from(y),
+            };
+            [
+                p as u32,
+                (p >> 32) as u32,
+                (p >> 64) as u32,
+                (p >> 96) as u32,
+            ]
+        };
+        for (op, signed) in [(BinOp::UMulExtended, false), (BinOp::SMulExtended, true)] {
+            for lanes in [1u8, 2] {
+                let m = kernel(&|fb, inp, i| {
+                    let four = k(fb, 4);
+                    let at = fb.binary(BinOp::IMul, i, four).expect("index");
+                    let operand = |fb: &mut FunctionBuilder<'_>, d: u32| {
+                        let d = k(fb, d);
+                        let lo = fb.binary(BinOp::IAdd, at, d).expect("index");
+                        let one = k(fb, 1);
+                        let hi = fb.binary(BinOp::IAdd, lo, one).expect("index");
+                        let (plo, phi) = (word(fb, inp, lo), word(fb, inp, hi));
+                        let lo = fb.load(plo, MemAccess::default()).expect("lo");
+                        let hi = fb.load(phi, MemAccess::default()).expect("hi");
+                        joined(fb, 64, lo, hi)
+                    };
+                    let (x, y) = (operand(fb, 0), operand(fb, 2));
+                    let elem = fb
+                        .module()
+                        .ty(Type::Int { width: 64, signed })
+                        .expect("int");
+                    let u64_ = uint(fb, 64);
+                    let cast = |fb: &mut FunctionBuilder<'_>, v: Value, to: TypeId| {
+                        fb.convert(ConvOp::Bitcast, v, to).expect("bitcast")
+                    };
+                    let (x, y) = match signed {
+                        true => (cast(fb, x, elem), cast(fb, y, elem)),
+                        false => (x, y),
+                    };
+                    let (a, b) = match lanes {
+                        1 => (x, y),
+                        _ => {
+                            let v = fb
+                                .module()
+                                .ty(Type::Vector { elem, len: lanes })
+                                .expect("vector");
+                            let a = fb.composite_construct(v, &[x, x]).expect("a");
+                            let b = fb.composite_construct(v, &[y, x]).expect("b");
+                            (a, b)
+                        }
+                    };
+                    let r = fb.binary(op, a, b).expect("product");
+                    let mut words = Vec::new();
+                    for lane in 0..u32::from(lanes) {
+                        for half in 0..2 {
+                            let w = fb.composite_extract(r, &[half]).expect("half");
+                            let w = match lanes {
+                                1 => w,
+                                _ => fb.composite_extract(w, &[lane]).expect("lane"),
+                            };
+                            let w = match signed {
+                                true => cast(fb, w, u64_),
+                                false => w,
+                            };
+                            let u32_ = uint(fb, 32);
+                            let lo = fb.convert(ConvOp::UConvert, w, u32_).expect("lo");
+                            let s = kw(fb, 64, 32);
+                            let hi = fb.binary(BinOp::ShiftRightLogical, w, s).expect("shift");
+                            let hi = fb.convert(ConvOp::UConvert, hi, u32_).expect("hi");
+                            words.extend([lo, hi]);
+                        }
+                    }
+                    words
+                });
+                // Only 32-bit `MulExtended`s: the halves' products.
+                let mut halves = 0;
+                for block in &m.blocks {
+                    for node in &block.insts {
+                        let Inst::Binary { op: o, a, .. } = &node.inst else {
+                            continue;
+                        };
+                        if !matches!(o, BinOp::UMulExtended | BinOp::SMulExtended) {
+                            continue;
+                        }
+                        let ty = m.values[a.index()].ty;
+                        let elem = match m.types.get(ty).expect("type") {
+                            Type::Vector { elem, .. } => *elem,
+                            _ => ty,
+                        };
+                        let width = match m.types.get(elem).expect("type") {
+                            Type::Int { width, .. } => *width,
+                            other => panic!("a MulExtended of {other:?}"),
+                        };
+                        assert_eq!(
+                            width, 32,
+                            "{op:?} over {lanes} lanes left a {width}-bit one"
+                        );
+                        halves += 1;
+                    }
+                }
+                assert_eq!(
+                    halves, 4,
+                    "{op:?} over {lanes} lanes: the halves' four products"
+                );
+                let words = 4 * u32::from(lanes);
+                let got = run_kernel(&m, n, words * n, &input);
+                let expected: Vec<u32> = pairs
+                    .iter()
+                    .flat_map(|&(x, y)| {
+                        let mut w = exact(signed, x, y).to_vec();
+                        if lanes == 2 {
+                            w.extend(exact(signed, x, x));
+                        }
+                        w
+                    })
+                    .collect();
+                assert_eq!(got, expected, "{op:?} over {lanes} lanes, pairs {pairs:x?}");
+            }
+        }
     }
 
     /// Every integer operation the builder folds gives, on constants, the words the device (the

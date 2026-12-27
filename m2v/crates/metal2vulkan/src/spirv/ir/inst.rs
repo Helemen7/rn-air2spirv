@@ -97,8 +97,6 @@ pub enum BinOp {
     FUnordGreaterThanEqual,
     /// Result: `struct { T, T }` (sum, carry).
     IAddCarry,
-    /// Result: `struct { T, T }` (difference, borrow).
-    ISubBorrow,
     /// Result: `struct { T, T }` (low, high).
     UMulExtended,
     /// Result: `struct { T, T }` (low, high).
@@ -184,7 +182,6 @@ impl BinOp {
             BinOp::FOrdGreaterThanEqual => Op::FOrdGreaterThanEqual,
             BinOp::FUnordGreaterThanEqual => Op::FUnordGreaterThanEqual,
             BinOp::IAddCarry => Op::IAddCarry,
-            BinOp::ISubBorrow => Op::ISubBorrow,
             BinOp::UMulExtended => Op::UMulExtended,
             BinOp::SMulExtended => Op::SMulExtended,
             BinOp::VectorTimesScalar => Op::VectorTimesScalar,
@@ -344,8 +341,6 @@ pub enum AtomicOp {
     And,
     Or,
     Xor,
-    /// `OpAtomicFAddEXT` (`SPV_EXT_shader_atomic_float_add`).
-    FAdd,
 }
 
 impl AtomicOp {
@@ -363,7 +358,6 @@ impl AtomicOp {
             AtomicOp::And => Op::AtomicAnd,
             AtomicOp::Or => Op::AtomicOr,
             AtomicOp::Xor => Op::AtomicXor,
-            AtomicOp::FAdd => Op::AtomicFAddEXT,
         }
     }
 }
@@ -436,8 +430,8 @@ pub struct ImageOperands {
     pub min_lod: Option<Value>,
 }
 
-/// The Vulkan memory model's texel operands of a storage-image access: an `OpImageRead`,
-/// `OpImageSparseRead`, or `OpImageWrite`, the only instructions that carry one. They are kept out
+/// The Vulkan memory model's texel operands of a storage-image access: an `OpImageRead` or
+/// `OpImageWrite`, the only instructions that carry one. They are kept out
 /// of [`ImageOperands`], which every image instruction holds: an IR instruction is as large as its
 /// largest form, so a field there grows every instruction. It is eight bytes, which keeps both
 /// storage accesses no larger than the sampling instruction.
@@ -524,10 +518,8 @@ impl TexelMemory {
     }
 }
 
-/// The shape of an image-sampling opcode. The eight combinations without `sparse` are the eight
-/// `OpImage[Sample|SampleProj][Dref]{Implicit,Explicit}Lod` opcodes; with `sparse` (never
-/// projective: SPIR-V reserves `OpImageSparseSampleProj*`) the four
-/// `OpImageSparseSample[Dref]{Implicit,Explicit}Lod` opcodes.
+/// The shape of an image-sampling opcode: its eight combinations are the eight
+/// `OpImage[Sample|SampleProj][Dref]{Implicit,Explicit}Lod` opcodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SampleForm {
     /// Implicit LOD (needs implicit derivatives; tangled).
@@ -536,28 +528,21 @@ pub struct SampleForm {
     pub proj: bool,
     /// Depth comparison.
     pub dref: bool,
-    /// The sparse form: the result is the residency code and the texel (`SparseResidency`).
-    pub sparse: bool,
 }
 
 impl SampleForm {
-    /// The SPIR-V opcode. The builder never makes a sparse projective form, whose opcodes SPIR-V
-    /// reserves; it maps to the non-projective sparse opcode.
+    /// The SPIR-V opcode.
     pub fn to_spirv(self) -> crate::spv::Op {
         use crate::spv::Op;
-        match (self.sparse, self.proj, self.dref, self.implicit) {
-            (false, false, false, true) => Op::ImageSampleImplicitLod,
-            (false, false, false, false) => Op::ImageSampleExplicitLod,
-            (false, false, true, true) => Op::ImageSampleDrefImplicitLod,
-            (false, false, true, false) => Op::ImageSampleDrefExplicitLod,
-            (false, true, false, true) => Op::ImageSampleProjImplicitLod,
-            (false, true, false, false) => Op::ImageSampleProjExplicitLod,
-            (false, true, true, true) => Op::ImageSampleProjDrefImplicitLod,
-            (false, true, true, false) => Op::ImageSampleProjDrefExplicitLod,
-            (true, _, false, true) => Op::ImageSparseSampleImplicitLod,
-            (true, _, false, false) => Op::ImageSparseSampleExplicitLod,
-            (true, _, true, true) => Op::ImageSparseSampleDrefImplicitLod,
-            (true, _, true, false) => Op::ImageSparseSampleDrefExplicitLod,
+        match (self.proj, self.dref, self.implicit) {
+            (false, false, true) => Op::ImageSampleImplicitLod,
+            (false, false, false) => Op::ImageSampleExplicitLod,
+            (false, true, true) => Op::ImageSampleDrefImplicitLod,
+            (false, true, false) => Op::ImageSampleDrefExplicitLod,
+            (true, false, true) => Op::ImageSampleProjImplicitLod,
+            (true, false, false) => Op::ImageSampleProjExplicitLod,
+            (true, true, true) => Op::ImageSampleProjDrefImplicitLod,
+            (true, true, false) => Op::ImageSampleProjDrefExplicitLod,
         }
     }
 }
@@ -586,13 +571,12 @@ impl ImageQuery {
     }
 }
 
-/// The `GroupOperation` of a subgroup reduction or scan.
+/// The `GroupOperation` of a subgroup reduction. No subgroup scan is emitted: a simdgroup prefix
+/// sum or product reads its lanes by shuffles (`lower::simd::group::shuffle_tree`).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GroupOperation {
     Reduce,
-    InclusiveScan,
-    ExclusiveScan,
     /// Reduce within clusters of `size` lanes (a power of two, carried by constant `id`).
     ClusteredReduce {
         size: u32,
@@ -605,14 +589,12 @@ impl GroupOperation {
     pub fn to_spirv(self) -> crate::spv::GroupOperation {
         match self {
             GroupOperation::Reduce => crate::spv::GroupOperation::Reduce,
-            GroupOperation::InclusiveScan => crate::spv::GroupOperation::InclusiveScan,
-            GroupOperation::ExclusiveScan => crate::spv::GroupOperation::ExclusiveScan,
             GroupOperation::ClusteredReduce { .. } => crate::spv::GroupOperation::ClusteredReduce,
         }
     }
 }
 
-/// Subgroup arithmetic, bitwise, and logical reductions and scans.
+/// Subgroup arithmetic, bitwise, and logical reductions.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GroupArith {
@@ -996,12 +978,9 @@ pub enum GlslOp {
     FAbs,
     SAbs,
     FSign,
-    SSign,
     Floor,
     Ceil,
     Fract,
-    Radians,
-    Degrees,
     Sin,
     Cos,
     Tan,
@@ -1022,9 +1001,6 @@ pub enum GlslOp {
     Log2,
     Sqrt,
     InverseSqrt,
-    Determinant,
-    MatrixInverse,
-    ModfStruct,
     FMin,
     UMin,
     SMin,
@@ -1035,8 +1011,6 @@ pub enum GlslOp {
     UClamp,
     SClamp,
     FMix,
-    Step,
-    SmoothStep,
     Fma,
     FrexpStruct,
     Ldexp,
@@ -1051,14 +1025,7 @@ pub enum GlslOp {
     UnpackSnorm4x8,
     UnpackUnorm4x8,
     Length,
-    Distance,
-    Cross,
-    Normalize,
-    FaceForward,
-    Reflect,
-    Refract,
     FindILsb,
-    FindSMsb,
     FindUMsb,
     InterpolateAtCentroid,
     InterpolateAtSample,
@@ -1079,12 +1046,9 @@ impl GlslOp {
             GlslOp::FAbs => G::FAbs,
             GlslOp::SAbs => G::SAbs,
             GlslOp::FSign => G::FSign,
-            GlslOp::SSign => G::SSign,
             GlslOp::Floor => G::Floor,
             GlslOp::Ceil => G::Ceil,
             GlslOp::Fract => G::Fract,
-            GlslOp::Radians => G::Radians,
-            GlslOp::Degrees => G::Degrees,
             GlslOp::Sin => G::Sin,
             GlslOp::Cos => G::Cos,
             GlslOp::Tan => G::Tan,
@@ -1105,9 +1069,6 @@ impl GlslOp {
             GlslOp::Log2 => G::Log2,
             GlslOp::Sqrt => G::Sqrt,
             GlslOp::InverseSqrt => G::InverseSqrt,
-            GlslOp::Determinant => G::Determinant,
-            GlslOp::MatrixInverse => G::MatrixInverse,
-            GlslOp::ModfStruct => G::ModfStruct,
             GlslOp::FMin => G::FMin,
             GlslOp::UMin => G::UMin,
             GlslOp::SMin => G::SMin,
@@ -1118,8 +1079,6 @@ impl GlslOp {
             GlslOp::UClamp => G::UClamp,
             GlslOp::SClamp => G::SClamp,
             GlslOp::FMix => G::FMix,
-            GlslOp::Step => G::Step,
-            GlslOp::SmoothStep => G::SmoothStep,
             GlslOp::Fma => G::Fma,
             GlslOp::FrexpStruct => G::FrexpStruct,
             GlslOp::Ldexp => G::Ldexp,
@@ -1134,14 +1093,7 @@ impl GlslOp {
             GlslOp::UnpackSnorm4x8 => G::UnpackSnorm4x8,
             GlslOp::UnpackUnorm4x8 => G::UnpackUnorm4x8,
             GlslOp::Length => G::Length,
-            GlslOp::Distance => G::Distance,
-            GlslOp::Cross => G::Cross,
-            GlslOp::Normalize => G::Normalize,
-            GlslOp::FaceForward => G::FaceForward,
-            GlslOp::Reflect => G::Reflect,
-            GlslOp::Refract => G::Refract,
             GlslOp::FindILsb => G::FindILsb,
-            GlslOp::FindSMsb => G::FindSMsb,
             GlslOp::FindUMsb => G::FindUMsb,
             GlslOp::InterpolateAtCentroid => G::InterpolateAtCentroid,
             GlslOp::InterpolateAtSample => G::InterpolateAtSample,
@@ -1171,6 +1123,4 @@ pub enum ModelNeed {
     WorkgroupScope,
     /// The mesh execution model (`OpSetMeshOutputsEXT`).
     Mesh,
-    /// The geometry execution model (`OpEmitVertex`, `OpEndPrimitive`).
-    Geometry,
 }

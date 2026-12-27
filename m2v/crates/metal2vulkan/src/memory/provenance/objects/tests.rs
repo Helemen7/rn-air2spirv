@@ -134,6 +134,40 @@ fn overlapping_members_end_at_the_work_cap() {
     assert!(matches!(found, Err(Error::LimitExceeded(Limit::WorkUnits))));
 }
 
+fn command(offset: u32) -> Member {
+    member(
+        offset,
+        8,
+        None,
+        indirect(ParamRole::CommandBuffer(ObjectArg {
+            location: slot(),
+            access: None,
+        })),
+    )
+}
+
+/// A command buffer's field holds its word: `{ command_buffer c; uint w[2]; }` holds no object, and
+/// an access of its first eight bytes is plain data; a pipeline state's field is opaque.
+#[test]
+fn a_command_buffers_field_holds_its_word() {
+    let structs = vec![
+        StructInfo {
+            members: vec![command(0), word(8), word(12)],
+        },
+        StructInfo {
+            members: vec![pipeline(0), word(8)],
+        },
+    ];
+    let mut m = meter(u64::MAX);
+    let layouts = ObjectLayouts::of(&structs, &mut m).expect("layouts");
+    let holds: Vec<bool> = (0..2).map(|s| layouts.holds(StructRef(s))).collect();
+    assert_eq!(holds, [false, true]);
+    let leaf = |mem: &Member| layouts.opaque(mem);
+    let contains = |s: StructRef| layouts.holds(s);
+    let found = overlaps(&structs, &contains, &leaf, StructRef(0), (0, 8), 0, &mut m);
+    assert!(!found.expect("overlap"));
+}
+
 #[test]
 fn an_object_behind_a_pointer_member_is_behind() {
     // Outer { Pipelines* inner; uint x; } -> Pipelines { compute_pipeline_state p; uint s; },

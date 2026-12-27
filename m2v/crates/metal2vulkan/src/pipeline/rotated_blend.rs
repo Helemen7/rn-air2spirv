@@ -19,44 +19,38 @@
 //!   factors cannot reach there (Metal's source alpha in a color factor, as `SourceAlpha` over
 //!   `OneMinusSourceAlpha` reads it), the fragment function writes a second output whose channels
 //!   hold copies of its first output's channels, or constants
-//!   (`LoweringInputs::rotated_factors`), and Vulkan's `SRC1` factors read them: the blend reads
+//!   (`HeldColor::factors`), and Vulkan's `SRC1` factors read them: the blend reads
 //!   the very value Metal's blend reads, and computes one minus it itself, as Metal's does. This
 //!   needs `dualSrcBlend`. A blend of Metal's own second output (`Source1` factors) reads that
 //!   output, which the function stores rotated as the image's channels are.
-//! - **What no such factor gives, the fragment function computes:** Metal's destination alpha in
-//!   a color factor, the saturated source alpha, the blend color's red, green or blue, and
-//!   different color and alpha operations (`rotated_blend` refuses them `NotImplemented(Format)`).
-//!   Where the device orders framebuffer fetch, the function reads the texel, rotates it into
-//!   Metal's order, and computes Metal's 8-bit unorm blend over it
-//!   (`color_writes::shader_rotated_blend`: the interlocked storage form, or over the input
-//!   attachment); a device that orders fetch in neither form refuses the pipeline naming both
-//!   orderings. A factor of the second source (Metal's own second output beside one the rotation
-//!   needs, or any `Source1` factor where no Vulkan state gives the blend) stays
-//!   `NotImplemented(Format)`. A one minus a value the function would compute is not offered
-//!   among Vulkan's factors: it would round apart from the blend's own.
+//! - **What no such factor gives is refused:** Metal's destination alpha in a color factor, the
+//!   saturated source alpha, the blend color's red, green or blue, and different color and alpha
+//!   operations, and Metal's own second output beside one the rotation needs (`rotated_blend`
+//!   refuses them `NotImplemented(Format)`, naming `FormatCause::RotatedBlend`). The fragment
+//!   function's own blend over an ordered read of the texel is not built. A one minus a value the
+//!   function would compute is not offered among Vulkan's factors: it would round apart from the
+//!   blend's own.
 //!
-//! **Measured forms.** Apple's blend does not compute every factor pair alike in its color and
-//! alpha arithmetic, and the rotation moves Metal's blue into the image's alpha and Metal's alpha
-//! into its red: under `SourceAlpha` over `OneMinusSourceAlpha` Metal's color is `fma(d, 1 - a, s *
+//! **Rounding.** Apple's blend does not compute every factor pair alike in its color and alpha
+//! arithmetic, and the rotation moves Metal's blue into the image's alpha and Metal's alpha into
+//! its red: under `SourceAlpha` over `OneMinusSourceAlpha` Metal's color is `fma(d, 1 - a, s *
 //! a)`, where the image's alpha blends a factor and one minus it as `fma(f, s - d, d)`, which
 //! rounds one code apart near half-code ties. A swept 440 blend states held 1 to 1,767 differing
-//! texels of 65,536 in 40 of them. The blend states [`MEASURED`] lists store Metal's bytes rotated
-//! in the forms this module gives them, on the M4 and the M3 Max at 65,536 tie-heavy texels and on
-//! every lane device at the rotated-targets lane's; under `SourceAlpha` over `OneMinusSourceAlpha`
-//! with the add operation, where the device's blend is Apple's (`VkProperty::MetalColorWrites`),
-//! the image's alpha takes one over one minus the second output's alpha and the function writes
-//! Metal's blue premultiplied by Metal's alpha (`RotatedBlendForm::Premultiplied`), which the blend
-//! then computes as Metal's own `fma(d, 1 - a, s * a)`. Every other blend state is the search's,
-//! announced (`RotatedBlendForm::Unmeasured`, `PrecisionNote::RotatedBlendRounding`).
+//! texels of 65,536 in 40 of them, and no query states how a device's blend rounds. So every blend
+//! the rotation gives is announced (`ColorForm::Rotated::inexact`,
+//! `PrecisionNote::RotatedBlendRounding`) but one exact by construction ([`inexact`]): a minimum
+//! or a maximum, which takes no factor, and a blend whose Vulkan factors are all `ZERO` or `ONE`,
+//! whose result is the source, the destination, zero, or their sum or difference, a whole code
+//! half a code from any tie.
 
-use crate::device::requirements::{VkFeature, VkProperty};
+use crate::device::requirements::VkFeature;
 use crate::device::DeviceProfile;
-use crate::error::{Capability, Error, Feature, Unsupported};
-use crate::metal::state::{blend_factors, blend_op};
+use crate::error::{Capability, Error, Feature, FormatCause, Unsupported};
+use crate::metal::state::{alpha_factor, blend_factors, blend_op};
 use crate::metal::{BlendFactor, BlendOperation};
 use crate::pipeline::descriptor::ColorAttachmentDescriptor;
 use crate::pipeline::graphics::BlendState;
-use crate::pipeline::lower_inputs::{FactorLane, RotatedBlendForm};
+use crate::pipeline::lower_inputs::FactorLane;
 use crate::vk;
 
 /// The Metal channel (0 to 3: red, green, blue, alpha) each channel of the image holds: its red
@@ -69,184 +63,34 @@ pub(crate) enum RotatedBlend {
     /// Factors that read the image, the constant, or Metal's own second output.
     Direct(BlendState),
     /// Factors that read the second output the function writes for the rotation, whose channels
-    /// the lanes give (`LoweringInputs::rotated_factors`).
+    /// the lanes give (`HeldColor::factors`).
     Synthesized(BlendState, [FactorLane; 4]),
 }
 
-/// One measured blend state (the module docs): Metal's color source and destination factors,
-/// its alpha source and destination factors, and its one operation; and, for the straight pair
-/// on a device whose blend is Apple's, the premultiplied form's Vulkan factors (color source,
-/// color destination, alpha source, alpha destination) and second-output lanes.
-struct Measured {
-    metal: ([BlendFactor; 4], BlendOperation),
-    premultiplied: Option<([vk::BlendFactor; 4], [FactorLane; 4])>,
-}
-
-/// The measured blend states (the module docs): the rotated-targets lane's blended cases, and
-/// one over zero and one over one, whose arithmetic is the one channel's or one sum.
-const MEASURED: [Measured; 11] = {
+/// Whether the blend of attachment `a`, held with its channels rotated, on `p` is not exact by
+/// construction (`ColorForm::Rotated::inexact`, the module docs): a blend [`rotated_blend`]
+/// admits but a minimum or a maximum, which takes no factor, and one whose Vulkan factors are all
+/// `ZERO` or `ONE`. A blend that is off, and one no Vulkan state gives (which link refuses), is not.
+pub(crate) fn inexact(a: &ColorAttachmentDescriptor, p: &DeviceProfile) -> bool {
     use vk::BlendFactor as B;
-    use BlendFactor as F;
-    use BlendOperation as O;
-    use FactorLane::{One, Output, Zero};
-    const fn plain(metal: [BlendFactor; 4], op: BlendOperation) -> Measured {
-        Measured {
-            metal: (metal, op),
-            premultiplied: None,
-        }
-    }
-    [
-        plain([F::One, F::Zero, F::One, F::Zero], O::Add),
-        plain([F::One, F::One, F::One, F::One], O::Add),
-        plain(
-            [F::DestinationColor, F::Zero, F::DestinationAlpha, F::Zero],
-            O::Add,
-        ),
-        plain(
-            [
-                F::SourceColor,
-                F::OneMinusSourceColor,
-                F::SourceAlpha,
-                F::OneMinusSourceAlpha,
-            ],
-            O::Add,
-        ),
-        plain(
-            [
-                F::BlendAlpha,
-                F::OneMinusBlendAlpha,
-                F::BlendAlpha,
-                F::OneMinusBlendAlpha,
-            ],
-            O::Add,
-        ),
-        // Straight alpha: the image's red, green and blue by the second output's alpha (Metal's
-        // source alpha), its alpha (Metal's blue) premultiplied.
-        Measured {
-            metal: (
-                [
-                    F::SourceAlpha,
-                    F::OneMinusSourceAlpha,
-                    F::SourceAlpha,
-                    F::OneMinusSourceAlpha,
-                ],
-                O::Add,
-            ),
-            premultiplied: Some((
-                [
-                    B::SRC1_ALPHA,
-                    B::ONE_MINUS_SRC1_ALPHA,
-                    B::ONE,
-                    B::ONE_MINUS_SRC1_ALPHA,
-                ],
-                [Zero, Zero, Zero, Output(3)],
-            )),
-        },
-        // Straight alpha, Metal's alpha accumulated: the image's red (Metal's alpha) by one.
-        Measured {
-            metal: (
-                [
-                    F::SourceAlpha,
-                    F::OneMinusSourceAlpha,
-                    F::One,
-                    F::OneMinusSourceAlpha,
-                ],
-                O::Add,
-            ),
-            premultiplied: Some((
-                [
-                    B::SRC1_COLOR,
-                    B::ONE_MINUS_SRC1_ALPHA,
-                    B::ONE,
-                    B::ONE_MINUS_SRC1_ALPHA,
-                ],
-                [One, Output(3), Output(3), Output(3)],
-            )),
-        },
-        plain(
-            [
-                F::One,
-                F::OneMinusSourceAlpha,
-                F::One,
-                F::OneMinusSourceAlpha,
-            ],
-            O::Add,
-        ),
-        plain([F::SourceAlpha, F::One, F::Zero, F::One], O::Add),
-        plain(
-            [F::SourceAlpha, F::One, F::SourceAlpha, F::One],
-            O::ReverseSubtract,
-        ),
-        plain(
-            [
-                F::One,
-                F::OneMinusSourceAlpha,
-                F::One,
-                F::OneMinusSourceAlpha,
-            ],
-            O::Subtract,
-        ),
-    ]
-};
-
-/// The measured blend state `a` blends by ([`MEASURED`]), if it is one.
-fn measured(a: &ColorAttachmentDescriptor) -> Option<&'static Measured> {
-    let factors = [
-        a.source_rgb_blend_factor,
-        a.destination_rgb_blend_factor,
-        a.source_alpha_blend_factor,
-        a.destination_alpha_blend_factor,
-    ];
-    if a.rgb_blend_operation != a.alpha_blend_operation {
-        return None;
-    }
-    MEASURED
-        .iter()
-        .find(|m| m.metal == (factors, a.rgb_blend_operation))
-}
-
-/// The premultiplied form of `a` on `p` (the module docs): a measured straight pair's, where the
-/// device's blend is Apple's (`VkProperty::MetalColorWrites`: MoltenVK on the measured Apple GPUs,
-/// whose blend is Metal's own).
-fn premultiplied(
-    a: &ColorAttachmentDescriptor,
-    p: &DeviceProfile,
-) -> Option<([vk::BlendFactor; 4], [FactorLane; 4])> {
-    let apple = p
-        .fields()
-        .enabled
-        .properties
-        .contains(&VkProperty::MetalColorWrites);
-    measured(a)?.premultiplied.filter(|_| apple)
-}
-
-/// The form of the blend of attachment `a`, held with its channels rotated, on `p`
-/// (`LoweringInputs::rotated_blends`, the module docs): `Premultiplied` for a measured straight
-/// pair where the device's blend is Apple's, `Unmeasured` for a blend [`rotated_blend`] admits in
-/// none of the measured forms, and `None` without blending, under a minimum or a maximum (which
-/// takes no factor), for another measured form, and for a blend no Vulkan state gives (which link
-/// refuses).
-pub(crate) fn rotated_form(
-    a: &ColorAttachmentDescriptor,
-    p: &DeviceProfile,
-) -> Option<RotatedBlendForm> {
-    if !matches!(rotated_blend(a, p), Ok(Some(_))) {
-        return None;
-    }
-    // The same resolution [`rotated_blend`] makes, so the form of a blend holding a placeholder is
-    // the form of the blend Metal draws with.
-    let a = &a.specialized();
-    if matches!(
-        a.rgb_blend_operation,
+    let state = match rotated_blend(a, p) {
+        Ok(Some(RotatedBlend::Direct(state))) => state,
+        Ok(Some(RotatedBlend::Synthesized(..))) => return true,
+        _ => return false,
+    };
+    // The same resolution [`rotated_blend`] makes, so a blend holding a placeholder is the blend
+    // Metal draws with.
+    let factorless = matches!(
+        a.specialized().rgb_blend_operation,
         BlendOperation::Min | BlendOperation::Max
-    ) {
-        return None;
-    }
-    match measured(a) {
-        Some(_) if premultiplied(a, p).is_some() => Some(RotatedBlendForm::Premultiplied),
-        Some(_) => None,
-        None => Some(RotatedBlendForm::Unmeasured),
-    }
+    );
+    let factors = [
+        state.src_color,
+        state.dst_color,
+        state.src_alpha,
+        state.dst_alpha,
+    ];
+    !factorless && !factors.iter().all(|f| matches!(*f, B::ZERO | B::ONE))
 }
 
 /// The value a blend factor takes at one channel, in Metal's channels (0 to 3).
@@ -458,7 +302,7 @@ pub(crate) fn rotated_blend(
     let Some(plain) = blend_factors(a, p)? else {
         return Ok(None);
     };
-    let refused = || Error::from(Unsupported::not_implemented(Feature::Format));
+    let refused = || Error::from(Unsupported::format_use(FormatCause::RotatedBlend));
     if a.rgb_blend_operation != a.alpha_blend_operation {
         return Err(refused());
     }
@@ -469,25 +313,6 @@ pub(crate) fn rotated_blend(
         return Ok(Some(RotatedBlend::Direct(plain)));
     }
     let op = blend_op(a.rgb_blend_operation)?;
-    // A measured straight pair on Apple's blend: its premultiplied form.
-    if let Some(([src_color, dst_color, src_alpha, dst_alpha], lanes)) = premultiplied(a, p) {
-        if !p.fields().fragment.dual_src_blend {
-            return Err(Unsupported::needs(
-                Feature::DualSourceBlending,
-                Capability::Feature(VkFeature::DualSrcBlend),
-            )
-            .into());
-        }
-        let state = BlendState {
-            src_color,
-            dst_color,
-            color_op: op,
-            src_alpha,
-            dst_alpha,
-            alpha_op: op,
-        };
-        return Ok(Some(RotatedBlend::Synthesized(state, lanes)));
-    }
     let src = metal_values(a.source_rgb_blend_factor, a.source_alpha_blend_factor);
     let dst = metal_values(
         a.destination_rgb_blend_factor,
@@ -564,11 +389,12 @@ pub(crate) fn rotated_blend(
 /// Vulkan's blend of attachment `a` on an `R8_UNORM` image holding Metal's alpha in red
 /// (`metal::format::alpha_in_red`, `A8Unorm`), whose fragment output the function writes rotated
 /// (the red of each output, of either dual-source index, Metal's alpha): `None` without blending,
-/// and the descriptor's own errors. Metal blends `A8Unorm`'s alpha by its alpha operation and
-/// factors alone, each factor reading alphas: `SourceColor` and `SourceAlpha` the source's,
-/// `DestinationColor` and `DestinationAlpha` the destination's, `SourceAlphaSaturated` one,
-/// `BlendColor` and `BlendAlpha` the blend color's, `Source1Color` and `Source1Alpha` the second
-/// output's (probe `a8`, an M3 Max under macOS 27.0.1: every factor as source and as
+/// and the descriptor's own errors. Metal 4's placeholders are their slots' defaults
+/// ([`ColorAttachmentDescriptor::specialized`]). Metal blends `A8Unorm`'s alpha by its alpha
+/// operation and factors alone, each factor reading alphas: `SourceColor` and `SourceAlpha` the
+/// source's, `DestinationColor` and `DestinationAlpha` the destination's, `SourceAlphaSaturated`
+/// one, `BlendColor` and `BlendAlpha` the blend color's, `Source1Color` and `Source1Alpha` the
+/// second output's (probe `a8`, an M3 Max under macOS 27.0.1: every factor as source and as
 /// destination, under every operation). Vulkan's color operation and factors govern the image's
 /// red, where each of those alphas is that of the red it reads (the source's red, the
 /// destination's, the second output's), but the blend color's, which `CONSTANT_ALPHA` reads
@@ -578,32 +404,30 @@ pub(crate) fn alpha_in_red_blend(
     a: &ColorAttachmentDescriptor,
     p: &DeviceProfile,
 ) -> Result<Option<BlendState>, Error> {
-    // The descriptor's own errors first: a placeholder, and a `Source1` factor without
-    // dual-source blending.
+    let a = &a.specialized();
+    // The descriptor's own error first: a `Source1` factor without dual-source blending.
     if blend_factors(a, p)?.is_none() {
         return Ok(None);
     }
-    use vk::BlendFactor as B;
+    use vk::BlendFactor as V;
     use BlendFactor as F;
-    let red = |f: BlendFactor| match f {
-        F::Zero => Some(B::ZERO),
-        F::One | F::SourceAlphaSaturated => Some(B::ONE),
-        F::SourceColor | F::SourceAlpha => Some(B::SRC_COLOR),
-        F::OneMinusSourceColor | F::OneMinusSourceAlpha => Some(B::ONE_MINUS_SRC_COLOR),
-        F::DestinationColor | F::DestinationAlpha => Some(B::DST_COLOR),
-        F::OneMinusDestinationColor | F::OneMinusDestinationAlpha => Some(B::ONE_MINUS_DST_COLOR),
-        F::BlendColor | F::BlendAlpha => Some(B::CONSTANT_ALPHA),
-        F::OneMinusBlendColor | F::OneMinusBlendAlpha => Some(B::ONE_MINUS_CONSTANT_ALPHA),
-        F::Source1Color | F::Source1Alpha => Some(B::SRC1_COLOR),
-        F::OneMinusSource1Color | F::OneMinusSource1Alpha => Some(B::ONE_MINUS_SRC1_COLOR),
-        F::Unspecialized => None,
+    let red = |f: BlendFactor| -> Result<V, Error> {
+        Ok(match alpha_factor(f) {
+            F::Zero => V::ZERO,
+            F::One => V::ONE,
+            F::SourceAlpha => V::SRC_COLOR,
+            F::OneMinusSourceAlpha => V::ONE_MINUS_SRC_COLOR,
+            F::DestinationAlpha => V::DST_COLOR,
+            F::OneMinusDestinationAlpha => V::ONE_MINUS_DST_COLOR,
+            F::BlendAlpha => V::CONSTANT_ALPHA,
+            F::OneMinusBlendAlpha => V::ONE_MINUS_CONSTANT_ALPHA,
+            F::Source1Alpha => V::SRC1_COLOR,
+            F::OneMinusSource1Alpha => V::ONE_MINUS_SRC1_COLOR,
+            _ => return Err(Unsupported::not_implemented(Feature::Format).into()),
+        })
     };
-    let (Some(src), Some(dst)) = (
-        red(a.source_alpha_blend_factor),
-        red(a.destination_alpha_blend_factor),
-    ) else {
-        return Err(Unsupported::not_implemented(Feature::Format).into());
-    };
+    let src = red(a.source_alpha_blend_factor)?;
+    let dst = red(a.destination_alpha_blend_factor)?;
     let op = blend_op(a.alpha_blend_operation)?;
     Ok(Some(BlendState {
         src_color: src,

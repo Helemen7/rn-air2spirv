@@ -1,8 +1,5 @@
 use super::*;
-use crate::air::error::{
-    AbiError, BitcodeError, BitstreamError, CanonError, ContainerError, ErrorClass, MissingInput,
-    RequestError, VerifyError,
-};
+use crate::air::error::{ContainerError, MissingInput, RequestError};
 
 fn one_of_each() -> Vec<Error> {
     vec![
@@ -12,18 +9,6 @@ fn one_of_each() -> Vec<Error> {
         )),
         Error::Unsupported(Unsupported::not_implemented(Feature::Tessellation)),
         Error::Unsupported(Unsupported::not_representable(Feature::HandleAsPointer)),
-        Error::Unsupported(Unsupported::driver_defect(
-            Feature::FramebufferFetch,
-            DriverWorkaround::EarlyTestsDropMultisampledImageWrites,
-        )),
-        Error::Unsupported(Unsupported::runtime_driver_defect(
-            Feature::SeparateMultisampledDepthStencil,
-            RuntimeDriverDefect::MultisampledDepthStencilColourCopies,
-        )),
-        Error::Unsupported(Unsupported::metal_gpu_family(
-            Feature::IndirectRenderState,
-            1010,
-        )),
         Error::NeedsInput(RuntimeInput::VertexDescriptor { attribute: 3 }),
         Error::InvalidInput(InputError::new(
             InputErrorKind::Container(ContainerError::BadMagic),
@@ -49,52 +34,39 @@ fn one_of_each() -> Vec<Error> {
     ]
 }
 
-/// Retry() and is_permanent_for() for every outcome class.
+/// Retry() for every outcome class.
 #[test]
-fn retry_and_permanence_table() {
+fn retry_table() {
     for err in one_of_each() {
         // Exhaustive over `Error`, so a new variant must be classified here.
-        let (retry, permanence) = match &err {
+        let retry = match &err {
             Error::Unsupported(u) => match u.needs {
-                Needs::AnyOf(_) => (Retry::Never, Permanence::InputAndDevice),
-                Needs::NotImplemented | Needs::NotRepresentable => {
-                    (Retry::Never, Permanence::Input)
-                }
-                // A defect of the device's driver: another device translates the input. A Metal GPU
-                // family the device does not claim: another device, one that claims it, may. A
-                // form Metal refuses on the measured devices: an unmeasured device is not refused
-                // so. A device capability outside the compile layer's vocabulary: a device with
-                // it runs the input.
-                Needs::DriverDefect(_)
-                | Needs::RuntimeDriverDefect(_)
-                | Needs::DeviceCapability(_)
-                | Needs::MetalGpuFamily(_)
-                | Needs::MetalRefuses(_) => (Retry::Never, Permanence::InputAndDevice),
+                Needs::AnyOf(_) => Retry::Never,
+                Needs::NotImplemented | Needs::NotRepresentable => Retry::Never,
             },
-            Error::NeedsInput(_) => (Retry::Never, Permanence::Input),
-            Error::InvalidInput(_) => (Retry::Never, Permanence::Input),
-            Error::InvalidDescriptor(_) => (Retry::Never, Permanence::Input),
-            Error::LimitExceeded(_) => (Retry::Never, Permanence::Input),
-            Error::Budget(BudgetExceeded::Time) => (Retry::Later, Permanence::Never),
+            Error::NeedsInput(_) => Retry::Never,
+            Error::InvalidInput(_) => Retry::Never,
+            Error::InvalidDescriptor(_) => Retry::Never,
+            Error::LimitExceeded(_) => Retry::Never,
+            Error::Budget(BudgetExceeded::Time) => Retry::Later,
             // `BudgetExceeded` and `InternalKind` are the front end's crate's, `#[non_exhaustive]`
             // there: each variant this pinned version has is listed, and a new one fails here until
             // it is.
             Error::Budget(other) => panic!("classify {other:?}"),
-            Error::Cancelled => (Retry::Later, Permanence::Never),
+            Error::Cancelled => Retry::Later,
             // Every `InternalKind`: the host allocator failing a reservation the ledger admitted is
             // transient; every other kind is an invariant of the emitted, profile-dependent module.
             Error::Internal(internal) => match internal.kind {
-                InternalKind::AllocationFailed => (Retry::Later, Permanence::Never),
+                InternalKind::AllocationFailed => Retry::Later,
                 InternalKind::Build
                 | InternalKind::Verify
                 | InternalKind::RequirementsExceedProfile
                 | InternalKind::Panic
-                | InternalKind::Invariant => (Retry::Never, Permanence::InputAndDevice),
+                | InternalKind::Invariant => Retry::Never,
                 other => panic!("classify {other:?}"),
             },
         };
         assert_eq!(err.retry(), retry, "{err:?}");
-        assert_eq!(err.is_permanent_for(), permanence, "{err:?}");
         assert!(!err.to_string().is_empty());
     }
 }
@@ -105,102 +77,7 @@ fn only_transient_outcomes_are_retryable() {
         let transient = matches!(err, Error::Cancelled | Error::Budget(_))
             || matches!(&err, Error::Internal(i) if i.kind == InternalKind::AllocationFailed);
         assert_eq!(err.retry() == Retry::Later, transient, "{err:?}");
-        assert_eq!(
-            err.is_permanent_for() == Permanence::Never,
-            transient,
-            "{err:?}"
-        );
     }
-}
-
-fn map(kind: InputErrorKind) -> Error {
-    Error::from(InputError::new(kind, Location::module()))
-}
-
-/// The input-error-kind mapping.
-#[test]
-fn input_error_mapping() {
-    let malformed = [
-        InputErrorKind::Container(ContainerError::Truncated { need: 8, have: 4 }),
-        InputErrorKind::Bitstream(BitstreamError::BadVbr),
-        InputErrorKind::Bitcode(BitcodeError::UnknownRecord {
-            block: 12,
-            code: 99,
-        }),
-        InputErrorKind::Verify(VerifyError::UseNotDominated),
-        InputErrorKind::Abi(AbiError::TypeSizeMismatch),
-        InputErrorKind::Intrinsic(IntrinsicError::SignatureMismatch),
-        InputErrorKind::Intrinsic(IntrinsicError::ImmediateNotConstant),
-        InputErrorKind::Canon(CanonError::UndefCondition),
-        InputErrorKind::Canon(CanonError::CallTypeMismatch),
-    ];
-    for kind in malformed {
-        let class = InputError::new(kind.clone(), Location::module()).class();
-        assert_eq!(class, ErrorClass::Malformed, "{kind:?}");
-        let err = map(kind.clone());
-        assert_eq!(
-            err,
-            Error::InvalidInput(InputError::new(kind, Location::module()))
-        );
-        assert_eq!(err.is_permanent_for(), Permanence::Input);
-    }
-
-    let not_implemented = [
-        (
-            InputErrorKind::Unsupported(crate::air::error::Feature::AddressSpace(7)),
-            Feature::AddressSpace(7),
-            None,
-        ),
-        (
-            InputErrorKind::Intrinsic(IntrinsicError::UnknownIntrinsic {
-                name: DiagName::new("air.some_future_op"),
-            }),
-            Feature::UnknownIntrinsic,
-            // The refusal names the intrinsic.
-            Some(DiagName::new("air.some_future_op")),
-        ),
-        (
-            InputErrorKind::Canon(CanonError::StaticInitNotEvaluable),
-            Feature::StaticInitializer,
-            None,
-        ),
-    ];
-    for (kind, feature, symbol) in not_implemented {
-        let class = InputError::new(kind.clone(), Location::module()).class();
-        assert_eq!(class, ErrorClass::Unsupported, "{kind:?}");
-        let mut expected = Unsupported::not_implemented(feature).at(Location::module());
-        expected.symbol = symbol;
-        assert_eq!(map(kind), Error::Unsupported(expected));
-    }
-
-    let request = RequestError::EntryNotFound {
-        requested: DiagName::new("main0"),
-        available: 2,
-    };
-    assert_eq!(
-        InputError::new(InputErrorKind::Request(request.clone()), Location::module()).class(),
-        ErrorClass::InvalidRequest
-    );
-    assert_eq!(
-        map(InputErrorKind::Request(request)),
-        Error::InvalidDescriptor(DescriptorError::EntryNotFound {
-            requested: DiagName::new("main0"),
-            available: 2,
-        })
-    );
-
-    assert_eq!(
-        InputError::new(
-            InputErrorKind::Limit(Limit::BitstreamNesting),
-            Location::module()
-        )
-        .class(),
-        ErrorClass::LimitExceeded
-    );
-    assert_eq!(
-        map(InputErrorKind::Limit(Limit::BitstreamNesting)),
-        Error::LimitExceeded(Limit::BitstreamNesting)
-    );
 }
 
 #[test]
@@ -214,10 +91,6 @@ fn single_capability_needs_is_one_alternative() {
         Needs::AnyOf(vec![vec![Capability::Extension(
             VkExtension::ExtRasterizationOrderAttachmentAccess
         )]])
-    );
-    assert_eq!(
-        Error::from(u).is_permanent_for(),
-        Permanence::InputAndDevice
     );
 }
 
@@ -258,12 +131,84 @@ fn refusals_name_their_symbol() {
     );
 }
 
+/// An access refusal renders the structure it met after its feature, so a log line names the
+/// cause without the input; a refusal of one cause renders none.
+#[test]
+fn an_access_refusal_names_its_cause() {
+    let at = Location::function(DiagName::new("k"), Some(3), Some(17));
+    let u = Unsupported::access(AccessCause::PointerStore).at(at);
+    assert_eq!(u.feature, Feature::Lowering(LowerFamily::Access));
+    assert_eq!(u.needs, Needs::NotImplemented);
+    assert_eq!(u.cause, Some(Cause::Access(AccessCause::PointerStore)));
+    assert_eq!(
+        u.to_string(),
+        "Lowering(Access): PointerStore; needs NotImplemented at function k, block 3, \
+         instruction 17"
+    );
+    assert_eq!(
+        Unsupported::not_implemented(Feature::VertexAmplification).cause,
+        None
+    );
+}
+
+/// A tessellation refusal renders the structure it met after its feature, and the front end's
+/// tessellation refusal, a control-point input used other than through its function, names that
+/// cause when it becomes the translator's; the front end's other refusals name none.
+#[test]
+fn a_tessellation_refusal_names_its_cause() {
+    let u = Unsupported::tessellation(TessellationCause::UncountedPatch);
+    assert_eq!(u.feature, Feature::Tessellation);
+    assert_eq!(u.needs, Needs::NotImplemented);
+    assert_eq!(
+        u.cause,
+        Some(Cause::Tessellation(TessellationCause::UncountedPatch))
+    );
+    assert_eq!(
+        u.to_string(),
+        "Tessellation: UncountedPatch; needs NotImplemented"
+    );
+    use crate::air::error::Unsupported as AirUnsupported;
+    let at = Location::metadata(Some(DiagName::new("k")), Some(0), None);
+    let front =
+        Unsupported::from(AirUnsupported::not_implemented(Feature::Tessellation).at(at.clone()));
+    assert_eq!(
+        front,
+        Unsupported::tessellation(TessellationCause::ControlPointInput).at(at)
+    );
+    assert_eq!(
+        Unsupported::from(AirUnsupported::not_implemented(Feature::Recursion)).cause,
+        None
+    );
+}
+
+/// An identity-domains refusal of a form they do not lower renders that form's cause after its
+/// feature, and its symbol before it.
+#[test]
+fn an_identity_refusal_names_its_cause() {
+    let u = Unsupported::identity(IdentityCause::StorageTextureFormat);
+    assert_eq!(u.feature, Feature::IdentityDomains);
+    assert_eq!(u.needs, Needs::NotImplemented);
+    assert_eq!(
+        u.cause,
+        Some(Cause::Identity(IdentityCause::StorageTextureFormat))
+    );
+    assert_eq!(
+        u.to_string(),
+        "IdentityDomains: StorageTextureFormat; needs NotImplemented"
+    );
+    let named = Unsupported::identity(IdentityCause::TextureState)
+        .naming(DiagName::new("a texture's swizzle"));
+    assert_eq!(
+        named.to_string(),
+        "IdentityDomains (a texture's swizzle): TextureState; needs NotImplemented"
+    );
+}
+
 #[test]
 fn error_types_are_send_and_sync() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<Error>();
     send_sync::<InputError>();
-    send_sync::<BindError>();
     send_sync::<Unsupported>();
     send_sync::<Capability>();
     send_sync::<DescriptorError>();
@@ -275,12 +220,12 @@ fn error_types_are_send_and_sync() {
 /// cancellation and internal errors unchanged, so transient stays transient.
 #[test]
 fn front_end_errors_map_one_to_one() {
-    use crate::air::error::{Error as Air, Feature as AirFeature, Unsupported as AirUnsupported};
+    use crate::air::error::{Error as Air, Unsupported as AirUnsupported};
     let at = Location::module();
     let cases = [
         (
             Air::Unsupported(
-                AirUnsupported::not_implemented(AirFeature::Recursion)
+                AirUnsupported::not_implemented(Feature::Recursion)
                     .at(at.clone())
                     .naming(DiagName::new("f")),
             ),
@@ -299,8 +244,8 @@ fn front_end_errors_map_one_to_one() {
             }),
         ),
         (
-            Air::InvalidRequest(RequestError::DuplicateFunctionConstant { index: 1 }),
-            Error::InvalidDescriptor(DescriptorError::DuplicateFunctionConstant { index: 1 }),
+            Air::InvalidRequest(RequestError::FunctionConstantIndex { index: 1 }),
+            Error::InvalidDescriptor(DescriptorError::FunctionConstantIndex { index: 1 }),
         ),
         (
             Air::InvalidRequest(RequestError::LinkedFunction {

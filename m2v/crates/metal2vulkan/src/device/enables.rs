@@ -9,15 +9,13 @@
 //! is exposed, and enable an extension only together with the extensions it depends on, so every
 //! enable set this module returns is **closed** under those three rules.
 //!
-//! Vulkan also forbids enabling some features without another ([`FEATURE_NEEDS`]) or together
-//! ([`BUFFER_UPDATE_AFTER_BIND`] beside `robustBufferAccess` on a device without
-//! `robustBufferAccessUpdateAfterBind`), so every enable set this module returns also keeps those
-//! **co-enable rules**.
+//! Vulkan also forbids enabling some features without another ([`FEATURE_NEEDS`]), so every enable
+//! set this module returns also keeps those **co-enable rules**.
 //!
 //! - [`DeviceDescription::recommended_enables`]: what the core can use on a device described by
 //!   what it supports (`DeviceDescription::query`); the consumer merges it into its own list.
-//! - [`DeviceDescription::with_enabled`]: that description restricted to what the consumer
-//!   enabled, the input of `Device::new` (which checks the exposure invariant and the feature
+//! - [`DeviceDescription::with_enabled`]: that description restricted to what the consumer enabled,
+//!   the input of `Device::from_queries` (which checks the exposure invariant and the feature
 //!   dependencies).
 //! - [`DeviceDescription::required_enables`]: what a compiled artifact's [`Requirements`] need
 //!   enabled on the device.
@@ -27,9 +25,9 @@ use std::collections::BTreeSet;
 
 use crate::device::derive::Device;
 use crate::device::description::DeviceDescription;
-use crate::device::policy::{ContainmentPolicy, DevicePolicy};
 use crate::device::requirements::{
-    ApiVersion, Requirements, StageCreateFlag, VkExtension, VkFeature, WITHOUT_FORMAT_CAPABILITIES,
+    ApiVersion, FormatUsage, Requirements, StageCreateFlag, VkExtension, VkFeature,
+    WITHOUT_FORMAT_CAPABILITIES,
 };
 use crate::error::{Capability, DescriptorError, Error};
 use crate::vk;
@@ -158,6 +156,17 @@ macro_rules! exposures {
             /// sets for each feature at `vkCreateDevice`) checks its coverage against this list.
             pub const ALL: &'static [VkFeature] = &[$($(VkFeature::$feature),*),*];
 
+            /// The feature the structure member `member` enables: its name is the feature's with a
+            /// small first letter. Member names are unique across the structures that hold one.
+            pub(crate) fn of_member(member: &str) -> Option<VkFeature> {
+                let (first, rest) = member.split_at_checked(1)?;
+                let names = [$($((VkFeature::$feature, stringify!($feature))),*),*];
+                let named = |name: &str| {
+                    name.split_at(1).1 == rest && name.split_at(1).0.to_ascii_lowercase() == first
+                };
+                names.into_iter().find(|(_, name)| named(name)).map(|(feature, _)| feature)
+            }
+
             /// How a device exposes the feature (the registry's structures, pinned `vk.xml`).
             /// The `device` readers apply the same rule, and `spirv::requirements` tests check
             /// this table against the generated registry enablement table.
@@ -176,13 +185,11 @@ use VkExtension as E;
 const ROBUSTNESS2: &[VkExtension] = &[E::ExtRobustness2];
 const ATOMIC_FLOAT: &[VkExtension] = &[E::ExtShaderAtomicFloat];
 const ATOMIC_FLOAT2: &[VkExtension] = &[E::ExtShaderAtomicFloat2];
-const EXPLICIT_LAYOUT: &[VkExtension] = &[E::KhrWorkgroupMemoryExplicitLayout];
 const INTERLOCK: &[VkExtension] = &[E::ExtFragmentShaderInterlock];
 const RASTER_ORDER: &[VkExtension] = &[E::ExtRasterizationOrderAttachmentAccess];
 const DERIVATIVES: &[VkExtension] = &[E::KhrComputeShaderDerivatives];
 const SUBGROUP_SIZE: &[VkExtension] = &[E::ExtSubgroupSizeControl];
 const DIVISOR: &[VkExtension] = &[E::KhrVertexAttributeDivisor, E::ExtVertexAttributeDivisor];
-const ROTATE: &[VkExtension] = &[E::KhrShaderSubgroupRotate];
 const BORDER_SWIZZLE: &[VkExtension] = &[E::ExtBorderColorSwizzle];
 
 const fn promoted(minor: u32, extensions: &'static [VkExtension]) -> Exposure {
@@ -195,24 +202,22 @@ const fn promoted(minor: u32, extensions: &'static [VkExtension]) -> Exposure {
 exposures! {
     // `VkPhysicalDeviceFeatures` (1.0).
     Core(v(0)) => [
-        RobustBufferAccess, ShaderInt16, ShaderInt64, ShaderFloat64,
-        VertexPipelineStoresAndAtomics, FragmentStoresAndAtomics, GeometryShader,
-        TessellationShader, SampleRateShading, DualSrcBlend, LogicOp, IndependentBlend,
-        ShaderClipDistance,
-        ShaderCullDistance, DrawIndirectFirstInstance, MultiDrawIndirect, DepthClamp,
-        FillModeNonSolid, ImageCubeArray, ShaderImageGatherExtended, ShaderResourceMinLod,
-        SamplerAnisotropy, ShaderStorageImageMultisample, ShaderStorageImageExtendedFormats,
+        ShaderInt16, ShaderInt64, ShaderFloat64, VertexPipelineStoresAndAtomics,
+        FragmentStoresAndAtomics, GeometryShader, TessellationShader, SampleRateShading,
+        DualSrcBlend, LogicOp, IndependentBlend, ShaderClipDistance, ShaderCullDistance,
+        DrawIndirectFirstInstance, MultiDrawIndirect, DepthClamp, FillModeNonSolid, ImageCubeArray,
+        ShaderImageGatherExtended, ShaderResourceMinLod, SamplerAnisotropy,
+        ShaderStorageImageMultisample, ShaderStorageImageExtendedFormats,
         ShaderStorageImageReadWithoutFormat, ShaderStorageImageWriteWithoutFormat,
         ShaderUniformBufferArrayDynamicIndexing, ShaderSampledImageArrayDynamicIndexing,
         ShaderStorageBufferArrayDynamicIndexing, ShaderStorageImageArrayDynamicIndexing,
-        MultiViewport, DepthBiasClamp, ShaderResourceResidency, OcclusionQueryPrecise,
-        FullDrawIndexUint32, ShaderTessellationAndGeometryPointSize, AlphaToOne, WideLines,
+        MultiViewport, DepthBiasClamp, OcclusionQueryPrecise, FullDrawIndexUint32,
+        ShaderTessellationAndGeometryPointSize, AlphaToOne,
     ];
     // `VkPhysicalDeviceVulkan11Features`.
     Core(v(1)) => [
         StorageBuffer16BitAccess, UniformAndStorageBuffer16BitAccess, StoragePushConstant16,
         StorageInputOutput16, Multiview, ShaderDrawParameters, MultiviewTessellationShader,
-        MultiviewGeometryShader,
     ];
     // `VkPhysicalDeviceVulkan12Features`.
     Core(v(2)) => [
@@ -220,16 +225,13 @@ exposures! {
         StoragePushConstant8, ShaderBufferInt64Atomics, ShaderSharedInt64Atomics,
         BufferDeviceAddress, ScalarBlockLayout, UniformBufferStandardLayout, VulkanMemoryModel,
         VulkanMemoryModelDeviceScope, ShaderOutputLayer, ShaderOutputViewportIndex,
-        SamplerFilterMinmax, SamplerMirrorClampToEdge, RuntimeDescriptorArray,
-        DescriptorBindingPartiallyBound, DescriptorBindingVariableDescriptorCount,
+        SamplerMirrorClampToEdge, RuntimeDescriptorArray, DescriptorBindingPartiallyBound,
         DescriptorBindingSampledImageUpdateAfterBind, DescriptorBindingStorageImageUpdateAfterBind,
-        DescriptorBindingStorageBufferUpdateAfterBind,
         DescriptorBindingUniformTexelBufferUpdateAfterBind,
         DescriptorBindingStorageTexelBufferUpdateAfterBind,
         DescriptorBindingUpdateUnusedWhilePending, DrawIndirectCount,
         ShaderSampledImageArrayNonUniformIndexing, ShaderStorageImageArrayNonUniformIndexing,
-        ShaderStorageBufferArrayNonUniformIndexing,
-        ShaderUniformTexelBufferArrayNonUniformIndexing,
+        ShaderStorageBufferArrayNonUniformIndexing, ShaderUniformTexelBufferArrayNonUniformIndexing,
         ShaderStorageTexelBufferArrayNonUniformIndexing, ShaderSubgroupExtendedTypes,
         ShaderUniformTexelBufferArrayDynamicIndexing, ShaderStorageTexelBufferArrayDynamicIndexing,
         ShaderInputAttachmentArrayDynamicIndexing,
@@ -249,56 +251,29 @@ exposures! {
         [ExtendedDynamicState2];
     // Promoted to 1.4.
     promoted(4, &[E::KhrDynamicRenderingLocalRead]) => [DynamicRenderingLocalRead];
-    promoted(4, DIVISOR) => [
-        VertexAttributeInstanceRateDivisor, VertexAttributeInstanceRateZeroDivisor,
-    ];
-    promoted(4, ROTATE) => [ShaderSubgroupRotate, ShaderSubgroupRotateClustered];
+    promoted(4, DIVISOR) => [VertexAttributeInstanceRateDivisor];
     promoted(4, &[E::KhrMaintenance5]) => [Maintenance5];
+    promoted(4, &[E::ExtPipelineRobustness]) => [PipelineRobustness];
     // Extension-only.
-    Extension(ROBUSTNESS2) => [RobustBufferAccess2, RobustImageAccess2, NullDescriptor];
+    Extension(ROBUSTNESS2) => [RobustImageAccess2, NullDescriptor];
     Extension(&[E::ExtShaderImageAtomicInt64]) => [ShaderImageInt64Atomics];
     Extension(ATOMIC_FLOAT) => [
-        ShaderBufferFloat32Atomics, ShaderBufferFloat32AtomicAdd, ShaderSharedFloat32Atomics,
-        ShaderSharedFloat32AtomicAdd, ShaderImageFloat32Atomics, ShaderImageFloat32AtomicAdd,
-        ShaderBufferFloat64Atomics, ShaderBufferFloat64AtomicAdd, ShaderSharedFloat64Atomics,
-        ShaderSharedFloat64AtomicAdd,
+        ShaderBufferFloat32Atomics, ShaderSharedFloat32Atomics, ShaderImageFloat32Atomics,
+        ShaderBufferFloat64Atomics, ShaderSharedFloat64Atomics,
     ];
-    Extension(ATOMIC_FLOAT2) => [
-        ShaderBufferFloat32AtomicMinMax, ShaderSharedFloat32AtomicMinMax,
-        ShaderImageFloat32AtomicMinMax, ShaderBufferFloat16Atomics, ShaderBufferFloat16AtomicAdd,
-        ShaderBufferFloat16AtomicMinMax, ShaderSharedFloat16Atomics, ShaderSharedFloat16AtomicAdd,
-        ShaderSharedFloat16AtomicMinMax, ShaderBufferFloat64AtomicMinMax,
-        ShaderSharedFloat64AtomicMinMax,
-    ];
-    Extension(EXPLICIT_LAYOUT) => [
-        WorkgroupMemoryExplicitLayout, WorkgroupMemoryExplicitLayout8BitAccess,
-        WorkgroupMemoryExplicitLayout16BitAccess, WorkgroupMemoryExplicitLayoutScalarBlockLayout,
-    ];
+    Extension(ATOMIC_FLOAT2) => [ShaderBufferFloat16Atomics, ShaderSharedFloat16Atomics];
     Extension(&[E::KhrFragmentShaderBarycentric]) => [FragmentShaderBarycentric];
-    Extension(INTERLOCK) => [FragmentShaderPixelInterlock, FragmentShaderSampleInterlock];
-    Extension(RASTER_ORDER) => [
-        RasterizationOrderColorAttachmentAccess, RasterizationOrderDepthAttachmentAccess,
-        RasterizationOrderStencilAttachmentAccess,
-    ];
+    Extension(INTERLOCK) => [FragmentShaderPixelInterlock];
+    Extension(RASTER_ORDER) => [RasterizationOrderColorAttachmentAccess];
     Extension(&[E::KhrShaderMaximalReconvergence]) => [ShaderMaximalReconvergence];
     Extension(&[E::KhrShaderQuadControl]) => [ShaderQuadControl];
     Extension(&[E::ExtAttachmentFeedbackLoopLayout]) => [AttachmentFeedbackLoopLayout];
-    Extension(&[E::ExtExtendedDynamicState3]) => [ExtendedDynamicState3ColorWriteMask];
+    Extension(&[E::ExtShaderTileImage]) => [ShaderTileImageColorReadAccess];
     Extension(&[E::KhrShaderSubgroupUniformControlFlow]) => [ShaderSubgroupUniformControlFlow];
-    Extension(DERIVATIVES) => [ComputeDerivativeGroupQuads, ComputeDerivativeGroupLinear];
+    Extension(DERIVATIVES) => [ComputeDerivativeGroupLinear];
     Extension(&[E::KhrMaintenance8]) => [Maintenance8];
-    Extension(&[E::KhrShaderFma]) => [ShaderFmaFloat16, ShaderFmaFloat32];
-    Extension(&[E::ExtShaderFloat8]) => [ShaderFloat8];
     Extension(BORDER_SWIZZLE) => [BorderColorSwizzle, BorderColorSwizzleFromImage];
-    Extension(&[E::ExtDepthBiasControl]) => [DepthBiasControl, FloatRepresentation, DepthBiasExact];
-    Extension(&[E::ExtDepthClipEnable]) => [DepthClipEnable];
-    Extension(&[E::ExtDepthClampControl]) => [DepthClampControl];
-    Extension(&[E::ExtPrimitiveTopologyListRestart]) => [
-        PrimitiveTopologyListRestart, PrimitiveTopologyPatchListRestart,
-    ];
-    Extension(&[E::ExtProvokingVertex]) => [ProvokingVertexLast];
     Extension(&[E::ExtLineRasterization]) => [BresenhamLines];
-    Extension(&[E::ExtMultiDraw]) => [MultiDraw];
     Extension(&[E::KhrRayQuery]) => [RayQuery];
     Extension(&[E::ExtMeshShader]) => [TaskShader, MeshShader];
     Extension(&[E::KhrAccelerationStructure]) => [AccelerationStructure];
@@ -312,9 +287,8 @@ exposures! {
 /// What the enable-set rules need to know about one extension.
 struct ExtensionFacts {
     /// The core enables it where it is available: it exposes a feature or format the core reads,
-    /// or the core reads it directly (stencil export, push descriptors, the runtime's sample
-    /// locations), or it is mandatory (the portability subset). Extensions that only name
-    /// refusals are not.
+    /// or the core reads it directly (stencil export), or it is mandatory (the portability
+    /// subset). Extensions that only name refusals are not.
     consumed: bool,
     /// The core version that promoted everything the core reads from it (then enabling it
     /// there adds nothing).
@@ -338,28 +312,16 @@ fn facts(ext: VkExtension) -> ExtensionFacts {
         &[(E::KhrSynchronization2, Some(v(3)))];
     match ext {
         E::ExtRobustness2
-        | E::ExtShaderImageAtomicInt64
         | E::ExtShaderStencilExport
         | E::ExtFragmentShaderInterlock
-        | E::ExtRasterizationOrderAttachmentAccess
         | E::KhrShaderMaximalReconvergence
         | E::KhrShaderSubgroupUniformControlFlow
         | E::KhrFragmentShaderBarycentric
         | E::KhrComputeShaderDerivatives
-        | E::KhrWorkgroupMemoryExplicitLayout
         | E::KhrMaintenance8
-        | E::KhrShaderFma
-        | E::ExtDepthRangeUnrestricted
-        | E::ExtDepthClipEnable
-        | E::ExtDepthClampControl
-        | E::ExtSampleLocations
-        | E::ExtPrimitiveTopologyListRestart
-        | E::ExtProvokingVertex
         | E::ExtLineRasterization
-        | E::ExtMultiDraw
         | E::ExtAttachmentFeedbackLoopLayout
-        | E::ExtExtendedDynamicState3
-        | E::ExtPostDepthCoverage
+        | E::ExtShaderTileImage
         | E::ImgFormatPvrtc
         | E::KhrPortabilitySubset
         | E::ExtShaderAtomicFloat => fact(true, None, &[]),
@@ -381,21 +343,32 @@ fn facts(ext: VkExtension) -> ExtensionFacts {
         // The core reads it directly: a storage access without a format by the format's own bits
         // (`DeviceProfile::without_format_by_format_bits`).
         E::KhrFormatFeatureFlags2 => fact(true, Some(3), &[]),
-        // The core reads it directly: a `matmul2d` of 8-bit floats is refused where it is enabled
-        // (`lower::select`), the device's own conversion being the only form there.
-        E::ExtShaderFloat8 => fact(true, None, &[]),
         E::KhrDynamicRenderingLocalRead | E::KhrMaintenance5 => {
             fact(true, Some(4), DYNAMIC_RENDERING_BELOW_1_3)
         }
-        E::ExtVertexAttributeDivisor
-        | E::KhrVertexAttributeDivisor
-        | E::KhrPushDescriptor
-        | E::KhrShaderSubgroupRotate => fact(true, Some(4), &[]),
+        E::ExtVertexAttributeDivisor | E::KhrVertexAttributeDivisor | E::ExtPipelineRobustness => {
+            fact(true, Some(4), &[])
+        }
+        // Described, never enabled: a pipeline layout states no push-descriptor eligibility, so
+        // the core reads none of it.
+        E::KhrPushDescriptor => fact(false, Some(4), &[]),
         // Enabled only as another extension's requirement.
         E::ExtCustomBorderColor => fact(false, None, &[]),
-        // Described, never enabled: a depth bias counts the device's own unit
-        // (`metal::state::depth_bias`), so the core reads none of its features.
-        E::ExtDepthBiasControl => fact(false, None, &[]),
+        // Described, never enabled: a depth comparison records `RestrictedDepthRange` on every
+        // device (`lower::texture::depth_comparison`), and Vulkan clamps a fragment depth itself.
+        E::ExtDepthRangeUnrestricted => fact(false, None, &[]),
+        // Described, never enabled: the coverage after the depth and stencil tests is refused on
+        // every device (`Feature::PostDepthCoverage`), so the core reads none of it.
+        E::ExtPostDepthCoverage => fact(false, None, &[]),
+        // Described, never enabled: a `ulong` texture's atomics are refused on every device
+        // (`lower::texture::atomic`), so the core reads none of it.
+        E::ExtShaderImageAtomicInt64 => fact(false, None, &[]),
+        // Described, never enabled: the core reads none of its properties.
+        E::ExtSampleLocations => fact(false, None, &[]),
+        // Only the colour feature, where an ordered input can implement a blend in the fragment
+        // function (`closed`) on a 32-bit float, `BGR10_XR` or `BGRA10_XR` target. A consumer
+        // may also enable it for its own framebuffer fetches.
+        E::ExtRasterizationOrderAttachmentAccess => fact(false, None, &[]),
         E::KhrDynamicRendering => fact(false, Some(3), &[]),
         // Object and mesh functions. `VK_KHR_spirv_1_4` is core at the 1.2 floor.
         E::ExtMeshShader => fact(true, None, &[]),
@@ -493,84 +466,24 @@ fn close_requirements(extensions: &mut BTreeSet<VkExtension>, api: ApiVersion) {
 /// multiview rule is stated on `VkPhysicalDeviceMultiviewFeatures`, whose members
 /// `VkPhysicalDeviceVulkan11Features` also holds; it applies whichever structure the consumer
 /// chains. No companion needs one itself.
-pub const FEATURE_NEEDS: &[(VkFeature, VkFeature, &str)] = &[
-    (
-        VkFeature::RobustBufferAccess2,
-        VkFeature::RobustBufferAccess,
-        "VUID-VkPhysicalDeviceRobustness2FeaturesKHR-robustBufferAccess2-04000",
-    ),
-    (
-        VkFeature::MultiviewTessellationShader,
-        VkFeature::Multiview,
-        "VUID-VkPhysicalDeviceMultiviewFeatures-multiviewTessellationShader-00581",
-    ),
-    (
-        VkFeature::MultiviewGeometryShader,
-        VkFeature::Multiview,
-        "VUID-VkPhysicalDeviceMultiviewFeatures-multiviewGeometryShader-00580",
-    ),
-];
+pub const FEATURE_NEEDS: &[(VkFeature, VkFeature, &str)] = &[(
+    VkFeature::MultiviewTessellationShader,
+    VkFeature::Multiview,
+    "VUID-VkPhysicalDeviceMultiviewFeatures-multiviewTessellationShader-00581",
+)];
 
-/// The update-after-bind features of buffer descriptor types, which a device whose
-/// `robustBufferAccessUpdateAfterBind` is false may not enable beside `robustBufferAccess`
-/// ([`BUFFER_UPDATE_AFTER_BIND_VUID`]). The rule's fourth,
-/// `descriptorBindingUniformBufferUpdateAfterBind`, is not in the vocabulary, so no set the core
-/// returns or reads names it.
-pub const BUFFER_UPDATE_AFTER_BIND: &[VkFeature] = &[
-    VkFeature::DescriptorBindingStorageBufferUpdateAfterBind,
-    VkFeature::DescriptorBindingUniformTexelBufferUpdateAfterBind,
-    VkFeature::DescriptorBindingStorageTexelBufferUpdateAfterBind,
-];
-
-/// "If the `robustBufferAccess` feature is enabled, and `robustBufferAccessUpdateAfterBind` is
-/// `VK_FALSE`, then `descriptorBindingUniformBufferUpdateAfterBind`,
-/// `descriptorBindingStorageBufferUpdateAfterBind`,
-/// `descriptorBindingUniformTexelBufferUpdateAfterBind`, and
-/// `descriptorBindingStorageTexelBufferUpdateAfterBind` must not be enabled" (Vulkan 1.4.357).
-pub const BUFFER_UPDATE_AFTER_BIND_VUID: &str = "VUID-VkDeviceCreateInfo-robustBufferAccess-10247";
-
-/// The first co-enable rule `features` breaks on a device whose
-/// `robustBufferAccessUpdateAfterBind` is `rba_update_after_bind`, naming the features and the
-/// rule's VUID.
-fn co_enable_violation(
-    features: &BTreeSet<VkFeature>,
-    rba_update_after_bind: bool,
-) -> Option<String> {
-    if !rba_update_after_bind && features.contains(&VkFeature::RobustBufferAccess) {
-        if let Some(f) = BUFFER_UPDATE_AFTER_BIND
-            .iter()
-            .find(|f| features.contains(f))
-        {
-            return Some(format!(
-                "{f:?} with RobustBufferAccess on a device that does not report \
-                 robustBufferAccessUpdateAfterBind ({BUFFER_UPDATE_AFTER_BIND_VUID})"
-            ));
-        }
-    }
+/// The first co-enable rule `features` breaks, naming the features and the rule's VUID.
+fn co_enable_violation(features: &BTreeSet<VkFeature>) -> Option<String> {
     FEATURE_NEEDS
         .iter()
         .find(|(f, needs, _)| features.contains(f) && !features.contains(needs))
         .map(|(f, needs, vuid)| format!("{f:?} without {needs:?} ({vuid})"))
 }
 
-/// `features` less what the co-enable rules forbid with the rest, on a device whose
-/// `robustBufferAccessUpdateAfterBind` is `rba_update_after_bind`. Where `robustBufferAccess`
-/// meets [`BUFFER_UPDATE_AFTER_BIND`] on a device without that property, the update-after-bind
-/// features go: the core reads `robustBufferAccess` to choose the containment encoding, and the
-/// set-1 arrays that need them (the function tables', the texel-buffer classes') are refused there,
-/// naming the feature.
-/// Then each feature whose [`FEATURE_NEEDS`] companion is missing goes; no companion is itself
-/// dropped, so one pass keeps every rule.
-fn co_enabled(
-    features: impl Iterator<Item = VkFeature>,
-    rba_update_after_bind: bool,
-) -> BTreeSet<VkFeature> {
+/// `features` less each feature whose [`FEATURE_NEEDS`] companion is missing; no companion is
+/// itself dropped, so one pass keeps every rule.
+fn co_enabled(features: impl Iterator<Item = VkFeature>) -> BTreeSet<VkFeature> {
     let mut out: BTreeSet<VkFeature> = features.collect();
-    if !rba_update_after_bind && out.contains(&VkFeature::RobustBufferAccess) {
-        for f in BUFFER_UPDATE_AFTER_BIND {
-            out.remove(f);
-        }
-    }
     let lonely: Vec<VkFeature> = FEATURE_NEEDS
         .iter()
         .filter(|(f, needs, _)| out.contains(f) && !out.contains(needs))
@@ -583,12 +496,18 @@ fn co_enabled(
 }
 
 /// The feature a stage create flag needs enabled.
-fn stage_flag_feature(flag: StageCreateFlag) -> VkFeature {
+pub(crate) fn stage_flag_feature(flag: StageCreateFlag) -> VkFeature {
     match flag {
         StageCreateFlag::RequireFullSubgroups => VkFeature::ComputeFullSubgroups,
         StageCreateFlag::AllowVaryingSubgroupSize => VkFeature::SubgroupSizeControl,
     }
 }
+
+const FLOAT32_COLOR_FORMATS: [vk::Format; 3] = [
+    vk::Format::R32_SFLOAT,
+    vk::Format::R32G32_SFLOAT,
+    vk::Format::R32G32B32A32_SFLOAT,
+];
 
 /// The closed enable set of `features` and `extensions` on a device of `api`: each feature with a
 /// member, the first of its exposing extensions that `available` lists (a feature none exposes
@@ -597,9 +516,24 @@ fn stage_flag_feature(flag: StageCreateFlag) -> VkFeature {
 /// features only it exposed).
 fn closed(
     api: ApiVersion,
-    features: impl Iterator<Item = VkFeature>,
+    features: BTreeSet<VkFeature>,
     extensions: &BTreeSet<VkExtension>,
+    supports: impl Fn(vk::Format, FormatUsage) -> bool,
 ) -> EnableSet {
+    // Only ordered colour input reads on the render pass path. Even with dual-source
+    // blending, both linear XR formats can need the decoded destination. A float
+    // target needs the read where it lacks native blending.
+    let ordered_blend = !features.contains(&VkFeature::AttachmentFeedbackLoopLayout)
+        && (!features.contains(&VkFeature::DualSrcBlend)
+            || supports(vk::Format::R16G16B16A16_UNORM, FormatUsage::ColorAttachment)
+            || supports(
+                vk::Format::A2B10G10R10_UNORM_PACK32,
+                FormatUsage::ColorAttachment,
+            )
+            || FLOAT32_COLOR_FORMATS.into_iter().any(|fmt| {
+                supports(fmt, FormatUsage::ColorAttachment)
+                    && !supports(fmt, FormatUsage::ColorAttachmentBlend)
+            }));
     let requirements_available = |e: VkExtension| {
         let mut need = BTreeSet::from([e]);
         close_requirements(&mut need, api);
@@ -620,7 +554,8 @@ fn closed(
         // A feature an extension the core does not consume exposes (one that names refusals,
         // `ExtensionFacts::consumed`) stays off with it: `VK_EXT_mesh_shader`'s `taskShader` and
         // `meshShader` until the runtime enables mesh shading.
-        if exposing.is_some_and(|&e| !facts(e).consumed) {
+        let ordered = ordered_blend && f == VkFeature::RasterizationOrderColorAttachmentAccess;
+        if !ordered && exposing.is_some_and(|&e| !facts(e).consumed) {
             continue;
         }
         if let Some(&e) = exposing {
@@ -652,29 +587,20 @@ impl DeviceDescription {
     /// what it wants (normally all of it, merged into its own list) and passes the result to
     /// [`with_enabled`](DeviceDescription::with_enabled).
     ///
-    /// The policy removes what it makes useless: with `ContainmentPolicy::UnsafeOff`,
-    /// `robustBufferAccess` and `robustBufferAccess2` (the profile reads them only to choose a
-    /// containment encoding).
-    ///
-    /// The set keeps Vulkan's co-enable rules: where `robustBufferAccess` stays and the description
-    /// does not report `robustBufferAccessUpdateAfterBind`, the update-after-bind features of the
-    /// storage buffer, uniform texel buffer, and storage texel buffer descriptor types, which the
-    /// core does not read, are left out (VUID-VkDeviceCreateInfo-robustBufferAccess-10247); and
-    /// `robustBufferAccess2` without `robustBufferAccess`, or `multiviewTessellationShader` without
-    /// `multiview`, is left out. A consumer that wants those update-after-bind features itself on
-    /// such a device enables them without `robustBufferAccess` (and `robustBufferAccess2`), and the
-    /// profile then contains buffer accesses in the shader.
-    pub fn recommended_enables(&self, policy: &DevicePolicy) -> EnableSet {
-        let unsafe_off = policy.containment == ContainmentPolicy::UnsafeOff;
-        let features = self.features.iter().copied().filter(|&f| {
-            !(unsafe_off
-                && matches!(
-                    f,
-                    VkFeature::RobustBufferAccess | VkFeature::RobustBufferAccess2
-                ))
-        });
-        let features = co_enabled(features, self.robust_buffer_access_update_after_bind);
-        closed(self.api_version, features.into_iter(), &self.extensions)
+    /// The set keeps Vulkan's co-enable rule: `multiviewTessellationShader` without `multiview` is
+    /// left out. It names neither
+    /// `robustBufferAccess` nor `robustBufferAccess2`, which the core does not read: it checks
+    /// every buffer access in the shader. A consumer that enables `robustBufferAccess` itself
+    /// keeps its rule beside the update-after-bind features of buffer descriptor types the set
+    /// holds (VUID-VkDeviceCreateInfo-robustBufferAccess-10247).
+    pub fn recommended_enables(&self) -> EnableSet {
+        let features = co_enabled(self.features.iter().copied());
+        closed(
+            self.api_version,
+            features,
+            &self.extensions,
+            |fmt, usage| self.formats.supports(fmt, usage),
+        )
     }
 
     /// This description restricted to what the consumer enabled at `vkCreateDevice`: features
@@ -687,11 +613,7 @@ impl DeviceDescription {
     /// version nor any of its extensions); enables an extension without one it requires; omits
     /// `VK_KHR_portability_subset` where the description lists it
     /// (VUID-VkDeviceCreateInfo-pProperties-04451); or breaks a co-enable rule, naming its VUID:
-    /// `robustBufferAccess` with a buffer descriptor type's update-after-bind feature where the
-    /// description does not report `robustBufferAccessUpdateAfterBind`
-    /// (VUID-VkDeviceCreateInfo-robustBufferAccess-10247), `robustBufferAccess2` without
-    /// `robustBufferAccess` (VUID-VkPhysicalDeviceRobustness2FeaturesKHR-robustBufferAccess2-04000),
-    /// or `multiviewTessellationShader` without `multiview`
+    /// `multiviewTessellationShader` without `multiview`
     /// (VUID-VkPhysicalDeviceMultiviewFeatures-multiviewTessellationShader-00581).
     pub fn with_enabled(mut self, enabled: &EnableSet) -> Result<DeviceDescription, Error> {
         let api = self.api_version;
@@ -729,10 +651,7 @@ impl DeviceDescription {
                 "does not enable {portability:?}, which the device lists"
             )));
         }
-        if let Some(rule) = co_enable_violation(
-            &enabled.features,
-            self.robust_buffer_access_update_after_bind,
-        ) {
+        if let Some(rule) = co_enable_violation(&enabled.features) {
             return Err(invalid(format!("enables {rule}")));
         }
         self.features
@@ -830,26 +749,27 @@ impl Device {
     /// [`DeviceDescription::recommended_enables`] (restricted by
     /// [`DeviceDescription::with_enabled`]) enabled at least this.
     ///
-    /// It keeps the co-enable rules as the recommendation does, under the description's
-    /// `robustBufferAccessUpdateAfterBind`: a description listing `robustBufferAccess` and buffer
-    /// update-after-bind features without it (a committed profile read whole, as the tests and the
-    /// tier table use them) states a device no consumer can create, and the set leaves out those
-    /// update-after-bind features, which no artifact needs.
+    /// It keeps the co-enable rules as the recommendation does.
     pub fn required_enables(&self) -> EnableSet {
         let f = self.profile().fields();
-        let features = co_enabled(
-            f.enabled.features.iter().copied(),
-            self.robust_buffer_access_update_after_bind(),
-        );
-        closed(f.api_version, features.into_iter(), &f.enabled.extensions)
+        let features = co_enabled(f.enabled.features.iter().copied());
+        closed(
+            f.api_version,
+            features,
+            &f.enabled.extensions,
+            |fmt, usage| self.profile().supports_format(fmt, usage),
+        )
     }
 }
 
-/// `Device::new`'s check of the description invariants: every listed feature is exposed by the
-/// description's version or listed extensions, and every listed feature's [`FEATURE_NEEDS`]
-/// companion is listed. The rule of [`BUFFER_UPDATE_AFTER_BIND_VUID`] is not checked here: a
-/// committed profile read whole lists both sides of it on three profiles, and the profile the core
-/// derives from such a description translates exactly as from its creatable restriction.
+/// `Device::from_queries`'s check of the description invariants: every listed feature is exposed by
+/// the description's version or listed extensions, every listed feature's [`FEATURE_NEEDS`]
+/// companion is listed, and `shaderQuadControl` is listed only with `shaderMaximalReconvergence`.
+/// `VK_KHR_shader_quad_control` requires `VK_KHR_shader_maximal_reconvergence`, and a device that
+/// supports that extension supports its feature (Vulkan's "Feature Requirements"), so no device
+/// offers the one without the other; a fragment function that runs its quads whole declares
+/// `MaximallyReconvergesKHR` beside `RequireFullQuadsKHR`, as its group operations other than the
+/// quad ones reach the helpers only under that mode (`lower::simd`'s module, **Helpers**).
 pub(crate) fn check_invariants(desc: &DeviceDescription) -> Result<(), Error> {
     for &f in &desc.features {
         let x = f.exposure();
@@ -865,6 +785,13 @@ pub(crate) fn check_invariants(desc: &DeviceDescription) -> Result<(), Error> {
         .find(|(f, needs, _)| desc.has(*f) && !desc.has(*needs))
     {
         return Err(invalid(format!("lists {f:?} without {needs:?} ({vuid})")));
+    }
+    if desc.has(VkFeature::ShaderQuadControl) && !desc.has(VkFeature::ShaderMaximalReconvergence) {
+        return Err(invalid(
+            "lists ShaderQuadControl without ShaderMaximalReconvergence (VK_KHR_shader_quad_control \
+             requires VK_KHR_shader_maximal_reconvergence, whose feature its every device supports)"
+                .to_owned(),
+        ));
     }
     Ok(())
 }

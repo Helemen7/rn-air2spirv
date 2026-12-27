@@ -13,9 +13,8 @@
 //! device's profile: [`format`](mod@format) (pixel formats, storage-image choices, texture view
 //! types), [`vertex`] (vertex formats and step functions), [`sampler`] (sampler descriptors), and
 //! [`state`] (blend, depth/stencil, topology, and index types). The hidden `bicubic` module states
-//! how Metal's bicubic filter treats a bound format's texels, and the hidden `texel_format` module
-//! how Metal converts a bound format's texels to a `half` result. Pipelines and binding plans use
-//! the same mappings.
+//! how Metal's bicubic filter treats a bound format's texels. Pipelines and binding plans use the
+//! same mappings.
 
 // `generated.rs` is produced from the macOS SDK headers by `scripts/regen-metal-enums/` (names
 // and values only; never hand-edited).
@@ -157,49 +156,10 @@ macro_rules! metal_flags {
                 self.0
             }
 
-            /// Whether no bit is set.
-            pub const fn is_empty(self) -> bool {
-                self.0 == 0
-            }
-
             /// The value without [`Self::DROPPED`]'s bits: what an object Metal makes of a
             /// descriptor of `self` answers.
             pub const fn without_dropped(self) -> $name {
                 $name(self.0 & !Self::DROPPED)
-            }
-
-            /// Whether every bit of `other` is set in `self`.
-            pub const fn contains(self, other: $name) -> bool {
-                self.0 & other.0 == other.0
-            }
-
-            /// Whether `self` and `other` share a bit.
-            pub const fn intersects(self, other: $name) -> bool {
-                self.0 & other.0 != 0
-            }
-
-            /// The bits of either.
-            pub const fn union(self, other: $name) -> $name {
-                $name(self.0 | other.0)
-            }
-
-            /// The bits of both.
-            pub const fn intersection(self, other: $name) -> $name {
-                $name(self.0 & other.0)
-            }
-
-            /// The bits of `self` that are not in `other`.
-            pub const fn difference(self, other: $name) -> $name {
-                $name(self.0 & !other.0)
-            }
-
-            /// The value with this Metal enumerator name (current or deprecated spelling).
-            pub fn from_name(name: &str) -> Option<$name> {
-                Self::KNOWN
-                    .iter()
-                    .find(|(_, n)| *n == name)
-                    .map(|(v, _)| *v)
-                    .or_else(|| Self::ALIASES.iter().find(|(n, _)| *n == name).map(|(_, v)| *v))
             }
         }
 
@@ -221,58 +181,7 @@ macro_rules! metal_flags {
             }
         }
 
-        impl ::std::ops::BitOr for $name {
-            type Output = $name;
-            fn bitor(self, rhs: $name) -> $name {
-                self.union(rhs)
-            }
-        }
-
-        impl ::std::ops::BitOrAssign for $name {
-            fn bitor_assign(&mut self, rhs: $name) {
-                *self = self.union(rhs);
-            }
-        }
-
-        impl ::std::ops::BitAnd for $name {
-            type Output = $name;
-            fn bitand(self, rhs: $name) -> $name {
-                self.intersection(rhs)
-            }
-        }
-
-        impl ::std::ops::BitAndAssign for $name {
-            fn bitand_assign(&mut self, rhs: $name) {
-                *self = self.intersection(rhs);
-            }
-        }
-
-        impl ::std::fmt::Debug for $name {
-            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                if let Some((_, name)) = Self::KNOWN.iter().find(|(v, _)| v == self) {
-                    return f.write_str(name);
-                }
-                let mut rest = self.0;
-                let mut first = true;
-                for (v, n) in Self::KNOWN {
-                    if v.0.count_ones() == 1 && rest & v.0 != 0 {
-                        if !first {
-                            f.write_str(" | ")?;
-                        }
-                        f.write_str(n)?;
-                        rest &= !v.0;
-                        first = false;
-                    }
-                }
-                if rest != 0 || first {
-                    if !first {
-                        f.write_str(" | ")?;
-                    }
-                    write!(f, "{:#x}", rest)?;
-                }
-                Ok(())
-            }
-        }
+        $crate::flags::flag_ops!($name);
     };
 }
 
@@ -324,18 +233,6 @@ impl TextureSwizzleChannels {
         self == TextureSwizzleChannels::DEFAULT
     }
 
-    /// [`Self::word`] of [`Self::DEFAULT`].
-    pub(crate) const DEFAULT_WORD: u32 = TextureSwizzleChannels::DEFAULT.word();
-
-    /// The swizzle as one word, a texture buffer slot's `SpecKey::TextureSwizzle`: each channel's
-    /// `MTLTextureSwizzle` raw value in three bits, red's lowest.
-    pub(crate) const fn word(self) -> u32 {
-        self.red.as_raw()
-            | self.green.as_raw() << 3
-            | self.blue.as_raw() << 6
-            | self.alpha.as_raw() << 9
-    }
-
     /// The component mapping that gives this swizzle of the channels `format` presents (a view
     /// format's mapping, `FormatMapping::components`): each channel a swizzle names is the one
     /// `format` gives there, and `Zero` and `One` are constants. A channel from itself is
@@ -373,26 +270,6 @@ impl TextureSwizzleChannels {
             g: channel(1, self.green),
             b: channel(2, self.blue),
             a: channel(3, self.alpha),
-        }
-    }
-
-    /// This swizzle of the texel `(0, 0, 0, a)` an `A8Unorm` texture buffer reads, as a swizzle
-    /// of the texel `(a, 0, 0, 1)` its bytes' `R8_UNORM` view reads
-    /// (`metal::format::texel_buffer_alpha_in_red`): each channel taken from red, green or blue is
-    /// zero, one taken from alpha the view's red, and `Zero` and `One` stay.
-    pub(crate) fn alpha_in_red(self) -> TextureSwizzleChannels {
-        let held = |s: TextureSwizzle| match s {
-            TextureSwizzle::Red | TextureSwizzle::Green | TextureSwizzle::Blue => {
-                TextureSwizzle::Zero
-            }
-            TextureSwizzle::Alpha => TextureSwizzle::Red,
-            constant => constant,
-        };
-        TextureSwizzleChannels {
-            red: held(self.red),
-            green: held(self.green),
-            blue: held(self.blue),
-            alpha: held(self.alpha),
         }
     }
 }
@@ -444,9 +321,9 @@ impl TextureWriteRoundingMode {
 
 pub(crate) mod bicubic;
 pub mod format;
+pub mod resource_word;
 pub mod sampler;
 pub mod state;
-pub(crate) mod texel_format;
 pub mod vertex;
 
 #[cfg(test)]

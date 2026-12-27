@@ -1,4 +1,4 @@
-// Generated from the macOS 27.2 SDK Metal.framework headers (names and values).
+// Generated from the macOS 27.3 SDK Metal.framework headers (names and values).
 // Regenerate with scripts/regen-metal-enums/regen_metal_enums.py; do not edit.
 
 metal_enum! {
@@ -637,6 +637,11 @@ metal_enum! {
     SamplerMinMagFilter = "MTLSamplerMinMagFilter" {
         Nearest = 0, "MTLSamplerMinMagFilterNearest";
         Linear = 1, "MTLSamplerMinMagFilterLinear";
+        ///
+        /// Not declared by the SDK headers: the raw value 2 of `minFilter` and `magFilter`. Metal
+        /// makes a sampler state of it; an Apple M3 Max filters through it bicubically, and a Radeon
+        /// Pro 5300M and an Intel UHD Graphics 630 as nearest. Its device sampler and sampler word
+        /// here are the nearest filter's (`docs/API.md`, accepted differences).
         Cubic = 2, "MTLSamplerMinMagFilterCubic";
     }
     aliases {

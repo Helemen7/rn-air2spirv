@@ -1,10 +1,12 @@
 //! Interpreter self-tests on hand-built modules: arithmetic, memory, control flow, calls, barriers
-//! and the Q3 model, subgroup operations with maximal reconvergence at widths 32 and 64, both
-//! scheduling orders, and every trap class.
+//! and the Q3 model, subgroup operations with maximal reconvergence at widths 32 and 64, poison,
+//! both scheduling orders, and every trap class.
 
 use super::*;
-use crate::pipeline::sym::{Axis, ResourceKind, ResourceSlot, SpecKey, Stage};
+use crate::pipeline::sym::{Axis, ResourceSlot, SpecKey, Stage};
+use crate::pipeline::testing::{buffer_slot, le_words};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopFn, LoopSpec};
+use crate::spirv::builder::ops::arith::RemainderSign;
 use crate::spirv::builder::ops::group::GroupMode;
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
@@ -19,6 +21,7 @@ mod derivative;
 mod float_props;
 mod harness;
 mod memory;
+mod poison;
 mod structured_trace;
 mod subgroup;
 
@@ -38,14 +41,6 @@ fn c32(f: &mut FunctionBuilder<'_>, v: u32) -> Value {
     f.module().const_value(c).expect("value")
 }
 
-fn slot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
-    }
-}
-
 /// A `Block { u32 data[]; }` storage buffer at buffer slot `index`.
 fn buffer(b: &mut ModuleBuilder, index: u32) -> GlobalId {
     let u32_ = u32_ty(b);
@@ -62,7 +57,7 @@ fn buffer(b: &mut ModuleBuilder, index: u32) -> GlobalId {
             layout: Some(layout),
         })
         .expect("block");
-    b.resource(slot(index), StorageClass::StorageBuffer, block)
+    b.resource(buffer_slot(index), StorageClass::StorageBuffer, block)
         .expect("resource")
 }
 
@@ -167,7 +162,7 @@ fn buffers(words: &[usize]) -> Resources {
             .iter()
             .enumerate()
             .map(|(i, n)| Buffer {
-                slot: Some(slot(i as u32)),
+                slot: Some(buffer_slot(i as u32)),
                 address: None,
                 bytes: vec![0; n * 4],
             })
@@ -175,15 +170,6 @@ fn buffers(words: &[usize]) -> Resources {
         push: Vec::new(),
         spec: Default::default(),
     }
-}
-
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
 }
 
 fn cfg(groups: u32, subgroup: SubgroupSize, order: Order) -> Config {
@@ -268,7 +254,7 @@ fn dispatch_writes_every_invocation() {
     });
     for sg in [SubgroupSize::W32, SubgroupSize::W64] {
         let out = run_both(&m, cfg(3, sg, Order::Forward), &buffers(&[192]));
-        let w = words(&out.buffers[0]);
+        let w = le_words(&out.buffers[0]);
         assert_eq!(w, (0..192u32).map(|g| g * 3 + 1).collect::<Vec<_>>());
         assert_eq!(out.invocations.len(), 192);
         assert_eq!(out.invocations[100].global_id, [100, 0, 0]);
@@ -304,7 +290,7 @@ fn workgroup_size_composite_sets_the_local_size() {
         cfg(2, SubgroupSize::W32, Order::Forward),
         &buffers(&[32]),
     );
-    assert_eq!(words(&out.buffers[0]), (1..=32u32).collect::<Vec<_>>());
+    assert_eq!(le_words(&out.buffers[0]), (1..=32u32).collect::<Vec<_>>());
     assert_eq!(out.invocations.len(), 32);
 
     // Specialization values replace the defaults (the local size included); a key the module
@@ -317,7 +303,7 @@ fn workgroup_size_composite_sets_the_local_size() {
     for (i, w) in want.iter_mut().take(8).enumerate() {
         *w = i as u32 + 1;
     }
-    assert_eq!(words(&out.buffers[0]), want);
+    assert_eq!(le_words(&out.buffers[0]), want);
     assert_eq!(out.invocations.len(), 8);
     let mut wide = buffers(&[32]);
     wide.spec.insert(SpecKey::LocalSize(Axis::X), 1 << 32);
@@ -352,7 +338,7 @@ fn compute_builtins() {
         cfg(2, SubgroupSize::W32, Order::Forward),
         &buffers(&[128]),
     );
-    let w = words(&out.buffers[0]);
+    let w = le_words(&out.buffers[0]);
     for wg in 0..2usize {
         for li in 0..16usize {
             let at = wg * 64 + li * 4;
@@ -384,15 +370,12 @@ fn integer_float_and_conversion_ops() {
             f.module().const_value(c).expect("value")
         };
         let mut outs = Vec::new();
-        // -7 / 2 = -3, -7 rem 2 = -1, -7 mod 2 = 1.
+        // -7 / 2 = -3, -7 srem 2 = -1, -7 smod 2 = 1.
         let m7 = k(f, i32_, (-7i32) as u32 as u64);
         let two = k(f, i32_, 2);
-        let r = f.binary(BinOp::SDiv, m7, two)?;
-        outs.push(f.convert(ConvOp::Bitcast, r, u32_)?);
-        for sign in [
-            crate::spirv::builder::ops::arith::RemainderSign::Dividend,
-            crate::spirv::builder::ops::arith::RemainderSign::Divisor,
-        ] {
+        let q = f.binary(BinOp::SDiv, m7, two)?;
+        outs.push(f.convert(ConvOp::Bitcast, q, u32_)?);
+        for sign in [RemainderSign::Dividend, RemainderSign::Divisor] {
             let r = f.signed_remainder(m7, two, sign)?;
             outs.push(f.convert(ConvOp::Bitcast, r, u32_)?);
         }
@@ -433,7 +416,7 @@ fn integer_float_and_conversion_ops() {
         cfg(1, SubgroupSize::W32, Order::Forward),
         &buffers(&[10]),
     );
-    let w = words(&out.buffers[0]);
+    let w = le_words(&out.buffers[0]);
     assert_eq!(
         w,
         vec![
@@ -538,7 +521,7 @@ fn loops_selections_switches_and_phis() {
         &buffers(&[4]),
     );
     // odd k: 1+3+5+7+9 = 25; even 2k: 0+4+8+12+16 = 40.
-    assert_eq!(words(&out.buffers[0]), vec![165, 265, 265, 365]);
+    assert_eq!(le_words(&out.buffers[0]), vec![165, 265, 265, 365]);
     // The header runs once per iteration and once more to exit.
     let li = m.loops().len();
     assert_eq!(li, 1);
@@ -596,7 +579,7 @@ fn calls_pass_pointers_and_return_values() {
         &buffers(&[3]),
     );
     // v = li + 5; r1 = 2v; v' = v + r1 = 3v; r2 = 6v.
-    assert_eq!(words(&out.buffers[0]), vec![30, 36, 42]);
+    assert_eq!(le_words(&out.buffers[0]), vec![30, 36, 42]);
 }
 
 #[test]
@@ -701,7 +684,7 @@ fn vertex_entries_draw_every_vertex_of_every_instance() {
             want[(i * 4 + v) as usize] = i << 16 | v;
         }
     }
-    assert_eq!(words(&o.buffers[0]), want);
+    assert_eq!(le_words(&o.buffers[0]), want);
     assert_eq!(o.invocations.len(), 6);
 }
 
@@ -740,7 +723,7 @@ fn barrier_orders_workgroup_memory() {
     let m = neighbour_exchange(96);
     for sg in [SubgroupSize::W32, SubgroupSize::W64] {
         let out = run_both(&m, cfg(2, sg, Order::Forward), &buffers(&[96]));
-        let w = words(&out.buffers[0]);
+        let w = le_words(&out.buffers[0]);
         assert_eq!(w, (0..96u32).map(|i| (i + 1) % 96).collect::<Vec<_>>());
         assert!(out.invocations.iter().all(|i| i.barriers == 1));
     }
@@ -780,7 +763,7 @@ fn a_spec_op_length_follows_the_specialization() {
     res.spec.insert(SpecKey::TgLength(0), 256);
     let out = run(&m, &cfg(1, SubgroupSize::W32, Order::Forward), res).expect("run");
     assert_eq!(
-        words(&out.buffers[0]),
+        le_words(&out.buffers[0]),
         (0..64u32).map(|i| i + 64).collect::<Vec<_>>()
     );
     // With the default (16 bytes, 4 words), invocation 4 indexes past the array.
@@ -867,14 +850,14 @@ fn a_spec_op_unsigned_less_than_compares_its_operands() {
         let out = run(&m, &cfg(1, SubgroupSize::W32, Order::Forward), res)
             .unwrap_or_else(|e| panic!("len {len}: {e:?}"));
         let want: Vec<u32> = (0..64u32).map(|t| if t < 8 { t } else { 0 }).collect();
-        assert_eq!(words(&out.buffers[0]), want, "len {len}");
+        assert_eq!(le_words(&out.buffers[0]), want, "len {len}");
     }
 }
 
-/// A threadgroup arena whose specialized size is under `MIN_ARENA_BYTES` (no static part and a
-/// region of 0 or 16 bytes, or a 4-byte static part and a 0-byte region) is 8 words on the
-/// interpreter, as Vulkan sizes it from the serialized `OpSpecConstantOp`s, so every word a
-/// contained 32-byte load at offset 0 reads is inside the array.
+/// A threadgroup arena's array is its end, Metal's specialized size rounded up to 64 bytes, and
+/// its 32-byte sink after it, on the interpreter as Vulkan sizes it from the serialized
+/// `OpSpecConstantOp`s: at least 8 words, so every word a 32-byte load clamped to the sink reads is
+/// inside the array.
 #[test]
 fn a_small_specialized_threadgroup_arena_is_floored_at_eight_words() {
     use crate::memory::arena::{declare_threadgroup, TgShape, MIN_ARENA_BYTES};
@@ -885,10 +868,14 @@ fn a_small_specialized_threadgroup_arena_is_floored_at_eight_words() {
                 static_size,
                 regions: vec![(0, 0)],
                 imageblock: None,
-                tile: false,
-                fragment: None,
+                words: Default::default(),
+                room: u64::from(u32::MAX),
+                scratch: None,
             };
-            Ok(declare_threadgroup(mb, &shape)?.decl.global)
+            Ok(declare_threadgroup(mb, &shape, false)?
+                .decl
+                .global
+                .expect("a threadgroup arena's array"))
         });
         let mut res = buffers(&[64]);
         res.spec.insert(SpecKey::TgLength(0), len);
@@ -898,27 +885,31 @@ fn a_small_specialized_threadgroup_arena_is_floored_at_eight_words() {
             .map(|t| if t < min_words { t } else { 0 })
             .collect();
         assert_eq!(
-            words(&out.buffers[0]),
+            le_words(&out.buffers[0]),
             want,
             "static {static_size}, region {len}"
         );
     }
-    // Past the floor the array is exactly the specialized size: 48 bytes are 12 words.
-    let m = workgroup_words_kernel(13, |mb| {
+    // The array is the rounded end and the sink: 48 bytes are 64 and 32 more, 24 words.
+    let m = workgroup_words_kernel(25, |mb| {
         let shape = TgShape {
             static_size: 0,
             regions: vec![(0, 0)],
             imageblock: None,
-            tile: false,
-            fragment: None,
+            words: Default::default(),
+            room: u64::from(u32::MAX),
+            scratch: None,
         };
-        Ok(declare_threadgroup(mb, &shape)?.decl.global)
+        Ok(declare_threadgroup(mb, &shape, false)?
+            .decl
+            .global
+            .expect("a threadgroup arena's array"))
     });
     let mut res = buffers(&[64]);
     res.spec.insert(SpecKey::TgLength(0), 48);
     match run(&m, &cfg(1, SubgroupSize::W32, Order::Forward), res) {
         Err(InterpError::Trap(t)) => {
-            assert_eq!(t.kind, TrapKind::IndexOutOfRange { index: 12, len: 12 });
+            assert_eq!(t.kind, TrapKind::IndexOutOfRange { index: 24, len: 24 });
         }
         other => panic!("{other:?}"),
     }
@@ -1006,7 +997,7 @@ fn early_return_before_a_barrier_is_the_q3_model() {
         cfg(1, SubgroupSize::W32, Order::Forward),
         &buffers(&[64]),
     );
-    let w = words(&out.buffers[0]);
+    let w = le_words(&out.buffers[0]);
     let want: Vec<u32> = (0..64u32)
         .map(|i| if i < 40 { 39 - i } else { 0 })
         .collect();
@@ -1215,8 +1206,8 @@ fn a_race_shows_as_an_order_difference() {
     )
     .expect("reverse");
     assert_ne!(fwd.buffers, rev.buffers);
-    assert_eq!(words(&fwd.buffers[0])[0], 63);
-    assert_eq!(words(&rev.buffers[0])[0], 0);
+    assert_eq!(le_words(&fwd.buffers[0])[0], 63);
+    assert_eq!(le_words(&rev.buffers[0])[0], 0);
 }
 
 // ---- Composites and GLSL ----
@@ -1264,7 +1255,7 @@ fn composites_and_exact_glsl() {
         cfg(1, SubgroupSize::W32, Order::Forward),
         &buffers(&[16]),
     );
-    let w = words(&out.buffers[0]);
+    let w = le_words(&out.buffers[0]);
     let fma = (1.0f32 / 3.0).mul_add(2.0, 5.5).to_bits();
     for li in 0..4usize {
         let picked = [3, 9, 1, li as u32][li];
@@ -1303,60 +1294,8 @@ fn length_is_the_rounded_root_of_the_summed_squares() {
         cfg(1, SubgroupSize::W32, Order::Forward),
         &buffers(&[2]),
     );
-    let w = words(&out.buffers[0]);
+    let w = le_words(&out.buffers[0]);
     assert_eq!(&w[..2], &[14.0f32.sqrt().to_bits(), 2.5f32.to_bits()]);
-}
-
-/// `OpFmaKHR` rounds once: on `a = 1 + 2^-23`, `b = 1 - 2^-24`, `c = -RN(a * b)` (A1 case
-/// 52343cc4's lane) it gives the product's rounding error, where a separate multiply and add give
-/// zero; per lane of a vector too.
-#[test]
-fn fma_khr_rounds_once() {
-    let a = 1.0f32 + f32::EPSILON;
-    let b = 1.0f32 - f32::EPSILON / 2.0;
-    let c = -(a * b);
-    let m = kernel([1, 1, 1], 1, |f, buf| {
-        let u32_ = u32_ty(f.module());
-        let f32_ = f.module().ty(Type::Float { width: 32 })?;
-        let vec2 = f.module().ty(Type::Vector { elem: f32_, len: 2 })?;
-        let fc = |f: &mut FunctionBuilder<'_>, x: f32| -> BResult<Value> {
-            let k = f.module().constant(Constant::Scalar {
-                ty: f32_,
-                bits: ConstBits(u64::from(x.to_bits())),
-            })?;
-            f.module().const_value(k)
-        };
-        let (x, y, z) = (fc(f, a)?, fc(f, b)?, fc(f, c)?);
-        let r = f.fma(x, y, z)?;
-        let r = f.convert(ConvOp::Bitcast, r, u32_)?;
-        let zero = c32(f, 0);
-        store_at(f, buf[0], zero, r)?;
-        let two = fc(f, 2.0)?;
-        let xv = f.composite_construct(vec2, &[x, two])?;
-        let yv = f.composite_construct(vec2, &[y, two])?;
-        let zv = f.composite_construct(vec2, &[z, two])?;
-        let rv = f.fma(xv, yv, zv)?;
-        for k in 0..2u32 {
-            let lane = f.composite_extract(rv, &[k])?;
-            let lane = f.convert(ConvOp::Bitcast, lane, u32_)?;
-            let at = c32(f, k + 1);
-            store_at(f, buf[0], at, lane)?;
-        }
-        Ok(())
-    });
-    let out = run_both(
-        &m,
-        cfg(1, SubgroupSize::W32, Order::Forward),
-        &buffers(&[3]),
-    );
-    let w = words(&out.buffers[0]);
-    let fused = a.mul_add(b, c);
-    assert_ne!(fused, 0.0);
-    assert_eq!(a * b + c, 0.0);
-    assert_eq!(
-        &w[..3],
-        &[fused.to_bits(), fused.to_bits(), 6.0f32.to_bits()]
-    );
 }
 
 #[test]
@@ -1547,7 +1486,7 @@ fn a_switch_split_at_its_limit_selects_every_arm_as_one_switch() {
         let mut res = buffers(&[xs.len(), xs.len()]);
         res.buffers[0].bytes = xs.iter().flat_map(|x| x.to_le_bytes()).collect();
         let out = run_both(&m, cfg(groups, SubgroupSize::W32, Order::Forward), &res);
-        let got = words(&out.buffers[1]);
+        let got = le_words(&out.buffers[1]);
         for (i, x) in xs.iter().enumerate() {
             assert_eq!(
                 got[i],
@@ -1568,7 +1507,7 @@ fn a_switch_split_at_its_limit_selects_every_arm_as_one_switch() {
 fn a_volatile_texel_read_never_returns_a_discarded_store() {
     let tex = ResourceSlot {
         stage: Stage::Kernel,
-        kind: ResourceKind::Texture,
+        kind: crate::spirv::testing::heap_image(),
         index: 0,
     };
     for volatile in [false, true] {
@@ -1624,6 +1563,6 @@ fn a_volatile_texel_read_never_returns_a_discarded_store() {
         let (o, _) =
             run_with_images(&m, &Config::default(), buffers(&[1]), vec![robust]).expect("run");
         let want = if volatile { 0 } else { 7 };
-        assert_eq!(words(&o.buffers[0]), [want], "volatile {volatile}");
+        assert_eq!(le_words(&o.buffers[0]), [want], "volatile {volatile}");
     }
 }

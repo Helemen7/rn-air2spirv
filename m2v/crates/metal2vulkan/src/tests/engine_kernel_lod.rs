@@ -1,23 +1,21 @@
 //! LOD queries outside a fragment function over the owned fixture `engine/rfs_kernel_lod`.
 //!
 //! Metal answers `calculate_unclamped_lod` there with 0 and `calculate_clamped_lod` with the
-//! sampler's minimum level bounded by the texture's last level. A runtime sampler's minimum is its
-//! slot's `SpecKey::SamplerMinLevel` specialization; a constexpr sampler's is a constant, in
+//! sampler's minimum level bounded by the texture's last level. A runtime sampler's minimum is read
+//! from the word of the resource ID its slot pushes (`PushField::SlotGuestBase`): 0 where the word
+//! states no mip filter, else the level a nearest mip filter reads at `lodMinClamp`
+//! (`SamplerWord::LEVEL_MIN`), with no specialization; a constexpr sampler's is a constant, in
 //! sixty-fourths of its `half` clamp. No query asks the device (`OpImageQueryLod`). A depth
 //! texture's query was not measured and is refused.
 //!
-//! The values are checked on devices by `runtime_lane::kernel_lod` and by the fixture's authored
-//! cases on Metal; here the structure. `llvm-as` assembles the fixture; without it the tests skip
-//! visibly.
+//! The values are checked by the fixture's authored cases on Metal; here the structure.
 
-use crate::device::profile::DeviceProfile;
 use crate::device::requirements::VkFeature;
-use crate::device::DevicePolicy;
 use crate::error::{Capability, Error, Feature, Needs};
 use crate::library::FunctionArtifact;
-use crate::pipeline::sym::{SlotClass, SlotRef, SpecKey, Stage};
+use crate::pipeline::sym::{PushField, SlotClass, SlotRef, Stage};
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, profile, AssembleError,
+    compile, compile_kept, engine_dir, link_and_validate, llvm_assemble, moltenvk, profile, uses,
 };
 use crate::spirv::testing::committed_profiles;
 
@@ -36,20 +34,21 @@ const KERNELS: [&str; 11] = [
     "lod_cube_linear_clamp",
 ];
 
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("rfs_kernel_lod.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected rfs_kernel_lod: {why}"),
-    }
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("rfs_kernel_lod.ll"))
 }
 
-fn m3() -> DeviceProfile {
-    profile("moltenvk-m3", DevicePolicy::default()).expect("profile")
-}
+/// The profiles the runtime sampler's query is checked on.
+const QUERY_PROFILES: [&str; 2] = ["lavapipe", "moltenvk-m3"];
+
+/// The entries that query through runtime sampler slot 0, and their stages.
+const RUNTIME_SAMPLER_ENTRIES: [(&str, Stage); 5] = [
+    ("lod_2d", Stage::Kernel),
+    ("lod_2d_array", Stage::Kernel),
+    ("lod_3d", Stage::Kernel),
+    ("lod_cube", Stage::Kernel),
+    ("lod_vertex", Stage::Vertex),
+];
 
 /// The instructions of a SPIR-V module: opcode and word offset.
 fn insts(words: &[u32]) -> Vec<(u16, usize)> {
@@ -78,17 +77,9 @@ fn has_constant(a: &FunctionArtifact, bits: u32) -> bool {
         .any(|(o, at)| *o == OP_CONSTANT && w[*at] >> 16 == 4 && w[at + 3] == bits)
 }
 
-fn uses(a: &FunctionArtifact, name: &str) -> u32 {
-    a.strategies.entries.get(name).map_or(0, |u| u.uses)
-}
-
-fn spec_keys(a: &FunctionArtifact) -> Vec<SpecKey> {
-    a.interface.read_keys()
-}
-
-const OP_CONSTANT: u16 = 43;
-const OP_IMAGE_QUERY_LOD: u16 = 105;
-const OP_IMAGE_QUERY_LEVELS: u16 = 106;
+const OP_CONSTANT: u16 = crate::spv::Op::Constant as u16;
+const OP_IMAGE_QUERY_LOD: u16 = crate::spv::Op::ImageQueryLod as u16;
+const OP_IMAGE_QUERY_LEVELS: u16 = crate::spv::Op::ImageQueryLevels as u16;
 
 /// Every kernel compiles and passes L3 on every committed profile, and the vertex function where
 /// the profile lets a vertex function store (it writes its levels to a buffer; elsewhere it is
@@ -96,9 +87,7 @@ const OP_IMAGE_QUERY_LEVELS: u16 = 106;
 /// profile.
 #[test]
 fn every_query_compiles_and_a_depth_query_is_refused_on_every_profile() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     for (stem, p) in committed_profiles().expect("profiles") {
         for entry in KERNELS {
             let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{entry} on {stem}: {e}"));
@@ -134,54 +123,14 @@ fn every_query_compiles_and_a_depth_query_is_refused_on_every_profile() {
     }
 }
 
-/// A runtime sampler's clamped query reads its slot's `SamplerMinLevel` specialization against
-/// the texture's level count, in kernels over every measured texture type and in a vertex
-/// function; it reads no `SamplerState` word.
-#[test]
-fn a_runtime_samplers_query_reads_its_minimum_level_specialization() {
-    let Some(bc) = fixture() else {
-        return;
-    };
-    let p = m3();
-    for (entry, stage) in [
-        ("lod_2d", Stage::Kernel),
-        ("lod_2d_array", Stage::Kernel),
-        ("lod_3d", Stage::Kernel),
-        ("lod_cube", Stage::Kernel),
-        ("lod_vertex", Stage::Vertex),
-    ] {
-        let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{entry}: {e}"));
-        let slot = SlotRef {
-            stage,
-            class: SlotClass::Sampler,
-            index: 0,
-        };
-        let keys = spec_keys(&a);
-        assert!(
-            keys.contains(&SpecKey::SamplerMinLevel(slot)),
-            "{entry}: {keys:?}"
-        );
-        assert!(
-            !keys
-                .iter()
-                .any(|k| matches!(k, SpecKey::SamplerState { .. })),
-            "{entry}: {keys:?}"
-        );
-        assert_eq!(uses(&a, "sampler.query_level"), 2, "{entry}");
-        assert_eq!(count(&a, OP_IMAGE_QUERY_LEVELS), 1, "{entry}");
-    }
-}
-
 /// A constexpr sampler's clamped query is its minimum level as a constant, in sixty-fourths of
 /// its `half` clamp (0.3 reads 19/64; 1.1 reads 70/64; a nearest 2.7 reads level 3; a nearest
-/// 1.5 level 1; 10 is bounded by the last level on the device), with no specialization; without
+/// 1.5 level 1; 10 is bounded by the last level on the device); without
 /// a mip filter or a clamp it is 0, and no level count is queried.
 #[test]
 fn a_constexpr_samplers_query_is_its_minimum_level() {
-    let Some(bc) = fixture() else {
-        return;
-    };
-    let p = m3();
+    let bc = fixture();
+    let p = moltenvk();
     for (entry, level) in [
         ("lod_2d_linear_clamp", Some(19.0 / 64.0)),
         ("lod_2d_nearest_clamp", Some(3.0)),
@@ -192,12 +141,6 @@ fn a_constexpr_samplers_query_is_its_minimum_level() {
         ("lod_2d_linear_open", None),
     ] {
         let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{entry}: {e}"));
-        assert!(
-            !spec_keys(&a)
-                .iter()
-                .any(|k| matches!(k, SpecKey::SamplerMinLevel(_))),
-            "{entry}"
-        );
         match level {
             Some(l) => {
                 let bits = f32::to_bits(l);
@@ -205,6 +148,36 @@ fn a_constexpr_samplers_query_is_its_minimum_level() {
                 assert_eq!(count(&a, OP_IMAGE_QUERY_LEVELS), 1, "{entry}");
             }
             None => assert_eq!(count(&a, OP_IMAGE_QUERY_LEVELS), 0, "{entry}"),
+        }
+    }
+}
+
+/// A runtime sampler's clamped query compiles and passes L3, in kernels over every measured
+/// texture type and in a vertex function: it reads the word of the resource ID its sampler slot
+/// pushes, against the texture's level
+/// count, and asks the device for no level of detail.
+#[test]
+fn a_runtime_samplers_query_reads_its_pushed_word() {
+    let bc = fixture();
+    for stem in QUERY_PROFILES {
+        let p = profile(stem).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        for (entry, stage) in RUNTIME_SAMPLER_ENTRIES {
+            let what = format!("{entry} on {stem}");
+            let (a, plan, _) =
+                compile_kept(&bc, entry, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+            let slot = SlotRef {
+                stage,
+                class: SlotClass::Sampler,
+                index: 0,
+            };
+            assert!(
+                (plan.push.fields.iter()).any(|f| f.field == PushField::SlotGuestBase(slot)),
+                "{what}: the sampler's resource ID is not pushed"
+            );
+            assert_eq!(uses(&a, "sampler.query_level"), 2, "{what}");
+            assert_eq!(count(&a, OP_IMAGE_QUERY_LEVELS), 1, "{what}");
+            assert_eq!(count(&a, OP_IMAGE_QUERY_LOD), 0, "{what}");
         }
     }
 }

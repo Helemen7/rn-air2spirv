@@ -35,12 +35,13 @@ pub(super) fn exec(p: &Prog<'_>, l: &mut Lane, sh: &mut Shared, node: &InstNode)
         t.value_ty(r)
     };
     let v = match &node.inst {
-        // Loading an image variable yields the image (`super::image`).
+        // Loading an image variable yields the image (`super::image`), and loading a sampler the
+        // stateless sampler.
         Inst::Load { ptr, .. }
             if matches!(
                 get(l, *ptr)?,
                 Val::P(Ptr {
-                    root: Root::Image(_),
+                    root: Root::Image(_) | Root::Sampler,
                     ..
                 })
             ) =>
@@ -78,10 +79,14 @@ pub(super) fn exec(p: &Prog<'_>, l: &mut Lane, sh: &mut Shared, node: &InstNode)
             b,
             contract: Contraction::Allowed | Contraction::Forbidden,
         } => binary(p, *op, *a, &*l.get_ref(p, *a)?, &*l.get_ref(p, *b)?)?,
+        // An object's poison moves to the result only where it is selected (SPIR-V's `OpSelect`:
+        // "Components of Object 1 and Object 2 that are poison will not propagate to the result
+        // if they are not selected"); a poison condition is read.
         Inst::Select { cond, t: tv, f } => {
             let c = l.get_ref(p, *cond)?;
             let (x, y) = (l.get_ref(p, *tv)?, l.get_ref(p, *f)?);
             match &*c {
+                Val::Poison => return Err(TrapKind::Poison.err()),
                 Val::S(c) => {
                     if *c != 0 {
                         x.into_owned()
@@ -99,20 +104,6 @@ pub(super) fn exec(p: &Prog<'_>, l: &mut Lane, sh: &mut Shared, node: &InstNode)
                 }
                 Val::P(_) => return Err(malformed("pointer condition")),
             }
-        }
-        // Correctly rounded (`float::fma`, one rounding).
-        Inst::Fma { a, b, c } => {
-            let w = p.t.num_of(*a)?.width;
-            let (va, vb, vc) = (l.get_ref(p, *a)?, l.get_ref(p, *b)?, l.get_ref(p, *c)?);
-            let (xs, ys, zs) = (va.comps()?, vb.comps()?, vc.comps()?);
-            if xs.len() != ys.len() || xs.len() != zs.len() {
-                return Err(malformed("component count mismatch"));
-            }
-            let mut out = Vec::with_capacity(xs.len());
-            for ((x, y), z) in xs.into_iter().zip(ys).zip(zs) {
-                out.push(float::fma(w, x, y, z)?);
-            }
-            Val::from_comps(out)
         }
         Inst::BitFieldInsert {
             base,
@@ -153,11 +144,11 @@ pub(super) fn exec(p: &Prog<'_>, l: &mut Lane, sh: &mut Shared, node: &InstNode)
                 let mut comps = Vec::with_capacity(parts.len());
                 for part in parts.iter() {
                     match &*l.get_ref(p, *part)? {
-                        Val::S(x) => comps.push(*x),
-                        v => comps.extend(v.comps()?),
+                        x @ (Val::S(_) | Val::Poison) => comps.push(x.clone()),
+                        v => comps.extend(v.lanes()?),
                     }
                 }
-                Val::from_comps(comps)
+                Val::from_lanes(comps)
             } else {
                 let mut vals = Vec::with_capacity(parts.len());
                 for part in parts.iter() {
@@ -200,18 +191,31 @@ pub(super) fn exec(p: &Prog<'_>, l: &mut Lane, sh: &mut Shared, node: &InstNode)
             insert(vec, &[k as u32], get(l, *component)?)?
         }
         Inst::VectorShuffle { a, b, components } => {
-            let mut all = l.get_ref(p, *a)?.comps()?;
-            all.extend(l.get_ref(p, *b)?.comps()?);
+            let mut all = l.get_ref(p, *a)?.lanes()?;
+            all.extend(l.get_ref(p, *b)?.lanes()?);
             let mut out = Vec::with_capacity(components.len());
             for c in components.iter() {
                 out.push(
-                    *all.get(*c as usize)
+                    all.get(*c as usize)
+                        .cloned()
                         .ok_or_else(|| malformed("shuffle component"))?,
                 );
             }
-            Val::from_comps(out)
+            Val::from_lanes(out)
         }
         Inst::Undef => t.zero(res_ty()?)?,
+        // An element of an array of samplers (`sched`): a sampler, stateless in the model.
+        Inst::AccessChain { base, .. }
+            if matches!(
+                get(l, *base)?,
+                Val::P(Ptr {
+                    root: Root::Sampler,
+                    ..
+                })
+            ) =>
+        {
+            get(l, *base)?
+        }
         // An element of a descriptor array of images (`sched`): the image bound to it.
         Inst::AccessChain { base, indices, .. }
             if matches!(
@@ -247,7 +251,6 @@ pub(super) fn exec(p: &Prog<'_>, l: &mut Lane, sh: &mut Shared, node: &InstNode)
             Val::P(Ptr {
                 root: Root::Image(k + i as u32),
                 off: 0,
-                ms: None,
             })
         }
         // An element of a descriptor array of buffers (`sched`): the buffer bound to it, then
@@ -290,16 +293,12 @@ pub(super) fn exec(p: &Prog<'_>, l: &mut Lane, sh: &mut Shared, node: &InstNode)
             let mut cur = Ptr {
                 root: Root::Buffer(k + e as u32),
                 off: 0,
-                ms: None,
             };
             for idx in rest.iter() {
                 let n = t.num_of(*idx)?;
                 let raw = get(l, *idx)?.s()?;
-                let (ct, co, cms) = layout::child(t, ty, cur.ms, sext(raw, n.width))?;
-                cur = Ptr {
-                    ms: cms,
-                    ..layout::offset(cur, co)?
-                };
+                let (ct, co) = layout::child(t, ty, sext(raw, n.width))?;
+                cur = layout::offset(cur, co)?;
                 ty = ct;
             }
             Val::P(cur)
@@ -313,11 +312,8 @@ pub(super) fn exec(p: &Prog<'_>, l: &mut Lane, sh: &mut Shared, node: &InstNode)
                 let raw = get(l, *idx)?.s()?;
                 // Indices are signed; a negative one is out of range.
                 let i = sext(raw, n.width);
-                let (ct, co, cms) = layout::child(t, ty, cur.ms, i)?;
-                cur = Ptr {
-                    ms: cms,
-                    ..layout::offset(cur, co)?
-                };
+                let (ct, co) = layout::child(t, ty, i)?;
+                cur = layout::offset(cur, co)?;
                 ty = ct;
             }
             Val::P(cur)
@@ -325,7 +321,7 @@ pub(super) fn exec(p: &Prog<'_>, l: &mut Lane, sh: &mut Shared, node: &InstNode)
         Inst::ArrayLength { ptr, member } => {
             let q = get(l, *ptr)?.ptr()?;
             let (_, block) = t.pointee(t.value_ty(*ptr)?)?;
-            let (rta, moff, _) = layout::child(t, block, None, i64::from(*member))?;
+            let (rta, moff) = layout::child(t, block, i64::from(*member))?;
             let stride = match t.get(rta)? {
                 Type::RuntimeArray {
                     stride: Some(s), ..
@@ -426,8 +422,9 @@ pub(super) fn exec(p: &Prog<'_>, l: &mut Lane, sh: &mut Shared, node: &InstNode)
                 "a collective instruction reached lane evaluation",
             ))
         }
-        Inst::ImageTexelPointer { .. } => return unmodelled(crate::spv::Op::ImageTexelPointer),
-        Inst::SampledImage { .. } => return unmodelled(crate::spv::Op::SampledImage),
+        // The image model reads no sampler state: a sampled image is its image, which `OpImage`
+        // of it yields.
+        Inst::SampledImage { image, .. } => get(l, *image)?,
         // The image half of a loaded combined image sampler is its bound image (`sched`).
         Inst::Image(x) => match get(l, *x)? {
             v @ Val::P(Ptr {
@@ -437,20 +434,12 @@ pub(super) fn exec(p: &Prog<'_>, l: &mut Lane, sh: &mut Shared, node: &InstNode)
             _ => return unmodelled(crate::spv::Op::Image),
         },
         Inst::ImageSample { form, .. } => return unmodelled(form.to_spirv()),
-        Inst::ImageGather { sparse: false, .. } => return unmodelled(crate::spv::Op::ImageGather),
-        Inst::ImageGather { sparse: true, .. } => {
-            return unmodelled(crate::spv::Op::ImageSparseGather)
-        }
-        Inst::ImageDrefGather { sparse: false, .. } => {
-            return unmodelled(crate::spv::Op::ImageDrefGather)
-        }
-        Inst::ImageDrefGather { sparse: true, .. } => {
-            return unmodelled(crate::spv::Op::ImageSparseDrefGather)
-        }
+        Inst::ImageGather { .. } => return unmodelled(crate::spv::Op::ImageGather),
+        Inst::ImageDrefGather { .. } => return unmodelled(crate::spv::Op::ImageDrefGather),
         Inst::ImageFetch { .. }
         | Inst::ImageRead { .. }
-        | Inst::ImageSparseTexelsResident(_)
         | Inst::ImageWrite { .. }
+        | Inst::ImageTexelPointer { .. }
         | Inst::ImageQuery { .. } => match super::image::exec(p, l, sh, &node.inst)? {
             Some(Some(v)) => v,
             Some(None) => return Ok(Flow::Next),
@@ -464,10 +453,11 @@ pub(super) fn exec(p: &Prog<'_>, l: &mut Lane, sh: &mut Shared, node: &InstNode)
         }
         Inst::IsHelperInvocation => return unmodelled(crate::spv::Op::IsHelperInvocationEXT),
         Inst::SetMeshOutputs { .. } => return unmodelled(crate::spv::Op::SetMeshOutputsEXT),
-        Inst::EmitVertex => return unmodelled(crate::spv::Op::EmitVertex),
-        Inst::EndPrimitive => return unmodelled(crate::spv::Op::EndPrimitive),
         // The interpreter has no acceleration structures: it cannot trace a ray.
         Inst::RayQuery(op) => return unmodelled(op.to_spirv()),
+        Inst::ColorAttachmentRead { .. } => {
+            return unmodelled(crate::spv::Op::ColorAttachmentReadEXT)
+        }
     };
     let r = node
         .result
@@ -523,7 +513,6 @@ fn atomic_op(op: AtomicOp, n: Num, old: u64, x: u64) -> IResult<u64> {
         AtomicOp::And => old & x,
         AtomicOp::Or => old | x,
         AtomicOp::Xor => old ^ x,
-        AtomicOp::FAdd => float::add(w, old, x)?,
     })
 }
 
@@ -819,7 +808,7 @@ fn binary(p: &Prog<'_>, op: BinOp, a: Value, va: &Val, vb: &Val) -> IResult<Val>
                 )))
             })
         }
-        B::IAddCarry | B::ISubBorrow | B::UMulExtended | B::SMulExtended => {
+        B::IAddCarry | B::UMulExtended | B::SMulExtended => {
             let w = p.t.num_of(a)?.width;
             let (xs, ys) = (va.comps()?, vb.comps()?);
             let (mut lo, mut hi) = (Vec::new(), Vec::new());
@@ -829,7 +818,6 @@ fn binary(p: &Prog<'_>, op: BinOp, a: Value, va: &Val, vb: &Val) -> IResult<Val>
                         let s = u128::from(x) + u128::from(y);
                         (s as u64 & mask(w), u64::from(s >> w != 0))
                     }
-                    B::ISubBorrow => ((x.wrapping_sub(y)) & mask(w), u64::from(x < y)),
                     B::UMulExtended => {
                         let pr = u128::from(x) * u128::from(y);
                         (pr as u64 & mask(w), (pr >> w) as u64 & mask(w))
@@ -864,7 +852,6 @@ fn convert(p: &Prog<'_>, op: ConvOp, a: Value, va: &Val, res: TypeId) -> IResult
         ConvOp::ConvertUToPtr => Ok(Val::P(Ptr {
             root: Root::Physical,
             off: va.s()?,
-            ms: None,
         })),
         ConvOp::Bitcast => bitcast(p, a, va, res),
         _ => {
@@ -880,12 +867,7 @@ fn numeric(op: ConvOp, from: Num, to: Num, x: u64) -> IResult<u64> {
     match op {
         ConvOp::UConvert => Ok(x & mask(tw)),
         ConvOp::SConvert => Ok(sext(x, fw) as u64 & mask(tw)),
-        // An 8-bit float widens exactly: every value of either encoding is one of every wider
-        // float.
-        ConvOp::FConvert => match from.kind {
-            Kind::Float8 { e5m2 } => float::from_f64(float::fp8_to_f64(x as u8, e5m2), tw),
-            _ => float::from_f64(float::to_f64(x, fw)?, tw),
-        },
+        ConvOp::FConvert => float::from_f64(float::to_f64(x, fw)?, tw),
         ConvOp::ConvertSToF => int_to_float(i128::from(sext(x, fw)), tw),
         ConvOp::ConvertUToF => int_to_float(i128::from(x), tw),
         ConvOp::ConvertFToU | ConvOp::ConvertFToS => {
@@ -981,7 +963,6 @@ fn bitcast(p: &Prog<'_>, a: Value, va: &Val, res: TypeId) -> IResult<Val> {
         return Ok(Val::P(Ptr {
             root: Root::Physical,
             off,
-            ms: None,
         }));
     }
     Ok(Val::from_comps(out))

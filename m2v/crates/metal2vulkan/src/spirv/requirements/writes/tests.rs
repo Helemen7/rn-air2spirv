@@ -1,31 +1,13 @@
 //! [`writes_memory`] on hand-built fragment modules.
 
 use super::writes_memory;
-use crate::bind::status::{StatusBits, StatusWord};
-use crate::pipeline::sym::{
-    PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, Stage, SyntheticBinding,
-};
+use crate::pipeline::sym::{PushField, ResourceSlot, Stage};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::ids::{FuncId, GlobalId, TypeId, Value};
 use crate::spirv::ir::{
-    natural_layout, AtomicOp, BinOp, ConstBits, Constant, ConvOp, Dim, ExecModel, ImageOperands,
-    ImageType, ImageUsage, LayoutRule, MemAccess, Scope, Semantics, StorageClass, TexelMemory,
-    Type, TypedModule,
+    AtomicOp, BinOp, ConstBits, Constant, ConvOp, Dim, ExecModel, ImageOperands, ImageType,
+    ImageUsage, MemAccess, Scope, Semantics, StorageClass, TexelMemory, Type, TypedModule,
 };
-
-/// What a fragment writes beside the status words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Guest {
-    /// Nothing: it loads through a slot's guest base.
-    Reads,
-    /// A store 16 bytes past a slot's guest base, a `uvec2` push member whose address is a
-    /// bitcast, so the trace stops at the bitcast.
-    Stores,
-    /// A store in the miss count's own shape, `ConvertUToPtr(IAdd(load of a u64 push member,
-    /// constant))`, through the push block's `RootTableAddress` member: the trace reaches the push
-    /// block's load, and only the member index tells it from the status address.
-    StoresThroughAnotherAddress,
-}
 
 fn int(b: &mut ModuleBuilder, width: u8) -> TypeId {
     b.ty(Type::Int {
@@ -62,133 +44,8 @@ fn fragment(mut b: ModuleBuilder, main: FuncId) -> TypedModule {
     b.finalize().expect("finalize")
 }
 
-/// A fragment that counts a resident miss as `lower::access::dynamic` does (`ResidentMisses += 1`
-/// and `Status |= RESIDENT_MISS`, relaxed device atomics at a constant offset from the push
-/// block's `ExecutionStatusAddress`), then reads through a slot's guest base and writes as `guest`
-/// says. Its push members follow the kind order: `RootTableAddress`, `ExecutionStatusAddress`, then
-/// the slot's `SlotGuestBase`.
-fn miss_counting(guest: Guest) -> TypedModule {
-    let mut b = ModuleBuilder::new();
-    let u32_ = int(&mut b, 32);
-    let u64_ = int(&mut b, 64);
-    let root = b
-        .push_member(PushField::RootTableAddress, u64_, 0)
-        .expect("root field");
-    let status = b
-        .push_member(PushField::ExecutionStatusAddress, u64_, 8)
-        .expect("status field");
-    let slot = SlotRef {
-        stage: Stage::Fragment,
-        class: SlotClass::Buffer,
-        index: 0,
-    };
-    // `SlotGuestBase` is a `uvec2`, low word first.
-    let uvec2 = b.ty(Type::Vector { elem: u32_, len: 2 }).expect("uvec2");
-    let base = b
-        .push_member(PushField::SlotGuestBase(slot), uvec2, 16)
-        .expect("base field");
-    let push = b.push_global().expect("push block");
-    let void = b.ty(Type::Void).expect("void");
-    let mut f = b.function(void).expect("main");
-    let at = field(&mut f, push, status.index);
-    for (word, op, value) in [
-        (StatusWord::ResidentMisses, AtomicOp::IAdd, 1),
-        (
-            StatusWord::Status,
-            AtomicOp::Or,
-            StatusBits::RESIDENT_MISS.0,
-        ),
-    ] {
-        let off = k(&mut f, u64_, u64::from(word.byte_offset()));
-        let a = f.binary(BinOp::IAdd, at, off).expect("add");
-        let p = f.device_place(a, u32_).expect("place");
-        let v = k(&mut f, u32_, u64::from(value));
-        f.atomic(op, p, Scope::Device, Semantics::RELAXED, v)
-            .expect("atomic");
-    }
-    let words = field(&mut f, push, base.index);
-    let addr = f.convert(ConvOp::Bitcast, words, u64_).expect("address");
-    let sixteen = k(&mut f, u64_, 16);
-    let addr = f.binary(BinOp::IAdd, addr, sixteen).expect("add");
-    let p = f.device_place(addr, u32_).expect("place");
-    let access = MemAccess {
-        aligned: Some(4),
-        ..MemAccess::default()
-    };
-    let v = f.load(p, access).expect("load");
-    match guest {
-        Guest::Reads => {}
-        Guest::Stores => f.store(p, v, access).expect("store"),
-        Guest::StoresThroughAnotherAddress => {
-            let other = field(&mut f, push, root.index);
-            let eight = k(&mut f, u64_, 8);
-            let a = f.binary(BinOp::IAdd, other, eight).expect("add");
-            let q = f.device_place(a, u32_).expect("place");
-            f.store(q, v, access).expect("store");
-        }
-    }
-    f.ret(None).expect("ret");
-    let main = f.finish().expect("finish");
-    fragment(b, main)
-}
-
-/// A fragment whose only write is an atomic on word `Status` of the `Synthetic(ExecutionStatus)`
-/// storage buffer, the status buffer's binding.
-fn status_binding() -> TypedModule {
-    let mut b = ModuleBuilder::new();
-    let u32_ = int(&mut b, 32);
-    let rta = b
-        .ty(Type::RuntimeArray {
-            elem: u32_,
-            stride: Some(4),
-        })
-        .expect("array");
-    let layout = natural_layout(b.types(), LayoutRule::Std430, true, &[rta]).expect("layout");
-    let block = b
-        .ty(Type::Struct {
-            members: [rta].into(),
-            layout: Some(layout),
-        })
-        .expect("block");
-    let slot = ResourceSlot {
-        stage: Stage::Fragment,
-        kind: ResourceKind::Synthetic(SyntheticBinding::ExecutionStatus),
-        index: 0,
-    };
-    let g = b
-        .resource(slot, StorageClass::StorageBuffer, block)
-        .expect("binding");
-    let void = b.ty(Type::Void).expect("void");
-    let mut f = b.function(void).expect("main");
-    let gv = f.module().global_value(g).expect("binding");
-    let zero = k(&mut f, u32_, 0);
-    let word = k(&mut f, u32_, u64::from(StatusWord::Status.index()));
-    let p = f.access_chain(gv, &[zero, word]).expect("word");
-    let bit = k(&mut f, u32_, u64::from(StatusBits::RESIDENT_MISS.0));
-    f.atomic(AtomicOp::Or, p, Scope::Device, Semantics::RELAXED, bit)
-        .expect("atomic");
-    f.ret(None).expect("ret");
-    let main = f.finish().expect("finish");
-    fragment(b, main)
-}
-
-/// The `ExecutionStatus` buffer's words are the product's. A fragment whose only writes are the
-/// resident-miss count's, through the push block's status address, or a status word through the
-/// status binding writes no memory of its own. One that also stores through a slot's guest base (a
-/// `uvec2` push member bitcast to an address, whose trace ends at the bitcast) does, and so does
-/// one that stores in the count's own shape through the push block's other `u64` address,
-/// `RootTableAddress`, whose trace reaches the push block's load and is told from the status
-/// address by its member index alone.
-#[test]
-fn the_status_words_are_not_the_functions_writes() {
-    assert!(!writes_memory(&miss_counting(Guest::Reads)).expect("reads"));
-    assert!(writes_memory(&miss_counting(Guest::Stores)).expect("stores"));
-    assert!(writes_memory(&miss_counting(Guest::StoresThroughAnotherAddress)).expect("root"));
-    assert!(!writes_memory(&status_binding()).expect("binding"));
-}
-
-/// A fragment whose only write is an image write of a `uint` 2D storage image bound as `kind`.
-fn image_write(kind: ResourceKind) -> TypedModule {
+/// A fragment whose only write is an image write of a `uint` 2D storage image.
+fn image_write() -> TypedModule {
     let mut b = ModuleBuilder::new();
     let u32_ = int(&mut b, 32);
     let ty = b
@@ -204,7 +61,7 @@ fn image_write(kind: ResourceKind) -> TypedModule {
         .expect("image");
     let slot = ResourceSlot {
         stage: Stage::Fragment,
-        kind,
+        kind: crate::spirv::testing::heap_image(),
         index: 0,
     };
     let g = b
@@ -234,31 +91,10 @@ fn image_write(kind: ResourceKind) -> TypedModule {
     fragment(b, main)
 }
 
-/// The shader-side stencil's shadow is the product's, so its writes do not make the function run
-/// per sample; a write of another storage image (the function's texture) does.
+/// A write of a texture is the function's.
 #[test]
-fn the_shadow_stencils_writes_are_not_the_functions() {
-    let shadow = ResourceKind::Synthetic(SyntheticBinding::ShadowStencil);
-    assert!(!writes_memory(&image_write(shadow)).expect("shadow"));
-    let imageblock = ResourceKind::Synthetic(SyntheticBinding::Imageblock);
-    assert!(writes_memory(&image_write(imageblock)).expect("another image"));
-}
-
-/// A color's interlocked storage form and an extended-range color's `half` shadow are the
-/// product's, carrying Metal's color attachment write, so their writes are not the function's; a
-/// texture's write is.
-#[test]
-fn a_colors_storage_form_and_half_shadow_writes_are_not_the_functions() {
-    for kind in [
-        ResourceKind::TileAttachment(2),
-        ResourceKind::ExtendedShadow(0),
-    ] {
-        assert!(
-            !writes_memory(&image_write(kind)).expect("color"),
-            "{kind:?}"
-        );
-    }
-    assert!(writes_memory(&image_write(ResourceKind::Texture)).expect("a texture"));
+fn a_textures_write_is_the_functions() {
+    assert!(writes_memory(&image_write(), &[]).expect("a texture"));
 }
 
 /// A module that stores a record at a slot the draw computes: a `vec4` at `address + slot * 32`
@@ -302,11 +138,43 @@ fn record_store(address: PushField) -> TypedModule {
     fragment(b, main)
 }
 
-/// Stores at the push block's `ExecutionStatusAddress` plus an offset that is not a constant are
-/// the product's; the same stores from another `u64` address member (`RootTableAddress`, whose
-/// trace reaches the push block's load) are the function's.
+/// Stores through a pushed `u64` address plus an offset that is not a constant are the function's.
 #[test]
-fn stores_past_the_status_address_are_not_the_functions_writes() {
-    assert!(!writes_memory(&record_store(PushField::ExecutionStatusAddress)).expect("status"));
-    assert!(writes_memory(&record_store(PushField::RootTableAddress)).expect("another address"));
+fn stores_through_a_pushed_address_are_the_functions_writes() {
+    assert!(
+        writes_memory(&record_store(PushField::ArgumentTableAddress), &[]).expect("an address")
+    );
+}
+
+/// The module of a fragment whose only access is an atomic add of 1 to a `u32` 256 bytes past the
+/// push block's one address, and the add's place.
+fn add_past() -> (TypedModule, Value) {
+    let mut b = ModuleBuilder::new();
+    let u32_ = int(&mut b, 32);
+    let u64_ = int(&mut b, 64);
+    let member = b
+        .push_member(PushField::ZeroAddress, u64_, 0)
+        .expect("address field");
+    let push = b.push_global().expect("push block");
+    let void = b.ty(Type::Void).expect("void");
+    let mut f = b.function(void).expect("main");
+    let base = field(&mut f, push, member.index);
+    let offset = k(&mut f, u64_, 256);
+    let at = f.binary(BinOp::IAdd, base, offset).expect("address");
+    let word = f.device_place(at, u32_).expect("place");
+    let one = k(&mut f, u32_, 1);
+    f.atomic(AtomicOp::IAdd, word, Scope::Device, Semantics::RELAXED, one)
+        .expect("add");
+    f.ret(None).expect("ret");
+    let main = f.finish().expect("finish");
+    (fragment(b, main), word)
+}
+
+/// An atomic add is the function's write, but at a place emission named as the device's fence
+/// word's.
+#[test]
+fn the_fence_words_add_is_not_the_functions_write() {
+    let (m, word) = add_past();
+    assert!(writes_memory(&m, &[]).expect("a function's add"));
+    assert!(!writes_memory(&m, &[word]).expect("the fence word"));
 }

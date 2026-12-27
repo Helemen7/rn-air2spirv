@@ -3,21 +3,24 @@
 //! the library's API (`Device::compile_compute_pipeline`, `compile_render_pipeline`, and
 //! `compile_tile_pipeline`).
 //!
-//! Usage: `metal2vulkan <in.metallib|in.air|in.ll> [out.spv] --profile <profile.json> [options]`.
+//! Usage: `metal2vulkan <in.metallib|in.air|in.ll> [out.spv] --profile <profile.json> [options]`,
+//! or `--device <device.json>` in place of `--profile` (a device description, such as a runtime's
+//! compile device).
 //! A success prints a line containing `PASS`. Any failure prints `metal2vulkan: FALLBACK (why)`
 //! and exits with status 2; a failure after the inputs are read also writes a repro bundle
-//! (`METAL2VULKAN_REPRO_DIR`, by default `$TMPDIR/metal2vulkan-repros`). The tool writes no
-//! scratch file: `llvm-as` and `spirv-val` run over pipes.
+//! (`metal2vulkan::repro`; `METAL2VULKAN_REPRO_DIR`, by default `$TMPDIR/metal2vulkan-repros`).
+//! The tool writes no scratch file: `llvm-as` and `spirv-val` run over pipes.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use std::{env, fs};
 
-use metal2vulkan::device::{Device, DeviceDescription, DevicePolicy};
+use metal2vulkan::device::{Device, DeviceDescription};
 use metal2vulkan::error::{DescriptorError, Error, RuntimeInput};
+use metal2vulkan::float16::f32_to_f16_bits;
 use metal2vulkan::library::{
     Function, FunctionConstantValue, FunctionConstantValues, FunctionStage, Library,
 };
@@ -25,28 +28,34 @@ use metal2vulkan::metal::{DataType, PixelFormat};
 use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, ComputePipeline, ComputePipelineDescriptor,
     ComputePipelineMetalInfo, FunctionDescriptor, GraphicsState, PipelineInterface, PipelineLayout,
-    PrecisionNote, Reconvergence, RenderPipeline, RenderPipelineDescriptor, RuntimeDependency,
+    PrecisionNote, RenderPipeline, RenderPipelineDescriptor, RuntimeDependency,
     SpecializationLayout, StageEntries, StageInputDescriptor, StageModule, StageSource,
-    TileRenderPipelineDescriptor, VertexDescriptor, VertexInputState,
+    TessellationDescriptor, TileRenderPipelineDescriptor, VertexDescriptor, VertexInputState,
 };
+use metal2vulkan::repro::{shell_join, ReproBundle, ReproDevice};
 use metal2vulkan::{vk, Budget};
 
 const USAGE: &str =
     "usage: metal2vulkan <in.metallib|in.air|in.ll> [out.spv] --profile <profile.json> [options]";
 
 const HELP: &str = r#"usage: metal2vulkan <in.metallib|in.air|in.ll> [out.spv] --profile <profile.json> [options]
+       metal2vulkan <in.metallib|in.air|in.ll> [out.spv] --device <device.json> [options]
 
 Compiles one pipeline of the input library for the device a Khronos profile describes, and writes
 its SPIR-V. A kernel writes out.spv; a render pipeline writes one module per stage, named by
 inserting the stage before the extension (out.vert.spv, out.frag.spv; a post-tessellation vertex
-function adds out.tesc.spv and out.tese.spv on a device with tessellationShader, and is out.vert.spv
-itself, drawing the tessellator's triangles, on one without). Without out.spv the output is
-<input-without-extension>.vk.spv. A .ll input is assembled with llvm-as (LLVM 21 or newer).
+function adds out.tesc.spv and out.tese.spv, and needs tessellationShader). Without out.spv the
+output is <input-without-extension>.vk.spv. A .ll input is assembled with llvm-as (LLVM 21 or
+newer).
 
 options:
-  --profile FILE           Khronos profiles JSON for the target device (required; the repository's
-                           crates/metal2vulkan-validation/profiles/ holds examples)
+  --profile FILE           Khronos profiles JSON for the target device (this or --device is
+                           required; the repository's crates/metal2vulkan-validation/profiles/
+                           holds examples)
   --profile-name NAME      the profile to read when FILE holds more than one
+  --device FILE            the target device as a description: the JSON form of
+                           metal2vulkan::device::DeviceDescription, {"description": ...}, in
+                           place of --profile (a runtime's compile device)
   --function NAME          the kernel or vertex function (default: the library's only one)
   --fragment NAME          the fragment function of a render pipeline
   --constant ID:TYPE:VALUE function-constant value (repeatable): ID is an index or a name, TYPE a
@@ -56,6 +65,9 @@ options:
                            metal2vulkan::pipeline::StageInputDescriptor)
   --vertex-descriptor FILE a render pipeline's vertex descriptor (the JSON form of
                            metal2vulkan::pipeline::VertexDescriptor)
+  --tessellation FILE      a post-tessellation vertex function's tessellation state (the JSON
+                           form of metal2vulkan::pipeline::TessellationDescriptor; default: none,
+                           which is Metal's default state)
   --color-format I:FORMAT  pixel format of color attachment I (repeatable), a Metal pixel format
                            name (RGBA8Unorm, ...); with a kernel, compiles a tile pipeline
   --depth-format FORMAT    the depth attachment's pixel format
@@ -67,13 +79,38 @@ options:
   --emit-meta FILE         write the pipeline's interface, layout, dependencies, and stages as JSON
   --no-spirv-val           skip spirv-val (by default it runs when found)
   -h, --help               show this help
+  -V, --version            show the crate's version
 "#;
 
 /// The options that name a descriptor file, and the name of its copy in a repro bundle.
-const DESCRIPTOR_FILES: [(&str, &str); 2] = [
+const DESCRIPTOR_FILES: [(&str, &str); 3] = [
     ("--stage-input", "stage-input.json"),
     ("--vertex-descriptor", "vertex-descriptor.json"),
+    ("--tessellation", "tessellation.json"),
 ];
+
+/// The device the command compiles for, as its file reads: a Khronos profiles document
+/// (`--profile`), or a device description (`--device`).
+enum DeviceFile {
+    Profile(String),
+    Device(String),
+}
+
+impl DeviceFile {
+    /// The device file's name in a repro bundle, and the options that name it there.
+    fn bundled(&self) -> (&'static str, [&'static str; 2], &[u8]) {
+        match self {
+            DeviceFile::Profile(json) => (
+                "profile.json",
+                ["--profile", "profile.json"],
+                json.as_bytes(),
+            ),
+            DeviceFile::Device(json) => {
+                ("device.json", ["--device", "device.json"], json.as_bytes())
+            }
+        }
+    }
+}
 
 /// What the command line asks for.
 #[derive(Default)]
@@ -82,11 +119,13 @@ struct Args {
     output: Option<String>,
     profile: Option<String>,
     profile_name: Option<String>,
+    device: Option<String>,
     function: Option<String>,
     fragment: Option<String>,
     constants: Vec<(String, FunctionConstantValue)>,
     stage_input: Option<String>,
     vertex_descriptor: Option<String>,
+    tessellation: Option<String>,
     color_formats: BTreeMap<usize, PixelFormat>,
     depth_format: Option<PixelFormat>,
     stencil_format: Option<PixelFormat>,
@@ -95,8 +134,9 @@ struct Args {
     timeout: Option<Duration>,
     emit_meta: Option<String>,
     spirv_val: bool,
-    /// The options a repro bundle replays: every one but `--profile` and `--emit-meta`, with each
-    /// descriptor file named as the bundle's copy of it ([`DESCRIPTOR_FILES`]).
+    /// The options a repro bundle replays: every one but `--profile`, `--device` and
+    /// `--emit-meta`, with each descriptor file named as the bundle's copy of it
+    /// ([`DESCRIPTOR_FILES`]).
     replay: Vec<String>,
 }
 
@@ -144,40 +184,43 @@ fn main() {
         eprintln!("{USAGE}");
         fail("no input");
     };
-    let Some(profile_path) = args.profile.clone() else {
-        fail(
+    let read = |path: &str| {
+        fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("cannot read {path}: {e}")))
+    };
+    let device_file = match (&args.profile, &args.device) {
+        (Some(profile), None) => DeviceFile::Profile(read(profile)),
+        (None, Some(device)) => {
+            if args.profile_name.is_some() {
+                fail("--profile-name names a profile of --profile's document; --device has none");
+            }
+            DeviceFile::Device(read(device))
+        }
+        (Some(_), Some(_)) => fail("--profile and --device each name the device: give one"),
+        (None, None) => fail(
             "no --profile: name a Khronos profiles JSON for the target device (the repository's \
              crates/metal2vulkan-validation/profiles/ holds examples, and the Vulkan SDK and \
-             vulkaninfo --json produce more)",
-        );
+             vulkaninfo --json produce more), or a device description with --device",
+        ),
     };
     let source = fs::read(&input).unwrap_or_else(|e| fail(&format!("cannot read {input}: {e}")));
-    let profile_json = fs::read_to_string(&profile_path)
-        .unwrap_or_else(|e| fail(&format!("cannot read {profile_path}: {e}")));
     let output = args
         .output
         .clone()
         .unwrap_or_else(|| default_output_path(&input));
-    let descriptors = [&args.stage_input, &args.vertex_descriptor]
-        .into_iter()
-        .zip(DESCRIPTOR_FILES)
-        .filter_map(|(path, (_, name))| Some((path.as_deref()?, name)))
-        .collect::<Vec<_>>();
-    let bundle = Bundle {
-        original: &original,
-        input: &input,
-        source: &source,
-        profile_json: &profile_json,
-        descriptors: &descriptors,
-        output: &output,
-        replay: &args.replay,
-    };
-    match run(&args, &source, &profile_json, &input, &output) {
+    match run(&args, &source, &device_file, &input, &output) {
         Ok(line) => println!("{line}"),
         Err(failure) => {
             if let Some(detail) = &failure.detail {
                 eprintln!("metal2vulkan: {detail}");
             }
+            let bundle = Bundle {
+                original: &original,
+                input: &input,
+                source: &source,
+                device_file: &device_file,
+                args: &args,
+                output: &output,
+            };
             match bundle.write(&failure) {
                 Ok(dir) => eprintln!("metal2vulkan: wrote repro {}", dir.display()),
                 Err(e) => eprintln!("metal2vulkan: repro write failed: {e}"),
@@ -191,15 +234,25 @@ fn main() {
 fn run(
     args: &Args,
     source: &[u8],
-    profile_json: &str,
+    device_file: &DeviceFile,
     input: &str,
     output: &str,
 ) -> Result<String, Failure> {
-    let description =
-        DeviceDescription::from_khronos_json(profile_json, args.profile_name.as_deref())
-            .map_err(|e| Failure::detailed("profile not read", e.to_string()))?;
-    let device = Device::new(description, DevicePolicy::default())
-        .map_err(|e| Failure::detailed("profile refused", e.to_string()))?;
+    let device = match device_file {
+        DeviceFile::Profile(json) => {
+            let description =
+                DeviceDescription::from_khronos_json(json, args.profile_name.as_deref())
+                    .map_err(|e| Failure::detailed("profile not read", e.to_string()))?;
+            Device::from_queries(description)
+                .map_err(|e| Failure::detailed("profile refused", e.to_string()))?
+        }
+        DeviceFile::Device(json) => {
+            let device = ReproDevice::from_json(json)
+                .map_err(|e| Failure::detailed("device not read", e))?;
+            Device::from_queries(device.description)
+                .map_err(|e| Failure::detailed("device refused", e.to_string()))?
+        }
+    };
     let assembled;
     let bitcode: &[u8] = if input.ends_with(".ll") {
         assembled = assemble(source)?;
@@ -270,6 +323,7 @@ fn compile(args: &Args, device: &Device, library: &Library) -> Result<Compiled, 
     let stage = function.info().stage;
     let render_options = args.fragment.is_some()
         || args.vertex_descriptor.is_some()
+        || args.tessellation.is_some()
         || args.depth_format.is_some()
         || args.stencil_format.is_some()
         || args.raster_samples.is_some()
@@ -284,7 +338,7 @@ fn compile(args: &Args, device: &Device, library: &Library) -> Result<Compiled, 
             if render_options {
                 return Err(Failure::new(
                     "a kernel takes no render pipeline option (--fragment, --vertex-descriptor, \
-                     --depth-format, --stencil-format, --raster-samples, \
+                     --tessellation, --depth-format, --stencil-format, --raster-samples, \
                      --vertex-amplification-count)",
                 ));
             }
@@ -339,6 +393,10 @@ fn compile(args: &Args, device: &Device, library: &Library) -> Result<Compiled, 
             }
             descriptor.vertex_descriptor = match &args.vertex_descriptor {
                 Some(path) => Some(read_json::<VertexDescriptor>(path)?),
+                None => None,
+            };
+            descriptor.tessellation = match &args.tessellation {
+                Some(path) => Some(read_json::<TessellationDescriptor>(path)?),
                 None => None,
             };
             for (&index, &format) in &args.color_formats {
@@ -558,22 +616,17 @@ struct Meta<'a> {
     vertex_input: Option<&'a VertexInputState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     graphics: Option<&'a GraphicsState>,
-    variant_bits: u32,
 }
 
 #[derive(serde::Serialize)]
 struct StageMeta<'a> {
     stage: &'static str,
     spirv: &'a str,
-    entry_point: &'a str,
+    entry_point: std::borrow::Cow<'static, str>,
     specialization: &'a SpecializationLayout,
     required_subgroup_size: Option<u32>,
     stage_flags: vk::PipelineShaderStageCreateFlags,
-    reconvergence: Reconvergence,
     precision_notes: &'a [PrecisionNote],
-    /// The constant data the stage reads at its constant-blob binding, as hex.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    constant_blob: Option<String>,
 }
 
 fn write_meta(
@@ -589,13 +642,11 @@ fn write_meta(
         .map(|(stage, spirv)| StageMeta {
             stage: stage_suffix(stage.stage),
             spirv,
-            entry_point: &stage.entry_point,
+            entry_point: stage.entry_point.to_string_lossy(),
             specialization: &stage.specialization,
             required_subgroup_size: stage.required_subgroup_size,
             stage_flags: stage.stage_flags,
-            reconvergence: stage.reconvergence,
             precision_notes: &stage.precision_notes,
-            constant_blob: stage.constant_blob.as_deref().map(hex),
         })
         .collect();
     let profile = hex(&device.profile().fingerprint());
@@ -610,7 +661,6 @@ fn write_meta(
             metal_info: Some(&p.metal_info),
             vertex_input: None,
             graphics: None,
-            variant_bits: p.variant_bits,
         },
         Compiled::Render(p) => Meta {
             kind: "render",
@@ -622,7 +672,6 @@ fn write_meta(
             metal_info: None,
             vertex_input: Some(&p.vertex_input),
             graphics: Some(&p.graphics),
-            variant_bits: p.variant_bits,
         },
     };
     let json = serde_json::to_string_pretty(&meta)
@@ -684,7 +733,11 @@ fn parse_args(args: &[String]) -> Args {
         match arg.as_str() {
             "-h" | "--help" => {
                 print!("{HELP}");
-                print!("{}", metal2vulkan::env_vars::help_text());
+                print!("{}", metal2vulkan::env_vars::HELP);
+                process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("metal2vulkan {}", env!("CARGO_PKG_VERSION"));
                 process::exit(0);
             }
             "--no-spirv-val" => {
@@ -695,6 +748,10 @@ fn parse_args(args: &[String]) -> Args {
             }
             "--profile" => {
                 parsed.profile = Some(value());
+                replayed = false;
+            }
+            "--device" => {
+                parsed.device = Some(value());
                 replayed = false;
             }
             "--profile-name" => parsed.profile_name = Some(value()),
@@ -708,6 +765,7 @@ fn parse_args(args: &[String]) -> Args {
             }
             "--stage-input" => parsed.stage_input = Some(value()),
             "--vertex-descriptor" => parsed.vertex_descriptor = Some(value()),
+            "--tessellation" => parsed.tessellation = Some(value()),
             "--color-format" => {
                 let spec = value();
                 let (index, format) = spec
@@ -886,50 +944,11 @@ impl Scalar {
                 in_range.then(|| (v as u64) & (u64::MAX >> (64 - bits)))
             }
             Scalar::Unsigned(_) => text.parse::<u64>().ok().filter(|&b| fits(b)),
-            Scalar::Half => Some(u64::from(f32_to_f16(text.parse().ok()?))),
+            Scalar::Half => Some(u64::from(f32_to_f16_bits(text.parse().ok()?))),
             Scalar::BFloat => Some(u64::from(f32_to_bf16(text.parse().ok()?))),
             Scalar::Float => Some(u64::from(text.parse::<f32>().ok()?.to_bits())),
         }
     }
-}
-
-/// `value` rounded to the nearest `half` (ties to even), as Metal converts a `float` literal.
-fn f32_to_f16(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exponent = ((bits >> 23) & 0xff) as i32;
-    let mantissa = bits & 0x7f_ffff;
-    if exponent == 0xff {
-        let nan = if mantissa == 0 {
-            0
-        } else {
-            0x200 | (mantissa >> 13) as u16
-        };
-        return sign | 0x7c00 | nan;
-    }
-    let biased = exponent - 127 + 15;
-    if biased >= 0x1f {
-        return sign | 0x7c00;
-    }
-    // A subnormal or zero half keeps the implicit bit in its mantissa.
-    let (significand, shift) = if biased <= 0 {
-        if biased < -10 {
-            return sign;
-        }
-        (mantissa | 0x80_0000, (14 - biased) as u32)
-    } else {
-        ((biased as u32) << 23 | mantissa, 13)
-    };
-    let kept = significand >> shift;
-    let rest = significand & ((1 << shift) - 1);
-    let half = 1 << (shift - 1);
-    // A carry out of the mantissa raises the exponent, up to infinity, as rounding does.
-    let rounded = if rest > half || (rest == half && kept & 1 == 1) {
-        kept + 1
-    } else {
-        kept
-    };
-    sign | rounded as u16
 }
 
 /// `value` rounded to the nearest `bfloat` (ties to even).
@@ -947,60 +966,35 @@ struct Bundle<'a> {
     original: &'a [String],
     input: &'a str,
     source: &'a [u8],
-    profile_json: &'a str,
-    /// Each descriptor file the command named, and the name of its copy.
-    descriptors: &'a [(&'a str, &'a str)],
+    device_file: &'a DeviceFile,
+    args: &'a Args,
     output: &'a str,
-    replay: &'a [String],
 }
 
 impl Bundle<'_> {
-    /// A directory holding the input, the profile, the descriptor files, the command that replays
-    /// the failure on them, and why it failed.
+    /// A bundle (`metal2vulkan::repro`) holding the input, the device file, the descriptor files,
+    /// the command that replays the failure on them, and why it failed, under
+    /// `METAL2VULKAN_REPRO_DIR` or `$TMPDIR/metal2vulkan-repros`.
     fn write(&self, failure: &Failure) -> Result<PathBuf, String> {
         let base = metal2vulkan::env_vars::repro_dir()
             .map(PathBuf::from)
             .unwrap_or_else(|| env::temp_dir().join("metal2vulkan-repros"));
-        fs::create_dir_all(&base).map_err(|e| format!("create {}: {e}", base.display()))?;
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| format!("time before UNIX_EPOCH: {e}"))?
-            .as_nanos();
-        let dir = base.join(format!("metal2vulkan-repro-{}-{stamp}", process::id()));
-        fs::create_dir(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-
-        let input_name = repro_input_name(self.input);
-        let write = |name: &str, bytes: &[u8]| {
-            fs::write(dir.join(name), bytes).map_err(|e| format!("write {name}: {e}"))
-        };
-        write(&input_name, self.source)?;
-        write("profile.json", self.profile_json.as_bytes())?;
-        for (path, name) in self.descriptors {
+        let (device_name, device_options, device_bytes) = self.device_file.bundled();
+        let mut bundle = ReproBundle::new(repro_input_name(self.input), self.source)
+            .file(device_name, device_bytes.to_vec())
+            .options(device_options);
+        let descriptors = [
+            &self.args.stage_input,
+            &self.args.vertex_descriptor,
+            &self.args.tessellation,
+        ];
+        for (path, (_, name)) in descriptors.into_iter().zip(DESCRIPTOR_FILES) {
             // A descriptor file that cannot be read is the failure the bundle records: its replay
             // reads the missing copy and fails the same way.
-            if let Ok(bytes) = fs::read(path) {
-                write(name, &bytes)?;
+            if let Some(bytes) = path.as_deref().and_then(|path| fs::read(path).ok()) {
+                bundle = bundle.file(name, bytes);
             }
         }
-        let options = if self.replay.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", shell_join(self.replay))
-        };
-        write(
-            "repro-command.txt",
-            format!("metal2vulkan {input_name} out.spv --profile profile.json{options}\n")
-                .as_bytes(),
-        )?;
-        write(
-            "repro.sh",
-            format!(
-                "#!/usr/bin/env sh\nset -eu\ncd -- \"$(dirname -- \"$0\")\"\n\
-                 metal2vulkan {input_name} out.spv --profile profile.json{options}\n"
-            )
-            .as_bytes(),
-        )?;
-        make_executable(&dir.join("repro.sh"))?;
         let mut text = format!(
             "why: {}\nsource: {}\noutput: {}\noriginal_command: {}\n",
             failure.why,
@@ -1011,12 +1005,14 @@ impl Bundle<'_> {
         if let Some(detail) = &failure.detail {
             text.push_str("\ndetail:\n");
             text.push_str(detail);
-            if !detail.ends_with('\n') {
-                text.push('\n');
-            }
         }
-        write("failure.txt", text.as_bytes())?;
-        Ok(dir)
+        let bundle = bundle
+            .options(self.args.replay.iter().cloned())
+            .failure(text);
+        bundle
+            .write(&base)
+            .map(|(dir, _)| dir)
+            .map_err(|e| format!("{}: {e}", base.display()))
     }
 }
 
@@ -1025,37 +1021,6 @@ fn repro_input_name(input: &str) -> String {
         Some(ext @ ("air" | "ll" | "metallib")) => format!("input.{ext}"),
         _ => "input.bin".to_string(),
     }
-}
-
-fn shell_join(args: &[String]) -> String {
-    args.iter()
-        .map(|arg| shell_quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn shell_quote(s: &str) -> String {
-    if s.is_empty() {
-        return "''".to_string();
-    }
-    if s.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'='))
-    {
-        return s.to_string();
-    }
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-#[cfg(unix)]
-fn make_executable(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("chmod {}: {e}", path.display()))
-}
-
-#[cfg(not(unix))]
-fn make_executable(_path: &Path) -> Result<(), String> {
-    Ok(())
 }
 
 fn fail(why: &(impl std::fmt::Display + ?Sized)) -> ! {
@@ -1114,23 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn halves_round_to_nearest_even() {
-        for (value, bits) in [
-            (1.0f32, 0x3c00u16),
-            (-2.0, 0xc000),
-            (65504.0, 0x7bff),
-            (65520.0, 0x7c00),
-            (f32::INFINITY, 0x7c00),
-            (5.960_464_5e-8, 0x0001),
-            (2.980_232_2e-8, 0x0000),
-            (1.0 + 1.0 / 2048.0, 0x3c00),
-            (1.0 + 3.0 / 2048.0, 0x3c02),
-            (0.0, 0x0000),
-        ] {
-            assert_eq!(f32_to_f16(value), bits, "{value}");
-        }
-        assert_eq!(f32_to_f16(f32::NAN) & 0x7c00, 0x7c00);
-        assert_ne!(f32_to_f16(f32::NAN) & 0x3ff, 0);
+    fn bfloats_round_to_nearest_even() {
         assert_eq!(f32_to_bf16(1.0), 0x3f80);
         assert_eq!(f32_to_bf16(f32::from_bits(0x3f80_8000)), 0x3f80);
         assert_eq!(f32_to_bf16(f32::from_bits(0x3f81_8000)), 0x3f82);

@@ -5,66 +5,36 @@
 //!   moves as its bits whichever way the pointer is formed: through a `getelementptr` that indexes
 //!   each level itself (its own operands are the chain's indices), a pointer to a row indexed
 //!   again, a `float *` carried across the rows (a flattened index), or the pointer's own index
-//!   over the rows. The first and the last line up; the other two recover their indices from the
-//!   offset, and every enclosing array level is recovered with them.
-//! - An out-of-range dynamic index, from a buffer (past the end, and -1), on a load and a store of
-//!   a threadgroup object and a load of a constant object, reaches its level's last element: a load
-//!   reads it and a store writes it. On a typed alloca the access is checked: the load reads zero
-//!   and the store is dropped. The neighbouring object is untouched, and an in-range index on each
-//!   kind reads every element as stored.
+//!   over the rows. The object is flat: each access's one index is its GEP's own operands where
+//!   the GEP's base lies at a constant offset, and the row pointer indexed again recovers it from
+//!   the offset.
+//! - An out-of-range dynamic index, from a buffer (past the end, and -1), on a load of a constant
+//!   object reaches its level's last element. On a typed alloca the access is checked: the load
+//!   reads zero and the store is dropped. The neighbouring object is untouched, and an in-range
+//!   index on each kind reads every element as stored. A threadgroup object some access indexes
+//!   dynamically is flat, its one level its leaves (`memory::plan::FlatShared`).
 //! - The tiled matrix product of a kernel's two `float[16][16]` threadgroup tiles, every access
 //!   lined up, answers the CPU's fused multiply-adds in the kernel's order bit for bit.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::device::profile::DeviceProfile;
-use crate::device::DevicePolicy;
 use crate::lower::access::local::{LocalStrategy, TypedAccess};
 use crate::lower::access::AccessStrategy;
 use crate::lower::select::Plan;
 use crate::lower::strategy::Strategy;
-use crate::pipeline::interface::PushLoc;
-use crate::pipeline::sym::{Axis, PushField, ResourceKind, ResourceSlot, SpecKey, Stage};
 use crate::pipeline::testing::{
-    compile, link_and_validate, llvm_assemble, profile, typed_module, AssembleError,
+    buffer_slot, check_l3, llvm_assemble, llvm_assemble_text, profile, typed_module, DATALAYOUT,
 };
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
 use crate::spirv::ir::TypedModule;
 
-const PROFILES: [&str; 3] = ["moltenvk-m3", "vk12-floor", "lavapipe"];
+const PROFILES: [&str; 3] = ["moltenvk-m3", "runtime-floor", "lavapipe"];
 
-const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
-
-fn p(stem: &str) -> DeviceProfile {
-    profile(stem, DevicePolicy::default()).expect("profile")
-}
-
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+fn assemble(body: &str) -> Vec<u8> {
     let text = format!(
         "target datalayout = \"{DATALAYOUT}\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n{body}"
     );
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-typed-clamp-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, &text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
+    llvm_assemble_text(&text)
 }
 
 /// The metadata of kernel `name(out, inp, t)`: two read-write `uint` buffers and the thread's
@@ -88,46 +58,35 @@ fn kernel_md(name: &str) -> String {
     )
 }
 
-fn slot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
-    }
-}
-
 /// `threads` threads along x (`local` the workgroup's shape), and buffer `i` holding `bufs[i]`.
 /// Zero push bytes: each buffer is bound at its start, and a dispatch region (a kernel that reads
 /// its grid position) is one region at the grid's origin.
 fn resources(plan: &Plan, local: (u64, u64), bufs: &[Vec<u32>]) -> Resources {
     let mut s = BTreeMap::new();
-    s.insert(SpecKey::LocalSize(Axis::X), local.0);
-    s.insert(SpecKey::LocalSize(Axis::Y), local.1);
-    s.insert(SpecKey::LocalSize(Axis::Z), 1);
-    s.insert(SpecKey::FlatLocalSize, local.0 * local.1);
-    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        match (f.field, f.loc) {
-            (PushField::SlotBindOffset(_), PushLoc::Push { offset }) => {
-                push[offset as usize..offset as usize + 4].fill(0)
-            }
-            (PushField::DispatchRegion, PushLoc::Push { .. }) => {}
-            other => panic!("unexpected push field {other:?}"),
-        }
-    }
-    Resources {
-        buffers: bufs
-            .iter()
-            .enumerate()
-            .map(|(i, b)| Buffer {
-                slot: Some(slot(i as u32)),
-                address: None,
-                bytes: b.iter().flat_map(|w| w.to_le_bytes()).collect(),
-            })
-            .collect(),
-        push,
-        spec: s,
-    }
+    let side = |v: u64| u32::try_from(v).expect("a threadgroup side");
+    s.extend(crate::pipeline::threadgroup_constants([
+        side(local.0),
+        side(local.1),
+        1,
+    ]));
+    let push = super::identity_harness::push_block(plan, super::identity_harness::no_region);
+    super::identity_harness::bind_plan(
+        plan,
+        Resources {
+            buffers: bufs
+                .iter()
+                .enumerate()
+                .map(|(i, b)| Buffer {
+                    slot: Some(buffer_slot(i as u32)),
+                    address: None,
+                    bytes: b.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                })
+                .collect(),
+            push,
+            spec: s,
+        },
+        &BTreeMap::new(),
+    )
 }
 
 /// Buffer `index`'s words after a run in both scheduling orders (which must agree).
@@ -151,11 +110,6 @@ fn run_both(m: &TypedModule, res: &Resources, index: usize) -> Vec<u32> {
     }
     assert_eq!(outs[0], outs[1], "scheduling orders disagree");
     outs.swap_remove(0)
-}
-
-fn l3(bc: &[u8], entry: &str, prof: &DeviceProfile, what: &str) {
-    let a = compile(bc, entry, prof).unwrap_or_else(|e| panic!("{what}: compile: {e}"));
-    link_and_validate(&a, prof).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
 }
 
 /// The plan's typed loads and stores.
@@ -220,46 +174,42 @@ define void @{name}(ptr addrspace(1) %out, ptr addrspace(1) %inp, i32 %t) {{
 }
 
 /// Every in-range element of a `float[8][8]` threadgroup object moves as its bits whichever way
-/// the read's pointer is formed; the indices line up where the GEP indexes each level itself
-/// (its own levels, or the pointer's index over the rows), and are recovered from the offset for a
-/// row pointer indexed again and for a flattened `float *` index that crosses the rows.
+/// the read's pointer is formed: the GEP indexing each level itself (its own levels, or the
+/// pointer's index over the rows), a row pointer indexed again, or a flattened `float *` index
+/// that crosses the rows. The object is flat, so each access is one index over its 64 leaves: the
+/// GEP's own operands where its base lies at a constant offset (the constant-stride sum, or the
+/// one operand), and recovered from the pointer's offset for the row pointer indexed again.
 #[test]
 fn every_in_range_element_moves_as_its_bits_however_the_pointer_is_formed() {
-    // (name, the read's pointer `%q` to a[x][y], whether the read's indices line up)
+    // (name, the read's pointer `%q` to a[x][y])
     let reads = [
         (
             "lined",
             "  %q = getelementptr inbounds [8 x [8 x float]], ptr addrspace(3) @a, i64 0, i64 %xi, i64 %yi",
-            true,
         ),
         (
             "rows",
             "  %q = getelementptr inbounds [8 x float], ptr addrspace(3) @a, i64 %xi, i64 %yi",
-            true,
         ),
         (
             "row_pointer",
             "  %row = getelementptr inbounds [8 x [8 x float]], ptr addrspace(3) @a, i64 0, i64 %xi\n  \
              %q = getelementptr inbounds [8 x float], ptr addrspace(3) %row, i64 0, i64 %yi",
-            false,
         ),
         (
             "flattened",
             "  %f = shl i32 %x, 3\n  %fi = add i32 %f, %y\n  %fz = zext i32 %fi to i64\n  \
              %q = getelementptr inbounds float, ptr addrspace(3) @a, i64 %fz",
-            false,
         ),
     ];
     let inp: Vec<u32> = (0..64).map(word).collect();
     let want: Vec<u32> = (0..64u32).map(|t| word((t % 8) * 8 + t / 8)).collect();
-    for (name, read, lined) in reads {
-        let Some(bc) = assemble(name, &transposed(name, read)) else {
-            return;
-        };
+    for (name, read) in reads {
+        let bc = assemble(&transposed(name, read));
         for stem in PROFILES {
-            let prof = p(stem);
+            let prof = profile(stem).expect("profile");
             let what = format!("{name} on {stem}");
-            l3(&bc, name, &prof, &what);
+            check_l3(&bc, name, &prof, &what);
             let (plan, m) = typed_module(&bc, name, &prof).expect("module");
             let local = &plan.families.access.local;
             assert_eq!(local.tg, None, "{what}: no arena");
@@ -267,10 +217,22 @@ fn every_in_range_element_moves_as_its_bits_however_the_pointer_is_formed() {
             let accesses = typed_accesses(&plan);
             assert_eq!(accesses.len(), 2, "{what}");
             for (op, a) in accesses {
-                assert!(a.clamped, "{what}: {op}");
-                assert_eq!(a.path.dynamic().count(), 2, "{what}: {op}: both levels");
-                let lined_up = op == "store" || lined;
-                assert_eq!(a.indices.is_some(), lined_up, "{what}: {op}");
+                assert!(a.sunk(), "{what}: {op}");
+                assert_eq!(a.path.dynamic().count(), 1, "{what}: {op}: the leaves");
+                assert!(
+                    a.indices.is_none(),
+                    "{what}: {op}: one level, not the nested ones"
+                );
+                // The row pointer's read is indexed again from a GEP whose base is not at a
+                // constant offset: its leaf is recovered from the offset. Every other access's
+                // leaf is its GEP's own operands.
+                let recovered = name == "row_pointer" && op == "load";
+                assert_eq!(
+                    a.flat_index.is_none(),
+                    recovered,
+                    "{what}: {op}: {:?}",
+                    a.flat_index
+                );
             }
             let res = resources(&plan, (64, 1), &[vec![0; 64], inp.clone()]);
             assert_eq!(run_both(&m, &res, 0), want, "{what}");
@@ -282,12 +244,10 @@ fn every_in_range_element_moves_as_its_bits_however_the_pointer_is_formed() {
 /// out-of-range load, `out[64 + t]` element `t % 8` of the first object, `out[128 + t]` of the
 /// second (`inp[0]` the store's index, `inp[1]` the load's).
 fn contained_answers(stem: &str, name: &str, text: &str, objects: usize, writes: bool) -> Vec<u32> {
-    let Some(bc) = assemble(name, text) else {
-        return Vec::new();
-    };
-    let prof = p(stem);
+    let bc = assemble(text);
+    let prof = profile(stem).expect("profile");
     let what = format!("{name} on {stem}");
-    l3(&bc, name, &prof, &what);
+    check_l3(&bc, name, &prof, &what);
     let (plan, m) = typed_module(&bc, name, &prof).expect("module");
     let local = &plan.families.access.local;
     assert_eq!(local.typed.len(), objects, "{what}: typed objects");
@@ -296,11 +256,6 @@ fn contained_answers(stem: &str, name: &str, text: &str, objects: usize, writes:
         accesses.iter().any(|(op, _)| *op == "store") == writes,
         "{what}"
     );
-    for (op, a) in &accesses {
-        if a.path.dynamic().count() > 0 {
-            assert!(a.clamped, "{what}: {op}");
-        }
-    }
     // Index -1 for the store and 1000 for the load: both past the end, one a huge unsigned.
     let res = resources(&plan, (64, 1), &[vec![0; 192], vec![u32::MAX, 1000]]);
     run_both(&m, &res, 0)
@@ -338,51 +293,12 @@ const FIRST: u32 = 0x4100_0000;
 const SECOND: u32 = 0x4200_0000;
 const STORED: u32 = 0x4300_0000;
 
-/// An out-of-range dynamic index never leaves its object. A threadgroup object's load and store,
-/// and a constant object's load, reach the level's last element; a typed alloca's are checked, the
-/// load reading zero and the store dropped, so the alloca's last element keeps its value. The
-/// neighbouring object keeps its elements, and every in-range element reads back as stored.
+/// An out-of-range dynamic index never leaves its object. A constant object's load reaches the
+/// level's last element; a typed alloca's are checked, the load reading zero and the store dropped,
+/// so the alloca's last element keeps its value. The neighbouring object keeps its elements, and
+/// every in-range element reads back as stored.
 #[test]
 fn an_out_of_range_index_stays_inside_its_object() {
-    // Threadgroup objects: threads 0..7 fill both, thread 0 stores out of range after a barrier.
-    let threadgroup = format!(
-        r#"@ga = internal addrspace(3) global [8 x float] undef, align 4
-@gb = internal addrspace(3) global [8 x float] undef, align 4
-
-define void @tg(ptr addrspace(1) %out, ptr addrspace(1) %inp, i32 %t) {{
-entry:
-  %pa = getelementptr inbounds [8 x float], ptr addrspace(3) @ga, i64 0, i64 0
-  %pb = getelementptr inbounds [8 x float], ptr addrspace(3) @gb, i64 0, i64 0
-  %k = and i32 %t, 7
-  %ki = zext i32 %k to i64
-  %wa = add i32 %k, FIRST
-  %fa = bitcast i32 %wa to float
-  %qa = getelementptr inbounds [8 x float], ptr addrspace(3) @ga, i64 0, i64 %ki
-  store float %fa, ptr addrspace(3) %qa, align 4
-  %wb = add i32 %k, SECOND
-  %fb = bitcast i32 %wb to float
-  %qb = getelementptr inbounds [8 x float], ptr addrspace(3) @gb, i64 0, i64 %ki
-  store float %fb, ptr addrspace(3) %qb, align 4
-  tail call void @air.wg.barrier(i32 2, i32 1)
-  %first = icmp eq i32 %t, 0
-  br i1 %first, label %st, label %join
-st:
-  %s0 = load i32, ptr addrspace(1) %inp, align 4
-  %s0i = sext i32 %s0 to i64
-  %ps = getelementptr inbounds [8 x float], ptr addrspace(3) @ga, i64 0, i64 %s0i
-  store float bitcast (i32 STORED to float), ptr addrspace(3) %ps, align 4
-  br label %join
-join:
-  tail call void @air.wg.barrier(i32 2, i32 1)
-{tail}}}
-
-{md}"#,
-        tail = CONTAINED_TAIL.replace("ADDR", "addrspace(3)"),
-        md = kernel_md("tg")
-    )
-    .replace("FIRST", &FIRST.to_string())
-    .replace("SECOND", &SECOND.to_string())
-    .replace("STORED", &STORED.to_string());
     // Two typed allocas of the thread's own, filled by constant-index stores.
     let mut fill = String::new();
     for k in 0..8 {
@@ -440,7 +356,6 @@ entry:
     );
     for stem in PROFILES {
         for (name, text, objects, writes, checked) in [
-            ("tg", &threadgroup, 2, true, false),
             ("al", &alloca, 2, true, true),
             ("co", &constant, 2, false, false),
         ] {
@@ -448,14 +363,9 @@ entry:
             if got.is_empty() {
                 return;
             }
-            // A clamped out-of-range store wrote the first object's last element, which the
-            // clamped out-of-range load reads; a checked store was dropped and a checked load read
-            // zero. The second object is untouched.
-            let last = if writes && !checked {
-                STORED
-            } else {
-                FIRST + 7
-            };
+            // A checked store was dropped and a checked load read zero; a clamped out-of-range
+            // load reads the first object's last element. The second object is untouched.
+            let last = FIRST + 7;
             let loaded = if checked { 0 } else { last };
             let mut want: Vec<u32> = (0..64).map(|_| loaded).collect();
             want.extend((0..64u32).map(|t| if t % 8 == 7 { last } else { FIRST + t % 8 }));
@@ -475,16 +385,8 @@ entry:
 /// past the array changes, and each thread's last word is `0xF0000000 | t`.
 #[test]
 fn a_store_past_a_thread_local_array_changes_none_of_its_words() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/fixtures/public/engine/ob2_sized_array.ll");
-    let bc = match llvm_assemble(&path) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected ob2_sized_array: {why}"),
-    };
+    let path = metal2vulkan_devtools::engine_dir().join("ob2_sized_array.ll");
+    let bc = llvm_assemble(&path);
     let loads: [i32; 8] = [0, 1, 2, 3, 4, 11, -1, -4];
     let stores: [i32; 8] = [2, 3, 4, 11, -1, -4, 7, 0];
     let idx: Vec<u32> = loads.iter().chain(&stores).map(|&i| i as u32).collect();
@@ -500,9 +402,9 @@ fn a_store_past_a_thread_local_array_changes_none_of_its_words() {
         want.extend(&array);
         want.extend([0, 0, 0xF000_0000 | t]);
     }
-    for stem in ["amd-780m-radv", "lavapipe", "moltenvk-m3", "vk12-floor"] {
-        let prof = p(stem);
-        l3(&bc, "ob2_sized_array", &prof, stem);
+    for stem in ["amd-780m-radv", "lavapipe", "moltenvk-m3", "runtime-floor"] {
+        let prof = profile(stem).expect("profile");
+        check_l3(&bc, "ob2_sized_array", &prof, stem);
         let (plan, m) = typed_module(&bc, "ob2_sized_array", &prof).expect("module");
         assert!(
             typed_accesses(&plan)
@@ -596,13 +498,12 @@ done:
     .to_string()
 }
 
-/// The tiled matrix product's tiles are typed objects whose every access lines up, and its block
-/// is the CPU's fused multiply-adds in the kernel's order, bit for bit.
+/// The tiled matrix product's tiles are flat typed objects, every access one index over the
+/// tile's leaves, and its block is the CPU's fused multiply-adds in the kernel's order, bit for
+/// bit.
 #[test]
 fn a_tiled_matrix_product_through_typed_tiles_is_exact() {
-    let Some(bc) = assemble("mm", &matmul()) else {
-        return;
-    };
+    let bc = assemble(&matmul());
     let n = MATMUL_N;
     // Values whose products round: the low mantissa bits vary.
     let value = |i: usize, salt: u32| {
@@ -623,8 +524,8 @@ fn a_tiled_matrix_product_through_typed_tiles_is_exact() {
     }
     let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
     for stem in PROFILES {
-        let prof = p(stem);
-        l3(&bc, "mm", &prof, stem);
+        let prof = profile(stem).expect("profile");
+        check_l3(&bc, "mm", &prof, stem);
         let (plan, m) = typed_module(&bc, "mm", &prof).expect("module");
         let local = &plan.families.access.local;
         assert_eq!(local.tg, None, "{stem}: no arena");
@@ -632,7 +533,8 @@ fn a_tiled_matrix_product_through_typed_tiles_is_exact() {
         let accesses = typed_accesses(&plan);
         assert_eq!(accesses.len(), 4, "{stem}");
         for (op, a) in accesses {
-            assert!(a.indices.is_some(), "{stem}: every {op} lines up");
+            assert!(a.sunk(), "{stem}: {op}");
+            assert_eq!(a.path.dynamic().count(), 1, "{stem}: {op}: the leaves");
         }
         let res = resources(&plan, (16, 16), &[bits(&a), bits(&b), vec![0; n * n]]);
         assert_eq!(run_both(&m, &res, 2), want, "{stem}");

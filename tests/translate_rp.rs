@@ -7,6 +7,7 @@ use rn_air2spirv::{rn_air_kernel_info, rn_air_render_state, rn_air_translate_sta
 use std::ffi::{CStr, CString};
 
 #[test]
+#[ignore = "requires METALLIB/AIR_ENTRY pointing at an external .metallib file"]
 fn rp_translation() {
     let path = std::env::var("METALLIB").expect("set METALLIB");
     let want = std::env::var("AIR_ENTRY").expect("set AIR_ENTRY");

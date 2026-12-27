@@ -9,7 +9,7 @@
 //! | `Code(b)` | [`CodeEmitter::block`] (the block's instructions, demotion loads/stores included) |
 //! | `If(c, a, b)` | `if_` on [`CodeEmitter::cond`]; an empty `b` is the header's edge to the merge, both empty drop the `If` |
 //! | `Switch` | `switch_` on [`CodeEmitter::selector`], one arm per target, the default arm last |
-//! | `Dispatch(sel, arms)` | `switch_` on the loaded selector: case `i` is `arms[i]`, the last arm is the default (a single arm is inlined) |
+//! | `Dispatch(sel, arms)` | `switch_` on the loaded selector: case `i` is `arms[i]`, the last arm is the default (a single arm is inlined); past [`DISPATCH_WAYS`] arms, a switch over runs of them, each its own switch |
 //! | `Loop(body)` | `loop_`, whose `exit_sel` is the selector of the `Dispatch` that follows the loop |
 //! | `Break` / `Continue` | `break_` / `continue_` of the innermost loop |
 //! | `SetSel` / `SetPending` | a store of the constant |
@@ -29,19 +29,21 @@
 //! variable, `pending` among them. `pending` is set to `0` (no jump pending) in the entry block
 //! before the first statement. Each demoted value and each phi gets a `Function` variable of the
 //! type [`CodeEmitter::var_type`] gives its `DemoteTy`; the emitter receives them all through
-//! [`CodeEmitter::bind`] and emits the loads and stores itself.
+//! [`CodeEmitter::bind`] and emits the loads and stores itself. In a walk that is not
+//! predicated, the demoted values' and the phis' variables are marked `LocalVar::trip_local`,
+//! which lets `spirv::carry` end their values at the top of each loop trip.
 
-use crate::air::ir::{BlockId, ValueId};
+use crate::air::ir::{BlockId, InstId, ValueId};
 use crate::budget::{Growth, Meter, CONSTRUCT_NESTING};
-use crate::error::{Error, Feature, InternalError, InternalKind, Limit, Unsupported};
+use crate::error::{invariant, Error, Feature, Limit, Unsupported};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopCtx, LoopFn, LoopSpec};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::{BResult, BuildError, ControlRule};
 use crate::spirv::ids::{DemoteTy, TypeId, Value, VarId};
-use crate::spirv::ir::{BinOp, ConstBits, Constant, MemAccess, Type, Unrolling};
+use crate::spirv::ir::{BinOp, MemAccess, Unrolling};
 
 use super::cfg::SelVar;
-use super::tree::{Stmt, StmtId, StructTree, Structured};
+use super::tree::{dispatch_switches, Stmt, StmtId, StructTree, Structured, DISPATCH_WAYS};
 
 /// What P8 needs from lowering. `lower::Emitter` implements it from the `Plan`; the value
 /// environment is the emitter's own.
@@ -55,7 +57,14 @@ pub trait CodeEmitter {
     /// loads of the demoted values it uses and phi variables it reads (once, at its top), the
     /// stores of the demoted values it defines, and the parallel copy into the incoming variables
     /// of its successors' phis. It may open builder-closed constructs and must leave a block open.
-    fn block(&mut self, b: BlockId, fb: &mut FunctionBuilder<'_>) -> BResult<()>;
+    /// It counts each instruction of `b` it emits on `poll` ([`Poll::count`]), so a long block's
+    /// code is charged while it grows.
+    fn block(
+        &mut self,
+        b: BlockId,
+        fb: &mut FunctionBuilder<'_>,
+        poll: &mut Poll<'_>,
+    ) -> BResult<()>;
     /// The `bool` value of branch condition `v`, in the open block.
     fn cond(&mut self, v: ValueId, fb: &mut FunctionBuilder<'_>) -> BResult<Value>;
     /// A 32-bit integer for switch selector `v`, in the open block: for every case literal `l` of
@@ -97,19 +106,44 @@ pub trait CodeEmitter {
         false
     }
 
-    /// Emit block `b` like [`CodeEmitter::block`] where some invocations executing it may not be
-    /// live (`live`, the loaded per-invocation flag): every instruction but a synchronization
-    /// runs only where `live` holds, and each synchronization runs everywhere with `live` as the
+    /// The segments of block `b`, in order: what stands before each of its synchronizations, and
+    /// what stands after the last.
+    fn segments(&self, _b: BlockId) -> BResult<Vec<Segment>> {
+        Err(BuildError::Control(ControlRule::NoCurrentBlock))
+    }
+
+    /// Emit segment `s` in the open block, which only live invocations execute. What it binds
+    /// dominates the segments after it under the same guard.
+    fn segment(
+        &mut self,
+        _s: &Segment,
+        _fb: &mut FunctionBuilder<'_>,
+        _poll: &mut Poll<'_>,
+    ) -> BResult<()> {
+        Err(BuildError::Control(ControlRule::NoCurrentBlock))
+    }
+
+    /// Emit the synchronization that ends segment `s`, which every invocation executes, `live` the
     /// invocation's active flag (in a [`CodeEmitter::uniform_block`], where every invocation is
     /// live or none is, every invocation takes part as active). It leaves a block open.
-    fn block_live(
+    fn sync(
         &mut self,
-        b: BlockId,
-        _live: Option<Value>,
-        fb: &mut FunctionBuilder<'_>,
+        _s: &Segment,
+        _live: Value,
+        _fb: &mut FunctionBuilder<'_>,
+        _poll: &mut Poll<'_>,
     ) -> BResult<()> {
-        self.block(b, fb)
+        Err(BuildError::Control(ControlRule::NoCurrentBlock))
     }
+
+    /// What is bound at a point outside a guard, for [`CodeEmitter::unwind`].
+    fn mark(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    /// Forget what was bound since `mark`: a guard was closed, and what it bound does not dominate
+    /// what follows.
+    fn unwind(&mut self, _mark: (usize, usize), _fb: &FunctionBuilder<'_>) {}
 
     /// Whether `live` holds for some invocation of the workgroup: a workgroup-uniform `bool`,
     /// computed with workgroup barriers in workgroup-uniform control flow.
@@ -120,6 +154,21 @@ pub trait CodeEmitter {
     /// Forget the values bound since the last block opened: the walk continues after a
     /// construct, where they do not dominate.
     fn forget(&mut self) {}
+}
+
+/// A stretch of a block without a synchronization ([`CodeEmitter::segments`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segment {
+    pub block: BlockId,
+    /// Its instructions: from the first up to the second, which is the synchronization that ends
+    /// it (`sync`) or one past the block's last.
+    pub insts: (InstId, InstId),
+    /// The block's first.
+    pub first: bool,
+    /// A synchronization ends it; else it is the block's last.
+    pub sync: bool,
+    /// Nothing is emitted for it.
+    pub empty: bool,
 }
 
 /// The `Function` variables P8 allocates for a [`Structured`].
@@ -162,16 +211,13 @@ fn lookup(index: &[(ValueId, VarId)], v: ValueId) -> Option<VarId> {
         .map(|(_, var)| *var)
 }
 
-fn invariant(detail: impl Into<String>) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
-}
-
-/// Whether `s` opens a builder construct when emitted (a nesting level of the recursion).
-fn is_construct(s: &Stmt) -> bool {
+/// The builder constructs `s` nests its children in when emitted (nesting levels of the
+/// recursion).
+fn constructs(s: &Stmt) -> u32 {
     match s {
-        Stmt::If { .. } | Stmt::Switch { .. } | Stmt::Loop { .. } | Stmt::GuardPending(_) => true,
-        Stmt::Dispatch { arms, .. } => arms.len() > 1,
-        _ => false,
+        Stmt::If { .. } | Stmt::Switch { .. } | Stmt::Loop { .. } | Stmt::GuardPending(_) => 1,
+        Stmt::Dispatch { arms, .. } => dispatch_switches(arms.len()).0,
+        _ => 0,
     }
 }
 
@@ -218,7 +264,7 @@ fn check_tree(s: &Structured, meter: &mut Meter) -> Result<(), Error> {
                 _ => {}
             }
             let d = depth.get(id.index()).copied().unwrap_or(0);
-            let inner = d.saturating_add(u32::from(is_construct(st)));
+            let inner = d.saturating_add(constructs(st));
             if u64::from(inner) > CONSTRUCT_NESTING {
                 return Err(Error::LimitExceeded(Limit::ConstructNesting));
             }
@@ -235,9 +281,11 @@ fn check_tree(s: &Structured, meter: &mut Meter) -> Result<(), Error> {
 }
 
 /// P8: emit `s` into `fb`, whose entry block is open and empty, through `c`. On success no block
-/// is open; the caller finishes the function. The builder's growth is charged to `meter` after
-/// each block's code, so an oversized module is refused while it grows, and returned when the
-/// walk ends: the caller owns the builder and charges what it holds. A refusal from the pre-pass
+/// is open; the caller finishes the function. The builder's growth past what the caller has
+/// charged (its footprint when `emit` is called) is charged to `meter` once the variables are
+/// allocated, after each block's code and inside it ([`Poll`]), so an oversized module is refused
+/// while it grows, and returned when the walk ends: the caller owns the builder and charges what
+/// it holds. A refusal from the pre-pass
 /// (`Limit:: ConstructNesting`, `Unsupported`) leaves `fb` untouched; a builder error aborts the
 /// function (the builder is not rolled back).
 pub fn emit(
@@ -247,6 +295,7 @@ pub fn emit(
     meter: &mut Meter,
 ) -> Result<StructVars, Error> {
     check_tree(s, meter)?;
+    let start = fb.module().footprint();
     let vars = allocate(s, fb, c)?;
     // A walk that is not predicated runs each invocation's trips of a loop as the source does, so
     // no trip reads a value an earlier one left in a demoted value's or a phi's variable where
@@ -259,33 +308,27 @@ pub fn emit(
     }
     c.bind(&vars)?;
     let u32_ty = u32_type(fb.module())?;
-    // The builder's growth during this walk is charged after each block's code and returned when
-    // the walk ends: the builder is the caller's, who charges what it holds.
-    let start = fb.module().footprint();
-    let growth = Growth::from_charged(start);
+    // The builder's growth during this walk, its variables first, is charged as it grows and
+    // returned when the walk ends: the builder is the caller's, who charges what it holds.
     let mut cx = Cx {
         tree: &s.tree,
         c,
         vars: &vars,
         u32_ty,
-        meter,
-        growth,
-        fault: None,
+        poll: Poll {
+            meter,
+            growth: Growth::from_charged(start),
+            since: 0,
+            fault: None,
+        },
     };
-    if let Some(p) = vars.pending {
-        let zero = cx.konst(fb, 0)?;
-        let ptr = fb.var_ptr(p)?;
-        fb.store(ptr, zero, MemAccess::default())?;
-    }
-    let walked = if cx.c.predicated() {
-        predicate::walk_root(&mut cx, fb)
-    } else {
-        list(&mut cx, fb, s.tree.root(), None)
-            .and_then(|()| cx.poll(fb))
-            .map_err(Error::from)
-    };
-    cx.meter.release(cx.growth.charged() - start);
-    if let Some(fault) = cx.fault {
+    let walked = cx
+        .poll
+        .charge(fb)
+        .map_err(Error::from)
+        .and_then(|()| walk(&mut cx, fb, s));
+    cx.poll.meter.release(cx.poll.growth.charged() - start);
+    if let Some(fault) = cx.poll.fault {
         return Err(fault);
     }
     walked?;
@@ -295,11 +338,28 @@ pub fn emit(
     Ok(vars)
 }
 
+/// The walk of `s`'s tree, from the store of `pending`'s initial value.
+fn walk<E: CodeEmitter>(
+    cx: &mut Cx<'_, E>,
+    fb: &mut FunctionBuilder<'_>,
+    s: &Structured,
+) -> Result<(), Error> {
+    if let Some(p) = cx.vars.pending {
+        let zero = cx.konst(fb, 0)?;
+        let ptr = fb.var_ptr(p)?;
+        fb.store(ptr, zero, MemAccess::default())?;
+    }
+    if cx.c.predicated() {
+        predicate::walk_root(cx, fb)
+    } else {
+        list(cx, fb, s.tree.root(), None)
+            .and_then(|()| cx.poll.charge(fb))
+            .map_err(Error::from)
+    }
+}
+
 fn u32_type(m: &mut ModuleBuilder) -> BResult<TypeId> {
-    m.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })
+    m.uint_ty(32)
 }
 
 /// Allocate every structurizer variable in the entry block.
@@ -355,24 +415,61 @@ struct Cx<'e, E> {
     c: &'e mut E,
     vars: &'e StructVars,
     u32_ty: TypeId,
-    meter: &'e mut Meter,
+    poll: Poll<'e>,
+}
+
+/// The instructions of blocks' code [`Poll::count`] lets pass between two charges.
+pub const POLL_INSTRUCTIONS: u32 = 16;
+
+/// The results, blocks and open-block instructions a poll charges ahead of the builder
+/// ([`FunctionBuilder::footprint_ahead`]): 256 of each for each instruction [`Poll::count`] lets
+/// pass. The value and block tables hold one entry per result and per block of the module, so
+/// their doublings are the largest growth the builder makes at once (the value table from 16 to
+/// 32 MiB past a million results); charged ahead, each is on the ledger before it is reserved.
+/// Code that makes more between two polls doubles a table there, and the next poll charges it.
+pub const AHEAD: usize = 256 * POLL_INSTRUCTIONS as usize;
+
+/// The builder's growth during a walk, charged to the attempt's meter at the walk's poll points
+/// (once its variables are allocated, after each block's code, and every [`POLL_INSTRUCTIONS`]
+/// instructions the emitter writes inside blocks, [`CodeEmitter::block`]) with what the next
+/// [`AHEAD`] results, blocks and instructions reserve. The ledger keeps the high-water mark
+/// ([`Growth`]): what was charged ahead and not reserved stays charged until the builder grows
+/// into it.
+pub struct Poll<'m> {
+    meter: &'m mut Meter,
     /// The builder bytes charged so far.
     growth: Growth,
+    /// The instructions counted since the last charge.
+    since: u32,
     /// A meter refusal met inside the walk, which returns a builder error; `emit` reports this
     /// instead.
     fault: Option<Error>,
 }
 
-impl<E> Cx<'_, E> {
-    /// Charge the builder's growth since the last poll to the meter.
-    fn poll(&mut self, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
-        let footprint = fb.module().footprint();
+impl Poll<'_> {
+    /// Count one instruction of a block's code the emitter wrote, and charge at every
+    /// [`POLL_INSTRUCTIONS`]th.
+    pub fn count(&mut self, fb: &FunctionBuilder<'_>) -> BResult<()> {
+        self.since += 1;
+        if self.since < POLL_INSTRUCTIONS {
+            return Ok(());
+        }
+        self.charge(fb)
+    }
+
+    /// Charge the builder's growth since the last poll, and what the next [`AHEAD`] results,
+    /// blocks and instructions reserve, to the meter.
+    fn charge(&mut self, fb: &FunctionBuilder<'_>) -> BResult<()> {
+        self.since = 0;
+        let footprint = fb.footprint_ahead(AHEAD);
         self.growth.charge_to(footprint, self.meter).map_err(|e| {
             self.fault.get_or_insert(e.into());
             BuildError::Control(ControlRule::NoCurrentBlock)
         })
     }
+}
 
+impl<E> Cx<'_, E> {
     fn stmt(&self, id: StmtId) -> BResult<&Stmt> {
         self.tree
             .stmt(id)
@@ -380,11 +477,7 @@ impl<E> Cx<'_, E> {
     }
 
     fn konst(&self, fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<Value> {
-        let c = fb.module().constant(Constant::Scalar {
-            ty: self.u32_ty,
-            bits: ConstBits(u64::from(v)),
-        })?;
-        fb.module().const_value(c)
+        fb.scalar_value(self.u32_ty, u64::from(v))
     }
 
     fn sel_ptr(&self, fb: &FunctionBuilder<'_>, sel: SelVar) -> BResult<Value> {
@@ -428,12 +521,17 @@ fn is_empty<E>(cx: &Cx<'_, E>, id: StmtId) -> BResult<bool> {
 fn arm<'a, 'e, E: CodeEmitter>(id: StmtId, lc: Option<&'a LoopCtx>) -> ArmFn<'a, Cx<'e, E>> {
     Box::new(move |fb, cx| {
         list(cx, fb, id, lc)?;
-        Ok(if fb.current_block().is_some() {
-            ArmEnd::FallThrough(Vec::new())
-        } else {
-            ArmEnd::Exits
-        })
+        Ok(ended(fb))
     })
+}
+
+/// How an arm without values ended: it falls through where a block is still open.
+fn ended(fb: &FunctionBuilder<'_>) -> ArmEnd {
+    if fb.current_block().is_some() {
+        ArmEnd::FallThrough(Vec::new())
+    } else {
+        ArmEnd::Exits
+    }
 }
 
 /// Emit statement `id` (a sequence walked with an explicit stack) into the open block. `lc` is the
@@ -496,8 +594,8 @@ fn simple<E: CodeEmitter>(
 ) -> BResult<()> {
     match st {
         Stmt::Code(b) => {
-            cx.c.block(*b, fb)?;
-            cx.poll(fb)?;
+            cx.c.block(*b, fb, &mut cx.poll)?;
+            cx.poll.charge(fb)?;
         }
         Stmt::SetSel { sel, value } => {
             let ptr = cx.sel_ptr(fb, *sel)?;
@@ -602,21 +700,51 @@ fn emit_dispatch<E: CodeEmitter>(
     let Stmt::Dispatch { sel, arms } = st else {
         return Err(BuildError::Control(ControlRule::NoCurrentBlock));
     };
-    let Some((default, cases)) = arms.split_last() else {
-        return Err(BuildError::Control(ControlRule::CaseLiterals));
-    };
     let ptr = cx.sel_ptr(fb, *sel)?;
     let s = fb.load(ptr, MemAccess::default())?;
-    let cases = cases
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            let lit =
-                u32::try_from(i).map_err(|_| BuildError::Control(ControlRule::CaseLiterals))?;
-            Ok((vec![lit], arm(*a, lc)))
-        })
-        .collect::<BResult<Vec<_>>>()?;
-    fb.switch_(cx, s, cases, arm(*default, lc))?;
+    choose(cx, fb, (s, 0), arms, lc)
+}
+
+/// Run the arm of `arms` that `sel - first` numbers, the last one for any other value: a switch
+/// of at most [`DISPATCH_WAYS`] ways, over equal runs of the arms where there are more, each
+/// run a switch of its own.
+fn choose<E: CodeEmitter>(
+    cx: &mut Cx<'_, E>,
+    fb: &mut FunctionBuilder<'_>,
+    (sel, first): (Value, usize),
+    arms: &[StmtId],
+    lc: Option<&LoopCtx>,
+) -> BResult<()> {
+    let literal =
+        |n: usize| u32::try_from(n).map_err(|_| BuildError::Control(ControlRule::CaseLiterals));
+    let (mut run, mut bits) = (1usize, 0u32);
+    while arms.len().div_ceil(run) > DISPATCH_WAYS {
+        run *= DISPATCH_WAYS;
+        bits += DISPATCH_WAYS.ilog2();
+    }
+    let key = if bits == 0 {
+        sel
+    } else {
+        let bits = cx.konst(fb, bits)?;
+        fb.binary(BinOp::ShiftRightLogical, sel, bits)?
+    };
+    // `first` is a multiple of `run`: a run starts at a multiple of its own length, which `run`
+    // divides.
+    let mut cases = Vec::with_capacity(arms.len().div_ceil(run));
+    for (n, arms) in arms.chunks(run).enumerate() {
+        let body: ArmFn<'_, Cx<'_, E>> = match arms {
+            [only] => arm(*only, lc),
+            _ => Box::new(move |fb, cx| {
+                choose(cx, fb, (sel, first + n * run), arms, lc)?;
+                Ok(ended(fb))
+            }),
+        };
+        cases.push((vec![literal(first / run + n)?], body));
+    }
+    let Some((_, default)) = cases.pop() else {
+        return Err(BuildError::Control(ControlRule::CaseLiterals));
+    };
+    fb.switch_(cx, key, cases, default)?;
     Ok(())
 }
 
@@ -670,8 +798,6 @@ fn frame_next(frames: &[&[StmtId]]) -> Option<StmtId> {
 }
 
 mod predicate;
-
-pub(crate) use predicate::construct_words;
 
 #[cfg(test)]
 mod tests;

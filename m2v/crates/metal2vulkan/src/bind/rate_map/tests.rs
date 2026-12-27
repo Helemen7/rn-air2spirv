@@ -654,10 +654,6 @@ fn the_two_maps_are_inverse() {
 /// Malformed descriptors and tiles, and tiles Metal's parameter data cannot hold, are refused.
 #[test]
 fn malformed_maps_are_refused() {
-    assert_eq!(
-        RasterizationRateMap::from_layers([16, 16], Vec::new()),
-        Err(RateMapError::NoLayers)
-    );
     let mut d = RateMapDescriptor::new([70000, 16]);
     d.layers.push(layer(&[1.0], &[1.0]));
     assert_eq!(
@@ -673,21 +669,21 @@ fn malformed_maps_are_refused() {
     for granularity in [24, 16, 64] {
         assert_eq!(
             RateMapAxis::from_tiles(granularity, &[(16, 16)]),
-            Err(RateMapError::Granularity { granularity })
+            Err(TileError::Granularity { granularity })
         );
     }
     assert_eq!(
         RateMapAxis::from_tiles(32, &[]),
-        Err(RateMapError::Tile { tile: 0 })
+        Err(TileError::Tile { tile: 0 })
     );
     assert_eq!(
         RateMapAxis::from_tiles(32, &[(40, 16), (8, 8)]),
-        Err(RateMapError::Tile { tile: 0 }),
+        Err(TileError::Tile { tile: 0 }),
         "a tile before the last is the granularity wide"
     );
     assert_eq!(
         RateMapAxis::from_tiles(32, &[(32, 32), (8, 9)]),
-        Err(RateMapError::Tile { tile: 1 }),
+        Err(TileError::Tile { tile: 1 }),
         "quality above 1:1"
     );
     // 16384 screen pixels fit the tables; one more does not.
@@ -696,23 +692,18 @@ fn malformed_maps_are_refused() {
     let wider = [wide.as_slice(), &[(1, 1)]].concat();
     assert_eq!(
         RateMapAxis::from_tiles(32, &wider),
-        Err(RateMapError::ScreenExtent { extent: 16385 })
+        Err(TileError::ScreenExtent { extent: 16385 })
     );
     let x = RateMapAxis::from_tiles(32, &[(32, 32)]).expect("tiles");
     let y = RateMapAxis::from_tiles(32, &[(16, 16)]).expect("tiles");
     let y2 = RateMapAxis::from_tiles(32, &[(16, 8)]).expect("tiles");
     assert_eq!(
         RasterizationRateMap::from_layers([33, 16], vec![[x.clone(), y.clone()]]),
-        Err(RateMapError::ExtentMismatch { layer: 0, axis: 0 })
+        Err(TileError::ExtentMismatch { layer: 0, axis: 0 })
     );
     assert_eq!(
-        RasterizationRateMap::from_layers([32, 16], vec![[x.clone(), y.clone()], [x.clone(), y2]]),
-        Err(RateMapError::VerticalAxis { layer: 1 })
-    );
-    let three = vec![[x.clone(), y.clone()], [x.clone(), y.clone()], [x, y]];
-    assert_eq!(
-        RasterizationRateMap::from_layers([32, 16], three),
-        Err(RateMapError::LayerCount { count: 3 })
+        RasterizationRateMap::from_layers([32, 16], vec![[x.clone(), y], [x, y2]]),
+        Err(TileError::VerticalAxis { layer: 1 })
     );
 }
 
@@ -732,7 +723,7 @@ fn an_offset_tie_is_refused() {
     assert!(format::offset_tie(33, 32, 1024, 2));
     assert_eq!(
         RateMapAxis::from_tiles(32, &[(33, 32), (1024, 2)]),
-        Err(RateMapError::OffsetTie { tile: 1 })
+        Err(TileError::OffsetTie { tile: 1 })
     );
 }
 
@@ -823,60 +814,6 @@ fn unmeasured_descriptors_are_refused() {
     }
     .to_string()
     .contains("3 layers"));
-}
-
-/// FNV-1a, 64 bits, of `bytes`: a short name for Metal's measured parameter data.
-fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
-/// A reset writes the new map's tables over the old (`new_over`), as Metal's private
-/// `resetUsingDescriptor:` does (our probe `none`, the M3 Max under macOS 27.0.1: a mutable map of
-/// 64 by 32 screen pixels reset to 100 by 60 at one and two layers, then to no layers; every byte of
-/// each map's parameter data, here by its hash). Each map reset to no layers keeps the horizontal
-/// tables and the vertical entries past its own; a map over zero words is `new`'s.
-#[test]
-fn a_reset_writes_its_tables_over_the_maps() {
-    let none = RateMapDescriptor::new([64, 32]);
-    let fresh = RasterizationRateMap::new(&none).unwrap();
-    assert_eq!(
-        fnv(&fresh.to_bytes()),
-        0x7ead_0d0b_02b1_afdb,
-        "a fresh map of none"
-    );
-    let zeros = vec![0u32; format::WORDS as usize];
-    assert_eq!(
-        RasterizationRateMap::new_over(&none, &zeros),
-        Ok(fresh.clone())
-    );
-    let cases: [(&[RateMapLayerDescriptor], u64, u64); 3] = [
-        (
-            &[layer(&[0.5], &[0.5])],
-            0xb906_457e_1eb4_0870,
-            0x03b3_2978_774d_4131,
-        ),
-        (
-            &[layer(&[0.5], &[0.5]), layer(&[0.25], &[0.25])],
-            0x2b20_361b_8ed2_a324,
-            0x5fb1_b833_f7c6_3085,
-        ),
-        (
-            &[layer(&[1.0], &[1.0])],
-            0x3185_559d_f1c5_12a1,
-            0xcd66_ddc9_de96_0d01,
-        ),
-    ];
-    for (layers, before, after) in cases {
-        let earlier = map([100, 60], layers);
-        assert_eq!(fnv(&earlier.to_bytes()), before, "{layers:?}");
-        let reset = RasterizationRateMap::new_over(&none, earlier.words()).unwrap();
-        assert_eq!(fnv(&reset.to_bytes()), after, "{layers:?} reset to none");
-        assert_eq!(reset.words()[..4104], earlier.words()[..4104]);
-        assert_eq!(reset.layer_count(), 0);
-        assert_eq!(reset.vertical(), fresh.vertical());
-    }
 }
 
 /// An axis of no screen pixels has one tile of no screen and no physical pixels, whatever its

@@ -3,26 +3,28 @@
 //! **Endpoints.** Each pointer operand is resolved like a plain access's: static-root buffer slots
 //! (descriptor views or device addresses; several candidates dispatched by a switch-at-use per
 //! leaf; a source's candidates may include the constant blob), a wide (dynamic-root) pointer's
-//! allocation (its root entry read once, each unit contained against it), the threadgroup or
+//! address (taken once), the threadgroup or
 //! private arena, or the constant blob (a source only). A typed object never reaches a memory
 //! intrinsic: an alloca or constant global with one is placed in the private arena or the blob by
 //! construction, so meeting one is an internal invariant failure.
 //!
 //! **Leaves.** The length is split into units of the widest leaf both endpoints' alignments
-//! allow: 4-byte words when both are word-aligned, else single bytes; a word copy's last
-//! `len mod 4` bytes are byte leaves. An endpoint is word-aligned when its call-site `align` is at
-//! least 4, or when it is an arena or blob pointer whose offset is a translation-time constant
-//! multiple of 4 (an object's placed offset displaced by constant GEPs; both memories start at a
-//! word). A `memcpy` or `memmove` of a constant multiple of 16 bytes with a static buffer endpoint,
+//! allow: 4-byte words when both are word-aligned, else 2-byte units for a constant even length
+//! when both are aligned to 2, else single bytes; a word copy's last `len mod 4` bytes are byte
+//! leaves. An endpoint's alignment is its call-site `align`, or that of the offset of an arena or
+//! blob pointer known at translation time (an object's placed offset displaced by constant GEPs;
+//! both memories start at a word), whichever is larger. A `memcpy` or `memmove` of a constant
+//! multiple of 16 bytes with a static buffer endpoint,
 //! every buffer endpoint's call-site `align` at least 16 and its offset proven a multiple of 16
 //! (`MemoryPlan::proven_align`: the call-site `align` alone is no proof, `memory::leaf`'s
 //! placement), and every other endpoint word-aligned, moves 16-byte `uvec4` units instead: a
-//! buffer slot with a `uvec4` view moves each unit as one element of it, and every other memory as
-//! its four words. Every unit is one leaf load and store
+//! buffer slot with a `uvec4` view moves each unit as one element of it, a device address as one
+//! access (`memory::leaf`'s whole words), and every other memory as its four words. Every unit is
+//! one leaf load and store
 //! (`memory::leaf`), each contained exactly as a plain access of that leaf, so a byte store never
 //! disturbs a neighbour (the sub-word atomics); an arena unit at a constant offset that ends inside
 //! the arena's translation-time size has no check, which could only pass. `memset` stores the byte
-//! pattern (`byte · 0x01010101` for a word).
+//! pattern (`byte · 0x01010101` for a word, `byte · 0x0101` for a 2-byte unit).
 //!
 //! **Loops.** Up to [`UNROLL_UNITS`] units of a constant length are unrolled, a 16-byte unit
 //! counting as the four words it moves ([`unroll_units`]). A longer copy or fill is a counted loop
@@ -30,27 +32,25 @@
 //! builder loop), followed by the unrolled tail. A length that is not a constant (the dynamic size)
 //! is a counted loop over `len / unit` units, followed by the tail bytes, each under `if (b < len
 //! mod 4)`. No assumption is made about an `i64` length's high word: between wide endpoints only (a
-//! `memcpy` or `memmove` whose both endpoints are wide, or a wide `memset`), whose allocations'
-//! root entries have `u64` sizes, a `u64` length is counted exactly, with a `u64` counter and
-//! displacements. Every other endpoint is displaced in `u32` (static slots, arenas, the blob: the
-//! offset space), so a length of 2³² or more reaches past every byte it can address: the call is
-//! out of bounds, and it counts as `u32::MAX` bytes, each unit contained. That covers every `i64`
-//! held as two words without `shaderInt64`: such a profile has no device addresses
-//! (`BufferAccess::Floor`), so no wide endpoint, and every window is at most
-//! `maxStorageBufferRange` bytes.
+//! `memcpy` or `memmove` whose both endpoints are wide, or a wide `memset`), which are `u64` device
+//! addresses, a `u64` length is counted exactly, with a `u64` counter and displacements. Every
+//! other endpoint is displaced in `u32` (static slots, arenas, the blob: the offset space), so a
+//! length of 2³² or more reaches past every byte it can address: the call is out of bounds, and it
+//! counts as `u32::MAX` bytes, each unit contained.
 //!
 //! **Overlap.** `memcpy` operands may not overlap (LLVM). A `memmove` of at most
 //! [`UNROLL_UNITS`] constant units loads every unit before storing any, so overlap is exact. A
 //! longer or dynamic `memmove` ([`Overlap`]) between different memories (a buffer and an arena or
 //! the blob, or the two arenas) cannot overlap and copies forward; within one arena, or within one
-//! buffer slot (both endpoints' only candidate), it compares the two offsets from the memory's
-//! start and copies forward when the destination is not above the source and backward otherwise,
-//! which is exact for any overlap. Buffer endpoints with different or several candidate slots may
+//! buffer slot (both endpoints' only candidate), it compares the two offsets, read as signed, and
+//! copies forward when the destination is not above the source and backward otherwise, which is
+//! exact for any overlap: a slot's offset is a displacement from its bound address, negative before
+//! it, and every byte of a buffer lies within 2³¹ bytes of that address, as every access of the slot
+//! takes it (`psb::prepare_direct`). Buffer endpoints with different or several candidate slots may
 //! alias through the binding (one buffer bound at two slots), and a wide endpoint may reach any
 //! buffer: those compare the endpoints' Metal addresses instead (`Overlap::Addressed`; a static
-//! candidate's is its `SlotGuestBase` plus its displacement, a wide pointer's its root entry's
-//! `guest + bind_offset + offset`), which needs `shaderInt64` for the `u64` addresses
-//! (`Unsupported{PointerCompare}` naming it otherwise).
+//! candidate's is its `SlotGuestBase` plus its displacement in 64 bits, `pointer::displaced_from`, a
+//! wide pointer's the `u64` it holds).
 //!
 //! **Volatile** intrinsics lower as the others, every unit accessed exactly once and in order, with
 //! every word load and store of a unit carrying `Volatile` (a volatile load or store's operand; the
@@ -60,33 +60,29 @@
 use std::borrow::Cow;
 
 use crate::air::intrinsics::LlvmIntrinsic;
-use crate::air::ir::{Callee, CastOp, Const, Inst, InstId, InstKind, Value, ValueId};
+use crate::air::ir::{Callee, Inst, InstId, InstKind, Value, ValueId};
 use crate::budget::Meter;
-use crate::device::profile::Containment;
-use crate::error::{Error, LowerFamily};
+use crate::error::{AccessCause, Error, LowerFamily};
 use crate::lower::arith::{Form, Held};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
 use crate::memory::arena::Arena;
-use crate::memory::contain::{self, Check};
-use crate::memory::leaf::{self, k32, u32_op, Leaf, Path};
+use crate::memory::leaf::{u32_op, Leaf, Path};
 use crate::memory::plan::ArenaObject;
-use crate::pipeline::interface::Window;
+use crate::memory::provenance::Root;
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopFn, LoopSpec};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
 use crate::spirv::ids::{DemoteTy, ScalarTy};
-use crate::spirv::ir::{BinOp, ConstBits, Constant, ConvOp, MemAccess, Type as SType};
+use crate::spirv::ir::{BinOp, ConvOp, MemAccess};
 
 use super::blob;
 use super::dynamic::{self, WideAccess, WideBase};
 use super::emit::access_at;
 use super::local::{self, Home, LocalAccess, LocalPtr};
-use super::psb;
-use super::{
-    const_index, not_lowered, operand, refuse, Access, AccessPlan, BufferReach, SideReach,
-};
+use super::pointer;
+use super::{not_lowered, operand, refuse, Access, AccessPlan, BufferReach, SideReach};
 
 /// The most units a copy or fill unrolls (the proposed threshold); a longer one is a counted loop.
 pub const UNROLL_UNITS: u32 = 256;
@@ -104,8 +100,8 @@ pub enum Endpoint {
     Buffer(Access),
     /// An arena; the access's leaf is replaced per unit.
     Arena(LocalAccess),
-    /// The constant blob (a source only).
-    Blob { ptr: LocalPtr, checked: bool },
+    /// The constant blob (a source only), its loads checked in the shader.
+    Blob { ptr: LocalPtr },
     /// A wide (dynamic-root) pointer's allocation; the access's leaf is replaced per unit.
     Wide(WideAccess),
 }
@@ -113,8 +109,7 @@ pub enum Endpoint {
 impl Endpoint {
     /// An upper estimate of the SPIR-V words of one access of the endpoint whose leaf costs
     /// `per` words: per candidate slot with its containment and switch arm for buffers, the
-    /// address, the check, and the sink selects for a wide pointer, and the leaf with its offset
-    /// for an arena or the blob.
+    /// address for a wide pointer, and the leaf with its offset for an arena or the blob.
     pub fn access_words(&self, per: u32) -> u32 {
         match self {
             Endpoint::Buffer(a) => (a.targets.len() as u32)
@@ -147,8 +142,8 @@ impl Endpoint {
         }
     }
 
-    /// The SPIR-V words [`base`] emits once for the endpoint: a wide pointer's root-entry reads
-    /// and miss counter (0 for the others).
+    /// The SPIR-V words [`base`] emits once for the endpoint: a wide pointer's
+    /// ([`dynamic::BASE_WORDS`], 0 for the others).
     pub fn base_words(&self) -> u32 {
         match self {
             Endpoint::Wide(_) => dynamic::BASE_WORDS,
@@ -164,14 +159,14 @@ pub enum Overlap {
     Disjoint,
     /// A short constant `memmove`: every unit is loaded before any is stored.
     Buffered,
-    /// A `memmove` within one memory: forward when the destination's offset from `start` (the
-    /// memory's first byte as a Metal offset, wrapping) is not above the source's, else
-    /// backward.
-    Directed { start: u32 },
+    /// A `memmove` within one memory: forward when the destination's offset, read as signed, is
+    /// not above the source's, else backward.
+    Directed,
     /// A `memmove` between buffer endpoints that may be one allocation through different roots
     /// (one buffer bound at two slots, or a wide pointer): as `Directed`, comparing the
-    /// endpoints' Metal addresses.
-    Addressed,
+    /// endpoints' Metal addresses. `dst` and `from` are the start of the 2³² bytes each static
+    /// endpoint's displacement lies in (`pointer::displaced_from`).
+    Addressed { dst: i64, from: i64 },
 }
 
 /// What a memory intrinsic writes.
@@ -188,8 +183,7 @@ pub enum Source {
 pub enum Length {
     /// `count` whole units, then `tail` bytes (below the unit).
     Const { count: u32, tail: u32 },
-    /// The operand `len`, an `i32` (held in a `u32`) or an `i64` (`wide`, held in a `u64`, or as
-    /// two `u32` words without `shaderInt64`).
+    /// The operand `len`, an `i32` (held in a `u32`) or an `i64` (`wide`, held in a `u64`).
     Dynamic { len: ValueId, wide: bool },
 }
 
@@ -198,7 +192,7 @@ pub enum Length {
 pub struct MemOp {
     pub dst: Endpoint,
     pub src: Source,
-    /// Bytes per unit: 16 (a constant-length copy only), 4, or 1.
+    /// Bytes per unit: 16 (a constant-length copy only), 4, 2 (a constant even length only), or 1.
     pub unit: u32,
     pub length: Length,
 }
@@ -258,12 +252,12 @@ impl MemOp {
         let dynamic = matches!(self.length, Length::Dynamic { .. });
         match (&self.src, self.looped(), dynamic) {
             (Source::Copy { overlap, .. }, _, true) => match overlap {
-                Overlap::Directed { .. } | Overlap::Addressed => "access.memmove.dynamic",
+                Overlap::Directed | Overlap::Addressed { .. } => "access.memmove.dynamic",
                 _ => "access.memcpy.dynamic",
             },
             (Source::Copy { overlap, .. }, looped, false) => match (overlap, looped) {
                 (Overlap::Buffered, _) => "access.memmove",
-                (Overlap::Directed { .. } | Overlap::Addressed, _) => "access.memmove.loop",
+                (Overlap::Directed | Overlap::Addressed { .. }, _) => "access.memmove.loop",
                 (Overlap::Disjoint, false) => "access.memcpy",
                 (Overlap::Disjoint, true) => "access.memcpy.loop",
             },
@@ -277,12 +271,12 @@ impl MemOp {
     pub fn words(&self) -> u32 {
         let side =
             |e: &Endpoint, leaf: &Leaf| -> u32 { e.access_words(leaf.cost().saturating_add(64)) };
-        // A wide endpoint reads its root entry once; a directed copy between addressed
+        // A wide endpoint takes its base once; a directed copy between addressed
         // endpoints computes their Metal addresses.
         let addressed = matches!(
             &self.src,
             Source::Copy {
-                overlap: Overlap::Addressed,
+                overlap: Overlap::Addressed { .. },
                 ..
             }
         );
@@ -310,7 +304,7 @@ impl MemOp {
         // A directed copy emits its units twice (forward and backward).
         let copies: u32 = match &self.src {
             Source::Copy {
-                overlap: Overlap::Directed { .. } | Overlap::Addressed,
+                overlap: Overlap::Directed | Overlap::Addressed { .. },
                 ..
             } => 2,
             _ => 1,
@@ -333,7 +327,7 @@ impl MemOp {
     }
 }
 
-/// The leaf of an `n`-byte unit (16, 4, or 1): four `u32` words moved as one `uvec4` where the
+/// The leaf of an `n`-byte unit (16, 4, 2, or 1): four `u32` words moved as one `uvec4` where the
 /// memory has a `uvec4` view, else an unsigned integer of `8n` bits in a `u32`.
 fn unit_leaf(n: u32) -> Leaf {
     if n == 16 {
@@ -372,31 +366,36 @@ pub fn arg_align(call: &crate::air::ir::Call, i: usize) -> u64 {
 }
 
 /// Resolve pointer `v` as a memory intrinsic's endpoint, written when `write`. The simd family
-/// reaches the lanes of an AGX emask access through the same endpoints.
+/// reaches the cells of a matrix block and the lanes of an AGX emask access through the same
+/// endpoints. A wide pointer is one in all three: the address it holds, under the null floor. The
+/// caller notes what it accesses from it ([`note_displaced`]).
 pub fn endpoint(
     cx: &mut SelectCx<'_>,
     v: Value,
     write: bool,
     m: &mut Meter,
 ) -> Result<Endpoint, Error> {
+    if let Some(a) = dynamic::memory_endpoint(cx, v)? {
+        return Ok(Endpoint::Wide(a));
+    }
     let leaf = unit_leaf(1);
     if blob::is_blob(cx, v)? {
         if write {
-            return Err(refuse());
+            return Err(refuse(AccessCause::ReadOnlyStore));
         }
         blob::use_blob(cx)?;
         return Ok(Endpoint::Blob {
             ptr: blob::blob_ptr(cx, v)?,
-            checked: contain::encoding(cx.profile) == Check::InShader,
         });
     }
     match local::home_of(cx, v) {
         Some(home @ Home::Arena(arena)) => {
             local::use_arena(cx, arena)?;
+            local::composed(cx, arena);
             if write {
                 local::writable(cx, arena)?;
             }
-            let ptr = match const_arena_offset(cx, v, arena, 0) {
+            let ptr = match const_arena_offset(cx, v, arena) {
                 Some(o) => LocalPtr::Offset(o),
                 None => local::local_ptr(cx, v, home)?,
             };
@@ -405,7 +404,6 @@ pub fn endpoint(
                 ptr,
                 value: None,
                 leaf,
-                contained: cx.profile.fields().containment != Containment::UnsafeOff,
                 volatile: false,
             }));
         }
@@ -416,8 +414,11 @@ pub fn endpoint(
     }
     // A source may also point into the constant blob (its `BLOB_ROOT` candidate); the blob is
     // constant, so a destination may not. The targets are placed as a load's or a store's are.
-    let (mut targets, null, blob) = super::blob_roots(cx, v, write, m)?;
-    super::place_targets(cx, &mut targets, write)?;
+    let (targets, null, blob) = super::blob_roots(cx, v, write, m)?;
+    // The accesses take their own leaves and displacements when they are emitted, words among
+    // them: the caller notes them ([`note_displaced`]).
+    let at = super::constant_offset(cx, v);
+    super::place_targets(cx, &targets, (write, at, false), 4)?;
     Ok(Endpoint::Buffer(Access {
         ptr: operand(cx, v)?,
         value: None,
@@ -431,73 +432,48 @@ pub fn endpoint(
     }))
 }
 
-/// A memory intrinsic's endpoint `v`: a wide pointer's allocation, else [`endpoint`]'s.
-fn intrinsic_endpoint(
+/// Note the accesses of `leaf` at displacements from endpoint `e`, stores where `write`: the unit
+/// views that hold them, and where the displacements are not translation-time constants (`fixed`),
+/// that each buffer slot is reached at such an offset. [`endpoint`] knows the pointer's own offset
+/// alone, and one that is constant leaves its slot unchecked.
+pub fn note_displaced(
     cx: &mut SelectCx<'_>,
-    v: Value,
-    write: bool,
-    m: &mut Meter,
-) -> Result<Endpoint, Error> {
-    match dynamic::memory_endpoint(cx, v)? {
-        Some(a) => Ok(Endpoint::Wide(a)),
-        None => endpoint(cx, v, write, m),
+    e: &Endpoint,
+    leaf: &Leaf,
+    (fixed, write): (bool, bool),
+) -> Result<(), Error> {
+    let Endpoint::Buffer(a) = e else {
+        return Ok(());
+    };
+    super::note_units(cx, &a.targets, leaf, write)?;
+    if fixed {
+        return Ok(());
     }
+    for t in &a.targets {
+        if let Some(plan) = cx.memory.slots.get(t.slot) {
+            let slot = plan.slot;
+            super::note_variable(cx, slot, false, !write);
+            super::note_indexed(cx, slot);
+        }
+    }
+    Ok(())
 }
 
-/// The most steps [`const_arena_offset`] follows from a pointer back to its object.
-const OFFSET_WALK: u32 = 32;
-
-/// The offset of arena pointer `v` in `arena` when it is known at translation time: an arena
-/// object's address (an alloca or a global the memory plan placed there), displaced by casts,
-/// `freeze`, and GEPs whose indices are all constants, in wrapping `u32` arithmetic as the arena
-/// family computes them. `None` for any other pointer, or past [`OFFSET_WALK`] steps.
-fn const_arena_offset(cx: &mut SelectCx<'_>, v: Value, arena: Arena, steps: u32) -> Option<u32> {
-    if steps >= OFFSET_WALK {
+/// The offset of arena pointer `v` in `arena` when it is known at translation time: the place of the
+/// one object it points into, and the memory plan's exact displacement from it, in the wrapping `u32`
+/// arithmetic of a GEP.
+fn const_arena_offset(cx: &SelectCx<'_>, v: Value, arena: Arena) -> Option<u32> {
+    let [root] = *cx.memory.roots_of(v)? else {
         return None;
-    }
-    let object = match v {
-        Value::Inst(i) => match cx.body.insts.get(i).map(|x| &x.kind) {
-            Some(InstKind::Alloca { .. }) => ArenaObject::Alloca(i),
-            Some(InstKind::Cast {
-                op: CastOp::Bitcast | CastOp::AddrSpaceCast,
-                v,
-            })
-            | Some(InstKind::Freeze(v)) => {
-                let v = *v;
-                return const_arena_offset(cx, v, arena, steps + 1);
-            }
-            Some(InstKind::Gep {
-                src_ty,
-                base,
-                indices,
-                ..
-            }) => {
-                if indices.iter().any(|i| const_index(cx, *i).is_none()) {
-                    return None;
-                }
-                let (src_ty, base, indices) = (*src_ty, *base, indices.clone());
-                let b = const_arena_offset(cx, base, arena, steps + 1)?;
-                // The GEP's own selection refuses a GEP the layouts cannot place.
-                let (konst, _) = super::gep_offset(cx, src_ty, &indices).ok()?;
-                return Some(b.wrapping_add(konst));
-            }
-            _ => return None,
-        },
-        Value::Const(c) => match cx.entry.module.consts().get(c).map(|k| &k.value) {
-            Some(Const::GlobalAddr(g)) => ArenaObject::Global(*g),
-            _ => return None,
-        },
-        _ => return None,
     };
-    let layout = match arena {
-        Arena::Private => &cx.memory.priv_arena,
-        Arena::Threadgroup => &cx.memory.tg_arena,
-        // The payload holds no object of the plan's.
-        Arena::Payload => return None,
+    let object = match (arena, root) {
+        (Arena::Private, Root::Alloca(i)) => cx.memory.priv_arena.entry(ArenaObject::Alloca(i)),
+        (Arena::Threadgroup, Root::Global(g)) => cx.memory.tg_arena.entry(ArenaObject::Global(g)),
+        _ => None,
     };
-    layout
-        .entry(object)
-        .and_then(|e| u32::try_from(e.offset).ok())
+    let displacement = cx.memory.offset(v)?.exact()?;
+    let at = u32::try_from(object?.offset).ok()?;
+    Some(at.wrapping_add(displacement as u32))
 }
 
 /// Select the strategy of `inst`, or `None` when it is no memory intrinsic.
@@ -516,8 +492,9 @@ pub fn select(
     // A volatile intrinsic lowers as the others, its units' words `Volatile` (module doc).
     let (fill, overlap, volatile) = match *op {
         LlvmIntrinsic::Memset { volatile, .. } => (true, false, volatile),
-        LlvmIntrinsic::Memcpy { volatile, .. } => (false, false, volatile),
-        LlvmIntrinsic::Memmove { volatile, .. } => (false, true, volatile),
+        LlvmIntrinsic::Memcpy {
+            volatile, overlaps, ..
+        } => (false, overlaps, volatile),
         _ => return Ok(None),
     };
     let args: &[Value] = &call.args;
@@ -528,9 +505,9 @@ pub fn select(
     };
     let n = arg(cx, 2)?;
     // A constant length is split into units once the endpoints' alignment is known.
-    let span = match const_index(cx, n) {
+    let span = match cx.entry.module.signed_int(n) {
         // A constant length beyond the `u32` offset space reaches no Metal allocation's end.
-        Some(len) => Span::Bytes(u32::try_from(len).map_err(|_| refuse())?),
+        Some(len) => Span::Bytes(u32::try_from(len).map_err(|_| refuse(AccessCause::OffsetWidth))?),
         None if matches!(n, Value::Const(_)) => return Err(not_lowered(LowerFamily::Arith)),
         None => {
             let ty = cx
@@ -539,12 +516,7 @@ pub fn select(
             let wide = match cx.lowered_repr(n, ty)? {
                 DemoteTy::Scalar(ScalarTy::Int { bits: 32 }) => false,
                 DemoteTy::Scalar(ScalarTy::Int { bits: 64 }) => true,
-                // An `i64` held as two words without `shaderInt64`.
-                DemoteTy::Vector {
-                    elem: ScalarTy::Int { bits: 32 },
-                    len: 2,
-                } => true,
-                _ => return Err(refuse()),
+                _ => return Err(refuse(AccessCause::AccessType)),
             };
             Span::Dynamic(Length::Dynamic {
                 len: operand(cx, n)?,
@@ -553,11 +525,11 @@ pub fn select(
         }
     };
     let d = arg(cx, 0)?;
-    let dst = intrinsic_endpoint(cx, d, true, m)?.with_volatile(volatile);
+    let dst = endpoint(cx, d, true, m)?.with_volatile(volatile);
     let from = if fill {
         None
     } else {
-        Some(intrinsic_endpoint(cx, arg(cx, 1)?, false, m)?.with_volatile(volatile))
+        Some(endpoint(cx, arg(cx, 1)?, false, m)?.with_volatile(volatile))
     };
     let unit = unit_of(
         (
@@ -585,20 +557,21 @@ pub fn select(
         Length::Const { tail, .. } => tail > 0,
         Length::Dynamic { .. } => unit > 1,
     };
+    // A copy that loops reaches its buffers at offsets that are not translation-time constants.
+    let buffered = matches!(length, Length::Const { count, .. } if count <= unroll_units(unit));
     for leaf in [Some(unit_leaf(unit)), tail.then(|| unit_leaf(1))]
         .into_iter()
         .flatten()
     {
         for (e, write) in [(Some(&dst), true), (from.as_ref(), false)] {
-            if let Some(Endpoint::Buffer(a)) = e {
-                super::note_units(cx, &a.targets, &leaf, write)?;
+            if let Some(e) = e {
+                note_displaced(cx, e, &leaf, (buffered, write))?;
             }
         }
     }
-    let buffered = matches!(length, Length::Const { count, .. } if count <= unroll_units(unit));
     let src = if fill {
         let v = arg(cx, 1)?;
-        match const_index(cx, v) {
+        match cx.entry.module.signed_int(v) {
             Some(b) => Source::Fill {
                 value: None,
                 konst: b as u8,
@@ -616,7 +589,7 @@ pub fn select(
         let overlap = match (overlap, buffered) {
             (false, _) => Overlap::Disjoint,
             (true, true) => Overlap::Buffered,
-            (true, false) => directed(cx, &dst, &from)?,
+            (true, false) => directed(cx, (&dst, d), (&from, arg(cx, 1)?), m)?,
         };
         Source::Copy { from, overlap }
     };
@@ -643,7 +616,8 @@ enum Span {
 /// other endpoint word-aligned, moves 16: each unit's descriptor offset is a multiple of 16, so a
 /// `uvec4` view element holds exactly its bytes, and every other memory moves a 16-byte unit as
 /// its four words, which needs only word alignment. Otherwise a unit is a word when both endpoints
-/// are word-aligned, else a byte.
+/// are word-aligned, 2 bytes when the length is a constant even one and both are aligned to 2, else
+/// a byte: a store of 2 bytes into words takes the two atomics that a store of one byte takes.
 fn unit_of(dst: (&Endpoint, u64, u64), from: Option<(&Endpoint, u64, u64)>, span: &Span) -> u32 {
     let ends = || std::iter::once(dst).chain(from);
     let vec4 = from.is_some()
@@ -657,6 +631,10 @@ fn unit_of(dst: (&Endpoint, u64, u64), from: Option<(&Endpoint, u64, u64)>, span
         16
     } else if ends().all(|(e, call, _)| known_align(e, call) >= 4) {
         4
+    } else if matches!(*span, Span::Bytes(len) if len % 2 == 0)
+        && ends().all(|(e, call, _)| known_align(e, call) >= 2)
+    {
+        2
     } else {
         1
     }
@@ -689,47 +667,54 @@ fn known_align(e: &Endpoint, call: u64) -> u64 {
     call.max(at).min(4)
 }
 
-/// How a long or dynamic `memmove` from `from` to `dst` handles overlap (module doc).
-fn directed(cx: &mut SelectCx<'_>, dst: &Endpoint, from: &Endpoint) -> Result<Overlap, Error> {
+/// How a long or dynamic `memmove` from `from` to `dst`, each with the pointer it is, handles
+/// overlap (module doc).
+fn directed(
+    cx: &mut SelectCx<'_>,
+    (dst, dst_ptr): (&Endpoint, Value),
+    (from, from_ptr): (&Endpoint, Value),
+    m: &mut Meter,
+) -> Result<Overlap, Error> {
+    let mut start = |cx: &SelectCx<'_>, e: &Endpoint, ptr| match e {
+        Endpoint::Buffer(_) => pointer::displaced_from(cx, ptr, m),
+        // A wide pointer holds its address.
+        _ => Ok(0),
+    };
+    let mut addressed = |cx: &SelectCx<'_>| -> Result<Overlap, Error> {
+        Ok(Overlap::Addressed {
+            dst: start(cx, dst, dst_ptr)?,
+            from: start(cx, from, from_ptr)?,
+        })
+    };
     Ok(match (dst, from) {
-        (Endpoint::Arena(a), Endpoint::Arena(b)) if a.arena == b.arena => {
-            Overlap::Directed { start: 0 }
-        }
+        (Endpoint::Arena(a), Endpoint::Arena(b)) if a.arena == b.arena => Overlap::Directed,
         (Endpoint::Buffer(a), Endpoint::Buffer(b)) => {
             match (a.targets.as_slice(), b.targets.as_slice()) {
-                ([x], [y]) if x.slot == y.slot => {
-                    let plan = cx
-                        .memory
-                        .slots
-                        .get(x.slot)
-                        .ok_or_else(|| cx.invariant("a memmove names a missing slot"))?;
-                    let start = match plan.window {
-                        Some(Window::Bounded { start, .. }) => start as u32,
-                        _ => 0,
-                    };
-                    Overlap::Directed { start }
-                }
+                ([x], [y]) if x.slot == y.slot => Overlap::Directed,
                 // Different or several candidate slots may be one buffer bound twice.
-                _ => addressed(cx, &[a, b])?,
+                _ => {
+                    observe(cx, &[a, b])?;
+                    addressed(cx)?
+                }
             }
         }
-        (Endpoint::Wide(_), Endpoint::Wide(_)) => Overlap::Addressed,
+        (Endpoint::Wide(_), Endpoint::Wide(_)) => addressed(cx)?,
         (Endpoint::Wide(_), Endpoint::Buffer(a)) | (Endpoint::Buffer(a), Endpoint::Wide(_)) => {
-            addressed(cx, &[a])?
+            observe(cx, &[a])?;
+            addressed(cx)?
         }
         // Different memories never overlap.
         _ => Overlap::Disjoint,
     })
 }
 
-/// A `memmove` between buffer endpoints that may alias, the static ones `statics`: their Metal
-/// addresses are compared (`Overlap::Addressed`), which reads each candidate slot's
-/// `SlotGuestBase`.
-fn addressed(cx: &mut SelectCx<'_>, statics: &[&Access]) -> Result<Overlap, Error> {
-    for a in statics {
-        dynamic::plan_static_guest(cx, &a.targets, crate::error::Feature::PointerCompare)?;
+/// Read the Metal address of each candidate slot of the static endpoints `statics` of a `memmove`
+/// that compares addresses (`Overlap::Addressed`).
+fn observe(cx: &mut SelectCx<'_>, statics: &[&Access]) -> Result<(), Error> {
+    for t in statics.iter().flat_map(|a| &a.targets) {
+        pointer::observe(cx, t.slot)?;
     }
-    Ok(Overlap::Addressed)
+    Ok(())
 }
 
 /// An endpoint with its base resolved in the open block.
@@ -746,7 +731,6 @@ pub enum Base<'a> {
     },
     Blob {
         off: SValue,
-        checked: bool,
     },
     /// A wide pointer `p` and its resolved allocation.
     Wide {
@@ -760,17 +744,6 @@ pub fn base<'a>(
     fb: &mut FunctionBuilder<'_>,
     e: &'a Endpoint,
 ) -> BResult<Base<'a>> {
-    base_live(cx, fb, e, None)
-}
-
-/// [`base`] of an intrinsic that accesses memory only when `live` holds (a dynamic length's
-/// nonzero one): a wide endpoint through root 0 counts a miss only then.
-fn base_live<'a>(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    e: &'a Endpoint,
-    live: Option<SValue>,
-) -> BResult<Base<'a>> {
     Ok(match e {
         Endpoint::Buffer(a) => {
             let fat = cx.operand(fb, a.ptr)?;
@@ -779,20 +752,16 @@ fn base_live<'a>(
         }
         Endpoint::Arena(a) => Base::Arena {
             a,
-            off: match a.ptr {
-                LocalPtr::Value(v) => cx.operand(fb, v)?,
-                LocalPtr::Offset(o) => k32(fb, o)?,
-            },
+            off: local::ptr_value(cx, fb, a.ptr)?,
         },
-        Endpoint::Blob { ptr, checked } => Base::Blob {
-            off: blob::ptr_value(cx, fb, *ptr)?,
-            checked: *checked,
+        Endpoint::Blob { ptr } => Base::Blob {
+            off: local::ptr_value(cx, fb, *ptr)?,
         },
         Endpoint::Wide(a) => {
             let p = cx.operand(fb, a.ptr)?;
             Base::Wide {
                 p,
-                b: dynamic::wide_base(cx, fb, p, a, live)?,
+                b: dynamic::wide_base(cx, fb, p, a)?,
             }
         }
     })
@@ -802,68 +771,23 @@ fn base_live<'a>(
 fn wide_delta(fb: &mut FunctionBuilder<'_>, d: Delta) -> BResult<Option<SValue>> {
     Ok(match d {
         Delta::Const(0) => None,
-        Delta::Const(c) => Some(psb::k64(fb, u64::from(c))?),
+        Delta::Const(c) => Some(fb.u64_value(u64::from(c))?),
         Delta::Value(v) => {
-            let u64_ = u64_ty(fb)?;
+            let u64_ = fb.uint_ty(64)?;
             Some(fb.convert(ConvOp::UConvert, v, u64_)?)
         }
         Delta::Wide(v) => Some(v),
     })
 }
 
-/// The `u64` type.
-fn u64_ty(fb: &mut FunctionBuilder<'_>) -> BResult<crate::spirv::ids::TypeId> {
-    fb.module().ty(SType::Int {
-        width: 64,
-        signed: false,
-    })
-}
-
 /// `x + d`, known at translation time when both are. A `u64` displacement is a wide base's only.
 fn plus(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, x: SValue, d: Delta) -> BResult<SValue> {
     let d = match d {
-        Delta::Const(c) => k32(fb, c)?,
+        Delta::Const(c) => fb.u32_value(c)?,
         Delta::Value(v) => v,
         Delta::Wide(_) => return Err(cx.fail("a 64-bit displacement from a 32-bit endpoint")),
     };
     u32_op(fb, BinOp::IAdd, x, d)
-}
-
-/// The bytes of `arena` every invocation has, known at translation time: the private arena's
-/// size, the payload's, or the threadgroup arena's when no specialized region follows its static
-/// objects.
-fn arena_bytes(cx: &EmitCx<'_>, arena: Arena) -> Option<u64> {
-    let local = &cx.plan.families.access.local;
-    match arena {
-        Arena::Private => local.private,
-        Arena::Payload => local.payload,
-        Arena::Threadgroup => local
-            .tg
-            .as_ref()
-            .filter(|t| t.regions.is_empty())
-            .map(|t| t.static_size),
-    }
-}
-
-/// `a` with `leaf`, and without its in-shader check when the access provably lies inside the
-/// arena: a constant offset whose `leaf.bytes` end within the arena's known size (the check could
-/// only pass).
-fn arena_access(
-    cx: &EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    a: &LocalAccess,
-    off: SValue,
-    leaf: Leaf,
-) -> BResult<LocalAccess> {
-    let inside = match (leaf::known(fb, off)?, arena_bytes(cx, a.arena)) {
-        (Some(o), Some(size)) => u64::from(o) + u64::from(leaf.bytes) <= size,
-        _ => false,
-    };
-    Ok(LocalAccess {
-        leaf,
-        contained: a.contained && !inside,
-        ..a.clone()
-    })
 }
 
 /// A byte displacement from an endpoint's base.
@@ -894,15 +818,15 @@ pub fn read(
         }
         Base::Arena { a, off } => {
             let off = plus(cx, fb, off, d)?;
-            let a = arena_access(cx, fb, a, off, leaf)?;
+            let a = LocalAccess { leaf, ..a.clone() };
             match local::emit_access_at(cx, fb, &a, off, None)? {
                 Some(v) => Ok(v),
                 None => Err(cx.fail("an arena load without a value")),
             }
         }
-        Base::Blob { off, checked } => {
+        Base::Blob { off } => {
             let off = plus(cx, fb, off, d)?;
-            blob::load_at(cx, fb, &leaf, off, checked)
+            blob::load_at(cx, fb, &leaf, off)
         }
         Base::Wide { b, .. } => {
             let d = wide_delta(fb, d)?;
@@ -931,7 +855,7 @@ pub fn write(
         }
         Base::Arena { a, off } => {
             let off = plus(cx, fb, off, d)?;
-            let a = arena_access(cx, fb, a, off, leaf)?;
+            let a = LocalAccess { leaf, ..a.clone() };
             local::emit_access_at(cx, fb, &a, off, Some(v)).map(|_| ())
         }
         Base::Blob { .. } => Err(cx.fail("a memory intrinsic writes the constant blob")),
@@ -952,10 +876,11 @@ enum Feed<'a> {
 
 /// The fill pattern of an `n`-byte unit from fill byte `byte` (a constant for a constant byte).
 fn pattern(fb: &mut FunctionBuilder<'_>, byte: SValue, n: u32) -> BResult<SValue> {
-    if n == 1 {
-        return Ok(byte);
-    }
-    let splat = k32(fb, 0x0101_0101)?;
+    let splat = match n {
+        1 => return Ok(byte),
+        2 => fb.u32_value(0x0101)?,
+        _ => fb.u32_value(0x0101_0101)?,
+    };
     u32_op(fb, BinOp::IMul, byte, splat)
 }
 
@@ -995,7 +920,7 @@ impl Count {
     /// The count and whether it is a `u64`.
     fn value(self, fb: &mut FunctionBuilder<'_>) -> BResult<(SValue, bool)> {
         match self {
-            Count::Const(c) => Ok((k32(fb, c)?, false)),
+            Count::Const(c) => Ok((fb.u32_value(c)?, false)),
             Count::Value(v) => Ok((v, false)),
             Count::Wide(v) => Ok((v, true)),
         }
@@ -1005,9 +930,9 @@ impl Count {
 /// A constant of `wide` (`u64`) or `u32` type.
 fn konst(fb: &mut FunctionBuilder<'_>, wide: bool, v: u32) -> BResult<SValue> {
     if wide {
-        psb::k64(fb, u64::from(v))
+        fb.u64_value(u64::from(v))
     } else {
-        k32(fb, v)
+        fb.u32_value(v)
     }
 }
 
@@ -1023,37 +948,27 @@ fn span(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, op: &MemOp) -> BResul
     if op.unit > 4 {
         return Err(cx.fail("a dynamic length in units wider than a word"));
     }
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    if wide && !cx.plan.families.arith.wide && op.only_wide() {
+    let u32_ = fb.uint_ty(32)?;
+    if wide && op.only_wide() {
         // A `u64` length between wide endpoints, counted exactly.
         if op.unit == 1 {
             return Ok((Count::Wide(len), Count::Const(0)));
         }
-        let two = psb::k64(fb, 2)?;
+        let two = fb.u64_value(2)?;
         let units = fb.binary(BinOp::ShiftRightLogical, len, two)?;
         let low = fb.convert(ConvOp::UConvert, len, u32_)?;
-        let three = k32(fb, 3)?;
+        let three = fb.u32_value(3)?;
         let tail = fb.binary(BinOp::BitwiseAnd, low, three)?;
         return Ok((Count::Wide(units), Count::Value(tail)));
     }
     let len = if wide {
-        // A `u64`, or the two words `(low, high)` of a profile without `shaderInt64`.
-        let (low, over) = if cx.plan.families.arith.wide {
-            let low = fb.composite_extract(len, &[0])?;
-            let high = fb.composite_extract(len, &[1])?;
-            let zero = k32(fb, 0)?;
-            (low, fb.binary(BinOp::INotEqual, high, zero)?)
-        } else {
-            let low = fb.convert(ConvOp::UConvert, len, u32_)?;
-            let k = psb::k64(fb, 32)?;
-            let high = fb.binary(BinOp::ShiftRightLogical, len, k)?;
-            let zero = psb::k64(fb, 0)?;
-            (low, fb.binary(BinOp::INotEqual, high, zero)?)
-        };
-        let max = k32(fb, u32::MAX)?;
+        // A `u64`: its low word, or `u32::MAX` where its high word is not zero.
+        let low = fb.convert(ConvOp::UConvert, len, u32_)?;
+        let k = fb.u64_value(32)?;
+        let high = fb.binary(BinOp::ShiftRightLogical, len, k)?;
+        let zero = fb.u64_value(0)?;
+        let over = fb.binary(BinOp::INotEqual, high, zero)?;
+        let max = fb.u32_value(u32::MAX)?;
         fb.select(over, max, low)?
     } else {
         len
@@ -1061,9 +976,9 @@ fn span(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, op: &MemOp) -> BResul
     if op.unit == 1 {
         return Ok((Count::Value(len), Count::Const(0)));
     }
-    let two = k32(fb, 2)?;
+    let two = fb.u32_value(2)?;
     let units = fb.binary(BinOp::ShiftRightLogical, len, two)?;
-    let three = k32(fb, 3)?;
+    let three = fb.u32_value(3)?;
     let tail = fb.binary(BinOp::BitwiseAnd, len, three)?;
     Ok((Count::Value(units), Count::Value(tail)))
 }
@@ -1092,17 +1007,11 @@ fn units<'c>(
     // A `u64` count (between wide endpoints) runs a `u64` counter and displacement.
     let (n, wide) = n.value(fb)?;
     let ty = if wide {
-        u64_ty(fb)?
+        fb.uint_ty(64)?
     } else {
-        fb.module().ty(SType::Int {
-            width: 32,
-            signed: false,
-        })?
+        fb.uint_ty(32)?
     };
-    let zero = fb.module().constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(0),
-    })?;
+    let zero = fb.module().scalar_const(ty, 0)?;
     let var = fb.local_var(ty, Some(zero))?;
     let counter = fb.var_ptr(var)?;
     let body: LoopFn<'_, EmitCx<'c>> = Box::new(move |fb, cx, lc| {
@@ -1161,18 +1070,18 @@ fn tail_bytes<'c>(
         let d = match at {
             Count::Const(c) => Delta::Const(c.wrapping_add(b)),
             Count::Value(v) => {
-                let k = k32(fb, b)?;
+                let k = fb.u32_value(b)?;
                 Delta::Value(fb.binary(BinOp::IAdd, v, k)?)
             }
             Count::Wide(v) => {
-                let k = psb::k64(fb, u64::from(b))?;
+                let k = fb.u64_value(u64::from(b))?;
                 Delta::Wide(fb.binary(BinOp::IAdd, v, k)?)
             }
         };
         match tail {
             Count::Const(_) | Count::Wide(_) => unit(cx, fb, e.dst, e.from, d, byte)?,
             Count::Value(t) => {
-                let k = k32(fb, b)?;
+                let k = fb.u32_value(b)?;
                 let some = fb.binary(BinOp::ULessThan, k, t)?;
                 let arm: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
                     unit(cx, fb, e.dst, e.from, d, byte)?;
@@ -1198,11 +1107,11 @@ fn span_copy<'c>(
     let at = match n {
         Count::Const(c) => Count::Const(c.wrapping_mul(step)),
         Count::Value(v) => {
-            let s = k32(fb, step)?;
+            let s = fb.u32_value(step)?;
             Count::Value(fb.binary(BinOp::IMul, v, s)?)
         }
         Count::Wide(v) => {
-            let s = psb::k64(fb, u64::from(step))?;
+            let s = fb.u64_value(u64::from(step))?;
             Count::Wide(fb.binary(BinOp::IMul, v, s)?)
         }
     };
@@ -1216,24 +1125,25 @@ fn span_copy<'c>(
     }
 }
 
-/// Where a directed `memmove` compares endpoint `b`: its offset from `start` in its memory
-/// (`Directed`, a `u32`), or its Metal address (`Addressed`, a `u64`).
+/// Where a directed `memmove` compares endpoint `b`: its offset in its memory (`Directed`, a `u32`
+/// the compare reads as signed), or its Metal address (`Addressed`, a `u64`), a static endpoint's
+/// displaced within the 2³² bytes from `at`.
 fn position(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     b: Base<'_>,
-    overlap: Overlap,
+    (overlap, at): (Overlap, i64),
 ) -> BResult<SValue> {
     match (overlap, b) {
-        (Overlap::Directed { start }, Base::Buffer { m: off, .. })
-        | (Overlap::Directed { start }, Base::Arena { off, .. } | Base::Blob { off, .. }) => {
-            let k = k32(fb, start)?;
-            fb.binary(BinOp::ISub, off, k)
+        (
+            Overlap::Directed,
+            Base::Buffer { m: off, .. } | Base::Arena { off, .. } | Base::Blob { off, .. },
+        ) => Ok(off),
+        (Overlap::Addressed { .. }, Base::Buffer { a, fat, .. }) => {
+            let targets = a.targets.iter().map(|t| (t.slot, t.root));
+            pointer::static_address(cx, fb, fat, (targets, a.null), at)
         }
-        (Overlap::Addressed, Base::Buffer { a, fat, .. }) => {
-            dynamic::static_guest_address(cx, fb, &a.targets, fat)
-        }
-        (Overlap::Addressed, Base::Wide { p, .. }) => dynamic::guest_address(cx, fb, p),
+        (Overlap::Addressed { .. }, Base::Wide { p, .. }) => Ok(p),
         _ => Err(cx.fail("a directed memmove between endpoints it cannot compare")),
     }
 }
@@ -1249,41 +1159,14 @@ pub fn emit<'c>(
         return Ok(());
     }
     let (n, tail) = span(cx, fb, op)?;
-    // A dynamic length may be 0: a wide endpoint then accesses nothing (and counts no miss).
-    let wide = matches!(op.dst, Endpoint::Wide(_))
-        || matches!(
-            &op.src,
-            Source::Copy {
-                from: Endpoint::Wide(_),
-                ..
-            }
-        );
-    let nonzero = |fb: &mut FunctionBuilder<'_>, v: SValue, wide: bool| -> BResult<SValue> {
-        let zero = konst(fb, wide, 0)?;
-        fb.binary(BinOp::INotEqual, v, zero)
-    };
-    let live = match (wide, n, tail) {
-        (true, Count::Value(n), Count::Const(0)) => Some(nonzero(fb, n, false)?),
-        (true, Count::Value(n), Count::Value(t)) => {
-            let bytes = fb.binary(BinOp::IAdd, n, t)?;
-            Some(nonzero(fb, bytes, false)?)
-        }
-        // A `u64` unit count: live when it or the tail is nonzero.
-        (true, Count::Wide(n), Count::Const(0)) => Some(nonzero(fb, n, true)?),
-        (true, Count::Wide(n), Count::Value(t)) => {
-            let units = nonzero(fb, n, true)?;
-            let bytes = nonzero(fb, t, false)?;
-            Some(fb.binary(BinOp::LogicalOr, units, bytes)?)
-        }
-        _ => None,
-    };
-    let dst = base_live(cx, fb, &op.dst, live)?;
+    let dst = base(cx, fb, &op.dst)?;
     let (from, overlap) = match &op.src {
-        Source::Copy { from, overlap } => (Feed::Base(base_live(cx, fb, from, live)?), *overlap),
+        Source::Copy { from, overlap } => (Feed::Base(base(cx, fb, from)?), *overlap),
         Source::Fill { value: Some(v), .. } => (Feed::Fill(cx.operand(fb, *v)?), Overlap::Disjoint),
-        Source::Fill { value: None, konst } => {
-            (Feed::Fill(k32(fb, u32::from(*konst))?), Overlap::Disjoint)
-        }
+        Source::Fill { value: None, konst } => (
+            Feed::Fill(fb.u32_value(u32::from(*konst))?),
+            Overlap::Disjoint,
+        ),
     };
     match overlap {
         Overlap::Disjoint => span_copy(cx, fb, Ends { dst, from }, op.unit, n, tail, false),
@@ -1309,15 +1192,19 @@ pub fn emit<'c>(
             }
             Ok(())
         }
-        Overlap::Directed { .. } | Overlap::Addressed => {
+        Overlap::Directed | Overlap::Addressed { .. } => {
             let Feed::Base(src) = from else {
                 return Err(cx.fail("a memmove without a source"));
             };
             // Forward when the destination is not above the source, else backward: each unit
             // is read before any overlapping unit is written.
-            let d = position(cx, fb, dst, overlap)?;
-            let s = position(cx, fb, src, overlap)?;
-            let forward = fb.binary(BinOp::ULessThanEqual, d, s)?;
+            let (to, of, not_above) = match overlap {
+                Overlap::Addressed { dst, from } => (dst, from, BinOp::ULessThanEqual),
+                _ => (0, 0, BinOp::SLessThanEqual),
+            };
+            let d = position(cx, fb, dst, (overlap, to))?;
+            let s = position(cx, fb, src, (overlap, of))?;
+            let forward = fb.binary(not_above, d, s)?;
             let (step, e) = (op.unit, Ends { dst, from });
             let then: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
                 span_copy(cx, fb, e, step, n, tail, false)?;

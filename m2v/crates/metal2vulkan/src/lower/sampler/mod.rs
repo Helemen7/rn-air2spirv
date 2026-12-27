@@ -5,34 +5,33 @@
 //! handle selected or merged from those (`memory::handles`), or a sampler loaded from an argument
 //! buffer (the heap).
 //!
-//! **Heap images**. A texture loaded from an argument buffer (a heap element) is sampled through a
-//! separate sampler binding, `ResourceKind::HeapSampler`, one per distinct (sampler, comparison,
-//! integer texel) of the stage: `OpSampledImage` of the heap element (its access chain
-//! `NonUniform`) and that sampler. A constexpr sampler is the binding's immutable sampler, made for
-//! its use as a combined binding's is; the sample of the null element (the null or a missed handle)
-//! is zero, as a heap read's. A comparison samples a heap depth texture of the depth-comparison
-//! class through a comparison heap sampler. A runtime `[[sampler(n)]]` beside a heap image is a
-//! heap sampler binding without an immutable sampler, which the binder writes with the sampler
-//! bound at slot `n` made for the use, as a combined binding's runtime sampler. A sampler of
-//! several constexpr candidates beside a heap image (a table of constexpr samplers read at an index
-//! the run knows), their handles consecutive, each candidate's sampling the same but for its
-//! sampler, is one sampling through a set-0 array of their samplers (`ResourceKind::SamplerArray`,
-//! one immutable sampler per candidate, its element `NonUniform` and at the handle's distance from
-//! the first candidate's; a handle outside it reads zero), where the device indexes a sampler array
-//! by a value that may differ between invocations (`shaderSampledImageArrayNonUniformIndexing`).
-//! Any other sampler of several static candidates beside a heap image is a switch-at-use over
-//! them, one arm per candidate, each the heap element through that candidate's heap sampler.
+//! **Bindings**. Every sampling operation (sample, gather, LOD query) reads `OpSampledImage` of
+//! an image and a sampler that are elements of set 1's arrays ([`IdentitySampling`]): a texture
+//! slot's image is the element of its class's array at the index its resource ID holds
+//! (`texture::identity_class`, `PushField::SlotGuestBase`), and its sampler the element of the
+//! sampler array of its use (plain, comparison or integer texel) at the index the sampler slot's
+//! pushed resource ID holds, or at a constexpr sampler's pushed index
+//! (`PushField::ConstexprSampler`). Selecting a sampling operation records the texture's use
+//! (sampled, with comparison) in the texture family's slot.
+//!
+//! **Heap images**. A texture loaded from an argument buffer (a heap element) is sampled through
+//! the same arrays: the element its resource ID's index names, `NonUniform`, and its runtime or
+//! constexpr sampler's element of the sampler array of its use, as a texture slot's sampling
+//! reads it; the sample of the null element (the null or a missed handle) is zero, as a heap
+//! read's. A sampler of several constexpr candidates beside a heap image (a table of constexpr
+//! samplers read at an index the run knows), their handles consecutive, each candidate's sampling
+//! the same but for its sampler, reads the set-1 sampler array's element, `NonUniform`, at the
+//! pushed index of the candidate the handle names (`emit::identity_element`), where it reads a
+//! float class without comparison and in normalized coordinates. Any other sampler of several
+//! static candidates beside a heap image is a switch-at-use over them, one arm per candidate.
 //!
 //! **Argument buffers' samplers** (the sampler half). A heap image sampled through a sampler loaded
-//! from an argument buffer reads `OpSampledImage` of its heap element and of the heap sampler's
-//! element in the set-1 sampler array of the use (`HandleClass::Sampler`: with comparison or
-//! without, of an integer texture or not, for a cube's explicit gradients or not), both
-//! `NonUniform`. The binder writes element `i + 1` of each such array with the argument buffers'
-//! sampler `i` made for the use, and element 0 with the neutral sampler (a missed or null sampler
-//! handle). The handle is the index of the sampler's table entry: the sampling reads the entry's
-//! element, and its state word (`metal::sampler::SamplerWord`) where it tests the sampler's pixel
-//! coordinates ([`Pixel::Heap`]). A static texture sampled through a heap sampler is not
-//! implemented (`ArgumentBufferTextures`).
+//! from an argument buffer reads `OpSampledImage` of its heap element and of the sampler's element
+//! in the set-1 sampler array of the use, both `NonUniform`, the sampler's resource ID its handle
+//! (`access::handle::identity_sampler_id`); the sampling reads the sampler's word
+//! (`metal::sampler::SamplerWord`) where it tests its pixel coordinates ([`Pixel::Heap`]). A texture
+//! slot sampled through such a sampler ([`Source::SlotSampler`]) reads the slot's element as any
+//! sampling of it does, and the sampler's element, `NonUniform`, of the same array.
 //!
 //! **The read sampler** (`air.get_read_sampler`) is what Metal's front end passes as the sampler
 //! operand of a texture `read`, which ignores it: it denotes no sampler state and carries no
@@ -43,7 +42,7 @@
 //!
 //! **Several candidates**. A sampling operation whose texture or sampler has several static
 //! candidates is a switch-at-use over every (texture, sampler) combination, each arm the static
-//! sampling of its combined binding. A switch-at-use holds no tangled instruction: a fragment's
+//! sampling of its pair. A switch-at-use holds no tangled instruction: a fragment's
 //! implicit-LOD sample takes the coordinate's derivatives before the switch, scaled by `2^bias`
 //! (the whole bias, as Metal applies it), and samples with those gradients in every arm ([`Hoist`],
 //! `PrecisionNote::GradFromBias`) unless every arm fetches. An LOD query has no gradient form:
@@ -52,126 +51,102 @@
 //! (past them `DivergentImplicitLod`, not implemented). Runtime and constexpr samplers mix freely
 //! among the candidates. The binding-array rule (rule 1) is not implemented.
 //!
-//! **Bindings**. Every sampling operation (sample, gather, LOD query) reads one combined image
-//! sampler, `ResourceKind::CombinedTextureSampler`, per distinct (texture slot, sampler,
-//! comparison) of the function; its image is the texture's own shape as a sampled image, and a
-//! constexpr sampler is baked into the layout for its use ([`constexpr_desc`]). Selecting a
-//! sampling operation records the texture's use (sampled, with comparison) in the texture
-//! family's slot, whose plain binding exists only for reads, writes, and queries.
-//!
-//! **Separate bindings**. A combined binding counts as one sampler and one sampled image, so a
-//! stage whose combined bindings (with its heap samplers) are more samplers than
-//! `maxPerStageDescriptorSamplers` takes every one of them apart: the same sampled image as a
-//! separate texture binding (`ResourceKind::SeparateTexture`), sampled through the stage's
-//! separate sampler binding of its use (`ResourceKind::SeparateSampler`, one per distinct
-//! (sampler, comparison, integer texel, cube gradients), a constexpr one its immutable sampler),
-//! combined by `OpSampledImage` in the block that samples. Each pair keeps its image and its
-//! `VkSampler`, so it samples exactly as its combined binding does; only the sampler count
-//! changes. Every binding is a static slot (an array element is its own slot, `memory::handles`),
-//! so neither half is indexed and neither takes `NonUniform`. Within the limit the stage keeps
-//! its combined bindings.
-//!
 //! **Level of detail**. In a fragment function an implicit-LOD sample (with its bias) and
 //! `calculate_*_lod` use the fragment's implicit derivatives and are tangled. Metal reads a bias as
 //! `B = clamp(floor(half_rne(bias) * 64) / 64, -32, 31.984375)` and applies it whole, where Vulkan
 //! clamps a `Bias` operand to `maxSamplerLodBias`. Through a sampler without a bias of its own the
-//! `Bias` operand is the bias as given, which Metal's own sampler (MoltenVK) reads as Metal does and
-//! another device's sampler reads its own way. Through a constexpr sampler with a bias of its own
-//! the shader forms `B` (`emit::metal_bias`): the `Bias` operand within the limit, and a bias that
-//! may reach past it also samples with the derivatives scaled by `2^B` ([`BiasReach`],
-//! `bias_gradients`). Through an
-//! anisotropic sampler of a 2D texture Metal's `B` shifts the footprint's minor axis alone, which
-//! the axis gradients give (`emit::axis_gradients`): a constexpr sampler's always, a runtime or
-//! argument buffer's sampler's where its word states anisotropy, chosen per invocation. Outside a
-//! fragment function, Metal's sample without a level or gradients reads the
-//! default level 0, shifted by its bias and bounded below by its `min_lod_clamp`: an explicit level
-//! ([`Lod::Base`]), and `calculate_*_lod` is undefined in Metal (`NotRepresentable`). Gradients,
-//! explicit levels, and gathers (which read the base level) are not tangled.
+//! `Bias` operand is the bias as given, which the device's sampler reads its own way. Through a
+//! constexpr sampler with a bias of its own the shader forms `B` (`emit::metal_bias`): the `Bias`
+//! operand within the limit, and a bias that may reach past it also samples with the derivatives
+//! scaled by `2^B` ([`BiasReach`], `bias_gradients`). Through an anisotropic sampler of a 2D
+//! texture Metal's `B` shifts the footprint's minor axis alone, which the axis gradients give
+//! (`emit::axis_gradients`): a constexpr sampler's always, a runtime or argument buffer's sampler's
+//! where its word states anisotropy, chosen per invocation. Outside a fragment function, Metal's
+//! sample without a level or gradients reads the default level 0, shifted by its bias and bounded
+//! below by its `min_lod_clamp`: an explicit level ([`Lod::Base`]), and `calculate_*_lod` is
+//! undefined in Metal (`NotRepresentable`). Gradients, explicit levels, and gathers (which read the
+//! base level) are not tangled.
 //!
 //! **Pixel coordinates**. Metal reads a pixel sampler's coordinate `x` as it is given: its nearest
 //! texel is `floor(x)`, and its linear filter's footprint and weights, and its gather's block, are
 //! its sampler's own reading of `x`. What the device is handed of `x` is the access's
 //! [`PixelPosition`]:
 //!
-//! - A sample or gather without comparison through a constexpr pixel sampler, of a 1D or 2D
-//!   texture that is no array and whose residency the function does not observe, hands `x` itself,
-//!   moved by its texel offset, to the device's unnormalized sampler at level 0
-//!   ([`PixelPosition::Unnormalized`]): the device's own sampler reads its texel, footprint and
-//!   weights from `x`, as Metal's does.
-//! - Elsewhere the device's normalized sampler reads the coordinate over the level-0 size, always
-//!   for a constexpr pixel sampler, and selected by the word of the slot's `SamplerState`
-//!   specialization for a runtime sampler or of its table entry for an argument buffer's. A nearest
+//! - The device's normalized sampler reads the coordinate over the level-0 size: always for a
+//!   constexpr pixel sampler, whose element of the identity sampler arrays is a normalized sampler,
+//!   and selected by the word of a runtime sampler's pushed resource ID
+//!   (`PushField::SlotGuestBase`) or of an argument buffer's sampler's. A nearest
 //!   sample is handed the centre of its texel, `(floor(x) + 0.5) / N`, half a texel from every
 //!   edge, where the device reads exactly that texel, adds its offset and applies its own address
-//!   mode and border ([`PixelPosition::Texel`]); through a runtime sampler where the slot's
-//!   `NearestPixelSampler` specialization states a nearest pixel sampler
-//!   ([`PixelPosition::TexelBySpec`]), through an argument buffer's where its table entry's word
-//!   does (`SamplerWord::nearest_pixel`, [`PixelPosition::TexelByWord`]). The `floor` reads a
+//!   mode and border ([`PixelPosition::Texel`]); through a runtime sampler or an argument buffer's
+//!   where its word states a nearest pixel sampler (`SamplerWord::nearest_pixel`,
+//!   [`PixelPosition::TexelBySpec`], [`PixelPosition::TexelByWord`]). The `floor` reads a
 //!   subnormal `x` as the device does (`PrecisionNote::DeviceDenormals`).
 //! - Every other access is handed `x / N`, from which the device reads its texels and weights in
 //!   its own arithmetic ([`PixelPosition::Scaled`], `PrecisionNote::PixelSamplerScaling`,
-//!   `PrecisionNote::ArgumentPixelSamplerScaling`): a linear filter's sample or a gather through a
-//!   runtime or argument buffer's sampler, or of an array or a texture whose residency the function
-//!   observes; a comparison's linear filter; and a level query.
+//!   `PrecisionNote::ArgumentPixelSamplerScaling`): a linear filter's sample or a gather through
+//!   any pixel sampler; a comparison's linear filter; and a level query.
 //!
 //! A constexpr pixel sampler with nearest filtering and clamp-to-edge addressing instead fetches
 //! its texel, `OpImageFetch(clamp(floor(coord) + offset))` ([`SampleOp::PixelFetch`]), which also
-//! takes a dynamic offset on any profile.
+//! takes a dynamic offset on any profile. A constexpr pixel sampler's sample handed its texel's
+//! centre ([`PixelPosition::Texel`]: nearest filtering under any other addressing, clamp to zero
+//! among them) takes a dynamic offset on any profile too: the offset moves the centre
+//! ([`Offset::Centred`]), `(floor(x) + offset + 0.5) / N`.
 //!
 //! **Texel offsets**. Metal reads each component of an offset as the two's-complement value of its
 //! low four bits ([`metal_offset`]), which is the identity on its documented range
 //! [`METAL_TEXEL_OFFSET`]. A constant offset is that value as `ConstOffset` within the device's
 //! range. A dynamic offset is the `Offset` operand of that value (`OpBitFieldSExtract(v, 0, 4)`):
 //! on a gather it needs `shaderImageGatherExtended`, on a sample also `maintenance8`
-//! (`VK_KHR_maintenance8`); a nearest pixel fetch adds it to the texel coordinate on any profile.
+//! (`VK_KHR_maintenance8`); a nearest pixel fetch adds it to the texel coordinate, and a constexpr
+//! pixel sampler's sample at its texel's centre to that centre, on any profile.
 //! Without those features the access takes the offset's arms ([`OffsetArms`]): a switch over the
 //! values Metal reads on its dynamic lanes, each arm the access with its value as `ConstOffset`,
 //! which reads what the `Offset` operand of that value reads; a fragment's implicit-level sample
 //! takes its derivatives before the switch (`PrecisionNote::GradFromBias`), and a function past
-//! [`OFFSET_ARMS_PER_FUNCTION`] arms is refused as without them.
+//! [`OFFSET_ARMS_PER_FUNCTION`] arms is refused as without them. A sample or an alpha gather of a
+//! function lowered for a texture held as its planes counts its arms twice: an `RGB10A8_2P_XR10`
+//! texture's alpha plane takes the access again with its operands, a switch of its own.
 //! Both operands are signed `int` vectors, as Metal's are (the builder admits no other: SPIRV-Cross
 //! would pass an unsigned one to MSL, which rejects it). A cube takes no offset in Metal or SPIR-V:
 //! a nonzero one there is `NotRepresentable(TexelOffset)`.
 //!
 //! **Bicubic filtering**. A sample through a constexpr sampler with Metal's bicubic filter is
 //! [`SampleOp::Bicubic`]: Metal's measured filter emulated by fetches of the base level
-//! ([`bicubic`]), whose treatment of the bound format is the texture slot's `BicubicTexels`
-//! specialization; a gather through one is an ordinary gather.
+//! ([`bicubic`]), whose treatment of the bound format is the texture slot's
+//! `PushField::BicubicTexels`; a gather through one is an ordinary gather.
 //!
 //! **The device's sampler**. Every other sample, gather and comparison of a format the device
-//! samples is the device's: Metal's own on a device that samples through Metal's own sampler
-//! (`VkProperty::MetalSampler`, MoltenVK), and the device's own elsewhere
-//! (`VkProperty::DeviceSampling`, recorded as `PrecisionNote::DeviceSampling`); the module
-//! requires the property. A cube's direction takes Metal's face at a tie (`face::metal_ties`).
-//! Every footprint Metal's rule decides in the shader (the emulated filters the device has no form
-//! for) reads Metal's position ([`position`]): the coordinate wrapped into one period first on a
-//! repeating or mirrored axis, then scaled with ties away from zero. Metal reads a cube's
-//! coordinate as a direction through a pixel sampler too, so a cube's pixel sampler is a normalized
-//! one here.
+//! samples is the device's own (`VkProperty::DeviceSampling`, recorded as
+//! `PrecisionNote::DeviceSampling`); the module requires the property. A cube's direction reaches
+//! it as given: the device selects the face, a tie's and a zero, subnormal or huge direction's
+//! included. Every footprint Metal's rule decides in the shader (the emulated filters the device
+//! has no form for) reads Metal's position ([`position`]): the coordinate wrapped into one period
+//! first on a repeating or mirrored axis, then scaled with ties away from zero. Metal reads a
+//! cube's coordinate as a direction through a pixel sampler too, so a cube's pixel sampler is a
+//! normalized one here.
 //!
-//! Not lowered yet: a static texture sampled through an argument buffer's sampler, a heap image
-//! sampled through several sampler candidates, the binding-array rule, and the bicubic forms
-//! [`bicubic`] refuses.
+//! Not lowered yet: the binding-array rule, and the bicubic forms [`bicubic`] refuses.
 
-pub mod anisotropic;
 pub mod bicubic;
+mod chroma;
 mod constexpr;
 mod emit;
 pub mod extended;
-pub mod face;
-pub mod footprint;
-pub mod heap_raw;
-pub mod in_place;
 pub mod level;
 pub mod linear;
+mod planes;
 pub mod position;
 pub mod routine;
 mod select;
 mod shared;
+pub(crate) mod xr_srgb;
 
-pub use constexpr::{address_modes, constexpr_desc, state_of, state_words};
-pub(crate) use emit::sampler_word;
+pub use constexpr::{constexpr_desc, state_of, state_words};
 pub use emit::{hoisted_gradients, sampling_value};
+pub(crate) use emit::{sampler_array, sampler_word};
+pub(crate) use select::argument_form;
 pub use select::{select_heap_sampling, select_sampling};
 pub(crate) use shared::{shared_value, Candidates};
 
@@ -181,30 +156,28 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::air::abi::{AbiInt, ParamBinding, ParamRole};
 use crate::air::intrinsics::{AirIntrinsic, SamplerOp};
 use crate::air::ir::{Callee, Inst, InstId, InstKind, ValueId};
-use crate::error::{Error, Feature, InternalError, InternalKind, LowerFamily, Unsupported};
+use crate::device::requirements::VkFeature;
+use crate::error::{
+    invariant, Capability, Error, Feature, IdentityCause, LowerFamily, Unsupported,
+};
 use crate::lower::emit::EmitCx;
-use crate::lower::select::{DescriptorCounts, FamilyPlans, Plan, SelectCx};
+use crate::lower::select::{FamilyPlans, Plan, SelectCx};
 use crate::lower::strategy::FamilyStrategy;
-use crate::lower::texture::{ImageDecl, TexelClass, TexelForm};
-use crate::memory::handles::ENTRY_FIELD_WORDS;
-use crate::metal::sampler::{SamplerUse, SamplerWord};
-use crate::pipeline::facts::RuntimeFact;
+use crate::lower::texture::{ImageDecl, TexelClass, TexelConv, TexelForm};
+use crate::memory::handles::SAMPLER_FIELD_WORDS;
+use crate::metal::sampler::SamplerUse;
 use crate::pipeline::interface::SamplerSlot;
 use crate::pipeline::lower_inputs::StorageImageClass;
 use crate::pipeline::sym::{
-    CombinedSampler, HandleClass, ResourceKind, ResourceSlot, SamplerRef, SlotRef, SpecKey,
+    CombinedSampler, HandleClass, ResourceKind, ResourceSlot, SamplerRef, SlotRef,
 };
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
-use crate::spirv::ids::{ConstId, DemoteTy, GlobalId, Value as SValue};
-use crate::spirv::ir::{ConstBits, Dim, ExecMode, ImageUsage, StorageClass, Type as SType};
+use crate::spirv::ids::{DemoteTy, GlobalId, Value as SValue};
+use crate::spirv::ir::{Dim, ExecMode, ImageUsage, StorageClass, Type as SType};
 
 fn refuse() -> Error {
     Unsupported::not_implemented(Feature::Lowering(LowerFamily::Sampler)).into()
-}
-
-fn invariant(detail: &str) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
 }
 
 /// The sampler strategies of the family's own instructions.
@@ -237,15 +210,12 @@ impl FamilyStrategy for SamplerStrategy {
 }
 
 /// One combined image-sampler binding of the function, before its texture's numeric type is
-/// final: the texture slot index, the sampler, whether it samples with comparison, and whether it
-/// reads a pixel sampler's texel coordinates through the device's unnormalized sampler
-/// ([`PixelPosition::unnormalized`]).
+/// final: the texture slot index, the sampler, and whether it samples with comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BindingKey {
     pub texture: u32,
     pub sampler: SamplerRef,
     pub compare: bool,
-    pub unnormalized: bool,
 }
 
 /// One separate heap sampler use: heap group `group` sampled through `sampler`, with comparison or
@@ -263,6 +233,15 @@ pub struct HeapKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HeapSamplerKey {
     pub group: u32,
+    pub compare: bool,
+}
+
+/// One use of an argument buffer's sampler on a texture slot: slot `texture` sampled through a heap
+/// sampler handle, with comparison or without. Its image and its sampler array are final once the
+/// slot's numeric type is ([`finish`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SlotSamplerKey {
+    pub texture: u32,
     pub compare: bool,
 }
 
@@ -284,21 +263,11 @@ pub struct ConstexprArray {
     pub first: u32,
     /// Each element's canonical state words (`SamplerRef::Constexpr`).
     pub samplers: Vec<[u64; 2]>,
-    /// Each element's sampler word (`metal::sampler::SamplerWord`), which a sampling reads where
-    /// the element's state decides what it does (`heap_raw::State::Table`,
-    /// `texture::OneTexel::Table`).
-    pub words: Vec<u32>,
 }
 
-/// The SPIR-V words of one element of a constexpr sampler array's word selection
-/// (`emit::array_word`): its comparison, its select, and their constants.
+/// The SPIR-V words of one element of a constexpr sampler array's word selection: its comparison,
+/// its select, and their constants.
 const TABLE_ELEMENT_WORDS: u32 = 5 + 6 + 2 * 4;
-
-/// The SPIR-V words of a constexpr sampler array's word (`emit::array_word`) over `elements`
-/// elements: the element index, read again, and the word's selection.
-pub(crate) fn table_words(elements: u32) -> u32 {
-    ELEMENT_WORDS.saturating_add(TABLE_ELEMENT_WORDS.saturating_mul(elements))
-}
 
 /// The SPIR-V words of one reading of a constexpr sampler array's element index
 /// (`emit::array_element`): the handle less the first candidate's, its range test, and the select
@@ -311,16 +280,22 @@ pub(crate) const ELEMENT_WORDS: u32 = 5 + 5 + 6;
 /// result or zero (a handle outside the array is the switch's null arm) with its constant.
 pub(crate) const ARRAY_WORDS: u32 = 2 * ELEMENT_WORDS + 3 * 4 + 5 + 4 + 6 + 4;
 
-/// An upper estimate of the SPIR-V words of an argument-buffer sampler's cubic test past its
-/// entry's word: the mask, the test, the selection construct, and the status mark (the push field's
-/// load, the address, the pointer, the bit, and the atomic `OR`).
-pub const CUBIC_REACH_WORDS: u32 = 64;
+/// The SPIR-V words the identity domains' selection of a constexpr sampler array's element adds
+/// for each candidate (`emit::identity_element`): its pushed index's read, and its comparison and
+/// select with their constants.
+pub(crate) const IDENTITY_ELEMENT_WORDS: u32 = 12 + TABLE_ELEMENT_WORDS;
 
 /// The sampled image a sampling operation reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
     /// A combined image-sampler binding.
     Combined(BindingKey),
+    /// Texture slot `key.texture`'s image, through element `sampler` (a heap sampler handle's
+    /// value) of the sampler array of `key`'s use.
+    SlotSampler {
+        key: SlotSamplerKey,
+        sampler: ValueId,
+    },
     /// Element `handle` (a heap handle's value) of the heap array of `key.group`, through the
     /// separate heap sampler of `key`.
     Heap { handle: ValueId, key: HeapKey },
@@ -339,7 +314,22 @@ pub enum Source {
         handle: ValueId,
         sampler: ValueId,
         key: HeapArrayKey,
+        /// Under the identity domains the candidates whose pushed indices the element's selection
+        /// reads one by one (`emit::identity_element`); 0 outside them.
+        pushed: u32,
     },
+}
+
+impl Source {
+    /// The heap group and handle of an argument buffer's texture; `None` for a texture slot.
+    pub(super) fn heap_element(&self) -> Option<(u32, ValueId)> {
+        match *self {
+            Source::Combined(_) | Source::SlotSampler { .. } => None,
+            Source::Heap { handle, key } => Some((key.group, handle)),
+            Source::HeapSampler { handle, key, .. } => Some((key.group, handle)),
+            Source::HeapArray { handle, key, .. } => Some((key.group, handle)),
+        }
+    }
 }
 
 /// How a fragment's nonzero bias reaches the level. Metal shifts the level by its own reading of
@@ -357,9 +347,8 @@ pub enum Source {
 /// `PrecisionNote::GradFromBias` where gradients carry it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BiasReach {
-    /// A sampler without a bias of its own: the `Bias` operand as given, which Metal's own sampler
-    /// (`VkProperty::MetalSampler`, MoltenVK) reads as Metal reads a bias, and another device's
-    /// sampler its own way.
+    /// A sampler without a bias of its own: the `Bias` operand as given, which the device's
+    /// sampler reads its own way.
     Metal,
     /// No bias, or a constant whose `B`, with the sampler's bias, is within the limit, through an
     /// isotropic constexpr sampler: the `Bias` operand `B` alone.
@@ -410,30 +399,17 @@ pub enum Lod {
     Hoisted,
 }
 
-/// The footprint a cube's explicit gradients take, and the device rule it is handed for
-/// (`emit::cube_footprint`): Metal's under macOS 27 (the oracle, the Apple M3 Max), but where the
-/// stage's route is MoltenVK's graphics fixup on macOS 26.7's identity, which hands that GPU its
-/// own earlier footprint.
+/// The footprint a cube's explicit gradients take, Metal's under macOS 27 (the oracle, the Apple
+/// M3 Max), in the form Vulkan's cube derivative rule reads (`emit::cube_footprint`): the
+/// device's reading of it is its own (`PrecisionNote::CubeGradientFootprint`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CubeFootprint {
     /// Metal's isotropic footprint, through an isotropic constexpr sampler: the Metal length of
-    /// each gradient's two tangent components, on one tangent, for Vulkan's cube derivative rule
-    /// (`CubeGradientRoute::Vulkan`).
+    /// each gradient's two tangent components, on one tangent.
     Length,
     /// Metal's anisotropic face gradients through an anisotropic constexpr sampler: each gradient
     /// without its normal component, mirrored on the faces Metal mirrors, for Vulkan's rule.
     Face,
-    /// The gradients for MoltenVK's graphics fixup under macOS 27
-    /// (`CubeGradientRoute::AppleProjected`), through any sampler: an `x` or `z` face's without its
-    /// normal component, which Metal reads as its own; a `y` face's Metal length on `x`, which the
-    /// fixup hands Metal on both tangents (an isotropic sample's footprint kept, an anisotropic
-    /// one's ellipse on the diagonal).
-    Projected,
-    /// Metal's gradients as the call states them, through any sampler: for a driver that hands
-    /// the stage's cube gradients to Metal's own `gradientcube` unchanged
-    /// (`CubeGradientRoute::Metal`), whose GPU reads them by Metal's own rule. Exact: the module
-    /// records no `PrecisionNote::CubeGradientFootprint` for it.
-    Metal,
     /// A runtime or argument buffer's sampler's, by its word: [`Face`] where the word states
     /// `SamplerWord::ANISOTROPIC`, else [`Length`] (`emit::word_footprint`).
     ///
@@ -460,14 +436,6 @@ pub struct Hoist {
 /// bounds the call's cost at sixteen image instructions; past it the call is
 /// `DivergentImplicitLod`, not implemented (the binding-array rule would make one query).
 pub const LOD_QUERY_CANDIDATES: usize = 16;
-
-/// The census name of the sampling operations that read separate bindings: each one's uses and the
-/// words the separate form adds to it, [`SEPARATE_WORDS`].
-pub const SEPARATE_BINDING: &str = "sampler.separate_binding";
-
-/// The estimated words the separate form adds to a sampling operation: the loads of the texture and
-/// the sampler, and `OpSampledImage`.
-pub const SEPARATE_WORDS: u32 = 16;
 
 /// The estimated words of `bias_gradients` with the two derivatives it scales: the derivatives, the
 /// largest magnitude, its exponent, the two normalizations, the clamped exponent sum, `Exp2`, and
@@ -519,6 +487,15 @@ pub enum Offset {
     /// operand's features its [`OffsetArms`]; a pixel fetch adds the value to the texel
     /// coordinate.
     Dynamic(ValueId, Option<OffsetArms>),
+    /// A dynamic offset of a sample handed its texel's centre through a constexpr pixel sampler
+    /// ([`PixelPosition::Texel`]), read as [`metal_offset`] reads it and added to that centre, with
+    /// no image operand and so on any profile. It reads the texel the `Offset` operand reads:
+    /// Vulkan adds the operand to the texel the coordinate selects and applies the address mode to
+    /// the sum, and the moved centre, half a texel from every edge, selects that sum itself, inside
+    /// the texture or outside it, under the same address mode and border. The sum is exact in `f32`
+    /// wherever a texel can be, below `2^22`. Such a sampler has no mip filter and one filter for
+    /// minification and magnification, so derivatives of the moved coordinate select nothing.
+    Centred(ValueId),
 }
 
 /// A dynamic texel offset on a profile without the `Offset` operand's features: the access is a
@@ -547,8 +524,8 @@ impl OffsetArms {
 pub const OFFSET_ARM_VALUES: u32 = 1 << METAL_TEXEL_OFFSET_BITS;
 
 /// The most arms of armed offsets ([`OffsetArms`]) one function's accesses take together: two
-/// accesses of two dynamic lanes, or 32 of one; past it the access is refused as without the arms
-/// (`docs/FAST-PATHS.md`, known gaps). A driver's pipeline making grows faster than the arms: ANV
+/// accesses of two dynamic lanes, or 32 of one; past it the access is refused as without the arms.
+/// A driver's pipeline making grows faster than the arms: ANV
 /// (Mesa 26.2.4, Iris Xe) made a kernel of 512 arms in 0.63 s (0.02 s with the `Offset` operand),
 /// of 1056 in 3.2 s and of 1536 in 5.9 s, past the 5-s making ceiling.
 pub const OFFSET_ARMS_PER_FUNCTION: u32 = 512;
@@ -563,7 +540,11 @@ pub const OFFSET_ARM_WORDS: u32 = 24;
 pub enum MinLevel {
     /// A constexpr sampler's, known when the function is compiled.
     Const(u32),
-    /// The runtime sampler of slot `n`'s, its `SpecKey::SamplerMinLevel` specialization.
+    /// The runtime sampler of slot `n`'s: 0 where the word of its pushed resource ID states no mip
+    /// filter, else the whole level a nearest mip filter reads at its `lodMinClamp` (`SamplerWord::LEVEL_MIN`):
+    /// Metal's answer under a nearest mip filter and none, and under a linear one where the clamp
+    /// is a whole level or past the texture's last level. MSL leaves the query undefined outside a
+    /// fragment function (MSL 6.13).
     Slot(u32),
 }
 
@@ -621,50 +602,30 @@ pub enum Pixel {
 pub enum PixelPosition {
     /// `x / N`: the device reads its texels and weights from the quotient in its own arithmetic
     /// (`PrecisionNote::PixelSamplerScaling`, `PrecisionNote::ArgumentPixelSamplerScaling`). A
-    /// linear filter's sample and a gather the device's unnormalized sampler does not take, and a
-    /// level query.
+    /// linear filter's sample, a gather, and a level query.
     Scaled,
     /// `(floor(x) + 0.5) / N`, the centre of the texel Metal's nearest filter reads at `x`: a
     /// sample through a sampler that filters nearest (or of an integer texture, which every filter
     /// reads nearest), whose device reads exactly that texel, plus any offset, under its own
     /// address mode and border.
     Texel,
-    /// A runtime sampler slot's sample: [`Texel`](Self::Texel) where the slot's
-    /// `NearestPixelSampler` specialization states a nearest pixel sampler of one isotropic level,
-    /// [`Scaled`](Self::Scaled) where its `SamplerState` word states another pixel sampler.
+    /// A runtime sampler slot's sample: [`Texel`](Self::Texel) where the slot's word states a
+    /// nearest pixel sampler of one isotropic level (`SamplerWord::nearest_pixel`),
+    /// [`Scaled`](Self::Scaled) where it states another pixel sampler.
     TexelBySpec,
     /// An argument buffer's sampler's sample: [`Texel`](Self::Texel) where the table entry's word
     /// states a nearest pixel sampler of one isotropic level (`SamplerWord::nearest_pixel`),
     /// [`Scaled`](Self::Scaled) where it states another pixel sampler.
     TexelByWord,
-    /// `x` itself, moved by any texel offset (`x + k` in the device's `float` add, exact wherever
-    /// it is a float), to the device's unnormalized sampler (`VkSamplerCreateInfo::
-    /// unnormalizedCoordinates`) at level 0 of a view of the texture's first level: the device's
-    /// own sampler reads its texel, footprint and weights from `x`. A sample or gather without
-    /// comparison through a constexpr pixel sampler that sampler reads as it is
-    /// (`metal::sampler::unnormalized_reads`), of a 1D or 2D texture that is no array, whose
-    /// residency the function does not observe ([`BindingKey::unnormalized`]), but a nearest
-    /// sample with an offset ([`UnnormalizedTexel`](Self::UnnormalizedTexel)).
-    Unnormalized,
-    /// `floor(x) + 0.5 + k`, the centre of the texel Metal's nearest filter reads at `x` moved by
-    /// the sample's offset `k` (Metal adds it to the texel, where `x + k` in `float` may round
-    /// across the texel's edge), to the device's unnormalized sampler as at
-    /// [`Unnormalized`](Self::Unnormalized): a nearest sample with an offset (or any filter's of an
-    /// integer texture) that would otherwise take `x` itself.
-    UnnormalizedTexel,
-}
-
-impl PixelPosition {
-    /// Whether the device's unnormalized sampler takes the coordinate.
-    pub fn unnormalized(self) -> bool {
-        matches!(self, Self::Unnormalized | Self::UnnormalizedTexel)
-    }
 }
 
 /// A sampling operation on a combined image sampler, or on a heap element through a heap sampler.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Sampling {
     pub source: Source,
+    /// The handle may name a padded plane (`LoweringInputs::padded_handles`), whose texels are
+    /// these: the site then takes its routine's value (`extended::padded_sample`).
+    pub padded: Option<routine::PlaneTaps>,
     pub op: SampleOp,
     /// The plane coordinate: `lanes` floats.
     pub coord: ValueId,
@@ -680,55 +641,8 @@ pub struct Sampling {
     pub pixel: Pixel,
     /// What the device is handed of the coordinate where it is in pixels.
     pub position: PixelPosition,
-    /// The function observes bit 0 of the result's status word: on a slot with a sparse arm a
-    /// sample, gather, or fetch takes its sparse form under the slot's `SparseTexture`
-    /// specialization; otherwise (and for a bicubic sample, which has none) the word is 0.
-    pub residency: bool,
-    /// Metal's footprint of an observed sample or gather where the rule decides it: its word is the
-    /// residency of exactly those texels, through the slot's sparse arm or tile map.
-    pub footprint: Option<footprint::Footprint>,
-    /// It reads a cube by a direction, whose ties between major axes the device is handed broken
-    /// as Metal breaks them ([`face`]).
+    /// It reads a cube by a direction, handed to the device as given: its face is the device's.
     pub cube: bool,
-    /// Whether the access reads one texel of one level: its `half` texel's lanes for the class's
-    /// conversion.
-    pub one_texel: crate::lower::texture::OneTexel,
-    /// A `half` texel of the slot, or of the heap color texture, converts by the bound format's
-    /// class (`texture::half`): not a raw, bicubic or depth one's, nor where the sample's texel is
-    /// the device's (`texture::device_texels`: a device that does not sample through Metal's own
-    /// sampler), rounded exactly. The emission follows it.
-    pub half_texel: bool,
-    /// Metal's value of the texels the access reads in a block of a sparse image that holds no
-    /// mapped tile.
-    pub unmapped: Unmapped,
-    /// A heap sample or gather that answers, where its handle names a texture the heap holds by
-    /// its raw texels alone, Metal's sample or gather of that texture ([`heap_raw`]).
-    pub heap_raw: Option<heap_raw::HeapRaw>,
-    /// The slot's variant binds a texture of another numeric class
-    /// (`LoweringInputs::cross_class`): [`texel`](Self::texel) and [`result`](Self::result) are
-    /// that class's own (`texture::native_form`), whose words the sampling hands back as this
-    /// declared result ([`sampling_value`]).
-    pub declared: Option<DeclaredResult>,
-    /// The slot is a packed normalized sampled slot of `LoweringInputs::swizzled_storage`, whose
-    /// view takes no swizzle: the sampling swizzles the texel its class converts under the slot's
-    /// `TextureSwizzle` specialization, a gather of a component gathering the component the
-    /// swizzle names, and sets the lanes Metal reads as constants after it ([`sampling_value`]).
-    pub swizzle: bool,
-    /// A slot's access that places a texel offset by Metal's rule on an axis that may repeat or
-    /// mirror (a bicubic filter's footprint): the rule reads the slot's `OffsetBaseAxes`
-    /// specialization's tests (`texture::OffsetBase`), which state where a view's parent's
-    /// base-level size, which Metal reads, is not a power of two where the bound view's is
-    /// (`position::offset_dropped`).
-    pub offset_base: bool,
-    /// A sample through an anisotropic sampler that Metal's anisotropic filter, emulated by the
-    /// device's samples at explicit levels, answers ([`anisotropic`]): through a constexpr
-    /// sampler always, through a runtime sampler slot where its word states anisotropy.
-    pub anisotropic: Option<anisotropic::Anisotropic>,
-    /// The slot's binding views the codes of an 8-bit sRGB texture held as its UNORM twin
-    /// (`LoweringInputs::srgb_textures`): what the device reads there (one texel's codes, or its
-    /// filter of them) is decoded by the device's transfer (`texture::srgb_texel`), or a bicubic
-    /// sample's taps are (`texture::srgb_raw_tap`).
-    pub raw: bool,
     /// A fragment function's depth comparison whose reference the pipeline's private
     /// `fragmentDepthCompareClampMask` clamps (`LoweringInputs::depth_compare_clamp_mask`): the
     /// reference is clamped to `[0, 1]`, a NaN taken as 0, before every comparison
@@ -736,92 +650,20 @@ pub struct Sampling {
     pub clamp_reference: bool,
 }
 
-/// The declared result of a sampling whose slot's variant binds a texture of another numeric
-/// class ([`Sampling::declared`]).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct DeclaredResult {
-    /// The declared texel's conversion.
-    pub conv: crate::lower::texture::TexelConv,
-    /// The declared result's lowered type (`{T, i8}` or `T`).
-    pub result: DemoteTy,
-}
-
-/// `result`, the lowered type of a sampling's result (`{T, i8}` or `T`), with its texel's
-/// elements those of a texel of conversion `conv` (`F32` or `I32`; `F16`, a `short` or `ushort`
-/// sampling's of a float texture): the result a sampling of a texture's own class takes
-/// (`texture::native_form`). `None` where it holds no texel.
-pub(crate) fn native_result(
-    result: &DemoteTy,
-    conv: crate::lower::texture::TexelConv,
-) -> Option<DemoteTy> {
-    use crate::lower::texture::TexelConv;
-    use crate::spirv::ids::ScalarTy;
-    let elem = match conv {
-        TexelConv::F32 => ScalarTy::Float { bits: 32 },
-        TexelConv::F16 => ScalarTy::Float { bits: 32 },
-        TexelConv::I32 => ScalarTy::Int { bits: 32 },
-        _ => return None,
-    };
-    let texel = |t: &DemoteTy| match t {
-        DemoteTy::Vector { len, .. } => Some(DemoteTy::Vector { elem, len: *len }),
-        DemoteTy::Scalar(_) => Some(DemoteTy::Scalar(elem)),
-        _ => None,
-    };
-    match result {
-        DemoteTy::Composite(parts) => {
-            let (first, rest) = parts.split_first()?;
-            let mut out = vec![texel(first)?];
-            out.extend(rest.iter().cloned());
-            Some(DemoteTy::Composite(out.into()))
-        }
-        other => texel(other),
-    }
-}
-
-/// Metal's value of an access's texels in a block of a sparse image that holds no mapped tile,
-/// which reads the device's value (RADV: zero in every lane, where Metal reads a format's missing
-/// alpha as 1; a device without `residencyNonResidentStrict`: any value), where the module sets
-/// it: on a profile whose sparse textures are sparse images (it enables `shaderResourceResidency`),
-/// for each access of a slot's color texture but a bicubic sample's fetches and a level query,
-/// whether the function reads its residency or not. Elsewhere the bound image holds Metal's value,
-/// or the binder refuses a sparse texture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Unmapped {
-    /// The device's value: the profile's sparse textures are no sparse images, or the access
-    /// reads depth, a heap element, or a bicubic sample's taps.
-    Device,
-    /// The lanes Metal reads as constants (a channel the format lacks, through the swizzle), the
-    /// slot's `ConstantLanes` specialization's, are set after the access's conversion; the
-    /// others are the device's: an access whose residency the function does not read, a
-    /// filtered sample, or an access whose texels the device's footprint decides.
-    Constants,
-    /// As [`Unmapped::Constants`], after the texel the access reads reads zero where its residency
-    /// says it is unmapped, Metal's unmapped value (zero memory, its missing channels the
-    /// constants): a pixel fetch, whose texel and residency the function names.
-    Named,
-}
-
 impl Sampling {
+    /// Whether the result's texel is of `half`s.
+    pub(crate) fn half(&self) -> bool {
+        self.texel.is_some_and(TexelForm::is_half)
+    }
+
     /// The shape the arms of a switch-at-use share where it emulates once (SEMANTICS 1012,
     /// `sampler::shared_value`): this sampling with its texture slot and sampler taken out, where
-    /// it is an emulation on a combined binding whose residency the function does not observe: a
-    /// bicubic sample. Arms of one shape differ only in the binding they read: each emulation
-    /// states its sampler's addressing in its own fields.
+    /// it is an emulation on a combined binding: a bicubic sample. Arms of one shape differ only in
+    /// the binding they read: each emulation states its sampler's addressing in its own fields.
     pub(crate) fn shared_shape(&self) -> Option<Sampling> {
         let Source::Combined(key) = self.source else {
             return None;
         };
-        // A texture of another class's words are handed back as declared in each arm's own access. A swizzled
-        // slot's sampling swizzles under its own slot's swizzle; an offset placed by a slot's
-        // `OffsetBaseAxes` is placed by its own slot's.
-        if self.residency
-            || self.footprint.is_some()
-            || self.declared.is_some()
-            || self.swizzle
-            || self.offset_base
-        {
-            return None;
-        }
         let mut k = self.clone();
         k.source = Source::Combined(BindingKey {
             texture: 0,
@@ -859,7 +701,7 @@ impl Sampling {
     /// sampler its operation too.
     pub fn name(&self) -> &'static str {
         let compares = matches!(self.op, SampleOp::Gather { dref: Some(_), .. });
-        if let Source::HeapSampler { .. } = self.source {
+        if let Source::HeapSampler { .. } | Source::SlotSampler { .. } = self.source {
             return match &self.op {
                 SampleOp::Sample { .. } => "sampler.argument_sampler.sample",
                 SampleOp::PixelFetch { .. } => "sampler.argument_sampler.pixel_fetch",
@@ -889,21 +731,11 @@ impl Sampling {
                 SampleOp::QueryLevel { .. } => "sampler.heap.query_level",
             };
         }
-        // A constexpr pixel sampler's sample and gather of `x` itself through the device's
-        // unnormalized sampler, and its nearest sample at its texel's centre.
-        match (&self.op, self.pixel, self.position) {
-            (
-                SampleOp::Sample { .. },
-                Pixel::Always,
-                PixelPosition::Unnormalized | PixelPosition::UnnormalizedTexel,
-            ) => return "sampler.pixel_unnormalized",
-            (SampleOp::Gather { .. }, Pixel::Always, PixelPosition::Unnormalized) => {
-                return "sampler.pixel_unnormalized_gather"
-            }
-            (SampleOp::Sample { .. }, Pixel::Always, PixelPosition::Texel) => {
-                return "sampler.pixel_texel"
-            }
-            _ => {}
+        // A constexpr pixel sampler's nearest sample at its texel's centre.
+        if let (SampleOp::Sample { .. }, Pixel::Always, PixelPosition::Texel) =
+            (&self.op, self.pixel, self.position)
+        {
+            return "sampler.pixel_texel";
         }
         match &self.op {
             SampleOp::Sample {
@@ -958,23 +790,13 @@ impl Sampling {
 
     /// The estimated words: the load, the coordinate, the operation, and the texel conversion, plus
     /// the pixel scaling, the reading of a dynamic `Offset` operand, a heap element's access chain,
-    /// sampled image, and null select, the sparse arm, a bias past the limit's derivatives,
+    /// sampled image, and null select, a bias past the limit's derivatives,
     /// `bias_gradients`, and (for a dynamic bias) the test, the selection, and the second sample, a
-    /// `half` texel's call of its conversion routine or its exact rounding outside the bicubic
-    /// filter, an sRGB texel's raw decode, a cube gradient's footprint, a pixel coordinate's texel
-    /// or block centre, the positions of an observed footprint, the lanes Metal reads as
-    /// constants, a cube direction's broken ties, and a raw heap sample's decode.
+    /// `half` texel's exact rounding outside the bicubic filter, an sRGB texel's raw decode, a cube
+    /// gradient's footprint, a pixel coordinate's texel or block centre, the lanes Metal reads as
+    /// constants, a cube direction's broken ties, and
+    /// a raw heap sample's decode.
     pub fn words(&self) -> u32 {
-        // A swizzled slot's sampling: its swizzle, and a gather's of each component.
-        match (self.swizzle, &self.op) {
-            (false, _) => self.plain_words(),
-            (true, SampleOp::Gather { .. }) => 4 * self.plain_words() + SWIZZLE_WORDS,
-            (true, _) => self.plain_words() + SWIZZLE_WORDS,
-        }
-    }
-
-    /// [`words`](Self::words) of the sampling without its slot's swizzle.
-    fn plain_words(&self) -> u32 {
         let (base, offset) = match &self.op {
             SampleOp::Sample {
                 lod: Lod::Implicit { reach, .. },
@@ -999,10 +821,10 @@ impl Sampling {
                 ..
             } => (64 + 200 + 200 + 48, offset.as_ref()),
             SampleOp::Sample {
-                lod: Lod::CubeGrad(_, _, form),
+                lod: Lod::CubeGrad(..),
                 offset,
                 ..
-            } if *form != CubeFootprint::Metal => (64 + 200, offset.as_ref()),
+            } => (64 + 200, offset.as_ref()),
             SampleOp::Sample { offset, .. } => (64, offset.as_ref()),
             // The size query, the floor, the clamp, and the fetch.
             SampleOp::PixelFetch { offset } => (96, offset.as_ref()),
@@ -1017,113 +839,73 @@ impl Sampling {
         // selector and arms (each swizzled gather's own, `words`).
         let wrap = match offset {
             Some(Offset::Dynamic(_, None)) => 24,
+            // Also the conversion and the addition.
+            Some(Offset::Centred(_)) => 24 + 12,
             Some(Offset::Dynamic(_, Some(a))) => 24 + 16 + a.arms() * OFFSET_ARM_WORDS,
             _ => 0,
         };
-        // An argument buffer's sampler adds its entry's element, the access chain, and the load;
-        // and its word's cubic test, the selection, and the status mark.
+        // An argument buffer's sampler adds its entry's element, the access chain, and the load.
         let heap = match self.source {
             Source::Combined(_) => 0,
             Source::Heap { .. } => 32,
-            // A one-texel test the element's word decides reads that word.
-            Source::HeapArray { .. } => {
-                let table = match self.one_texel {
-                    crate::lower::texture::OneTexel::Table(n) => table_words(n),
-                    _ => 0,
-                };
-                32 + ARRAY_WORDS + table
+            Source::HeapArray { pushed, .. } => {
+                32 + ARRAY_WORDS + pushed.saturating_mul(IDENTITY_ELEMENT_WORDS)
             }
-            Source::HeapSampler { .. } => 56 + 2 * ENTRY_FIELD_WORDS + CUBIC_REACH_WORDS,
+            Source::HeapSampler { .. } | Source::SlotSampler { .. } => 56 + 2 * SAMPLER_FIELD_WORDS,
         };
-        let residency = if self.residency {
-            crate::lower::texture::RESIDENCY_WORDS
-        } else {
-            0
-        };
-        // A `half` texel's call of the conversion routine or its exact rounding, or an sRGB texel's
-        // raw decode; the bicubic routines round their `half` result themselves.
+        // A `half` texel's exact rounding; the bicubic routines round their `half` result
+        // themselves.
         let half = match (&self.op, self.texel) {
             (SampleOp::Bicubic(_), _) | (_, None) => 0,
-            _ if self.raw => crate::lower::texture::SRGB_DECODE_WORDS,
-            // A heap color texture's call reads the class its handle carries first.
-            (_, Some(f)) if f.conv == crate::lower::texture::TexelConv::F16 => {
-                let class = match self.source {
-                    Source::Heap { .. } | Source::HeapSampler { .. } | Source::HeapArray { .. }
-                        if !self.depth =>
-                    {
-                        crate::lower::texture::HEAP_CLASS_WORDS
-                    }
-                    _ => 0,
-                };
-                crate::lower::texture::half::CALL_WORDS.max(f.read_words()) + class
-            }
             (_, Some(f)) => f.read_words(),
         };
         // A pixel coordinate's texel centre: the floor, the shift, and their constants; by a
         // runtime slot's specialization or an argument buffer's word, also the test and the
-        // selection. Unnormalized coordinates' offset: its conversion and the add.
+        // selection.
         let centre = match (self.pixel, self.position) {
             (Pixel::None, _) | (_, PixelPosition::Scaled) => 0,
-            (
-                _,
-                PixelPosition::Texel
-                | PixelPosition::Unnormalized
-                | PixelPosition::UnnormalizedTexel,
-            ) => 24,
+            (_, PixelPosition::Texel) => 24,
             (_, PixelPosition::TexelBySpec | PixelPosition::TexelByWord) => 24 + 32,
         };
         // An argument buffer's sampler reads its entry's word for each test of it: its pixel
         // coordinates and its nearest filters.
         let word = match self.pixel {
             Pixel::Heap(_) => {
-                (1 + u32::from(self.position == PixelPosition::TexelByWord)) * ENTRY_FIELD_WORDS
+                (1 + u32::from(self.position == PixelPosition::TexelByWord)) * SAMPLER_FIELD_WORDS
             }
             _ => 0,
         };
-        // The position of each axis of Metal's footprint of an observed sample or gather.
-        let footprint = self
-            .footprint
-            .map_or(0, |fp| u32::from(fp.axes) * position::POSITION_WORDS);
-        // The slot's parent tests in Metal's offset rule, on each plane axis of the bicubic
-        // footprint that places the offset.
-        let parent = match self.offset_base {
-            true => u32::from(self.lanes) * position::PARENT_RULE_WORDS,
-            false => 0,
-        };
-        // Metal's unmapped value: the lanes Metal reads as constants, and a named texel's
-        // selection of zero (a gather's per tap).
-        let unmapped = match self.unmapped {
-            Unmapped::Device => 0,
-            Unmapped::Constants => CONSTANT_LANES_WORDS,
-            Unmapped::Named => CONSTANT_LANES_WORDS + 64,
+        // A `float` colour texture's decode of an extended-range texture's codes.
+        let float = matches!(
+            self.texel.map(|f| f.conv),
+            Some(TexelConv::F16 | TexelConv::F32)
+        );
+        let coded = match &self.op {
+            SampleOp::Sample { dref: None, .. }
+            | SampleOp::PixelFetch { .. }
+            | SampleOp::Gather { dref: None, .. }
+                if float && !self.depth =>
+            {
+                crate::lower::texture::extended_unorm::ARM_WORDS
+            }
+            _ => 0,
         };
         base + wrap
             + heap
-            + residency
+            + coded
+            + match self.padded {
+                Some(_) => routine::CALL_WORDS + extended::PADDED_SITE_WORDS,
+                None => 0,
+            }
             + half
             + centre
             + word
-            + footprint
-            + parent
-            + unmapped
-            + if self.cube { face::TIE_WORDS } else { 0 }
             + match (self.pixel, self.position) {
                 (Pixel::None, _) => 0,
-                (_, p) if p.unnormalized() => 0,
                 _ => 48,
             }
-            + self.heap_raw.as_ref().map_or(0, heap_raw::HeapRaw::words)
     }
 }
-
-/// The estimated words of a swizzle of a sampled texel: the word's fields, their tests, and the
-/// selects of each lane's source (`extended`'s).
-const SWIZZLE_WORDS: u32 = extended::SWIZZLE_WORDS;
-
-/// The estimated words of setting an access's lanes to the constants Metal reads
-/// (`texture::constant_lanes`): per lane its extraction and two selections (the slot's tests are
-/// specialization constants), the construction, and their constants, at most 8 words each.
-pub const CONSTANT_LANES_WORDS: u32 = 4 * 3 * 8 + 16;
 
 /// A runtime sampler slot the function samples with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1131,85 +913,15 @@ pub struct RuntimeSlot {
     pub slot: SlotRef,
     /// It samples with depth comparison.
     pub compare: bool,
-    /// A coordinate-sensitive operation uses it (`SamplerCoordinates`): the function reads its
-    /// word's pixel coordinates.
-    pub coordinates: bool,
-    /// A pixel sample through it reads its texel's centre where its sampler is a nearest pixel
-    /// sampler ([`PixelPosition::TexelBySpec`]): the function reads its `SpecKey::NearestPixelSampler`
-    /// specialization.
-    pub nearest: bool,
-    /// An extended-range or heap raw texture's emulated filter reads it: the function reads its
-    /// word's filter, coordinates, address modes, and border color.
-    pub linear: bool,
-    /// An extended-range sample reads its levels by its word (`extended::Level::Word`): the function
-    /// reads its word's mip filter and the levels its clamp leaves.
-    pub fetch_levels: bool,
-    /// A cube's explicit gradients take their footprint by its word (`CubeFootprint::Word`): the
-    /// function reads whether its word is anisotropic.
-    pub anisotropy: bool,
-    /// A sample's `half` texel converts by the bound format's class where the sampler reads one
-    /// texel of one level (`texture::OneTexel::Word`), on a device that samples through Metal's
-    /// own sampler (`VkProperty::MetalSampler`): the function reads its word's filter fields.
-    pub texels: bool,
-    /// A clamped LOD query outside a fragment function reads it ([`SampleOp::QueryLevel`]), or an
-    /// extended-range sample whose linear mip filter blends two levels (`extended::Level::Word`):
-    /// the function reads its `SpecKey::SamplerMinLevel` specialization.
-    pub min_level: bool,
-    /// An emulated anisotropic sample reads it ([`anisotropic`]): the function reads its word's
-    /// anisotropy and mip filter and its `SpecKey::SamplerAnisotropy` specialization.
-    pub emulated: bool,
-    /// A Metal 4.1 read through it addresses its texel by its word (`texture::Through`): the
-    /// function reads its word's address modes, border color, and mip filter.
-    pub reads: bool,
 }
 
 impl RuntimeSlot {
-    /// The fields of the slot's sampler word the function reads: the mask of its
-    /// `SpecKey::SamplerState` specialization.
-    pub fn fields(&self) -> u32 {
-        let mut fields = 0;
-        if self.coordinates {
-            fields |= SamplerWord::PIXEL_COORDINATES;
-        }
-        if self.linear {
-            fields |= SamplerWord::LINEAR_STATE;
-        }
-        if self.fetch_levels {
-            fields |= SamplerWord::MIP_FILTER | SamplerWord::LEVEL_MIN | SamplerWord::LEVEL_MAX;
-        }
-        if self.anisotropy {
-            fields |= SamplerWord::ANISOTROPIC;
-        }
-        if self.emulated {
-            fields |= SamplerWord::ANISOTROPIC | SamplerWord::MIP_FILTER;
-        }
-        if self.texels {
-            fields |= SamplerWord::LINEAR_FILTER;
-        }
-        if self.reads {
-            fields |= SamplerWord::READ_STATE;
-        }
-        fields
-    }
-
     /// The slot's interface entry.
     pub fn interface(&self) -> SamplerSlot {
         SamplerSlot {
             compare: self.compare,
-            coordinate_sensitive: self.coordinates,
         }
     }
-}
-
-/// The declaration of one combined binding, set by [`finish`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CombinedDecl {
-    /// The texture's image as a sampled image of its own shape.
-    pub image: ImageDecl,
-    pub sampler: CombinedSampler,
-    /// The binding's symbol: its `CombinedTextureSampler`, or its `SeparateTexture` where the
-    /// stage takes its combined bindings apart.
-    pub symbol: ResourceSlot,
 }
 
 /// The sampler family's part of the per-function plan (`select::FamilyPlans`).
@@ -1222,52 +934,84 @@ pub struct SamplerPlan {
     pub offset_arms: u32,
     /// Every combined binding the sampling operations read.
     pub combined: BTreeSet<BindingKey>,
-    /// Their declarations.
-    pub decls: BTreeMap<BindingKey, CombinedDecl>,
-    /// The stage takes its combined bindings apart (set by [`finish`]): each is a separate texture
-    /// binding and the stage's separate sampler binding of its use, because one combined binding
-    /// per pair needs more samplers than the stage may have.
-    pub separate: bool,
     /// Every separate heap sampler use.
     pub heap: BTreeSet<HeapKey>,
-    /// The binding each reads, set by [`finish`].
-    pub heap_decls: BTreeMap<HeapKey, CombinedSampler>,
     /// Every use of an argument buffer's sampler.
     pub heap_samplers: BTreeSet<HeapSamplerKey>,
-    /// The sampler array each reads, by its use, set by [`finish`].
-    pub heap_sampler_decls: BTreeMap<HeapSamplerKey, SamplerUse>,
+    /// Every use of an argument buffer's sampler on a texture slot.
+    pub slot_samplers: BTreeSet<SlotSamplerKey>,
     /// The constexpr sampler arrays heap samplings choose among, by [`HeapArrayKey::array`].
     pub arrays: Vec<ConstexprArray>,
     /// Every use of a constexpr sampler array.
     pub heap_arrays: BTreeSet<HeapArrayKey>,
-    /// The use each one's binding is made for, set by [`finish`]: one binding per distinct array
-    /// and use.
-    pub heap_array_decls: BTreeMap<HeapArrayKey, SamplerUse>,
-    /// The texture slots a bicubic sample reads, each with its `BicubicTexels` specialization.
+    /// The runtime sampler slots merged with argument buffers' samplers
+    /// (`access::handle::plan_sides`).
+    pub merged_slots: BTreeSet<u32>,
+    /// The constexpr samplers so merged, by their state words, each with a use whose pushed index
+    /// is the sampler's, set by [`finish`].
+    pub merged_constexprs: BTreeMap<[u64; 2], Option<CombinedSampler>>,
+    /// The texture slots a bicubic sample reads, each with its `PushField::BicubicTexels` field.
     pub bicubic: BTreeSet<u32>,
-    /// The bicubic routines the samples call, by dimension, an extended-range sample's among them.
+    /// The bicubic routines the samples call, by dimension.
     pub bicubic_routines: BTreeSet<bicubic::routines::Routine>,
-    /// A sample relies on the device's sampler: the module requires `VkProperty::MetalSampler`
-    /// on a device that samples through Metal's own sampler, and `VkProperty::DeviceSampling` on
-    /// one that samples natively.
-    pub metal_sampler: bool,
-    /// A sample, gather or comparison goes to the device's sampler: on a device that samples
-    /// natively the module requires `VkProperty::DeviceSampling` and records
-    /// `PrecisionNote::DeviceSampling`; on one that samples through Metal's own it requires
-    /// `VkProperty::MetalSampler`.
+    /// The samples that filter a `BGR10_XR_sRGB` texture's decoded texels (`xr_srgb`), where the
+    /// function has any, no more than `xr_srgb::MOST_SITES`, and its module stays under the stage
+    /// bound with them (`pipeline::compile`'s stage bound).
+    pub decoded_filter: Option<xr_srgb::DecodedFilter>,
+    /// A sample, gather or comparison goes to the device's sampler: the module requires
+    /// `VkProperty::DeviceSampling` and records `PrecisionNote::DeviceSampling`.
     pub device_sampling: bool,
-    /// Every operation through an argument buffer's sampler tests its table entry's word for a
-    /// cubic filter (`SamplerWord::CUBIC`) and marks the command buffer's `ExecutionStatus` where
-    /// it holds one (`RuntimeFact::CubicArgumentSampler`): set where the stage can write the
-    /// buffer.
-    pub cubic_reach: bool,
     /// The sampling routines the samples call, each shape once (`routine::note`): the census counts
     /// each one's words once.
     pub routines: Vec<routine::Shape>,
+    /// The image and the sampler array's use each sampling of a texture slot reads, by the slot
+    /// and whether it samples with comparison, set by [`finish`].
+    pub slot_samplings: BTreeMap<(u32, bool), IdentitySampling>,
+    /// The sampler array's use each sampling of a heap group reads, by the group and whether it
+    /// samples with comparison, set by [`finish`].
+    pub heap_uses: BTreeMap<(u32, bool), SamplerUse>,
+}
+
+impl SamplerPlan {
+    /// The texture slots the function samples, each with what the sampling reads: the combined
+    /// bindings', then the argument buffers' samplers', each in its keys' order, which is the
+    /// order set 1's arrays are declared in.
+    pub fn sampled_slots(&self) -> impl Iterator<Item = (u32, &IdentitySampling)> {
+        let combined = self.combined.iter().map(|k| (k.texture, k.compare));
+        let held = self.slot_samplers.iter().map(|k| (k.texture, k.compare));
+        (combined.chain(held)).filter_map(|k| Some((k.0, self.slot_samplings.get(&k)?)))
+    }
+}
+
+/// Under the identity domains, a texture slot sampled through a runtime sampler slot: the slot's
+/// texture is the element of its class's set-1 array at the index its resource ID holds, as a
+/// read's is (`texture::identity_class`), and the sampler the element of the set-1 sampler array
+/// of its use at the index the sampler's resource ID holds (`docs/RESOURCE-ID.md`), each taken
+/// from its slot's push field: the use is plain, compare or integer, by the instruction and the
+/// texture's numeric type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentitySampling {
+    /// The texture's image, sampled.
+    pub image: ImageDecl,
+    /// The set-1 class of [`IdentitySampling::image`].
+    pub class: crate::pipeline::sym::ImageHandleClass,
+    /// The sampler array's use.
+    pub use_: SamplerUse,
+}
+
+impl IdentitySampling {
+    /// The image facts emission reads of [`IdentitySampling::image`].
+    pub fn combined(&self) -> CombinedImage {
+        CombinedImage {
+            plane: plane_of(self.image.dim),
+            arrayed: self.image.arrayed,
+            texel: self.image.texel,
+        }
+    }
 }
 
 /// The image facts emission reads for a combined binding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CombinedImage {
     /// Plane size components (a cube's size has 2).
     pub plane: u8,
@@ -1279,151 +1023,78 @@ pub struct CombinedImage {
 fn plane_of(dim: Dim) -> u8 {
     match dim {
         Dim::D1 | Dim::Buffer => 1,
-        Dim::D2 | Dim::Cube | Dim::SubpassData => 2,
+        Dim::D2 | Dim::Cube | Dim::SubpassData | Dim::TileImageDataEXT => 2,
         Dim::D3 => 3,
     }
-}
-
-/// The variables a combined binding's sampling reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Binding {
-    /// The combined image sampler.
-    Combined(GlobalId),
-    /// The separate texture and the stage's separate sampler of the binding's use.
-    Separate { image: GlobalId, sampler: GlobalId },
 }
 
 /// The sampler family's module-scope objects.
 #[derive(Clone, Debug, Default)]
 pub struct Declared {
-    /// The variables of each combined binding, with its image facts.
-    pub combined: BTreeMap<BindingKey, (Binding, CombinedImage)>,
-    /// The sampler variable of each heap sampler use.
-    pub heap: BTreeMap<HeapKey, GlobalId>,
-    /// The set-1 sampler array of each use of an argument buffer's sampler.
-    pub heap_samplers: BTreeMap<HeapSamplerKey, GlobalId>,
-    /// The constexpr sampler array variable of each use of one.
-    pub heap_arrays: BTreeMap<HeapArrayKey, GlobalId>,
-    /// The `SamplerState` specialization constant (`u32`) of each runtime sampler slot whose
-    /// word the function reads, masked by [`RuntimeSlot::fields`].
-    pub words: BTreeMap<u32, SValue>,
-    /// The `SamplerMinLevel` specialization constant (`u32`) of each runtime sampler slot a
-    /// clamped LOD query outside a fragment function reads.
-    pub min_levels: BTreeMap<u32, SValue>,
-    /// The `SamplerAnisotropy` specialization constant (`u32`) of each runtime sampler slot an
-    /// emulated anisotropic sample reads ([`anisotropic`]).
-    pub degrees: BTreeMap<u32, SValue>,
-    /// The `NearestPixelSampler` specialization constant (`bool`) of each runtime sampler slot a
-    /// sample at its texel's centre reads ([`PixelPosition::TexelBySpec`]).
-    pub nearest: BTreeMap<u32, SValue>,
-    /// The `BicubicTexels` specialization constant (`u32`) of each texture slot a bicubic sample
-    /// reads.
-    pub bicubic: BTreeMap<u32, ConstId>,
     /// The 2D bicubic samples' routine, when the module has one.
     pub bicubic_plane: Option<bicubic::routines::Plane>,
     /// The 1D bicubic samples' routine, when the module has one.
     pub bicubic_line: Option<bicubic::routines::Line>,
-    /// The in-place two-plane YCbCr linear samples' routines, when the module has one.
-    pub linear_quad: Option<bicubic::routines::Quad>,
+    /// The set-1 sampler array of each use.
+    pub arrays: BTreeMap<SamplerUse, GlobalId>,
 }
 
-/// Complete the sampler family's plan: declare each combined binding (its image from the
-/// texture slot's final shape and numeric type) and each heap sampler (its use from the heap
-/// group's final numeric type), run the constexpr feature checks, choose the form of the combined
-/// bindings against the stage's sampler limit, and contribute the descriptors and the
-/// runtime-sampler facts.
+/// Complete the sampler family's plan: each sampling's image (from the texture slot's final shape
+/// and numeric type) and each heap sampler's use (from the heap group's final numeric type), read
+/// through the set-1 sampler arrays ([`IdentitySampling`]), the constexpr feature checks, and the
+/// push fields the samplers read.
 pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
-    let mut counts = DescriptorCounts::default();
-    let mut decls = BTreeMap::new();
+    xr_srgb::note(&mut cx.precision, &mut cx.families.sampler.decoded_filter);
+    let mut slot_samplings = BTreeMap::new();
     for key in &cx.families.sampler.combined {
-        let s = cx
-            .families
-            .texture
-            .slots
-            .get(&key.texture)
-            .ok_or_else(|| invariant("a combined binding of an unplanned texture slot"))?;
-        let shape = s
-            .shape
-            .ok_or_else(|| invariant("a sampled texture slot without a shape"))?;
-        let texel = crate::lower::texture::image_class(cx.inputs, s);
-        let sampler = CombinedSampler::new(key.sampler, key.compare, texel != TexelClass::Float)
-            .with_unnormalized(key.unnormalized);
+        let sampling = slot_sampling(&cx.families, key.texture, key.compare)?;
         if let SamplerRef::Constexpr(words) = key.sampler {
-            constexpr_desc(words, sampler.sampler_use(), cx.profile)?;
+            let use_ = sampling.use_;
+            constexpr_desc(words, use_, cx.profile)?;
+            let c = CombinedSampler::new(key.sampler, use_.compare, use_.integer_texture);
+            cx.push
+                .insert(crate::pipeline::sym::PushField::ConstexprSampler(c));
         }
-        use crate::air::intrinsics::ImageDim as D;
-        let dim = match shape.dim {
-            D::D1 => Dim::D1,
-            D::D2 => Dim::D2,
-            D::D3 => Dim::D3,
-            D::Cube => Dim::Cube,
-            D::Buffer => return Err(invariant("a sampled texture buffer")),
-        };
-        let image = ImageDecl {
-            dim,
-            arrayed: shape.array,
-            multisampled: false,
-            depth: shape.depth,
-            usage: ImageUsage::Sampled,
-            format: crate::spv::ImageFormat::Unknown,
-            texel,
-            cube_as_array: false,
-            class: StorageImageClass::Identity,
-            level_views: None,
-            extended: None,
-            x_channel: false,
-            in_place: false,
-            planes_sampler: None,
-            rows: false,
-        };
-        let symbol = ResourceSlot {
-            stage: cx.stage,
-            kind: ResourceKind::CombinedTextureSampler(sampler),
-            index: key.texture,
-        };
-        decls.insert(
-            *key,
-            CombinedDecl {
-                image,
-                sampler,
-                symbol,
-            },
-        );
+        slot_samplings.insert((key.texture, key.compare), sampling);
     }
-    let mut heap_decls = BTreeMap::new();
+    // The sampler's element of the set-1 array is read at an index of the invocation's own, as an
+    // argument buffer's texture is.
+    if !cx.families.sampler.slot_samplers.is_empty()
+        && !cx.profile.fields().descriptors.non_uniform_sampled_image
+    {
+        return Err(Unsupported::needs(
+            Feature::ArgumentBufferTextures,
+            Capability::Feature(VkFeature::ShaderSampledImageArrayNonUniformIndexing),
+        )
+        .into());
+    }
+    // The uses the function makes of the argument buffers' samplers.
+    let mut held = BTreeSet::new();
+    for key in &cx.families.sampler.slot_samplers {
+        let sampling = slot_sampling(&cx.families, key.texture, key.compare)?;
+        slot_samplings.insert((key.texture, key.compare), sampling);
+        held.insert(sampling.use_);
+    }
+    let mut heap_uses = BTreeMap::new();
     for key in &cx.families.sampler.heap {
-        let h = cx
-            .families
-            .texture
-            .heap
-            .get(&key.group)
-            .filter(|h| h.decl.is_some())
-            .ok_or_else(|| invariant("a heap sampler of an undeclared heap group"))?;
-        let texel = h.texel.unwrap_or(TexelClass::Float);
-        let sampler = CombinedSampler::new(key.sampler, key.compare, texel != TexelClass::Float);
-        // A runtime heap sampler is the sampler bound at its slot, which the binder writes for
+        let use_ = heap_use(&cx.families, key.group, key.compare)?;
+        // A runtime heap sampler is the sampler bound at its slot, which the consumer writes for
         // this use.
         if let SamplerRef::Constexpr(words) = key.sampler {
-            constexpr_desc(words, sampler.sampler_use(), cx.profile)?;
+            constexpr_desc(words, use_, cx.profile)?;
         }
-        heap_decls.insert(*key, sampler);
+        // The sampler is the element of the set-1 sampler array of its use that a texture slot's
+        // sampling reads ([`IdentitySampling`]): no binding of its own, a constexpr sampler's
+        // index pushed.
+        if let SamplerRef::Constexpr(_) = key.sampler {
+            let c = CombinedSampler::new(key.sampler, use_.compare, use_.integer_texture);
+            cx.push
+                .insert(crate::pipeline::sym::PushField::ConstexprSampler(c));
+        }
+        heap_uses.insert((key.group, key.compare), use_);
     }
-    // One heap sampler binding per distinct sampler use (`declare`).
-    let heap_samplers: BTreeSet<CombinedSampler> = heap_decls.values().copied().collect();
-    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-    // One constexpr sampler array binding per distinct array and use (`declare`), each element a
-    // sampler of the stage.
-    let mut heap_array_decls = BTreeMap::new();
     for key in &cx.families.sampler.heap_arrays {
-        let h = cx
-            .families
-            .texture
-            .heap
-            .get(&key.group)
-            .filter(|h| h.decl.is_some())
-            .ok_or_else(|| invariant("a constexpr sampler array of an undeclared heap group"))?;
-        let texel = h.texel.unwrap_or(TexelClass::Float);
-        let use_ = SamplerUse::new(key.compare, texel != TexelClass::Float);
+        let use_ = heap_use(&cx.families, key.group, key.compare)?;
         let array = usize::try_from(key.array)
             .ok()
             .and_then(|a| cx.families.sampler.arrays.get(a))
@@ -1431,70 +1102,57 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         for words in &array.samplers {
             constexpr_desc(*words, use_, cx.profile)?;
         }
-        heap_array_decls.insert(*key, use_);
-    }
-    let array_bindings: BTreeSet<(u32, SamplerUse)> = heap_array_decls
-        .iter()
-        .map(|(k, u)| (k.array, *u))
-        .collect();
-    let array_samplers = array_bindings
-        .iter()
-        .filter_map(|(a, _)| usize::try_from(*a).ok())
-        .filter_map(|a| cx.families.sampler.arrays.get(a))
-        .fold(0u32, |n, a| n.saturating_add(count(a.samplers.len())));
-    // Each combined binding is one sampled image and one sampler. Where they are more samplers than
-    // the stage may have, the stage takes them apart: the same sampled image per binding, and one
-    // separate sampler per distinct use, which counts as one sampler however many textures it
-    // samples. The sampled images, and every other count, are the same in both forms, so this is
-    // the one limit the separate form relieves; one it still exceeds is the stage's refusal
-    // (`select`).
-    let combined = count(decls.len())
-        .saturating_add(count(heap_samplers.len()))
-        .saturating_add(array_samplers);
-    let limit = cx.profile.fields().limits.max_per_stage_descriptor_samplers;
-    // RedNavi: the plug-in binds separate sampled-image and sampler descriptors only (its
-    // rn_vk.c descriptor table has no combined image sampler), so every stage takes the
-    // separate form, not only one past the sampler limit.
-    let separate = true || combined > limit;
-    let uses: BTreeSet<CombinedSampler> = decls.values().map(|d| d.sampler).collect();
-    counts.samplers = if separate {
-        count(uses.len())
-            .saturating_add(count(heap_samplers.len()))
-            .saturating_add(array_samplers)
-    } else {
-        combined
-    };
-    counts.sampled_images = count(decls.len());
-    if separate {
-        // A separate texture's symbol holds its use above its texture slot. Canonicalization
-        // refuses any texture slot past Metal's 128 entries (`AbiError::SlotPastTable`), so every
-        // slot here fits.
-        for (key, d) in decls.iter_mut() {
-            d.symbol = ResourceSlot::separate_texture(cx.stage, key.texture, d.sampler)
-                .ok_or_else(|| invariant("a separate texture's slot past Metal's table"))?;
+        // No binding: each candidate is the set-1 sampler array's element at its pushed index, as a
+        // constexpr sampler beside a heap image is.
+        for &words in &array.samplers {
+            let c = CombinedSampler::new(
+                SamplerRef::Constexpr(words),
+                key.compare,
+                use_.integer_texture,
+            );
+            cx.push
+                .insert(crate::pipeline::sym::PushField::ConstexprSampler(c));
         }
+        heap_uses.insert((key.group, key.compare), use_);
     }
     // An argument buffer's sampler reads the set-1 sampler array of its use: its image's heap array
     // needs the same descriptor-indexing features (runtime array, partially bound,
     // `shaderSampledImageArrayNonUniformIndexing`, which covers arrays of samplers, and
     // `descriptorBindingSampledImageUpdateAfterBind`, which covers `SAMPLER` bindings), which the
     // group's declaration already required. Set 1 is counted by link.
-    let mut heap_sampler_decls = BTreeMap::new();
     for key in &cx.families.sampler.heap_samplers {
-        let h = cx
-            .families
-            .texture
-            .heap
-            .get(&key.group)
-            .filter(|h| h.decl.is_some())
-            .ok_or_else(|| invariant("an argument sampler of an undeclared heap group"))?;
-        let texel = h.texel.unwrap_or(TexelClass::Float);
-        heap_sampler_decls.insert(
-            *key,
-            SamplerUse::new(key.compare, texel != TexelClass::Float),
-        );
+        let use_ = heap_use(&cx.families, key.group, key.compare)?;
+        heap_uses.insert((key.group, key.compare), use_);
+        held.insert(use_);
     }
-    // The bound format's treatment under the bicubic filter.
+    // A slot's sampler or a constexpr one merged with an argument buffer's is read through the
+    // sampler arrays of every use the function makes of one: each holds a constexpr sampler at the
+    // one index pushed for it.
+    if held.is_empty() {
+        held.insert(SamplerUse::new(false, false));
+    }
+    let compare = held.iter().any(|u| u.compare);
+    let sampler = &mut cx.families.sampler;
+    for index in &sampler.merged_slots {
+        let r = (sampler.slots.get_mut(index))
+            .ok_or_else(|| invariant("a merged sampler slot is not planned"))?;
+        r.compare |= compare;
+    }
+    for (words, pushed) in &mut sampler.merged_constexprs {
+        for use_ in &held {
+            constexpr_desc(*words, *use_, cx.profile)?;
+            let c = CombinedSampler::new(
+                SamplerRef::Constexpr(*words),
+                use_.compare,
+                use_.integer_texture,
+            );
+            cx.push
+                .insert(crate::pipeline::sym::PushField::ConstexprSampler(c));
+            pushed.get_or_insert(c);
+        }
+    }
+    // The bound format's treatment under the bicubic filter: a push field the consumer writes from
+    // the bound texture, as for any slot's push field.
     for index in &cx.families.sampler.bicubic {
         let s = cx
             .families
@@ -1502,32 +1160,82 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             .slots
             .get(index)
             .ok_or_else(|| invariant("a bicubic sample of an unplanned texture slot"))?;
-        cx.facts.insert(RuntimeFact::BicubicTexels { slot: s.slot });
+        cx.push
+            .insert(crate::pipeline::sym::PushField::BicubicTexels(s.slot));
     }
+    // A runtime sampler slot's resource ID is pushed, and the shader reads the sampler's word from
+    // it (`emit::sampler_word`): the consumer makes the device's sampler of the descriptor, its
+    // reduction included.
     for r in cx.families.sampler.slots.values() {
-        cx.facts
-            .insert(RuntimeFact::SamplerReduction { slot: r.slot });
-        if r.coordinates {
-            cx.facts
-                .insert(RuntimeFact::SamplerCoordinates { slot: r.slot });
-        }
+        cx.push
+            .insert(crate::pipeline::sym::PushField::SlotGuestBase(r.slot));
     }
-    cx.families.sampler.decls = decls;
-    cx.families.sampler.separate = separate;
-    cx.families.sampler.heap_decls = heap_decls;
-    cx.families.sampler.heap_sampler_decls = heap_sampler_decls;
-    cx.families.sampler.heap_array_decls = heap_array_decls;
-    cx.descriptors = cx.descriptors.plus(&counts);
+    cx.families.sampler.slot_samplings = slot_samplings;
+    cx.families.sampler.heap_uses = heap_uses;
     Ok(())
+}
+
+/// The sampler array's use a sampling of heap group `group`, with comparison or without, reads:
+/// from the group's final numeric type.
+fn heap_use(families: &FamilyPlans, group: u32, compare: bool) -> Result<SamplerUse, Error> {
+    let groups = &families.texture.heap;
+    let h = (groups.get(&group).filter(|h| h.decl.is_some()))
+        .ok_or_else(|| invariant("a sampling of an undeclared heap group"))?;
+    let texel = h.texel.unwrap_or(TexelClass::Float);
+    Ok(SamplerUse::new(compare, texel != TexelClass::Float))
+}
+
+/// The image and the sampler array's use a sampling of texture slot `texture`, with comparison or
+/// without, reads: from the slot's final shape and numeric type.
+fn slot_sampling(
+    families: &FamilyPlans,
+    texture: u32,
+    compare: bool,
+) -> Result<IdentitySampling, Error> {
+    use crate::air::intrinsics::ImageDim as D;
+    let s = (families.texture.slots.get(&texture))
+        .ok_or_else(|| invariant("a sampling of an unplanned texture slot"))?;
+    let shape = s
+        .shape
+        .ok_or_else(|| invariant("a sampled texture slot without a shape"))?;
+    let texel = crate::lower::texture::image_class(s);
+    let dim = match shape.dim {
+        D::D1 => Dim::D1,
+        D::D2 => Dim::D2,
+        D::D3 => Dim::D3,
+        D::Cube => Dim::Cube,
+        D::Buffer => return Err(invariant("a sampled texture buffer")),
+    };
+    let image = ImageDecl {
+        dim,
+        arrayed: shape.array,
+        multisampled: false,
+        depth: shape.depth,
+        usage: ImageUsage::Sampled,
+        format: crate::spv::ImageFormat::Unknown,
+        texel,
+        cube_as_array: false,
+        class: StorageImageClass::Identity,
+        level_views: None,
+        extended: None,
+        x_channel: false,
+    };
+    let class = crate::lower::texture::identity_class(&image)
+        .ok_or_else(|| Unsupported::identity(IdentityCause::TextureState))?;
+    Ok(IdentitySampling {
+        image,
+        class,
+        use_: SamplerUse::new(compare, texel != TexelClass::Float),
+    })
 }
 
 /// The set-1 heap features a function's argument-buffer samplers need besides the module's own
 /// (the layout's binding flags): `descriptorBindingPartiallyBound` and
 /// `descriptorBindingSampledImageUpdateAfterBind`. `compile` adds them to the artifact's
 /// requirements.
-pub fn heap_layout_features(plan: &Plan) -> Vec<crate::device::requirements::VkFeature> {
-    use crate::device::requirements::VkFeature;
-    if plan.families.sampler.heap_sampler_decls.is_empty() {
+pub fn heap_layout_features(plan: &Plan) -> Vec<VkFeature> {
+    let samplers = &plan.families.sampler;
+    if samplers.heap_samplers.is_empty() && samplers.slot_samplers.is_empty() {
         return Vec::new();
     }
     vec![
@@ -1536,227 +1244,47 @@ pub fn heap_layout_features(plan: &Plan) -> Vec<crate::device::requirements::VkF
     ]
 }
 
-/// The binding symbol of constexpr sampler array `array` of `stage` made for use `use_`.
-fn array_slot(stage: crate::pipeline::sym::Stage, array: u32, use_: SamplerUse) -> ResourceSlot {
-    ResourceSlot {
-        stage,
-        kind: ResourceKind::SamplerArray {
-            compare: use_.compare,
-            integer: use_.integer_texture,
-        },
-        index: array,
-    }
-}
-
-/// The constexpr sampler arrays `plan` declares (`StageInterface::sampler_arrays`): each binding's
-/// samplers in element order, which link bakes into the layout.
-pub fn sampler_arrays(plan: &Plan) -> Vec<crate::pipeline::interface::SamplerArray> {
-    let bindings: BTreeSet<(u32, SamplerUse)> = plan
-        .families
-        .sampler
-        .heap_array_decls
-        .iter()
-        .map(|(k, u)| (k.array, *u))
-        .collect();
-    bindings
-        .into_iter()
-        .filter_map(|(array, use_)| {
-            let a = plan
-                .families
-                .sampler
-                .arrays
-                .get(usize::try_from(array).ok()?)?;
-            Some(crate::pipeline::interface::SamplerArray {
-                slot: array_slot(plan.stage, array, use_),
-                samplers: a
-                    .samplers
-                    .iter()
-                    .map(|w| SamplerRef::Constexpr(*w))
-                    .collect(),
-            })
-        })
-        .collect()
-}
-
-/// Declare the combined bindings, or their separate textures and samplers, and the runtime
-/// samplers' coordinate constants.
+/// Declare the set-1 sampler arrays the samplings read, and the runtime samplers' specialization
+/// constants.
 pub fn declare(
     mb: &mut ModuleBuilder,
     plan: &Plan,
     _modes: &mut Vec<ExecMode>,
 ) -> BResult<Declared> {
     let mut d = Declared::default();
-    // One separate sampler variable per distinct use.
-    let mut separate: BTreeMap<CombinedSampler, GlobalId> = BTreeMap::new();
-    for (key, c) in &plan.families.sampler.decls {
-        let image = c.image.declare(mb)?;
-        let binding = if plan.families.sampler.separate {
-            let g = mb.resource(c.symbol, StorageClass::UniformConstant, image)?;
-            let use_ = c.sampler;
-            let sampler = match separate.get(&use_) {
-                Some(s) => *s,
-                None => {
-                    let ty = mb.ty(SType::Sampler)?;
-                    let s = mb.resource(
-                        ResourceSlot::separate_sampler(plan.stage, use_),
-                        StorageClass::UniformConstant,
-                        ty,
-                    )?;
-                    separate.insert(use_, s);
-                    s
-                }
-            };
-            Binding::Separate { image: g, sampler }
-        } else {
-            let ty = mb.ty(SType::SampledImage { image })?;
-            Binding::Combined(mb.resource(c.symbol, StorageClass::UniformConstant, ty)?)
-        };
-        d.combined.insert(
-            *key,
-            (
-                binding,
-                CombinedImage {
-                    plane: plane_of(c.image.dim),
-                    arrayed: c.image.arrayed,
-                    texel: c.image.texel,
-                },
-            ),
-        );
-    }
-    // One sampler variable per distinct heap sampler use.
-    let mut samplers: BTreeMap<CombinedSampler, GlobalId> = BTreeMap::new();
-    for (key, c) in &plan.families.sampler.heap_decls {
-        let g = match samplers.get(c) {
-            Some(g) => *g,
-            None => {
-                let ty = mb.ty(SType::Sampler)?;
-                let g = mb.resource(
-                    ResourceSlot::heap_sampler(plan.stage, *c),
-                    StorageClass::UniformConstant,
-                    ty,
-                )?;
-                samplers.insert(*c, g);
-                g
-            }
-        };
-        d.heap.insert(*key, g);
-    }
-    // One sampler array per distinct use of an argument buffer's sampler.
-    let mut arrays: BTreeMap<SamplerUse, GlobalId> = BTreeMap::new();
-    for (key, use_) in &plan.families.sampler.heap_sampler_decls {
-        let g = match arrays.get(use_) {
-            Some(g) => *g,
-            None => {
-                let sampler = mb.ty(SType::Sampler)?;
-                let array = mb.ty(SType::RuntimeArray {
-                    elem: sampler,
-                    stride: None,
-                })?;
-                let g = mb.resource(
-                    ResourceSlot {
-                        stage: plan.stage,
-                        kind: ResourceKind::Heap(HandleClass::sampler(*use_)),
-                        index: 0,
-                    },
-                    StorageClass::UniformConstant,
-                    array,
-                )?;
-                arrays.insert(*use_, g);
-                g
-            }
-        };
-        d.heap_samplers.insert(*key, g);
-    }
-    // One constexpr sampler array per distinct array and use: a sized array of samplers.
-    let mut constexpr_arrays: BTreeMap<(u32, SamplerUse), GlobalId> = BTreeMap::new();
-    for (key, use_) in &plan.families.sampler.heap_array_decls {
-        let g = match constexpr_arrays.get(&(key.array, *use_)) {
-            Some(g) => *g,
-            None => {
-                let missing = crate::spirv::error::BuildError::Global(
-                    crate::spirv::error::GlobalRule::ResourceType,
-                );
-                let len = usize::try_from(key.array)
-                    .ok()
-                    .and_then(|a| plan.families.sampler.arrays.get(a))
-                    .map(|a| a.samplers.len())
-                    .ok_or(missing)?;
-                let u32_ = mb.ty(SType::Int {
-                    width: 32,
-                    signed: false,
-                })?;
-                let len = mb.constant(crate::spirv::ir::Constant::Scalar {
-                    ty: u32_,
-                    bits: ConstBits(u64::try_from(len).unwrap_or(u64::MAX)),
-                })?;
-                let sampler = mb.ty(SType::Sampler)?;
-                let array = mb.ty(SType::Array {
-                    elem: sampler,
-                    len,
-                    stride: None,
-                })?;
-                let g = mb.resource(
-                    array_slot(plan.stage, key.array, *use_),
-                    StorageClass::UniformConstant,
-                    array,
-                )?;
-                constexpr_arrays.insert((key.array, *use_), g);
-                g
-            }
-        };
-        d.heap_arrays.insert(*key, g);
-    }
-    for (n, r) in &plan.families.sampler.slots {
-        let fields = r.fields();
-        if fields != 0 {
-            let u = mb.ty(SType::Int {
-                width: 32,
-                signed: false,
-            })?;
-            let key = SpecKey::SamplerState {
-                slot: r.slot,
-                fields,
-            };
-            let c = mb.spec(key, u, ConstBits(0))?;
-            d.words.insert(*n, mb.const_value(c)?);
-        }
-        if r.min_level {
-            let u = mb.ty(SType::Int {
-                width: 32,
-                signed: false,
-            })?;
-            let c = mb.spec(SpecKey::SamplerMinLevel(r.slot), u, ConstBits(0))?;
-            d.min_levels.insert(*n, mb.const_value(c)?);
-        }
-        if r.emulated {
-            let u = mb.ty(SType::Int {
-                width: 32,
-                signed: false,
-            })?;
-            let c = mb.spec(SpecKey::SamplerAnisotropy(r.slot), u, ConstBits(0))?;
-            d.degrees.insert(*n, mb.const_value(c)?);
-        }
-        if r.nearest {
-            let b = mb.ty(SType::Bool)?;
-            let c = mb.spec(SpecKey::NearestPixelSampler(r.slot), b, ConstBits(0))?;
-            d.nearest.insert(*n, mb.const_value(c)?);
-        }
-    }
-    for index in &plan.families.sampler.bicubic {
-        let Some(s) = plan.families.texture.slots.get(index) else {
+    // One set-1 sampler array per use: an argument buffer's sampler's, a texture slot's sampling's,
+    // a heap element's or a sampled cube's read by face (element 0, the default sampler:
+    // `texture::SlotPlan::face_sampler`), and a slot's word is its pushed resource ID's
+    // (`emit::sampler_word`).
+    let sampling = &plan.families.sampler;
+    let held = (sampling.heap_samplers.iter()).map(|k| (k.group, k.compare));
+    let named = (sampling.heap.iter()).map(|k| (k.group, k.compare));
+    let chosen = (sampling.heap_arrays.iter()).map(|k| (k.group, k.compare));
+    let heap_use = |k: (u32, bool)| sampling.heap_uses.get(&k).copied();
+    let face_uses = (plan.families.texture.slots.values()).filter_map(|s| s.face_sampler());
+    let uses = (held.filter_map(heap_use))
+        .chain(sampling.sampled_slots().map(|(_, i)| i.use_))
+        .chain(named.chain(chosen).filter_map(heap_use))
+        .chain(face_uses);
+    for use_ in uses {
+        if d.arrays.contains_key(&use_) {
             continue;
-        };
-        let u = mb.ty(SType::Int {
-            width: 32,
-            signed: false,
+        }
+        let sampler = mb.ty(SType::Sampler)?;
+        let array = mb.ty(SType::RuntimeArray {
+            elem: sampler,
+            stride: None,
         })?;
-        let neutral = crate::metal::bicubic::BicubicTexels::NEUTRAL.0;
-        let c = mb.spec(
-            SpecKey::BicubicTexels(s.slot),
-            u,
-            ConstBits(u64::from(neutral)),
+        let g = mb.resource(
+            ResourceSlot {
+                stage: plan.stage,
+                kind: ResourceKind::Heap(HandleClass::sampler(use_)),
+                index: 0,
+            },
+            StorageClass::UniformConstant,
+            array,
         )?;
-        d.bicubic.insert(*index, c);
+        d.arrays.insert(use_, g);
     }
     for r in &plan.families.sampler.bicubic_routines {
         match r {
@@ -1765,9 +1293,6 @@ pub fn declare(
             }
             bicubic::routines::Routine::Line => {
                 d.bicubic_line = Some(bicubic::routines::define_line(mb)?);
-            }
-            bicubic::routines::Routine::Quad => {
-                d.linear_quad = Some(bicubic::routines::define_quad(mb)?);
             }
         }
     }
@@ -1807,15 +1332,6 @@ pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error
             .or_insert(RuntimeSlot {
                 slot,
                 compare: false,
-                coordinates: false,
-                nearest: false,
-                linear: false,
-                fetch_levels: false,
-                anisotropy: false,
-                texels: false,
-                min_level: false,
-                emulated: false,
-                reads: false,
             });
     }
     Ok(())
@@ -1835,11 +1351,11 @@ pub fn param_value(
         {
             crate::memory::handles::Candidate::Sampler(first).handle()
         }
-        Some(_) => 0,
+        // An array's offsets count from slot 0, so that one is told from another.
+        Some((_, first, _)) => crate::memory::handles::array_offset(first),
         None => return Err(cx.fail(format!("parameter {} is no sampler slot", b.param))),
     };
-    let c = fb.u32_const(v)?;
-    fb.module().const_value(c)
+    fb.u32_value(v)
 }
 
 /// Select the strategy of instruction `inst` of this family.

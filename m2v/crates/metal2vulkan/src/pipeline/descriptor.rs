@@ -17,6 +17,7 @@ use crate::library::dynamic::DynamicLibrary;
 use crate::library::function::{Function, FunctionConstantValues};
 use crate::metal;
 use crate::pipeline::compile::StageEntries;
+use crate::pipeline::lower_inputs::LoweringInputs;
 
 /// A function plus its constant values and the functions its pipeline links
 /// (`MTLFunctionDescriptor` and the stage's `MTLLinkedFunctions`).
@@ -89,37 +90,6 @@ impl FunctionDescriptor {
     pub fn with_libraries(mut self, libraries: DynamicLibraries) -> FunctionDescriptor {
         self.libraries = libraries;
         self
-    }
-
-    /// This descriptor with a library in `libraries.loaded` for each install name the stage's
-    /// search reaches that it lacks, as Metal loads them at pipeline creation: `load` gives the
-    /// library at an install name, or `None` where none loads. The install names come in the order
-    /// [`DynamicLibraries`] searches them (a loaded library's own after those already reached), and
-    /// loading stops at the first that `load` gives none for: compiling then refuses any import
-    /// that survives specialization (`NeedsInput(DynamicLibrary)`), as Metal fails such a creation
-    /// and makes the others. A library `loaded` already holds is used as it is.
-    pub fn with_loaded_dependencies(
-        mut self,
-        mut load: impl FnMut(&str) -> Option<DynamicLibrary>,
-    ) -> FunctionDescriptor {
-        loop {
-            let unloaded = crate::pipeline::compile::dynamic_order(
-                &self.function,
-                &self.linked,
-                &self.libraries,
-            )
-            .unloaded
-            .map(str::to_owned);
-            let Some(name) = unloaded else {
-                return self;
-            };
-            match load(&name) {
-                Some(library) => {
-                    self.libraries.loaded.insert(name, library);
-                }
-                None => return self,
-            }
-        }
     }
 }
 
@@ -460,7 +430,7 @@ pub struct RenderPipelineDescriptor {
     pub fragment_buffers: BTreeMap<u32, metal::Mutability>,
     /// `textureWriteRoundingMode` (Apple SPI): how the fragment function's `float` outputs to
     /// half-float color attachments round. A `Function` fragment stage compiles under it
-    /// (`LoweringInputs::color_writes`).
+    /// (`HeldColor::rules`).
     pub texture_write_rounding_mode: metal::TextureWriteRoundingMode,
     /// Metal's private fixed-function state of OpenGL on Metal ([`PrivateRenderState`]): Apple
     /// SPI of `MTLRenderPipelineDescriptor`, Metal's defaults until set.
@@ -542,10 +512,11 @@ pub struct PrivateRenderState {
     /// `openGLModeEnabled` (default off): changes nothing Metal draws or reflects, and makes two
     /// states Metal otherwise refuses (`pipeline::private_state`'s docs): a fragment function
     /// writing depth without a depth attachment, its depth going nowhere, and a rasterizing state
-    /// whose vertex function returns `void`, which rasterizes nothing. The runtime answers both
-    /// (`metal2vulkan-runtime`'s `new_render_pipeline_state`), the second as the state of the
-    /// descriptor with rasterization disabled; the compile reads it not, and its link refuses a
-    /// rasterizing `void` vertex function whatever the mode
+    /// whose vertex function returns `void`, which runs the vertex function and rasterizes
+    /// nothing. The compile makes both: the second as the descriptor with rasterization disabled
+    /// and no fragment function, which never runs and is not compiled
+    /// ([`Device::compile_render_pipeline`](crate::device::Device::compile_render_pipeline));
+    /// without the mode that state is refused, as Metal refuses it
     /// ([`DescriptorError::RasterizedVoidVertex`](crate::error::DescriptorError::RasterizedVoidVertex)).
     pub open_gl_mode_enabled: bool,
 }
@@ -673,7 +644,10 @@ pub struct ComputePipelineDescriptor {
     pub max_call_stack_depth: u32,
     /// `requiredThreadsPerThreadgroup`: `None` for Metal's zero size, no requirement. A dispatch
     /// of another threadgroup size runs at the size it gives, as plain Metal runs it (Metal's API
-    /// validation stops it; measured on an M3 Max, `compute_pipeline_limits.m`). The
+    /// validation stops it; measured on an M3 Max, `compute_pipeline_limits.m`). One with an
+    /// axis of 0, of more than 1024 threads or of more than the descriptor's maximum is refused, as
+    /// Metal's descriptor validation ends the process at it
+    /// ([`ComputePipelineProblem`](crate::error::ComputePipelineProblem)). The
     /// compiled pipeline does not depend on it, so it is not part of the key, and its
     /// `metal_info` answers the kernel's limit. The runtime's state answers the size's threads as
     /// its `maxTotalThreadsPerThreadgroup`, as Metal's state does.
@@ -712,6 +686,21 @@ pub struct ComputePipelineDescriptor {
 }
 
 impl ComputePipelineDescriptor {
+    /// The lowering inputs a `Function` kernel of this descriptor compiles under
+    /// ([`Device::compile_compute_pipeline`](crate::device::Device::compile_compute_pipeline)):
+    /// the stage-input descriptor, `maxCallStackDepth` where it is not Metal's 1, and OpenCL mode.
+    /// A consumer that compiles a variant of the kernel itself
+    /// (`LoweringInputs::partial_threadgroups`) starts from them.
+    pub fn lowering_inputs(&self) -> LoweringInputs {
+        LoweringInputs {
+            stage_input: self.stage_input.clone(),
+            max_call_stack_depth: (self.max_call_stack_depth > 1)
+                .then_some(self.max_call_stack_depth),
+            open_cl_mode: self.open_cl_mode_enabled,
+            ..LoweringInputs::new()
+        }
+    }
+
     /// A descriptor with Metal's defaults.
     pub fn new(kernel: StageSource) -> ComputePipelineDescriptor {
         ComputePipelineDescriptor {
@@ -755,29 +744,20 @@ pub struct MeshPipelineDescriptor {
     /// `float` outputs to half-float color attachments round by it.
     pub texture_write_rounding_mode: metal::TextureWriteRoundingMode,
     /// `maxTotalThreadsPerObjectThreadgroup`: `None` for Metal's 0, the object function's
-    /// `[[max_total_threads_per_threadgroup(n)]]` or else Metal's 1024. The compiled pipeline's
-    /// [`MeshPipelineMetalInfo::max_total_threads_per_object_threadgroup`] answers it within the
-    /// device's limit. Refused as Metal refuses it
-    /// ([`MeshPipelineProblem`](crate::error::MeshPipelineProblem)): above 1024, or beside a
-    /// function's maximum of other threads. A draw is not held to it.
-    ///
-    /// [`MeshPipelineMetalInfo::max_total_threads_per_object_threadgroup`]: crate::pipeline::MeshPipelineMetalInfo::max_total_threads_per_object_threadgroup
+    /// `[[max_total_threads_per_threadgroup(n)]]` or else Metal's 1024. Refused as Metal refuses
+    /// it ([`MeshPipelineProblem`](crate::error::MeshPipelineProblem)): above 1024, or beside a
+    /// function's maximum of other threads. Metal holds each draw's object threadgroup to it ("The
+    /// maximum size of the product of threadsPerObjectThreadgroup that can be used for draws with
+    /// this pipeline"), and the stage's workgroup is it: every draw runs on one module, its
+    /// threadgroup within that workgroup.
     pub max_total_threads_per_object_threadgroup: Option<u32>,
     /// `maxTotalThreadsPerMeshThreadgroup`: as
     /// [`max_total_threads_per_object_threadgroup`](Self::max_total_threads_per_object_threadgroup),
-    /// of the mesh stage, answered as
-    /// [`MeshPipelineMetalInfo::max_total_threads_per_mesh_threadgroup`]; also refused beside a
-    /// required mesh threadgroup size of other threads.
-    ///
-    /// [`MeshPipelineMetalInfo::max_total_threads_per_mesh_threadgroup`]: crate::pipeline::MeshPipelineMetalInfo::max_total_threads_per_mesh_threadgroup
+    /// of the mesh stage; also refused beside a required mesh threadgroup size of other threads.
     pub max_total_threads_per_mesh_threadgroup: Option<u32>,
-    /// `maxTotalThreadgroupsPerMeshGrid`: `None` for Metal's 0, which answers 2^20 whatever the
-    /// object function's `[[max_total_threadgroups_per_mesh_grid(n)]]`. The compiled pipeline's
-    /// [`MeshPipelineMetalInfo::max_total_threadgroups_per_mesh_grid`] answers it, within the
-    /// device's limit where it runs mesh functions natively; Metal takes any count, above the
-    /// object function's attribute too. An object function's grid is not held to it.
-    ///
-    /// [`MeshPipelineMetalInfo::max_total_threadgroups_per_mesh_grid`]: crate::pipeline::MeshPipelineMetalInfo::max_total_threadgroups_per_mesh_grid
+    /// `maxTotalThreadgroupsPerMeshGrid`: `None` for Metal's 0. Metal takes any count, above the
+    /// object function's `[[max_total_threadgroups_per_mesh_grid(n)]]` too. An object function's
+    /// grid is not held to it.
     pub max_total_threadgroups_per_mesh_grid: Option<u32>,
     /// `objectThreadgroupSizeIsMultipleOfThreadExecutionWidth`: a promise to Metal's optimizer
     /// that each draw's object threadgroup is a multiple of 32 threads. No compiled module
@@ -805,9 +785,10 @@ pub struct MeshPipelineDescriptor {
     /// `requiredThreadsPerObjectThreadgroup`: `None` for Metal's zero size, no requirement.
     /// Refused as Metal's descriptor validation ends the process at it
     /// ([`MeshPipelineProblem`](crate::error::MeshPipelineProblem)): with an axis of 0, of more
-    /// than 1024 threads or more than the stage's maximum, or without an object function. No
-    /// compiled module and no thread limit the pipeline answers depends on it, and a draw is not
-    /// held to it.
+    /// than 1024 threads or more than the stage's maximum, or without an object function. Its
+    /// threads are the stage's stated maximum, as Metal answers them
+    /// (`GraphicsState::max_total_threads_per_object_threadgroup`); no compiled module depends on
+    /// it, and a draw is not held to it.
     pub required_threads_per_object_threadgroup: Option<[u32; 3]>,
     /// `requiredThreadsPerMeshThreadgroup`: as
     /// [`required_threads_per_object_threadgroup`](Self::required_threads_per_object_threadgroup),
@@ -860,8 +841,8 @@ pub struct TileRenderPipelineDescriptor {
     /// index of `simdgroup · 32 + lane`. Metal's API validation stops a dispatch whose threads per
     /// tile are not the tile. The tile function compiles under it
     /// (`LoweringInputs::threadgroup_size_matches_tile_size`), and the dispatch still runs the
-    /// threadgroup it gives (`Dispatch::Threadgroups`), which the binder checks against the shapes
-    /// whose layout is measured.
+    /// threadgroup it gives (`Dispatch::Threadgroups`), which the consumer is to hold to the shapes
+    /// whose layout is measured (both sides even, or the single thread).
     pub threadgroup_size_matches_tile_size: bool,
     /// `maxTotalThreadsPerThreadgroup`: `None` for Metal's 0 (the pipeline's own maximum). It
     /// limits the compiled pipeline's `metal_info.max_total_threads_per_threadgroup`, as a compute
@@ -920,34 +901,6 @@ pub struct ColorAttachmentDescriptor {
 }
 
 impl ColorAttachmentDescriptor {
-    /// The attachment a render pipeline descriptor's color attachment states, field for
-    /// field: Metal's own enums, `MTLBlendFactorUnspecialized` and
-    /// `MTLBlendOperationUnspecialized` placeholders included (`specialized` resolves them
-    /// where the blend is read).
-    pub fn of_metal(
-        pixel_format: metal::PixelFormat,
-        blending_enabled: bool,
-        source_rgb_blend_factor: metal::BlendFactor,
-        destination_rgb_blend_factor: metal::BlendFactor,
-        rgb_blend_operation: metal::BlendOperation,
-        source_alpha_blend_factor: metal::BlendFactor,
-        destination_alpha_blend_factor: metal::BlendFactor,
-        alpha_blend_operation: metal::BlendOperation,
-        write_mask: metal::ColorWriteMask,
-    ) -> ColorAttachmentDescriptor {
-        ColorAttachmentDescriptor {
-            pixel_format,
-            blending_enabled,
-            source_rgb_blend_factor,
-            destination_rgb_blend_factor,
-            rgb_blend_operation,
-            source_alpha_blend_factor,
-            destination_alpha_blend_factor,
-            alpha_blend_operation,
-            write_mask,
-        }
-    }
-
     /// An attachment of `pixel_format` with Metal's defaults: blending off, `One`/`Zero`/`Add`,
     /// every channel written.
     pub fn new(pixel_format: metal::PixelFormat) -> ColorAttachmentDescriptor {

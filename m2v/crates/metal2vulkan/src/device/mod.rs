@@ -1,4 +1,4 @@
-//! The device a pipeline is compiled for: what the consumer enabled, and its policy.
+//! The device a pipeline is compiled for: what the consumer enabled.
 //!
 //! A [`DeviceDescription`] states one Vulkan physical device as the consumer creates it: its API
 //! version, the features and extensions it enables, its limits, subgroup and float-controls
@@ -11,20 +11,19 @@
 //! [`DeviceDescription::with_enabled`] (which refuses a set that breaks one) so that it states
 //! what is enabled. Translation uses only what the description enables.
 //!
-//! [`Device::new`] derives an opaque [`DeviceProfile`] from the description and a
-//! [`DevicePolicy`], the consumer's product choices (the default, [`DevicePolicy::UNTRUSTED`],
-//! contains and isolates guest shaders and bounds their loops). It refuses a device below Vulkan
-//! 1.2 and an inconsistent description or policy. A [`Device`] is cheap to clone, and every
-//! compile and plan takes one:
+//! [`Device::from_queries`] derives an opaque [`DeviceProfile`] from the description's Vulkan
+//! queries; no driver or GPU identity decides anything, and no `VkDevice` is needed. A pointer is
+//! the device address it holds and a texture's or sampler's handle is its `gpuResourceID` (the
+//! identity domains), so it refuses a device without `bufferDeviceAddress` and `shaderInt64`,
+//! as it refuses a device below Vulkan 1.2 and an inconsistent description. A [`Device`] is cheap
+//! to clone, and every compile and plan takes one:
 //!
 //! - [`Device::compile_function`], [`Device::compile_compute_pipeline`],
 //!   [`Device::compile_render_pipeline`], and their keys (see [`pipeline`](crate::pipeline));
 //! - [`Device::required_enables`]: everything an artifact compiled for the device can need
 //!   enabled;
 //! - [`Device::metal_properties`]: the Metal device properties to report to the guest;
-//! - [`Device::neutral_kinds`]: the neutral resources plans bind where nothing compatible is
-//!   bound, to create once up front;
-//! - [`DeviceProfile::fingerprint`]: a hash over every profile field, policy included, which
+//! - [`DeviceProfile::fingerprint`]: a hash over every profile field, which
 //!   every cache key includes, so an artifact never serves another device.
 //!
 //! A consumer that creates its own `VkDevice` sets each feature of an [`EnableSet`] in the
@@ -43,57 +42,40 @@
 pub(crate) mod check;
 pub(crate) mod derive;
 pub(crate) mod description;
-pub(crate) mod driver_facts;
 pub(crate) mod enables;
 pub(crate) mod function_storage;
-pub(crate) mod gpus;
 pub(crate) mod khronos;
-pub(crate) mod mechanism;
 pub(crate) mod metal;
-pub(crate) mod policy;
 pub(crate) mod profile;
 pub(crate) mod requirements;
 pub(crate) mod subgroup;
 
 pub use derive::{vk_stage, Device};
 pub use description::{
-    AllocationLimits, DeviceDescription, FormatProperties, FormatSupport,
-    GeneratedCommandsProperties, SubgroupProperties,
+    AllocationLimits, DeviceDescription, FormatProperties, FormatSupport, SubgroupProperties,
 };
-pub use driver_facts::{DriverDiagnostic, DriverFact};
 pub use enables::{EnableSet, Exposure};
-// The mechanism derivation: internal; a pipeline states each mechanism in its `dependencies`.
-pub(crate) use mechanism::mechanism;
 pub use metal::{MetalDeviceProperties, SimdSupport, StageSimd};
-pub use policy::{
-    BatchOrderPolicy, CompletionPolicy, ContainmentPolicy, DevicePolicy, DontCareColorPolicy,
-    ExtendedRangeBlitPolicy, HalfChainPolicy, HeapAnswerPolicy, HeapCompressionPolicy,
-    HostPageTexturePolicy, IndirectRecordsPolicy, ManagedCopyInPolicy, PipelineWaitPolicy,
-    QueueSharingPolicy, RateMapRegionPolicy, RenderLoweringPolicy, UnsharedIsolationPolicy,
-    UnstoredDontCarePolicy, VertexReachPolicy, WideLinePolicy, YCbCrInPlacePolicy,
-};
 pub(crate) use profile::whole_point_size;
-pub use profile::{DeviceProfile, SpirvValidation};
-// The vocabulary the device surface reaches: description and policy inputs, and the requirement
+pub use profile::{
+    DeviceProfile, SpirvValidation, CONSTANT_COPY_ALIGNMENT, IDENTITY_BUFFER_BYTES,
+    KERNEL_BUFFER_BINDINGS,
+};
+// The vocabulary the device surface reaches: description inputs, and the requirement
 // vocabulary of `Requirements`, `Capability`, and `DeviceDescription`.
 pub use profile::{
-    EnabledCaps, FloatControls, FloatWidthControls, FragmentCaps, GuestIsolation, HandleDomain,
-    ImageCaps, Independence, Limits, MeshLimits, PointerDomain,
+    EnabledCaps, FloatControls, FloatWidthControls, FragmentCaps, ImageCaps, Independence, Limits,
+    MeshLimits,
 };
 // The profile's facts a consumer or a validation tool reads: its descriptor capabilities, its
-// subgroup model and simdgroup tiers, how it contains an out-of-bounds access, and the Function
-// storage a thread holds.
-pub use profile::{Containment, DescriptorCaps, FunctionStorage, Robustness};
-pub use subgroup::{SimdClass, StageSubgroup, SubgroupModel, SubgroupSizes, Tier};
-// The driver defect a refusal names (`Needs::DriverDefect`).
-pub use profile::DriverWorkaround;
-// The GPU generation a driver workaround and a runtime driver defect key on.
-pub use gpus::NVIDIA_AMPERE_GA10X;
+// subgroup model and simdgroup tiers, and the Function storage a thread holds.
+pub use profile::DescriptorCaps;
 pub use requirements::{
-    ApiVersion, FloatControl, FloatWidth, FormatUsage, Requirements, ResolveMode, SpirvCapability,
+    ApiVersion, FloatControl, FloatWidth, FormatUsage, Requirements, SpirvCapability,
     SpirvExtension, StageCreateFlag, SubgroupOp, VkExtension, VkFeature, VkLimit, VkProperty,
 };
 pub use subgroup::OpBits;
+pub use subgroup::{SimdClass, StageSubgroup, SubgroupModel, SubgroupSizes, Tier};
 
 #[cfg(test)]
 mod tests;

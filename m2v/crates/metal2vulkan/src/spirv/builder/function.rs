@@ -57,12 +57,55 @@ impl<'m> FunctionBuilder<'m> {
         self.cursor
     }
 
+    /// The module's [`ModuleBuilder::footprint`], and the capacity its containers that grow with
+    /// the code reserve while `ahead` more entries go in each: the value table, one entry per
+    /// result of the module; the block table, one draft per block; and the open block's
+    /// instruction storage. Each doubles when full, so the emitters charge this at their poll
+    /// points to put a doubling on the ledger before it is reserved, whenever fewer than `ahead`
+    /// results, blocks or instructions come before the next poll.
+    pub fn footprint_ahead(&self, ahead: usize) -> usize {
+        /// The bytes `v` reserves while `ahead` more elements are pushed one at a time.
+        fn reserved<T>(v: &Vec<T>, ahead: usize) -> usize {
+            let needed = v.len().saturating_add(ahead);
+            let mut cap = v.capacity();
+            while cap < needed {
+                cap = cap.saturating_mul(2).max(4);
+            }
+            (cap - v.capacity()).saturating_mul(std::mem::size_of::<T>())
+        }
+        let open = self
+            .cursor
+            .and_then(|b| self.m.blocks.get(b.index()))
+            .map_or(0, |bd| reserved(&bd.insts, ahead));
+        self.m.footprint()
+            + reserved(&self.m.values, ahead)
+            + reserved(&self.m.blocks, ahead)
+            + open
+    }
+
     /// The function's entry block, which dominates every block of the function.
     pub fn entry_block(&self) -> Option<BlockId> {
         self.m
             .functions
             .get(self.func.index())
             .and_then(|f| f.blocks.first().copied())
+    }
+
+    /// Run `f` with the function's entry block open, then reopen the block that was open: what
+    /// `f` appends goes after the entry block's instructions, before its terminator, where it
+    /// dominates every block of the function. `f` appends only instructions whose operands are
+    /// defined in the entry block or are module-scope, and opens and closes no block.
+    pub fn in_entry_block<T>(&mut self, f: impl FnOnce(&mut Self) -> BResult<T>) -> BResult<T> {
+        let entry = self
+            .entry_block()
+            .ok_or(BuildError::Control(ControlRule::NoCurrentBlock))?;
+        let open = self
+            .cursor
+            .replace(entry)
+            .ok_or(BuildError::Control(ControlRule::NoCurrentBlock))?;
+        let r = f(self);
+        self.cursor = Some(open);
+        r
     }
 
     /// The type of a value.
@@ -132,6 +175,16 @@ impl<'m> FunctionBuilder<'m> {
     /// The vector and lane `y` was noted to read.
     pub fn lane_of(&self, y: Value) -> Option<(Value, u32)> {
         self.m.lanes.get(&y).copied()
+    }
+
+    /// Note that `y`, a 32-bit unsigned integer, is `x + c` modulo 2^32: `x` dominates `y`.
+    pub fn note_sum(&mut self, y: Value, x: Value, c: u32) {
+        self.m.sums.insert(y, (x, c));
+    }
+
+    /// The value and constant `y` was noted to add.
+    pub fn sum_of(&self, y: Value) -> Option<(Value, u32)> {
+        self.m.sums.get(&y).copied()
     }
 
     /// Note that `y`, a 32-bit unsigned integer, is the zero extension of 16-bit integer `of`:

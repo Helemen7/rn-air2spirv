@@ -1,6 +1,6 @@
 //! Vulkan capability vocabulary and the `Requirements` type.
 //!
-//! These enums name the subset of Vulkan the new core consumes: device features, extensions,
+//! These enums name the subset of Vulkan the translator consumes: device features, extensions,
 //! properties, limits, and format usages. They are the payload of `error::Capability` (what a
 //! refusal says would make an input translatable) and of [`Requirements`] (what an emitted module
 //! needs enabled). `spirv::requirements` derives `Requirements` values; `device` checks them
@@ -14,15 +14,13 @@ use crate::device::profile::Independence;
 use crate::pipeline::sym::Stage;
 use crate::vk;
 
-/// A Vulkan device feature the new core can require, named after its `VkPhysicalDevice*Features`
+/// A Vulkan device feature the translator can require, named after its `VkPhysicalDevice*Features`
 /// member (core 1.0–1.3 structs and the extension structs this crate consumes).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum VkFeature {
     // Robustness.
-    RobustBufferAccess,
-    RobustBufferAccess2,
     RobustImageAccess,
     RobustImageAccess2,
     NullDescriptor,
@@ -45,23 +43,14 @@ pub enum VkFeature {
     ShaderSharedInt64Atomics,
     ShaderImageInt64Atomics,
     ShaderBufferFloat32Atomics,
-    ShaderBufferFloat32AtomicAdd,
-    ShaderBufferFloat32AtomicMinMax,
     ShaderSharedFloat32Atomics,
-    ShaderSharedFloat32AtomicAdd,
-    ShaderSharedFloat32AtomicMinMax,
     ShaderImageFloat32Atomics,
-    ShaderImageFloat32AtomicAdd,
-    ShaderImageFloat32AtomicMinMax,
     // Memory model and addressing.
     BufferDeviceAddress,
     ScalarBlockLayout,
     UniformBufferStandardLayout,
     VulkanMemoryModel,
     VulkanMemoryModelDeviceScope,
-    WorkgroupMemoryExplicitLayout,
-    WorkgroupMemoryExplicitLayout8BitAccess,
-    WorkgroupMemoryExplicitLayout16BitAccess,
     ShaderZeroInitializeWorkgroupMemory,
     // Stage stores.
     VertexPipelineStoresAndAtomics,
@@ -80,19 +69,15 @@ pub enum VkFeature {
     Multiview,
     FragmentShaderBarycentric,
     FragmentShaderPixelInterlock,
-    FragmentShaderSampleInterlock,
     ShaderDemoteToHelperInvocation,
     ShaderTerminateInvocation,
     DynamicRenderingLocalRead,
     RasterizationOrderColorAttachmentAccess,
-    RasterizationOrderDepthAttachmentAccess,
-    RasterizationOrderStencilAttachmentAccess,
     VertexAttributeInstanceRateDivisor,
-    VertexAttributeInstanceRateZeroDivisor,
     DrawIndirectFirstInstance,
     MultiDrawIndirect,
     /// `drawIndirectCount` (Vulkan 1.2, or `VK_KHR_draw_indirect_count`): an indirect draw whose
-    /// draw count is GPU data (an indirect object mesh draw's pieces, `bind::mesh_arguments`).
+    /// draw count is GPU data.
     DrawIndirectCount,
     DepthClamp,
     FillModeNonSolid,
@@ -101,7 +86,6 @@ pub enum VkFeature {
     ShaderImageGatherExtended,
     ShaderResourceMinLod,
     SamplerAnisotropy,
-    SamplerFilterMinmax,
     SamplerMirrorClampToEdge,
     ShaderStorageImageMultisample,
     ShaderStorageImageExtendedFormats,
@@ -110,10 +94,8 @@ pub enum VkFeature {
     // Descriptor indexing.
     RuntimeDescriptorArray,
     DescriptorBindingPartiallyBound,
-    DescriptorBindingVariableDescriptorCount,
     DescriptorBindingSampledImageUpdateAfterBind,
     DescriptorBindingStorageImageUpdateAfterBind,
-    DescriptorBindingStorageBufferUpdateAfterBind,
     DescriptorBindingUniformTexelBufferUpdateAfterBind,
     DescriptorBindingStorageTexelBufferUpdateAfterBind,
     ShaderSampledImageArrayNonUniformIndexing,
@@ -127,7 +109,6 @@ pub enum VkFeature {
     ShaderSubgroupExtendedTypes,
     ShaderMaximalReconvergence,
     ShaderSubgroupUniformControlFlow,
-    ComputeDerivativeGroupQuads,
     ComputeDerivativeGroupLinear,
     // Pipeline construction.
     Maintenance4,
@@ -144,20 +125,9 @@ pub enum VkFeature {
     ShaderStorageTexelBufferArrayDynamicIndexing,
     ShaderInputAttachmentArrayDynamicIndexing,
     ShaderBufferFloat16Atomics,
-    ShaderBufferFloat16AtomicAdd,
-    ShaderBufferFloat16AtomicMinMax,
     ShaderSharedFloat16Atomics,
-    ShaderSharedFloat16AtomicAdd,
-    ShaderSharedFloat16AtomicMinMax,
     ShaderBufferFloat64Atomics,
-    ShaderBufferFloat64AtomicAdd,
-    ShaderBufferFloat64AtomicMinMax,
     ShaderSharedFloat64Atomics,
-    ShaderSharedFloat64AtomicAdd,
-    ShaderSharedFloat64AtomicMinMax,
-    WorkgroupMemoryExplicitLayoutScalarBlockLayout,
-    ShaderSubgroupRotate,
-    ShaderSubgroupRotateClustered,
     MultiViewport,
     // Appended.
     /// `VK_KHR_maintenance8`'s `maintenance8`: among others, the `Offset` image operand on
@@ -175,7 +145,8 @@ pub enum VkFeature {
     RayQuery,
     /// `VK_KHR_acceleration_structure`'s `accelerationStructure`: acceleration structures and
     /// their descriptors.
-    AccelerationStructure, // Appended.
+    AccelerationStructure,
+    // Appended.
     /// `multiviewTessellationShader` (Vulkan 1.1): a multiview pipeline with tessellation stages.
     MultiviewTessellationShader,
     // Appended.
@@ -205,16 +176,6 @@ pub enum VkFeature {
     /// (`VUID-RuntimeSpirv-shaderSampleRateInterpolationFunctions-06325`).
     ShaderSampleRateInterpolationFunctions,
     // Appended.
-    /// `shaderResourceResidency` (Vulkan 1.0): the `SparseResidency` capability, the
-    /// `OpImageSparse*` accesses that return a residency code, and
-    /// `OpImageSparseTexelsResident`.
-    ShaderResourceResidency,
-    // Appended.
-    /// `VK_KHR_shader_fma`'s `shaderFmaFloat32`: `OpFmaKHR` on 32-bit floats
-    /// (`VUID-RuntimeSpirv-shaderFmaFloat32-10978`), which Vulkan's precision table makes correctly
-    /// rounded, where `GLSL.std.450` `Fma` may round twice.
-    ShaderFmaFloat32,
-    // Appended.
     /// `maintenance5` (`VK_KHR_maintenance5`, core in 1.4): among others, a buffer view's usage
     /// narrowed by `VkBufferUsageFlags2CreateInfo` (`VkBufferViewCreateInfo`'s `pNext`). The
     /// vocabulary names it; nothing the translation emits requires it.
@@ -224,18 +185,6 @@ pub enum VkFeature {
     /// it may answer any nonzero count for some. Named for the runtime's counting visibility
     /// results; nothing the translation emits requires it.
     OcclusionQueryPrecise,
-    /// `VK_EXT_depth_bias_control`'s `depthBiasControl`: a depth bias may state its
-    /// representation (`VkDepthBiasRepresentationInfoEXT`) and is set by `vkCmdSetDepthBias2EXT`.
-    /// Named for the runtime's depth bias (Metal's exact bias on unorm depth formats); nothing the
-    /// translation emits requires it, nor either of the two that follow.
-    DepthBiasControl,
-    /// `VK_EXT_depth_bias_control`'s `floatRepresentation`: the representation
-    /// `VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT`.
-    FloatRepresentation,
-    /// `VK_EXT_depth_bias_control`'s `depthBiasExact`: `VkDepthBiasRepresentationInfoEXT`'s
-    /// `depthBiasExact`, a depth bias the implementation applies without scaling it to ensure a
-    /// minimum resolvable difference.
-    DepthBiasExact,
     // The render runtime's vocabulary: nothing the translation emits requires any of these.
     /// `multisampleArrayImage` (a `VkPhysicalDevicePortabilitySubsetFeaturesKHR` member): a
     /// multisampled image with more than one array layer
@@ -255,23 +204,8 @@ pub enum VkFeature {
     SeparateStencilMaskRef,
     /// `fullDrawIndexUint32` (`VkPhysicalDeviceFeatures`, Vulkan 1.0): an indexed draw may fetch
     /// any 32-bit index (`maxDrawIndexedIndexValue` is `2^32 - 1`); without it, only indices up to
-    /// [`VkLimit::MaxDrawIndexedIndexValue`]. Named for the runtime's index clamp.
+    /// `maxDrawIndexedIndexValue`. Named for the runtime's index clamp.
     FullDrawIndexUint32,
-    /// `VK_EXT_depth_clip_enable`'s `depthClipEnable`: a pipeline may clip at the near and far
-    /// planes independently of `depthClampEnable`, so a depth clamped as Metal clamps a viewport
-    /// depth range past `[0, 1]` is still clipped as Metal clips it.
-    DepthClipEnable,
-    /// `VK_EXT_depth_clamp_control`'s `depthClampControl`: a pipeline may clamp depth to a range
-    /// it states (`VkPipelineViewportDepthClampControlCreateInfoEXT`), `[0, 1]` for Metal, instead
-    /// of the viewport's depth range.
-    DepthClampControl,
-    /// `VK_EXT_primitive_topology_list_restart`'s `primitiveTopologyListRestart`: primitive
-    /// restart on a point, line or triangle list. Named for the runtime's primitive restart on
-    /// list topologies, once an authored case measures Metal's.
-    PrimitiveTopologyListRestart,
-    /// `VK_EXT_primitive_topology_list_restart`'s `primitiveTopologyPatchListRestart`: primitive
-    /// restart on a patch list.
-    PrimitiveTopologyPatchListRestart,
     // Appended.
     /// `imageViewFormatSwizzle` (a portability-subset member): an image view whose component
     /// mapping is not the identity (`VUID-VkImageViewCreateInfo-imageViewFormatSwizzle-04465`),
@@ -306,32 +240,14 @@ pub enum VkFeature {
     /// `shaderTessellationAndGeometryPointSize` (Vulkan 1.0): a geometry stage's `PointSize` (the
     /// `GeometryPointSize` capability). A geometry stage without it draws points of size 1.
     ShaderTessellationAndGeometryPointSize,
-    /// `multiviewGeometryShader` (Vulkan 1.1): a multiview pipeline with a geometry stage.
-    MultiviewGeometryShader,
     // Appended.
     /// `VK_EXT_attachment_feedback_loop_layout`'s `attachmentFeedbackLoopLayout`: the layout
     /// `VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT`, the image usage
     /// `VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT` and the pipeline flag
     /// `VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT`, under which a draw samples a
-    /// color attachment of its own subpass (a feedback loop). A render pipeline that reads a
-    /// texture its pass renders through a snapshot requires it.
+    /// color attachment of its own subpass (a feedback loop).
     AttachmentFeedbackLoopLayout,
-    /// `VK_EXT_extended_dynamic_state3`'s `extendedDynamicState3ColorWriteMask`: the dynamic
-    /// state `VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT`, set by `vkCmdSetColorWriteMaskEXT`.
-    ExtendedDynamicState3ColorWriteMask,
     // Appended.
-    /// `VK_KHR_shader_fma`'s `shaderFmaFloat16`: `OpFmaKHR` on 16-bit floats
-    /// (`VUID-RuntimeSpirv-shaderFmaFloat16-10977`), which Vulkan's precision table makes correctly
-    /// rounded: a `half` fused multiply-add in one instruction under the 16-bit float controls.
-    ShaderFmaFloat16,
-    // Appended.
-    /// `VK_EXT_provoking_vertex`'s `provokingVertexLast`: a pipeline whose rasterization state
-    /// chains `VkPipelineRasterizationProvokingVertexStateCreateInfoEXT` with
-    /// `VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT`
-    /// (`VUID-VkPipelineRasterizationProvokingVertexStateCreateInfoEXT-provokingVertexMode-04883`),
-    /// under which a primitive's flat inputs read its last vertex, as Metal's
-    /// `setProvokingVertexMode:` of 1 draws.
-    ProvokingVertexLast,
     /// `logicOp` (Vulkan 1.0): `VkPipelineColorBlendStateCreateInfo::logicOpEnable`, a logical
     /// operation on the codes of each normalized and integer color attachment. A render pipeline
     /// whose private `logicOperation` the device applies requires it (`GraphicsState::logic_op`).
@@ -340,7 +256,8 @@ pub enum VkFeature {
     /// `alphaToOne` (Vulkan 1.0): `VkPipelineMultisampleStateCreateInfo::alphaToOneEnable`, which
     /// replaces the fragment's alpha with one before the blend reads it
     /// (`VUID-VkPipelineMultisampleStateCreateInfo-alphaToOneEnable-00785`). A render pipeline
-    /// whose descriptor sets `alphaToOneEnabled` requires it (`GraphicsState::alpha_to_one`).
+    /// whose descriptor sets `alphaToOneEnabled` requires it (`GraphicsState::alpha_to_one`),
+    /// except where its fragment function writes the one itself (`StageIo::opaque_color`).
     AlphaToOne,
     // Appended.
     /// `VK_EXT_line_rasterization`'s `bresenhamLines`: a pipeline whose rasterization state chains
@@ -352,34 +269,26 @@ pub enum VkFeature {
     /// covers every pixel the line's rectangle contains and so covers pixels Metal leaves
     /// untouched (`pipeline/graphics.rs`).
     BresenhamLines,
-    /// `wideLines` (Vulkan 1.0): a line width other than 1
-    /// (`VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-00749`), within `lineWidthRange`. The
-    /// runtime draws Apple's `setLineWidth:` widths through it where the device's own lines are
-    /// its route (`render/line_width.rs`).
-    WideLines,
-    // Appended.
-    /// `VK_EXT_multi_draw`'s `multiDraw`: `vkCmdDrawMultiEXT` and `vkCmdDrawMultiIndexedEXT`, one
-    /// command of several draws, each draw's `DrawIndex` its index in the command ("if
-    /// vkCmdDrawMultiEXT or vkCmdDrawMultiIndexedEXT is used, this variable contains the integer
-    /// value corresponding to the zero-based index of the draw", the specification's `DrawIndex`).
-    /// The runtime draws a rate-mapped pass's regions through it, several in one command, each
-    /// region's viewport selected by its draw's index (`LoweringInputs::region_viewports`).
-    MultiDraw,
-    // Appended.
-    /// `VK_EXT_shader_float8`'s `shaderFloat8`: the SPIR-V capability `Float8EXT`, 8-bit floats of
-    /// the encodings `Float8E4M3EXT` and `Float8E5M2EXT` (`SPV_EXT_float8`), which Vulkan requires
-    /// of every device that lists the extension. The lowering converts an 8-bit float to a wider
-    /// one through the device's own type where it has it (`lower::arith::narrow`'s `fp8_native`).
-    ShaderFloat8,
     // Appended.
     /// `pointPolygons` (a portability-subset member): `VK_POLYGON_MODE_POINT` with rasterization
     /// on (`VUID-VkPipelineRasterizationStateCreateInfo-pointPolygons-04458`), as the render
     /// encoder's `TriangleFillMode::Points` draws. Like every portability member, a device without
     /// `VK_KHR_portability_subset` has no such restriction.
     PointPolygons,
+    // Appended.
+    /// `pipelineRobustness` (`VK_EXT_pipeline_robustness`, core in 1.4): a pipeline states its own
+    /// robustness (`VkPipelineRobustnessCreateInfo`) whatever the device enables. A kernel whose
+    /// buffer arguments are bound as storage buffers is made with robust buffer access 2 for its
+    /// storage buffers (`RuntimeFact::RobustStorageBuffers`).
+    PipelineRobustness,
+    // Appended.
+    /// `VK_EXT_shader_tile_image`'s `shaderTileImageColorReadAccess`: a fragment function reads a
+    /// colour attachment at its own pixel through its tile image (`OpColorAttachmentReadEXT`), in
+    /// rasterization order (`LoweringInputs::tile_image_attachments`).
+    ShaderTileImageColorReadAccess,
 }
 
-/// A Vulkan device extension the new core can require.
+/// A Vulkan device extension the translator can require.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -406,7 +315,6 @@ pub enum VkExtension {
     KhrShaderSubgroupUniformControlFlow,
     KhrFragmentShaderBarycentric,
     KhrComputeShaderDerivatives,
-    KhrWorkgroupMemoryExplicitLayout,
     KhrZeroInitializeWorkgroupMemory,
     KhrDynamicRenderingLocalRead,
     KhrVertexAttributeDivisor,
@@ -418,7 +326,6 @@ pub enum VkExtension {
     KhrShaderBfloat16,
     KhrRayQuery,
     QcomTileShading,
-    KhrShaderSubgroupRotate,
     KhrMaintenance8,
     // Appended.
     /// `VK_KHR_maintenance5` (core in 1.4): among others, `VK_FORMAT_A8_UNORM`.
@@ -442,32 +349,16 @@ pub enum VkExtension {
     /// `VK_KHR_deferred_host_operations`, which `VK_KHR_acceleration_structure` requires.
     KhrDeferredHostOperations,
     // Appended.
-    /// `VK_KHR_shader_fma` (never promoted): `OpFmaKHR` (`SPV_KHR_fma`).
-    KhrShaderFma,
-    // Appended.
     /// `VK_EXT_depth_range_unrestricted` (never promoted): among others, a copy into a depth
     /// aspect keeps a value outside `[0, 1]`, which Metal's `Depth32Float` textures hold. No
-    /// module requires it; a module whose depth comparisons the device makes on a device without
-    /// it enabled records `PrecisionNote::RestrictedDepthRange`, and the consumer announces an
-    /// upload into a depth image there (`restricted-depth-upload`).
+    /// module requires it and the translator reads it nowhere: a module whose depth comparisons
+    /// the device makes records `PrecisionNote::RestrictedDepthRange` on every device, and the
+    /// consumer announces an upload into a depth image (`restricted-depth-upload`).
     ExtDepthRangeUnrestricted,
-    // Appended.
-    /// `VK_EXT_depth_bias_control` (never promoted): a depth bias's representation and exactness.
-    /// No module requires it.
-    ExtDepthBiasControl,
     // No module requires any of these.
-    /// `VK_EXT_depth_clip_enable` (never promoted): [`VkFeature::DepthClipEnable`].
-    ExtDepthClipEnable,
-    /// `VK_EXT_depth_clamp_control` (never promoted): [`VkFeature::DepthClampControl`].
-    ExtDepthClampControl,
     /// `VK_EXT_sample_locations` (never promoted, no feature member): programmable sample
-    /// locations, as Metal's `setSamplePositions:count:` sets
-    /// ([`VkProperty::SampleLocationSampleCount`], [`VkProperty::VariableSampleLocations`]).
+    /// locations, as Metal's `setSamplePositions:count:` sets. The translator reads none of it.
     ExtSampleLocations,
-    /// `VK_EXT_primitive_topology_list_restart` (never promoted):
-    /// [`VkFeature::PrimitiveTopologyListRestart`] and
-    /// [`VkFeature::PrimitiveTopologyPatchListRestart`].
-    ExtPrimitiveTopologyListRestart,
     // Appended.
     /// `VK_EXT_extended_dynamic_state2` (core in 1.3): [`VkFeature::ExtendedDynamicState2`].
     ExtExtendedDynamicState2,
@@ -478,9 +369,6 @@ pub enum VkExtension {
     /// `VK_EXT_attachment_feedback_loop_layout` (never promoted):
     /// [`VkFeature::AttachmentFeedbackLoopLayout`].
     ExtAttachmentFeedbackLoopLayout,
-    /// `VK_EXT_extended_dynamic_state3` (never promoted):
-    /// [`VkFeature::ExtendedDynamicState3ColorWriteMask`].
-    ExtExtendedDynamicState3,
     // Appended.
     /// `VK_KHR_format_feature_flags2` (core in 1.3, no feature member): with it a storage image or
     /// storage texel buffer is read or written through a declaration without a format where its
@@ -489,11 +377,9 @@ pub enum VkExtension {
     /// capabilities `StorageImageReadWithoutFormat` and `StorageImageWriteWithoutFormat` allow.
     KhrFormatFeatureFlags2,
     // Appended.
-    /// `VK_EXT_provoking_vertex` (never promoted): [`VkFeature::ProvokingVertexLast`] and
-    /// [`VkProperty::ProvokingVertexModePerPipeline`].
-    ExtProvokingVertex,
     /// `VK_EXT_post_depth_coverage` (never promoted, no feature member): a fragment shader's
-    /// `SampleMask` input read after the early depth and stencil tests (`PostDepthCoverage`).
+    /// `SampleMask` input read after the early depth and stencil tests. The translator reads it
+    /// nowhere: `Feature::PostDepthCoverage` is refused on every device.
     ExtPostDepthCoverage,
     // Appended.
     /// `VK_EXT_line_rasterization` (promoted to `VK_KHR_line_rasterization`, never core):
@@ -505,14 +391,11 @@ pub enum VkExtension {
     /// `MTLPixelFormatBGRA4Unorm`'s word.
     Ext4444Formats,
     // Appended.
-    /// `VK_EXT_multi_draw` (never promoted): [`VkFeature::MultiDraw`].
-    ExtMultiDraw,
+    /// `VK_EXT_pipeline_robustness` (core in 1.4): [`VkFeature::PipelineRobustness`].
+    ExtPipelineRobustness,
     // Appended.
-    /// `VK_EXT_shader_float8` (never promoted): the 8-bit float types of `SPV_EXT_float8`, whose
-    /// `shaderFloat8` Vulkan requires of every device that lists it. The core enables it where the
-    /// device lists it, and there refuses a `matmul2d` of 8-bit floats, whose conversion through
-    /// the device's type is not built yet.
-    ExtShaderFloat8,
+    /// `VK_EXT_shader_tile_image` (never promoted): [`VkFeature::ShaderTileImageColorReadAccess`].
+    ExtShaderTileImage,
 }
 
 /// One subgroup operation class (`VkSubgroupFeatureFlagBits`).
@@ -549,7 +432,7 @@ pub enum FloatControl {
     SignedZeroInfNanPreserve,
 }
 
-/// A boolean device property the new core can depend on.
+/// A boolean device property the translator can depend on.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VkProperty {
@@ -563,8 +446,6 @@ pub enum VkProperty {
     RequiredSubgroupSizeStage(Stage),
     /// A float-controls property for one width.
     FloatControl(FloatControl, FloatWidth),
-    /// `filterMinmaxSingleComponentFormats`.
-    FilterMinmaxSingleComponentFormats,
     /// `denormBehaviorIndependence` is at least `32_BIT_ONLY`.
     DenormIndependence32BitOnly,
     /// `denormBehaviorIndependence` is `ALL`.
@@ -573,10 +454,6 @@ pub enum VkProperty {
     RoundingIndependence32BitOnly,
     /// `roundingModeIndependence` is `ALL`.
     RoundingIndependenceAll,
-    /// `rgba4OpaqueBlackSwizzled` (`VK_KHR_maintenance10`): an opaque-black built-in border
-    /// color reads as opaque black through `R4G4B4A4_UNORM_PACK16` and `B4G4R4A4_UNORM_PACK16`
-    /// views, where otherwise the implementation may swap alpha with red or blue.
-    Rgba4OpaqueBlackSwizzled,
     /// `framebufferColorSampleCounts` has this sample count: every float or fixed-point color
     /// attachment supports it.
     FramebufferColorSampleCount(u32),
@@ -589,427 +466,59 @@ pub enum VkProperty {
     /// `framebufferNoAttachmentsSampleCounts` has this sample count.
     FramebufferNoAttachmentsSampleCount(u32),
     /// `GLSL.std.450 InterpolateAtOffset` reads at the pixel center plus its offset, as
-    /// GLSL.std.450 states. Every device has it but one whose description reports a MoltenVK
-    /// driver, which reads 1/16 pixel off the center at any release. A module that uses the
-    /// instruction requires it, but one that requires
-    /// [`VkProperty::InterpolateAtOffsetFromSevenSixteenths`] instead.
+    /// GLSL.std.450 states. No Vulkan query reports it: every device has it. A module that uses the
+    /// instruction requires it.
     InterpolateAtOffsetCentered,
-    /// The device runs each 32 consecutive invocations of a compute workgroup in lockstep, as an
-    /// Apple GPU runs a Metal simdgroup (the driver's measured deviation
-    /// [`DriverDeviation::SimdgroupLockstep`](crate::error::DriverDeviation::SimdgroupLockstep)).
-    /// No Vulkan query reports it. A kernel whose threadgroup accesses only that lockstep orders,
-    /// at a place no subgroup barrier may stand, requires it rather than emulated simdgroups.
-    SimdgroupLockstep,
-    /// The device samples, filters, and converts texels through Metal's own sampler on Apple's
-    /// GPU (the driver's measured deviation
-    /// [`DriverDeviation::MetalSampler`](crate::error::DriverDeviation::MetalSampler)), so a
-    /// sample's footprint, weights, rounding, and sRGB decode are Metal's. No Vulkan query reports
-    /// it. A module that leaves a sample, gather or comparison to the device's sampler, or an
-    /// 8-bit sRGB texel to the device's decode, requires it on such a device, as a module on
-    /// another requires [`VkProperty::DeviceSampling`] and records
-    /// `PrecisionNote::DeviceSampling` (and `PrecisionNote::SrgbTexelDecode` for the decode).
-    MetalSampler,
-    /// `storageImageSampleCounts` has this sample count: a multisampled shadow of the stencil.
-    StorageImageSampleCount(u32),
-    /// `supportedDepthResolveModes` (`VkPhysicalDeviceDepthStencilResolveProperties`, Vulkan 1.2)
-    /// has this mode: a render pass may resolve a multisampled depth attachment by it, as Metal's
-    /// `MTLMultisampleDepthResolveFilter` asks (sample 0, the minimum, or the maximum).
-    DepthResolveMode(ResolveMode),
-    /// `supportedStencilResolveModes` has this mode (Metal's `Sample0`; its `DepthResolvedSample`
-    /// has no resolve mode).
-    StencilResolveMode(ResolveMode),
-    /// `independentResolveNone`: one aspect of a depth/stencil attachment may resolve while the
-    /// other does not.
-    IndependentResolveNone,
-    /// `independentResolve`: the depth and stencil aspects may resolve by different modes.
-    IndependentResolve,
-    /// `variableSampleLocations` (`VkPhysicalDeviceSampleLocationsPropertiesEXT`, where
-    /// `VK_EXT_sample_locations` is listed): the sample locations may differ between pipelines
-    /// in a subpass. Metal's are the render pass's, so it states only what the device can do.
-    VariableSampleLocations,
-    /// `sampleLocationSampleCounts` (where `VK_EXT_sample_locations` is listed) has this sample
-    /// count: an attachment of it may take custom sample locations. Vulkan guarantees what
-    /// Metal's positions need of the rest: a 1x1 grid, 4 bits of sub-pixel precision, and the
-    /// coordinate range `[0, 0.9375]`, Metal's sixteenths of a pixel.
-    SampleLocationSampleCount(u32),
     /// A color attachment of this format takes this sample count
     /// (`FormatProperties::color_attachment_sample_counts`): a 2D, optimal-tiling image of the
     /// format with `COLOR_ATTACHMENT` usage has it among its `sampleCounts`. A device's
     /// `framebuffer*ColorSampleCounts` are the counts every format of a kind takes; one format
     /// may take more.
     ColorAttachmentSampleCount(vk::Format, u32),
-    /// The device stores a fragment function's float color output into a normalized, sRGB or
-    /// half-float attachment as Metal does (the driver's measured deviation
-    /// [`DriverDeviation::MetalColorWrites`](crate::error::DriverDeviation::MetalColorWrites)). No
-    /// Vulkan query reports it. No module requires it: where the profile has it,
-    /// `Device::compile_render_pipeline`'s map of the color writes (`LoweringInputs::color_writes`)
-    /// keeps only the half-float channels, and the others record no
-    /// `PrecisionNote::DeviceColorConversion`; without it, each channel the device converts
-    /// records that note.
-    MetalColorWrites,
-    /// The device stores the NaN `0x7fc00000` a fragment function writes for a `float` output to
-    /// a half-float color channel as Metal does, `0x7e00` (the driver's measured deviation
-    /// [`DriverDeviation::MetalFloatColorNans`](crate::error::DriverDeviation::MetalFloatColorNans)):
-    /// the NaN of a lane the function rounds to nearest even. No Vulkan query reports it. Without
-    /// it, such a write records `PrecisionNote::DeviceNanEncoding`.
-    MetalFloatColorNans,
-    /// The device's `GLSL.std.450 Fma` on 16-bit floats is Metal's own `half` `fma` (the
-    /// driver's measured deviation
-    /// [`DriverDeviation::MetalHalfFma`](crate::error::DriverDeviation::MetalHalfFma)). No Vulkan
-    /// query reports it. A module whose `half` fused multiply-add takes that instruction requires
-    /// it; without it, the fused multiply-add is a 16-bit `OpFmaKHR` under the 16-bit float
-    /// controls, or the device's `float` `Fma` rounded to `half`
-    /// (`PrecisionNote::NativeFma`).
-    MetalHalfFma,
-    /// The device's `float` arithmetic, comparisons, `Ldexp`, `Sqrt`, `InverseSqrt`, `Trunc` and
-    /// `RoundEven` read an `f32` denormal operand as the zero of its sign and flush a denormal
-    /// result, as Metal does
-    /// (the driver's measured deviation
-    /// [`DriverDeviation::MetalFloatDenormals`](crate::error::DriverDeviation::MetalFloatDenormals)).
-    /// No Vulkan query reports it: `DenormFlushToZero` makes only the results' flush a
-    /// requirement, the operands' remains the device's choice. A module that leaves such an
-    /// operation's denormals to the device, recording no `PrecisionNote::DeviceDenormals` for it,
-    /// requires it; without it, they are the device's own, and the module records that note. So
-    /// does a module whose entry declares the 16-bit float controls on a driver measured to keep
-    /// `f32` denormals there (`DriverWorkaround::FloatDenormalsKeptUnderHalfControls`), which
-    /// requires no such property.
-    MetalFloatDenormals,
-    /// The device reads a center-sampled varying of a multisampled pipeline at the pixel center
-    /// in every fragment invocation, a sample-rate one's included, as Metal does (the driver's
-    /// measured deviation
-    /// [`DriverDeviation::MetalCenterVaryings`](crate::error::DriverDeviation::MetalCenterVaryings)).
-    /// No Vulkan query reports it: Vulkan evaluates an undecorated input at an
-    /// implementation-defined position in the area the invocation shades. A fragment module
-    /// compiled for a multisampled pipeline whose center varyings are read as they are, as their
-    /// pixel form, requires it; without it, their pixel form is `InterpolateAtOffset` at offset
-    /// 0, which requires [`VkProperty::InterpolateAtOffsetCentered`].
-    MetalCenterVaryings,
-    /// The device stores a fragment function's `float` color output into a half-float channel,
-    /// or an unsigned 11- or 10-bit float one, as Metal does for every value but a NaN (the
-    /// driver's measured deviation
-    /// [`DriverDeviation::MetalSmallFloatColorWrites`](crate::error::DriverDeviation::MetalSmallFloatColorWrites)).
-    /// No Vulkan query reports it: Vulkan leaves the conversion's rounding to the device. A
-    /// fragment module that writes such an output with no `PrecisionNote::DeviceColorConversion`
-    /// requires it; without it, the module records that note.
-    MetalSmallFloatColorWrites,
-    /// The device stores a fragment function's float color output into a 16-bit unorm or snorm
-    /// channel as Metal does, a blended snorm channel's NaN aside (the driver's measured
-    /// deviation
-    /// [`DriverDeviation::MetalNorm16ColorWrites`](crate::error::DriverDeviation::MetalNorm16ColorWrites)).
-    /// No Vulkan query reports it: Vulkan allows a conversion within one code's width of the exact
-    /// product's. A fragment module that writes such an output with no
-    /// `PrecisionNote::DeviceColorConversion` requires it; without it, the module records that
-    /// note.
-    MetalNorm16ColorWrites,
-    /// The device's `GLSL.std.450` `NMin`, `NMax` and `NClamp` on 32-bit floats are Metal's own
-    /// `fmin`, `fmax` and `clamp` (the driver's measured deviation
-    /// [`DriverDeviation::MetalMinMax`](crate::error::DriverDeviation::MetalMinMax)). No Vulkan
-    /// query reports it. Every `float` or `half` minimum, maximum or clamp takes those
-    /// instructions: a module that does requires it, and without it the module records
-    /// `PrecisionNote::NativeMinMax`.
-    MetalMinMax,
-    /// The device's 16-bit `OpFAdd` and `OpFSub` decorated `NoContraction`, and its 16-bit
-    /// `Fma(a, b, -0.0)` decorated `NoContraction`, are Metal's own `half` `+`, `-` and `*` (the
-    /// driver's measured deviation
-    /// [`DriverDeviation::MetalHalfArithmetic`](crate::error::DriverDeviation::MetalHalfArithmetic)).
-    /// No Vulkan query reports it. A module whose `half` `+`, `-` or `*` takes those instructions
-    /// requires it; without it, the module takes them under the 16-bit float controls, or
-    /// computes in `float` and rounds the result to `half` as every `half` rounds. A module that
-    /// reads a `half` from its bits by the device's widening, outside the 16-bit float controls,
-    /// requires it too: the measurement reads every `half` through that widening, denormals
-    /// included; without it the module records `PrecisionNote::NativeHalfConversion`.
-    MetalHalfArithmetic,
-    /// The device stores every `float` but a NaN that a shader writes to a half-float storage
-    /// image as Metal stores a kernel's write, rounded toward zero (the driver's measured
-    /// deviation
-    /// [`DriverDeviation::MetalHalfStorageWrites`](crate::error::DriverDeviation::MetalHalfStorageWrites)).
-    /// No Vulkan query reports it: Vulkan leaves the conversion's rounding to the device. A module
-    /// that writes such a `float` requires it; without it, the module records
-    /// `PrecisionNote::DeviceColorConversion`.
-    MetalHalfStorageWrites,
-    /// The device stores every NaN a shader writes to a half-float storage image as Metal's
-    /// `0x7e00` (the driver's measured deviation
-    /// [`DriverDeviation::MetalHalfStorageNans`](crate::error::DriverDeviation::MetalHalfStorageNans)).
-    /// No Vulkan query reports it. A module that writes such a NaN requires it; without it, the
-    /// module records `PrecisionNote::DeviceNanEncoding`.
-    MetalHalfStorageNans,
-    /// The device's fragment subgroups are Metal's simdgroups, and `SubgroupLocalInvocationId` in
-    /// a fragment shader is Metal's `thread_index_in_simdgroup` (the driver's measured deviation
-    /// [`DriverDeviation::MetalFragmentSimdgroups`](crate::error::DriverDeviation::MetalFragmentSimdgroups)).
-    /// No Vulkan query reports it. A fragment module that reads its simdgroup lane requires it;
-    /// without it, the lane is the device's own grouping's, with
-    /// `PrecisionNote::FragmentSimdgroupGrouping`, where the stage runs 32-lane subgroups, and is
-    /// refused elsewhere.
-    MetalFragmentSimdgroups,
-    /// The device runs a vertex shader's subgroup operations as Metal runs its simdgroup functions
-    /// though `subgroupSupportedStages` leaves the vertex stage out (the driver's measured
-    /// deviation
-    /// [`DriverDeviation::MetalVertexSimdgroups`](crate::error::DriverDeviation::MetalVertexSimdgroups)).
-    /// No Vulkan query reports it. A vertex module that uses subgroup operations requires it in
-    /// place of `SubgroupStage(Vertex)` on such a device.
-    MetalVertexSimdgroups,
-    /// In a per-sample fragment invocation of a multisampled pipeline the device gives
-    /// `FragCoord.z`, the draw's depth bias included, and a no-perspective varying read as it is
-    /// at the pixel centre, and `InterpolateAtSample` at the sample, while its depth test stores
-    /// each sample's own depth (the driver's measured deviation
-    /// [`DriverDeviation::CenterFragCoordDepth`](crate::error::DriverDeviation::CenterFragCoordDepth)).
-    /// No Vulkan query reports it. A fragment module that computes each sample's depth from those
-    /// reads for its in-shader depth test requires it.
-    CenterFragCoordDepth,
-    /// In a per-sample fragment invocation of a multisampled pipeline the device gives
-    /// `FragCoord.z` at the invocation's sample, the draw's depth bias included, the depth its
-    /// depth test stores there (the driver's measured deviation
-    /// [`DriverDeviation::SampleFragCoordDepth`](crate::error::DriverDeviation::SampleFragCoordDepth)).
-    /// No Vulkan query reports it. A fragment module whose in-shader depth test reads `FragCoord.z`
-    /// at each sample requires it.
-    SampleFragCoordDepth,
-    /// The device stores the widened `half` a shader writes to a 16-bit float storage image as
-    /// the half's own bits, a signalling NaN's unquieted, and the NaN `0x7fc00000` written to a
-    /// packed small float one as the format's canonical NaN (the driver's measured deviation
-    /// [`DriverDeviation::MetalHalfTexelWrites`](crate::error::DriverDeviation::MetalHalfTexelWrites)).
-    /// No Vulkan query reports it. A module whose `half` texel write to a 16-bit float format
-    /// leaves its NaN to the device requires it; without it, the write records
-    /// `PrecisionNote::DeviceNanEncoding`.
-    MetalHalfTexelWrites,
-    /// The device stores a `float` texel a shader writes to a unorm or snorm storage image as
-    /// Metal's code, the exact product rounded to nearest with a tie away from zero (the driver's
-    /// measured deviation
-    /// [`DriverDeviation::MetalNormStorageWrites`](crate::error::DriverDeviation::MetalNormStorageWrites)).
-    /// No Vulkan query reports it. A module whose `float` texel write may reach a normalized
-    /// format requires it; without it, the module records `PrecisionNote::DeviceColorConversion`.
-    MetalNormStorageWrites,
     /// Native device sampling: the module hands its samples, gathers and comparisons to the
-    /// device's own sampler as a device that samples through Metal's
-    /// ([`VkProperty::MetalSampler`]) would, on a device that does not. No Vulkan query reports
-    /// it: the profile takes it wherever it lacks `VkProperty::MetalSampler`. A module that
-    /// leaves a sample to the device's sampler there requires it and records
+    /// device's own sampler. No Vulkan query reports it: every profile takes it. A module that
+    /// leaves a sample to the device's sampler requires it and records
     /// [`PrecisionNote::DeviceSampling`](crate::pipeline::PrecisionNote::DeviceSampling).
     DeviceSampling,
-    /// The device stores every unbiased depth a draw writes to a `Depth16Unorm` attachment as
-    /// Metal's code (the driver's measured deviation
-    /// [`DriverDeviation::MetalDepth16Stores`](crate::error::DriverDeviation::MetalDepth16Stores)).
-    /// No Vulkan query reports it: Vulkan leaves the conversion's rounding to the device. No module
-    /// requires it: every depth is the device's own conversion, and where the profile lacks it the
-    /// runtime announces `unorm-depth-rounding`.
-    MetalDepth16Stores,
-    /// The device stores every depth a draw biases on a `Depth16Unorm` attachment as Metal's code
-    /// (the driver's measured deviation
-    /// [`DriverDeviation::MetalDepth16BiasedStores`](crate::error::DriverDeviation::MetalDepth16BiasedStores)).
-    /// No Vulkan query reports it: Vulkan leaves the bias's unit and the biased sum's rounding to
-    /// the device. No module requires it: every biased depth is the device's own, and where the
-    /// profile lacks it the runtime announces `unorm-depth-bias`.
-    MetalDepth16BiasedStores,
-    /// The device interpolates a varying as Metal does, bit for bit (the driver's measured
-    /// deviation
-    /// [`DriverDeviation::MetalInterpolation`](crate::error::DriverDeviation::MetalInterpolation)).
-    /// No Vulkan query reports it: Vulkan states no precision for interpolation. A fragment module
-    /// that reads a varying the device interpolates and records no
-    /// [`PrecisionNote::DeviceInterpolation`](crate::pipeline::PrecisionNote::DeviceInterpolation)
-    /// requires it; without it, the module records that note.
-    MetalInterpolation,
-    /// The device takes a primitive's `Layer` and `ViewportIndex` from its first vertex, whatever
-    /// its other vertices store, as Metal takes a primitive's slice and viewport (the driver's
-    /// measured deviation
-    /// [`DriverDeviation::MetalFirstVertexIndices`](crate::error::DriverDeviation::MetalFirstVertexIndices)).
-    /// No Vulkan query reports it: Vulkan takes them only where every vertex of a primitive
-    /// stores the same. A vertex module that stores an index differing among a primitive's
-    /// vertices to its builtin requires it; without it, the index goes through the pipeline's
-    /// synthesized geometry stages.
-    MetalFirstVertexIndices,
-    /// The device runs a fragment shader's quads whole, its helper invocations taking part in
-    /// every group operation, as Metal runs a fragment function's helper threads (the driver's
-    /// measured deviation
-    /// [`DriverDeviation::MetalFullQuads`](crate::error::DriverDeviation::MetalFullQuads)).
-    /// No Vulkan query reports it: Vulkan gives it only under `RequireFullQuadsKHR`. A fragment
-    /// module whose group operations observe other lanes requires it in place of
-    /// `shaderQuadControl` on a device without that feature.
-    MetalFullQuads,
-    /// `provokingVertexModePerPipeline` (`VkPhysicalDeviceProvokingVertexPropertiesEXT`, where
-    /// `VK_EXT_provoking_vertex` is listed): the pipelines bound within one render pass instance
-    /// may have different provoking vertex modes. Without it "all pipelines bound within a render
-    /// pass instance must have the same provokingVertexMode" (the Vulkan specification's flat
-    /// shading), including "any pipeline already bound when beginning the render pass instance"
-    /// (`VUID-vkCmdBindPipeline-pipelineBindPoint-04881`).
-    ProvokingVertexModePerPipeline,
-    /// The device's fixed-function vertex input converts a normalized format's codes to Metal's
-    /// `float` at every code (the driver's measured deviation
-    /// [`DriverDeviation::MetalNormalizedVertexFetch`](crate::error::DriverDeviation::MetalNormalizedVertexFetch)).
-    /// No Vulkan query reports it: Vulkan states the correctly rounded quotient and lets a driver
-    /// compute it otherwise. A render pipeline whose fixed-function vertex input converts such a
-    /// format for an attribute that records no
-    /// [`PrecisionNote::DeviceVertexConversion`](crate::pipeline::PrecisionNote::DeviceVertexConversion)
-    /// requires it, where no module does (the format is the pipeline's vertex input state);
-    /// without it, the pipeline's vertex stage records that note.
-    MetalNormalizedVertexFetch,
-    /// The device's alpha to coverage covers the samples Metal's does at every pixel (the
-    /// driver's measured deviation
-    /// [`DriverDeviation::MetalAlphaCoverage`](crate::error::DriverDeviation::MetalAlphaCoverage)).
-    /// No Vulkan query reports it: Vulkan specifies no algorithm for converting the alpha to a
-    /// coverage mask. A render pipeline that covers by alpha and records no
-    /// [`PrecisionNote::DeviceAlphaCoverage`](crate::pipeline::PrecisionNote::DeviceAlphaCoverage)
-    /// requires it, where no module does (the coverage is the pipeline's multisample state);
-    /// without it, the pipeline's fragment stage records that note.
-    MetalAlphaCoverage,
-    /// The device's widening and narrowing between 16- and 32-bit floats, and its `OpFNegate`
-    /// and `FAbs`, answer Metal's NaN bits (the driver's measured deviation
-    /// [`DriverDeviation::MetalNanMoves`](crate::error::DriverDeviation::MetalNanMoves)). No Vulkan
-    /// query reports it: Vulkan states no NaN's bits. A module that reads a `half` from its bits or
-    /// encodes one to them, widens a `half` to `float`, negates a `float` or takes the magnitude
-    /// of a `float` or `half`, and records no
-    /// [`PrecisionNote::NativeNanEncoding`](crate::pipeline::PrecisionNote::NativeNanEncoding)
-    /// for it requires it.
-    MetalNanMoves,
-    /// The device's conversions of the packed normalized formats measured to answer Metal's
-    /// (the driver's measured deviation
-    /// [`DriverDeviation::MetalPackConversions`](crate::error::DriverDeviation::MetalPackConversions)).
-    /// No Vulkan query reports it: Vulkan leaves the conversions' rounding to the device. A
-    /// module that converts one of those forms and records no
-    /// [`PrecisionNote::DevicePackConversion`](crate::pipeline::PrecisionNote::DevicePackConversion)
-    /// for it requires it.
-    MetalPackConversions,
-    /// The device's conversion of a 32-bit float to 16 bits answers Metal's `half(float)` where
-    /// the module converts a `float` it holds, and Metal's own `half` texel where the `float` is
-    /// an image instruction's texel (the driver's measured deviation
-    /// [`DriverDeviation::MetalHalfConversion`](crate::error::DriverDeviation::MetalHalfConversion)).
-    /// No Vulkan query reports it: without the float controls Vulkan leaves the conversion's
-    /// rounding to the device. A module that rounds a `half` through that conversion in those
-    /// forms alone (a texel's value among them: one the module decodes itself, or a merge of
-    /// texels) records no
-    /// [`PrecisionNote::NativeHalfConversion`](crate::pipeline::PrecisionNote::NativeHalfConversion)
-    /// and requires it.
-    MetalHalfConversion,
-    /// The device stores a NaN a shader writes to a packed small float storage image
-    /// (`B10G11R11_UFLOAT_PACK32`) as Metal stores it, a `float`'s or a `half`'s widened (the
-    /// driver's measured deviation
-    /// [`DriverDeviation::MetalSmallFloatNans`](crate::error::DriverDeviation::MetalSmallFloatNans)).
-    /// Vulkan states no encoding for it. A module whose write may reach such an image records no
-    /// [`PrecisionNote::DeviceNanEncoding`](crate::pipeline::PrecisionNote::DeviceNanEncoding)
-    /// for it and requires it.
-    MetalSmallFloatNans,
-    /// The device's `float` `OpFNegate` and `FAbs` keep an `f32` denormal and its `Floor` and
-    /// `Ceil` read one as the zero of its sign, as Metal's `-x`, `fabs`, `floor` and `ceil` do (the
-    /// driver's measured deviation
-    /// [`DriverDeviation::MetalUnaryDenormals`](crate::error::DriverDeviation::MetalUnaryDenormals)).
-    /// Vulkan lets a device keep or flush them. A module that leaves those operations' denormals to
-    /// the device records no
-    /// [`PrecisionNote::DeviceDenormals`](crate::pipeline::PrecisionNote::DeviceDenormals) for
-    /// them and requires it.
-    MetalUnaryDenormals,
-    /// `GLSL.std.450 InterpolateAtOffset` at offset `v` reads Metal's `interpolate_at_offset` at
-    /// `v + 7/16`, measured from the pixel's upper-left corner: a device whose description reports
-    /// a MoltenVK driver, whose SPIRV-Cross hands the instruction to Metal so at any release
-    /// (`CompilerMSL`'s `GLSLstd450InterpolateAtOffset`, read in its source), where Metal reads at
-    /// the offset as given (the Apple M3 Max, macOS 27.0.1). No Vulkan query reports it. A module
-    /// that hands Metal's `interpolate_at_offset` to the instruction moved by 7/16 requires it in
-    /// place of [`VkProperty::InterpolateAtOffsetCentered`].
-    InterpolateAtOffsetFromSevenSixteenths,
-    /// `subgroupSupportedStages` contains the geometry stage, which runs only the translator's
-    /// own geometry stages (`pipeline::link::geometry`): a geometry module's subgroup operations
-    /// require it, where a Metal stage's require [`VkProperty::SubgroupStage`].
-    SubgroupGeometryStage,
 }
 
-/// One depth or stencil resolve mode (`VkResolveModeFlagBits`), named by
-/// [`VkProperty::DepthResolveMode`] and [`VkProperty::StencilResolveMode`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ResolveMode {
-    /// `VK_RESOLVE_MODE_SAMPLE_ZERO_BIT`: the value of sample 0.
-    SampleZero,
-    /// `VK_RESOLVE_MODE_AVERAGE_BIT`: the average of the samples.
-    Average,
-    /// `VK_RESOLVE_MODE_MIN_BIT`: the smallest sample.
-    Min,
-    /// `VK_RESOLVE_MODE_MAX_BIT`: the largest sample.
-    Max,
-}
-
-impl ResolveMode {
-    /// Every mode, in `VkResolveModeFlagBits` order.
-    pub const ALL: [ResolveMode; 4] = [
-        ResolveMode::SampleZero,
-        ResolveMode::Average,
-        ResolveMode::Min,
-        ResolveMode::Max,
-    ];
-
-    /// The mode's `VkResolveModeFlagBits` bit.
-    pub fn flag(self) -> vk::ResolveModeFlags {
-        match self {
-            ResolveMode::SampleZero => vk::ResolveModeFlags::SAMPLE_ZERO,
-            ResolveMode::Average => vk::ResolveModeFlags::AVERAGE,
-            ResolveMode::Min => vk::ResolveModeFlags::MIN,
-            ResolveMode::Max => vk::ResolveModeFlags::MAX,
-        }
-    }
-}
-
-/// A numeric device limit the new core checks (`VkPhysicalDeviceLimits` and extension properties).
+/// A numeric device limit the translator checks (`VkPhysicalDeviceLimits` and extension
+/// properties).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VkLimit {
     MaxComputeWorkGroupSize(u8),
-    MaxComputeWorkGroupCount(u8),
     MaxComputeWorkGroupInvocations,
     MaxComputeSharedMemorySize,
-    MaxComputeWorkgroupSubgroups,
     MinSubgroupSize,
     MaxSubgroupSize,
     MaxPushConstantsSize,
-    MaxPushDescriptors,
     MaxBoundDescriptorSets,
     MaxPerStageDescriptorSamplers,
     MaxPerStageDescriptorUniformBuffers,
     MaxPerStageDescriptorStorageBuffers,
     MaxPerStageDescriptorSampledImages,
     MaxPerStageDescriptorStorageImages,
-    MaxPerStageDescriptorInputAttachments,
     MaxPerStageResources,
-    MaxDescriptorSetSamplers,
     MaxDescriptorSetUniformBuffers,
     MaxDescriptorSetStorageBuffers,
-    MaxDescriptorSetSampledImages,
-    MaxDescriptorSetStorageImages,
-    MaxDescriptorSetInputAttachments,
-    MaxDescriptorSetUpdateAfterBindSamplers,
     MaxDescriptorSetUpdateAfterBindSampledImages,
-    MaxDescriptorSetUpdateAfterBindStorageImages,
-    MaxDescriptorSetUpdateAfterBindStorageBuffers,
-    MaxPerStageDescriptorUpdateAfterBindSamplers,
     MaxPerStageDescriptorUpdateAfterBindSampledImages,
-    MaxPerStageDescriptorUpdateAfterBindStorageImages,
-    MaxPerStageDescriptorUpdateAfterBindStorageBuffers,
     MaxPerStageUpdateAfterBindResources,
-    MaxStorageBufferRange,
-    MaxUniformBufferRange,
-    MinStorageBufferOffsetAlignment,
-    MinUniformBufferOffsetAlignment,
-    MinTexelBufferOffsetAlignment,
-    MaxTexelBufferElements,
+    MaxUpdateAfterBindDescriptorsInAllPools,
     MaxSamplerLodBias,
-    MaxSamplerAnisotropy,
     MinTexelOffset,
     MaxTexelOffset,
     MinTexelGatherOffset,
     MaxTexelGatherOffset,
-    MinInterpolationOffset,
-    MaxInterpolationOffset,
-    MaxImageDimension1D,
-    MaxImageDimension2D,
-    MaxImageDimension3D,
-    MaxImageDimensionCube,
-    MaxImageArrayLayers,
     MaxVertexInputAttributes,
     MaxVertexInputBindings,
-    MaxVertexInputAttributeOffset,
-    MaxVertexInputBindingStride,
     MaxVertexOutputComponents,
     MaxTessellationGenerationLevel,
     MaxTessellationEvaluationOutputComponents,
     MaxFragmentInputComponents,
     MaxFragmentOutputAttachments,
     MaxFragmentDualSrcAttachments,
-    MaxFragmentCombinedOutputResources,
     MaxColorAttachments,
     MaxClipDistances,
     MaxCullDistances,
@@ -1018,38 +527,17 @@ pub enum VkLimit {
     /// `maxMultiviewViewCount` (Vulkan 1.1): the views of a multiview render pass instance, so
     /// the largest vertex amplification count a render pipeline may declare.
     MaxMultiviewViewCount,
-    /// `maxMultiviewInstanceIndex` (Vulkan 1.1): the largest instance index of a draw in a
-    /// multiview render pass instance (`VUID-vkCmdDraw-maxMultiviewInstanceIndex-02688`).
-    MaxMultiviewInstanceIndex,
     // Appended.
     MaxPerStageDescriptorAccelerationStructures,
     MaxDescriptorSetAccelerationStructures,
     // Appended.
-    /// `maxFramebufferWidth` (`VkPhysicalDeviceLimits`): the widest framebuffer a render pass
-    /// instance may have. Named for the runtime's refusals; nothing the translation emits
-    /// requires it.
-    MaxFramebufferWidth,
-    /// `maxFramebufferHeight` (`VkPhysicalDeviceLimits`): the tallest framebuffer a render pass
-    /// instance may have.
-    MaxFramebufferHeight,
-    /// `maxFramebufferLayers` (`VkPhysicalDeviceLimits`): the most layers a framebuffer may have.
-    MaxFramebufferLayers,
-    // Appended.
-    /// `maxDrawIndexedIndexValue` (`VkPhysicalDeviceLimits`): the largest index an indexed draw
-    /// may fetch, `2^32 - 1` with [`VkFeature::FullDrawIndexUint32`] and at least `2^24 - 1`
-    /// otherwise. Named for the runtime's index clamp; nothing the translation emits requires it.
-    MaxDrawIndexedIndexValue,
-    /// `maxTessellationPatchSize` (`VkPhysicalDeviceLimits`): the most control points a patch
-    /// may have (at least 32 with `tessellationShader`, Metal's own maximum). Named for the
-    /// runtime's patch draws.
-    MaxTessellationPatchSize,
-    /// The Function storage a thread may hold, in bytes: measured on each device, since no Vulkan
-    /// property states it (a driver backs Function storage with scratch memory, and past it can
-    /// answer wrongly or hang with no error). The call stack of a recursion through visible
-    /// functions is Function storage, and a stack past the limit is refused
-    /// (`Unsupported{Recursion}` needing it). A device not measured has the floor, 16 KiB; a
-    /// vertex or fragment function's refusal there names 192 KiB, the most Metal was measured to
-    /// hold, which such a function may keep (`device::function_storage`).
+    /// The Function storage a thread may hold, in bytes: the floor, 16 KiB, on every device, since
+    /// no Vulkan property states it (a driver backs Function storage with scratch memory, and past
+    /// what it holds can answer wrongly or hang with no error). The call stack of a recursion
+    /// through visible functions is Function storage, and a stack past the limit is refused
+    /// (`Unsupported{Recursion}` needing it). A vertex or fragment function's refusal names 192
+    /// KiB, the most Metal was measured to hold, which such a function may keep
+    /// (`device::function_storage`).
     FunctionStorageBytesPerThread,
     /// `maxMeshOutputVertices` (`VkPhysicalDeviceMeshShaderPropertiesEXT`): the most vertices a
     /// mesh entry may declare (`OutputVertices`), a mesh type's `NV`.
@@ -1060,33 +548,22 @@ pub enum VkLimit {
     /// `maxMeshOutputComponents`: the scalar components of a mesh entry's user outputs, per
     /// vertex and per primitive together.
     MaxMeshOutputComponents,
+    /// `maxMeshOutputMemorySize`: the bytes of a mesh entry's outputs, 16 for each location its
+    /// user outputs and its built-in outputs take, at each vertex it declares, and at each
+    /// primitive for those written per primitive, each count rounded up to the device's
+    /// granularity.
+    MaxMeshOutputMemorySize,
+    /// `maxMeshPayloadAndOutputMemorySize`: those bytes and the mesh function's payload.
+    MaxMeshPayloadAndOutputMemorySize,
     /// `maxTaskSharedMemorySize`: the bytes of workgroup memory an object function's entry may
     /// declare, its threadgroup memory and its mesh grid.
     MaxTaskSharedMemorySize,
     /// `maxMeshSharedMemorySize`: the same for a mesh function's entry, its threadgroup memory and
     /// its primitive count.
     MaxMeshSharedMemorySize,
-    /// `maxMeshWorkGroupCount[axis]`: the mesh threadgroups a mesh draw may launch along an axis.
-    /// Named for the binder's mesh draws; nothing the translation emits requires it.
-    MaxMeshWorkGroupCount(u8),
-    /// `maxMeshWorkGroupTotalCount`: the mesh threadgroups a mesh draw may launch in all.
-    MaxMeshWorkGroupTotalCount,
-    /// `maxMeshWorkGroupSize[axis]`: the threads of a mesh threadgroup along an axis.
-    MaxMeshWorkGroupSize(u8),
-    /// `maxMeshWorkGroupInvocations`: the threads of a mesh threadgroup.
-    MaxMeshWorkGroupInvocations,
     /// `maxMeshOutputLayers`: one more than the largest `Layer` a mesh entry may write, so the
     /// layers of a pass a mesh function chooses its slice in.
     MaxMeshOutputLayers,
-    /// `maxTaskWorkGroupCount[axis]`: the object threadgroups a mesh draw may launch along an
-    /// axis. Named for the binder's mesh draws.
-    MaxTaskWorkGroupCount(u8),
-    /// `maxTaskWorkGroupTotalCount`: the object threadgroups a mesh draw may launch in all.
-    MaxTaskWorkGroupTotalCount,
-    /// `maxTaskWorkGroupSize[axis]`: the threads of an object threadgroup along an axis.
-    MaxTaskWorkGroupSize(u8),
-    /// `maxTaskWorkGroupInvocations`: the threads of an object threadgroup.
-    MaxTaskWorkGroupInvocations,
     /// `maxTaskPayloadSize`: the bytes of an object function's payload, as an object or a mesh
     /// entry declares it.
     MaxTaskPayloadSize,
@@ -1095,16 +572,6 @@ pub enum VkLimit {
     MaxTaskPayloadAndSharedMemorySize,
     /// `maxMeshPayloadAndSharedMemorySize`: a mesh entry's payload and workgroup memory together.
     MaxMeshPayloadAndSharedMemorySize,
-    // Appended.
-    /// `maxGeometryInputComponents` (`VkPhysicalDeviceLimits`): the scalar components of a
-    /// geometry stage's user inputs, per vertex.
-    MaxGeometryInputComponents,
-    /// `maxGeometryOutputComponents`: the scalar components of a geometry stage's user outputs,
-    /// per vertex.
-    MaxGeometryOutputComponents,
-    /// `maxGeometryTotalOutputComponents`: the scalar components of the user outputs of every
-    /// vertex a geometry stage emits for an input primitive, together.
-    MaxGeometryTotalOutputComponents,
 }
 
 /// What a format must support for a use (`VkFormatFeatureFlags2`: optimal-tiling features for
@@ -1231,6 +698,8 @@ pub enum SpirvExtension {
     KhrPostDepthCoverage,
     // Appended.
     ExtFloat8,
+    // Appended.
+    ExtShaderTileImage,
 }
 
 /// The SPIR-V capabilities a module's [`Requirements`] list without the feature that enables them,

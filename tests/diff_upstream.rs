@@ -173,6 +173,7 @@ fn dump_result(label: &str, rc: c_int, err: &[i8], info: &rn_air_kernel_info, wo
 }
 
 #[test]
+#[ignore = "requires /System/Library metallibs and legacy upstream dylib"]
 fn diff_upstream_vs_native() {
     let upstream_dir = "/Users/Shared/rednavi-air/vk-upstream64";
     std::env::set_var("METAL2VULKAN_LLVM_DIS", format!("{upstream_dir}/llvm-dis"));

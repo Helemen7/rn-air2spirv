@@ -1,16 +1,15 @@
 //! Metal's twelve-bit 8-bit sRGB decode steps, which A1 read in full: the step of every byte.
 //! The texture decoders that answer Metal's decoded texels read them (`bind::astc_decode`,
 //! `bind::pvrtc_decode`): the linear value of byte `b` is `k / 4095` for its step `k`.
-//! `air.pack`/`air.unpack` of `unorm4x8_srgb`, a storage texture's alias, a UNORM twin and the
-//! mipmap filter take the MSL transfer through the device's `Pow` instead
+//! `air.pack`/`air.unpack` of `unorm4x8_srgb`, a storage texture's alias, a texture buffer's
+//! words and the mipmap filter take the MSL transfer through the device's `Pow` instead
 //! (`lower::arith::pack`).
 
 /// The decode step of every byte `b`: Metal's `unpack_unorm4x8_srgb_to_float` answers `k / 4095`
 /// (correctly rounded) for `k = SRGB_DECODE_STEPS[b]`, which is `round(decode(b / 255) * 4095)`
 /// for the MSL transfer `decode(c) = c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055)^2.4`
-/// (every margin from a half step is at least `1.6e-4` step). Every color word of A1's
-/// `srgb-decode-of-every-byte` (bcb3682b, 768 of 768) and the old engine's
-/// `kernel_srgb_unpack_all_bytes` read these steps.
+/// (every margin from a half step is at least `1.6e-4` step). Every color word of the authored case
+/// `srgb-decode-of-every-byte` (bcb3682b, 768 of 768) reads these steps.
 pub(crate) const SRGB_DECODE_STEPS: [u16; 256] = [
     0, 1, 2, 4, 5, 6, 7, 9, 10, 11, 12, 14, 15, 16, 18, 20, 21, 23, 25, 27, 29, 31, 33, 35, 37, 40,
     42, 45, 48, 50, 53, 56, 59, 62, 66, 69, 72, 76, 79, 83, 87, 91, 95, 99, 103, 107, 112, 116,

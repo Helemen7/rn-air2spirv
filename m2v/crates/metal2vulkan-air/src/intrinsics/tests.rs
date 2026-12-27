@@ -5,12 +5,9 @@ use super::llvm::BASES;
 use super::math::{Domain, TABLE};
 use super::ty::token;
 use super::*;
-use crate::budget::{Budget, Meter};
+pub(super) use crate::budget::tests::meter;
+use crate::budget::Meter;
 use crate::ir::{AddrSpace, Const, Constant, Type};
-
-pub(super) fn meter() -> Meter {
-    Meter::new(&Budget::default())
-}
 
 /// The IR type of one operand shape.
 pub(super) fn operand_ty(t: &mut TypeTable, op: Operand, m: &mut Meter) -> TypeId {
@@ -266,6 +263,13 @@ fn math_conversion_and_atomic_families_decode() {
         // MSL 4's `unpack_snorm10a2_to_float` and `pack_half_to_snorm10a2`.
         "air.unpack.snorm.rgb10a2.v4f32",
         "air.pack.snorm.rgb10a2.v4f16",
+        // MSL 4.1's `interleave` and `deinterleave`.
+        "air.interleave.i16",
+        "air.interleave.i32",
+        "air.interleave.i64",
+        "air.deinterleave.i16",
+        "air.deinterleave.i32",
+        "air.deinterleave.i64",
         "air.atomic.local.store.i32",
         "air.atomic.global.load.i32",
         "air.atomic.global.load.u.i32",
@@ -298,6 +302,9 @@ fn math_conversion_and_atomic_families_decode() {
         "air.convert.s.i32.u.v2i32",      // lane counts differ
         "air.convert.f.i32.s.i32",        // kind disagrees with type
         "air.convert.s.i1.f.f32",         // booleans are `u.i1`
+        "air.interleave.i8",              // no pair of 4-bit halves
+        "air.deinterleave.f32",           // a word is an integer
+        "air.interleave.v2i32",           // no vector form observed
         "air.pack.unorm4x8.v3f32",        // lane count
         "air.atomic.global.min.i32",      // integer min spells its sign
         "air.atomic.global.and.f32",      // no float and
@@ -610,30 +617,40 @@ fn metal_frexp_and_ilogb_routines_decode() {
     for (name, f, elem, lanes) in [
         (
             "___metal_frexp_float_pthreadint32",
-            MathFn::Frexp,
+            MathFn::Frexp { denormals: false },
             Elem::F32,
             1,
         ),
         (
             "___metal_frexp_half_pthreadint32",
-            MathFn::Frexp,
+            MathFn::Frexp { denormals: false },
             Elem::F16,
             1,
         ),
         (
             "___metal_frexp_v3float_pthreadv3int32",
-            MathFn::Frexp,
+            MathFn::Frexp { denormals: false },
             Elem::F32,
             3,
         ),
         (
             "___metal_frexp_v16half_pthreadv16int32",
-            MathFn::Frexp,
+            MathFn::Frexp { denormals: false },
             Elem::F16,
             16,
         ),
-        ("___metal_ilogb_float", MathFn::Ilogb, Elem::F32, 1),
-        ("___metal_ilogb_v4half", MathFn::Ilogb, Elem::F16, 4),
+        (
+            "___metal_ilogb_float",
+            MathFn::Ilogb { denormals: false },
+            Elem::F32,
+            1,
+        ),
+        (
+            "___metal_ilogb_v4half",
+            MathFn::Ilogb { denormals: false },
+            Elem::F16,
+            4,
+        ),
     ] {
         let m = routine(name).unwrap_or_else(|| panic!("{name}"));
         assert_eq!((m.f, m.ty), (f, NumTy { elem, lanes }), "{name}");
@@ -657,6 +674,49 @@ fn metal_frexp_and_ilogb_routines_decode() {
         let args = [x, c.i32(mode)];
         let got = bind(template, &args, &c.table).expect("bind");
         assert_eq!(matches!(got, Bound::Air(_)), bound, "mode {mode}");
+    }
+}
+
+/// Metal 1.2 and 2.0 name the bit-field functions as runtime routines. Each spelling at each
+/// integer type of up to 32 bits and 4 lanes is the function its `air.` spelling is, with the same
+/// signature; another width, a half-named or a mismatched type stays an ordinary function.
+#[test]
+fn metal_bit_field_routines_are_the_air_functions() {
+    for (function, args, signs) in [
+        ("extract_bits", 1, ["s.", "u."]),
+        ("insert_bits", 2, ["s.", "u."]),
+        ("reverse_bits", 1, ["", ""]),
+    ] {
+        for width in [8, 16, 32] {
+            for lanes in 1..=4 {
+                for (sign, prefix) in signs.into_iter().zip(["", "u"]) {
+                    let vector = match lanes {
+                        1 => String::new(),
+                        _ => format!("v{lanes}"),
+                    };
+                    let ty = format!("_{vector}{prefix}int{width}");
+                    let name = format!("___metal_{function}{}", ty.repeat(args));
+                    let twin = air(&format!("air.{function}.{sign}{vector}i{width}"));
+                    let mut t = TypeTable::new();
+                    let decl = fn_ty(&mut t, &twin.signature());
+                    let got = classify(name.as_bytes(), sym(), decl, &t);
+                    assert_eq!(got, Some(DeclClass::Air(twin)), "{name}");
+                    assert!(is_intrinsic_name(name.as_bytes()), "{name}");
+                }
+            }
+        }
+    }
+    for name in [
+        "___metal_extract_bits_int64",
+        "___metal_extract_bits_float",
+        "___metal_extract_bits_",
+        "___metal_insert_bits_int32",
+        "___metal_insert_bits_int32_uint32",
+        "___metal_insert_bits_int32_int32_int32",
+        "___metal_reverse_bits_v1int32",
+        "___metal_reverse_bits_uuint32",
+    ] {
+        assert!(!is_intrinsic_name(name.as_bytes()), "{name}");
     }
 }
 
@@ -894,6 +954,7 @@ fn llvm_bases_decode_against_their_declarations() {
                 src: AddrSpace::Device,
                 len: Elem::I64,
                 volatile: false,
+                overlaps: false,
             }),
             "{name}"
         );
@@ -911,6 +972,7 @@ fn llvm_bases_decode_against_their_declarations() {
             src: AddrSpace::Device,
             len: Elem::I64,
             volatile: false,
+            overlaps: false,
         })
     );
     assert!(matches!(
@@ -919,7 +981,7 @@ fn llvm_bases_decode_against_their_declarations() {
             void,
             &[p1, p1, i32s, align, flag]
         ),
-        DeclClass::Llvm(LlvmIntrinsic::Memmove { .. })
+        DeclClass::Llvm(LlvmIntrinsic::Memcpy { overlaps: true, .. })
     ));
     assert!(matches!(
         llvm(
@@ -1024,7 +1086,7 @@ fn llvm_bases_decode_against_their_declarations() {
             &[p1, i16s, i16s, i16s]
         ),
         DeclClass::Llvm(LlvmIntrinsic::Agx(AgxOp::LoadEmask {
-            space: AgxSpace::Global,
+            space: AddrSpace::Device,
             ty
         }))
     );
@@ -1035,7 +1097,7 @@ fn llvm_bases_decode_against_their_declarations() {
             &[p3, v4i32, i16s, i16s, i16s]
         ),
         DeclClass::Llvm(LlvmIntrinsic::Agx(AgxOp::StoreEmask {
-            space: AgxSpace::Local,
+            space: AddrSpace::Threadgroup,
             ty
         }))
     );
@@ -1101,6 +1163,28 @@ fn markers_are_dropped() {
         ),
         DeclClass::Drop(Dropped::Assume)
     );
+    // `llvm.prefetch(ptr, i32, i32, i32)`, whose suffix spells the pointer.
+    let i32s = Operand::Num(NumTy::scalar(Elem::I32));
+    let device = Operand::Ptr(AddrSpace::Device);
+    for name in ["llvm.prefetch.p1", "llvm.prefetch.p1i8"] {
+        assert_eq!(
+            llvm(name, void, &[device, i32s, i32s, i32s]),
+            DeclClass::Drop(Dropped::Prefetch),
+            "{name}"
+        );
+    }
+    for (name, ret, params) in [
+        ("llvm.prefetch.p1", void, &[device, i32s, i32s][..]),
+        ("llvm.prefetch.p1", void, &[device, i32s, i32s, i64s][..]),
+        ("llvm.prefetch.p2", void, &[device, i32s, i32s, i32s][..]),
+        ("llvm.prefetch.p1", i32s, &[device, i32s, i32s, i32s][..]),
+    ] {
+        assert_eq!(
+            llvm(name, ret, params),
+            DeclClass::Mismatch,
+            "{name} {params:?}"
+        );
+    }
     // `llvm.experimental.noalias.scope.decl(metadata)`: no operand kind names a metadata
     // parameter, so its type is built here.
     let mut t = TypeTable::new();
@@ -1150,7 +1234,7 @@ fn markers_are_dropped() {
         );
     }
     let bases: Vec<&str> = BASES.iter().map(|(n, _)| *n).collect();
-    assert_eq!(bases.len(), 32);
+    assert_eq!(bases.len(), 35);
 }
 
 /// `llvm.trap` (MSL's `__builtin_trap`, a call followed by `unreachable`) is outside the closed
@@ -1159,7 +1243,7 @@ fn markers_are_dropped() {
 #[test]
 fn trap_is_listed_not_decoded() {
     assert_eq!(llvm("llvm.trap", Operand::Void, &[]), DeclClass::Unknown);
-    assert!(undecoded_family("llvm.trap").is_some());
+    assert!(is_undecoded("llvm.trap"));
 }
 
 #[test]
@@ -1235,6 +1319,63 @@ fn type_tokens_round_trip() {
     }
 }
 
+/// The debug markers full debug info writes, `llvm.dbg.value` and `llvm.dbg.declare`, are dropped
+/// when declared `void (metadata, metadata, metadata)`; another type is a mismatch, and every other
+/// member of the family (`llvm.dbg.assign`, `llvm.dbg.label`, a suffixed name) stays outside the
+/// closed set, so a call to it is refused for its metadata operands.
+#[test]
+fn the_debug_markers_full_debug_info_writes_are_dropped() {
+    let mut t = TypeTable::new();
+    let m = &mut meter();
+    let (void, md, i64s) = (
+        t.intern(Type::Void, m).unwrap(),
+        t.intern(Type::Metadata, m).unwrap(),
+        t.intern(Type::Int(64), m).unwrap(),
+    );
+    let mut decl = |ret, params: &[TypeId]| {
+        t.intern(
+            Type::Function {
+                ret,
+                params: params.into(),
+                vararg: false,
+            },
+            m,
+        )
+        .unwrap()
+    };
+    let three = decl(void, &[md, md, md]);
+    let two = decl(void, &[md, md]);
+    // LLVM 5 and older: an `i64` offset between the location and the variable.
+    let offset = decl(void, &[md, i64s, md, md]);
+    let returning = decl(i64s, &[md, md, md]);
+    for (name, dropped) in [
+        (&b"llvm.dbg.value"[..], Dropped::DbgValue),
+        (b"llvm.dbg.declare", Dropped::DbgDeclare),
+    ] {
+        assert_eq!(
+            classify(name, sym(), three, &t).unwrap(),
+            DeclClass::Drop(dropped)
+        );
+        for ty in [two, offset, returning] {
+            assert_eq!(classify(name, sym(), ty, &t).unwrap(), DeclClass::Mismatch);
+        }
+    }
+    for name in [
+        &b"llvm.dbg.assign"[..],
+        b"llvm.dbg.label",
+        b"llvm.dbg.value.p0",
+        b"llvm.dbg.addr",
+    ] {
+        let class = classify(name, sym(), three, &t).unwrap();
+        assert!(
+            matches!(class, DeclClass::Unknown | DeclClass::Mismatch),
+            "{}: {class:?}",
+            String::from_utf8_lossy(name)
+        );
+        assert!(!matches!(class, DeclClass::Drop(_)));
+    }
+}
+
 #[test]
 fn dropped_family_names_only_the_markers_decode_drops() {
     use super::{dropped_family, Dropped};
@@ -1251,7 +1392,18 @@ fn dropped_family_names_only_the_markers_decode_drops() {
         dropped_family("llvm.experimental.noalias.scope.decl"),
         Some(Dropped::NoAliasScopeDecl)
     );
+    assert_eq!(dropped_family("llvm.dbg.value"), Some(Dropped::DbgValue));
+    assert_eq!(
+        dropped_family("llvm.dbg.declare"),
+        Some(Dropped::DbgDeclare)
+    );
+    assert_eq!(dropped_family("llvm.dbg.assign"), None);
+    assert_eq!(dropped_family("llvm.dbg.label"), None);
     assert_eq!(dropped_family("llvm.agx3.yield"), Some(Dropped::AgxYield));
+    assert_eq!(
+        dropped_family("llvm.prefetch.p1i8"),
+        Some(Dropped::Prefetch)
+    );
     assert_eq!(dropped_family("llvm.agx3.yield.i16"), None);
     assert_eq!(dropped_family("llvm.agx3.igemm.v8i32.i64.i64.v8i32"), None);
     // Kept intrinsics, a base-name prefix that is not followed by `.`, and non-llvm symbols.
@@ -1296,14 +1448,17 @@ fn opencl_native_and_half_functions_read_as_the_fast_form() {
     }
 }
 
-/// OpenCL C's `mad` decodes in the types Apple's OpenCL compiler is measured to spell it, `float`,
-/// `float4` and `half`, as the precise `Mad`; any other type or spelling stays unknown.
+/// The `air.mad` overloads observed in OpenCL C and iOS OpenGL ES decode as the precise
+/// `Mad`. Other types and spellings stay unknown.
 #[test]
-fn opencl_mad_decodes_in_its_measured_types_alone() {
+fn mad_decodes_in_its_observed_types_alone() {
     for (name, elem, lanes) in [
         ("air.mad.f32", Elem::F32, 1),
+        ("air.mad.v3f32", Elem::F32, 3),
         ("air.mad.v4f32", Elem::F32, 4),
         ("air.mad.f16", Elem::F16, 1),
+        ("air.mad.v3f16", Elem::F16, 3),
+        ("air.mad.v4f16", Elem::F16, 4),
     ] {
         let AirIntrinsic::Math(m) = air(name) else {
             panic!("{name}");
@@ -1316,9 +1471,9 @@ fn opencl_mad_decodes_in_its_measured_types_alone() {
     }
     for name in [
         "air.mad.v2f32",      // not measured
-        "air.mad.v3f32",      // not measured
         "air.mad.v8f32",      // not measured
-        "air.mad.v4f16",      // not measured
+        "air.mad.v2f16",      // not measured
+        "air.mad.v8f16",      // not measured
         "air.mad.bf16",       // not measured
         "air.mad.i32",        // float types only
         "air.fast_mad.f32",   // no prefix
@@ -1371,6 +1526,44 @@ fn mul24_and_mad24_decode_on_32_bit_lanes_alone() {
         "air.mul24.f32",        // integer types only
         "air.mul24.i32",        // a sign token is required
         "air.fast_mul24.u.i32", // no prefix
+    ] {
+        assert_eq!(classify_self(name), DeclClass::Unknown, "{name}");
+    }
+}
+
+#[test]
+fn opencl_shuffles_decode_with_a_mask_as_wide_as_the_element() {
+    let n = |elem, lanes| NumTy { elem, lanes };
+    for (name, two, to, from) in [
+        ("air.shuffle.v4f32.v2f32.v4i32", false, n(Elem::F32, 4), 2),
+        ("air.shuffle.v2i8.v16i8.v2i8", false, n(Elem::I8, 2), 16),
+        ("air.shuffle2.v8f16.v4f16.v8i16", true, n(Elem::F16, 8), 4),
+        (
+            "air.shuffle2.v16i64.v8i64.v16i64",
+            true,
+            n(Elem::I64, 16),
+            8,
+        ),
+    ] {
+        let shuffle = Shuffle { two, to, from };
+        assert_eq!(air(name), AirIntrinsic::Shuffle(shuffle), "{name}");
+        assert!(
+            matches!(classify_self(name), DeclClass::Air(_)),
+            "{name} against its own declaration"
+        );
+    }
+    // A vector of 3, a scalar, another element, a mask of another width or length, a name cut
+    // short or run on.
+    for name in [
+        "air.shuffle.v3f32.v4f32.v3i32",
+        "air.shuffle.v4f32.v3f32.v4i32",
+        "air.shuffle.f32.v4f32.i32",
+        "air.shuffle.v4f32.v4i32.v4i32",
+        "air.shuffle.v4f32.v4f32.v4i16",
+        "air.shuffle.v4f32.v4f32.v2i32",
+        "air.shuffle.v4f32.v4f32",
+        "air.shuffle.v4f32.v4f32.v4i32.v4i32",
+        "air.shuffle3.v4f32.v4f32.v4i32",
     ] {
         assert_eq!(classify_self(name), DeclClass::Unknown, "{name}");
     }
@@ -1450,40 +1643,28 @@ fn opencl_vector_data_functions_decode_with_their_strides() {
         ),
         (
             "air.vstore_half.global.rtz.f32",
-            VectorDataOp::StoreHalf {
-                aligned: false,
-                rounding: HalfRounding::Rtz,
-            },
+            VectorDataOp::StoreHalf { aligned: false },
             G,
             n(Elem::F32, 1),
             1,
         ),
         (
             "air.vstore_half.private.rtp.v3f32",
-            VectorDataOp::StoreHalf {
-                aligned: false,
-                rounding: HalfRounding::Rtp,
-            },
+            VectorDataOp::StoreHalf { aligned: false },
             P,
             n(Elem::F32, 3),
             3,
         ),
         (
             "air.vstorea_half.global.rtn.v3f32",
-            VectorDataOp::StoreHalf {
-                aligned: true,
-                rounding: HalfRounding::Rtn,
-            },
+            VectorDataOp::StoreHalf { aligned: true },
             G,
             n(Elem::F32, 3),
             4,
         ),
         (
             "air.vstorea_half.local.rte.v16f32",
-            VectorDataOp::StoreHalf {
-                aligned: true,
-                rounding: HalfRounding::Rte,
-            },
+            VectorDataOp::StoreHalf { aligned: true },
             L,
             n(Elem::F32, 16),
             16,

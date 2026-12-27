@@ -1,6 +1,6 @@
 //! Shared pipeline test helpers: owned fixtures to bitcode, committed profiles under a chosen
-//! policy, compile, link, relocate, and L3 validation (`G-val`). Every engine test
-//! (`src/tests/engine_*.rs`) uses these.
+//! policy, compile, link, relocate, and `spirv-val`. Every engine test (`src/tests/engine_*.rs`)
+//! uses these.
 //!
 //! The crate's tests take the fixture assemblers and fixture directories from here too: they live
 //! in the dev-tools crate (`devtools/`), named here beside the helpers that use them. The helpers
@@ -15,20 +15,23 @@ use std::sync::Arc;
 
 use crate::budget::{Budget, Meter, SPIRV_WORDS};
 use crate::device::profile::DeviceProfile;
-use crate::device::{Device, DeviceDescription, DevicePolicy};
+use crate::device::{Device, DeviceDescription};
 use crate::error::Error;
 use crate::library::{FunctionArtifact, FunctionConstantValues};
 use crate::lower::select::LowerInputs;
 use crate::lower::select::Plan;
+use crate::pipeline::artifact::RenderPipeline;
 use crate::pipeline::compile::{
     compile_bitcode, compile_bitcode_kept, specialized_bitcode_entry, EntryRef, LinkedSource,
 };
 use crate::pipeline::link::{link, LinkInputs, LinkTable};
 use crate::pipeline::relocate::relocate;
+use crate::pipeline::sym::{ResourceKind, ResourceSlot, SlotClass, SlotRef, Stage};
 use crate::spirv::ir::TypedModule;
 use crate::spirv::testing::check_words_valid;
 pub use metal2vulkan_devtools::{
-    engine_dir, fixtures_dir, llvm_assemble, llvm_assemble_text, metal_assemble, AssembleError,
+    engine_dir, fixtures_dir, llvm_assemble, llvm_assemble_text, metal_assemble, profiles_dir,
+    tools, try_llvm_assemble, try_llvm_assemble_text, AssembleError,
 };
 
 /// A scratch directory of the caller's own, `<temp dir>/<stem>-<process id>-<n>` with `n` from a
@@ -68,11 +71,246 @@ impl Drop for Scratch {
 
 /// The description of committed profile `stem` (`validation/profiles/<stem>.json`).
 pub fn description(stem: &str) -> Result<DeviceDescription, String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
+    let path = metal2vulkan_devtools::profiles_dir().join(format!("{stem}.json"));
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     DeviceDescription::from_khronos_json(&text, None).map_err(|e| format!("{stem}: {e}"))
+}
+
+/// The device of committed profile `stem` ([`description`]).
+pub fn device(stem: &str) -> Device {
+    let desc = description(stem).unwrap_or_else(|e| panic!("{e}"));
+    Device::from_queries(desc).unwrap_or_else(|e| panic!("{stem}: {e}"))
+}
+
+/// The data layout of the modules Apple's compiler writes, and it with the triple of macOS 26: what
+/// a test's own AIR text starts with.
+pub const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
+/// See [`DATALAYOUT`].
+pub const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
+
+/// The metadata of the kernel `name`: `buffers` read-write `uint` buffers at indices from 0, then
+/// its `thread_index_in_threadgroup`.
+pub fn kernel_meta(name: &str, buffers: u32) -> String {
+    let mut s = format!(
+        "!air.kernel = !{{!0}}\n!air.version = !{{!90}}\n!air.language_version = !{{!91}}\n\
+         !0 = !{{ptr @{name}, !1, !2}}\n!1 = !{{}}\n!2 = !{{"
+    );
+    let args: Vec<String> = (0..=buffers).map(|i| format!("!{}", 10 + i)).collect();
+    s.push_str(&args.join(", "));
+    s.push_str("}\n");
+    for i in 0..buffers {
+        s.push_str(&format!(
+            "!{} = !{{i32 {i}, !\"air.buffer\", !\"air.location_index\", i32 {i}, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"b{i}\"}}\n",
+            10 + i
+        ));
+    }
+    s.push_str(&format!(
+        "!{} = !{{i32 {buffers}, !\"air.thread_index_in_threadgroup\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"t\"}}\n\
+         !90 = !{{i32 2, i32 8, i32 0}}\n!91 = !{{!\"Metal\", i32 4, i32 0, i32 0}}\n",
+        10 + buffers
+    ));
+    s
+}
+
+/// The instructions of a module's `words`, each with its first word; fails on a module that is cut,
+/// which a test that counts none of something would pass.
+#[track_caller]
+pub fn spirv_insts(words: &[u32]) -> Vec<&[u32]> {
+    let (mut insts, mut rest) = (Vec::new(), words.get(5..).expect("a SPIR-V header"));
+    while let Some(first) = rest.first() {
+        let count = (first >> 16) as usize;
+        assert!(count > 0 && count <= rest.len(), "a cut instruction");
+        let (inst, after) = rest.split_at(count);
+        insts.push(inst);
+        rest = after;
+    }
+    insts
+}
+
+/// The bitcode of the engine fixture `engine/<stem>.ll`.
+#[track_caller]
+pub fn engine_fixture(stem: &str) -> Vec<u8> {
+    llvm_assemble(&engine_dir().join(format!("{stem}.ll")))
+}
+
+/// The `.ll` files of `dir`, sorted.
+pub fn ll_files(dir: &Path) -> Vec<PathBuf> {
+    let mut paths = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .map(|entry| entry.expect("read fixture directory entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "ll"))
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths
+}
+
+/// Every public `.ll` fixture but the typed-pointer `.air.ll` companions.
+pub fn opaque_fixtures() -> Vec<PathBuf> {
+    let mut paths = [ll_files(&fixtures_dir()), ll_files(&engine_dir())].concat();
+    paths.retain(|path| !path.to_string_lossy().ends_with(".air.ll"));
+    paths
+}
+
+/// Whether the host has `xcrun metal-as`, which assembles the typed-pointer fixtures.
+pub fn have_metal_as() -> bool {
+    cfg!(target_os = "macos") && tools::run("xcrun", &["-f", "metal-as"]).is_ok()
+}
+
+/// What a tool that not every host has gave, or `None`, said, where it is missing; fails with
+/// `what` where it rejected its input.
+#[track_caller]
+pub fn skip_missing<T>(ran: Result<T, AssembleError>, what: &str) -> Option<T> {
+    match ran {
+        Ok(gave) => Some(gave),
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            None
+        }
+        Err(AssembleError::Rejected(why)) => panic!("{what}: {why}"),
+    }
+}
+
+/// The words of `bytes`, little-endian; a tail shorter than a word is left out.
+pub fn le_words(bytes: &[u8]) -> Vec<u32> {
+    (bytes.as_chunks::<4>().0.iter())
+        .map(|word| u32::from_le_bytes(*word))
+        .collect()
+}
+
+/// The bytes of `words`, little-endian.
+pub fn le_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// A kernel's buffer `index`, as the linker names it.
+pub fn buffer_slot(index: u32) -> ResourceSlot {
+    ResourceSlot {
+        stage: Stage::Kernel,
+        kind: ResourceKind::Buffer,
+        index,
+    }
+}
+
+/// A kernel's texture `index`, as the linker names it.
+pub fn texture_slot(index: u32) -> ResourceSlot {
+    ResourceSlot {
+        stage: Stage::Kernel,
+        kind: crate::spirv::testing::heap_image(),
+        index,
+    }
+}
+
+/// A kernel's buffer `index`, as its interface names it.
+pub fn buffer_ref(index: u32) -> SlotRef {
+    SlotRef {
+        stage: Stage::Kernel,
+        class: SlotClass::Buffer,
+        index,
+    }
+}
+
+/// A kernel's texture `index`, as its interface names it.
+pub fn texture_ref(index: u32) -> SlotRef {
+    SlotRef {
+        stage: Stage::Kernel,
+        class: SlotClass::Texture,
+        index,
+    }
+}
+
+/// The interpreter's buffer of `bytes` at a kernel's buffer `index`.
+pub fn interp_buffer(index: u32, bytes: Vec<u8>) -> crate::spirv::interp::Buffer {
+    crate::spirv::interp::Buffer {
+        slot: Some(buffer_slot(index)),
+        address: None,
+        bytes,
+    }
+}
+
+/// A push block of 128 zero bytes for `plan`, none of whose push fields spilled to the argument
+/// table.
+#[track_caller]
+pub fn push_bytes(plan: &Plan) -> Vec<u8> {
+    for f in &plan.push.fields {
+        let pushed = matches!(f.loc, crate::pipeline::interface::PushLoc::Push { .. });
+        assert!(pushed, "{:?} in the argument table", f.field);
+    }
+    vec![0u8; 128]
+}
+
+/// How many times `a`'s lowering used the strategy `name`.
+pub fn uses(a: &FunctionArtifact, name: &str) -> u32 {
+    a.strategies.entries.get(name).map_or(0, |u| u.uses)
+}
+
+/// The texture indices of `a`'s interface.
+pub fn texture_slots(a: &FunctionArtifact) -> Vec<u32> {
+    (a.interface.slots.keys())
+        .filter(|slot| slot.class == SlotClass::Texture)
+        .map(|slot| slot.index)
+        .collect()
+}
+
+/// `entry` of `bitcode` on `p`, compiled and, linked alone, valid.
+#[track_caller]
+pub fn compiled(bitcode: &[u8], entry: &str, p: &DeviceProfile) -> Arc<FunctionArtifact> {
+    match compile(bitcode, entry, p) {
+        Ok(a) => {
+            link_and_validate(&a, p).unwrap_or_else(|e| panic!("{entry}: L3: {e}"));
+            a
+        }
+        Err(e) => panic!("{entry}: compile: {e}"),
+    }
+}
+
+/// [`compiled`], for a test that names what it compiles.
+#[track_caller]
+pub fn check_l3(bitcode: &[u8], entry: &str, p: &DeviceProfile, what: &str) {
+    match compile(bitcode, entry, p) {
+        Ok(a) => drop(link_and_validate(&a, p).unwrap_or_else(|e| panic!("{what}: L3: {e}"))),
+        Err(e) => panic!("{what}: compile: {e}"),
+    }
+}
+
+/// `a` linked alone on `p` is valid.
+#[track_caller]
+pub fn check_alone(a: &FunctionArtifact, p: &DeviceProfile) {
+    let table = match link(&[a], &LinkInputs::standalone(), p) {
+        Ok(linked) => linked.table,
+        Err(e) => panic!("link: {e}"),
+    };
+    let words = relocate(a, &table).expect("relocate");
+    check_words_valid(&words, &a.requirements, p).unwrap_or_else(|e| panic!("L3: {e}"));
+}
+
+/// Each stage of `pipeline` is valid on `device`.
+#[track_caller]
+pub fn check_stages(pipeline: &RenderPipeline, device: &Device, what: &str) {
+    for stage in &pipeline.stages {
+        check_words_valid(&stage.spirv, &pipeline.requirements, device.profile())
+            .unwrap_or_else(|e| panic!("{what} {:?}: L3: {e}", stage.stage));
+    }
+}
+
+/// The committed profile of MoltenVK on an M3.
+pub fn moltenvk() -> DeviceProfile {
+    profile("moltenvk-m3").expect("profile")
+}
+
+/// Committed profile `stem` without the image robustness features, which a device may lack.
+pub fn unrobust(stem: &str) -> DeviceProfile {
+    use crate::device::requirements::VkFeature::{RobustImageAccess, RobustImageAccess2};
+    profile_without(stem, &[RobustImageAccess, RobustImageAccess2]).expect(stem)
+}
+
+/// The RDNA3 profile with subgroups of 64 alone.
+pub fn wave64() -> DeviceProfile {
+    let path = profiles_dir().join("amd-780m-radv.json");
+    let text = std::fs::read_to_string(&path).expect("the RDNA3 description");
+    let narrowed = text.replace("\"minSubgroupSize\": 32", "\"minSubgroupSize\": 64");
+    assert_ne!(narrowed, text, "the description names minSubgroupSize");
+    let desc = DeviceDescription::from_khronos_json(&narrowed, None).expect("description");
+    (Device::from_queries(desc).expect("device").profile()).clone()
 }
 
 /// The description of committed profile `stem` as a context at Vulkan 1.2, the runtime's instance
@@ -102,68 +340,55 @@ pub fn description_at_1_2(stem: &str, flags2: bool) -> Result<DeviceDescription,
     Ok(desc)
 }
 
-/// Committed profile `stem` (`validation/profiles/<stem>.json`) derived under `policy`.
-pub fn profile(stem: &str, policy: DevicePolicy) -> Result<DeviceProfile, String> {
-    let dev = Device::new(description(stem)?, policy).map_err(|e| format!("{stem}: {e}"))?;
+/// Committed profile `stem` (`validation/profiles/<stem>.json`).
+pub fn profile(stem: &str) -> Result<DeviceProfile, String> {
+    let dev = Device::from_queries(description(stem)?).map_err(|e| format!("{stem}: {e}"))?;
     Ok(dev.profile().clone())
 }
 
-/// Committed profile `stem` derived under `policy`, with `storage` storage buffers a stage
-/// (`maxPerStageDescriptorStorageBuffers`).
-pub fn profile_with_storage_buffers(
+/// Committed profile `stem` without `features`. Without a feature the
+/// runtime's floor requires (`runtime-floor` states each), the device is below that floor: a test
+/// of a form only such a device takes builds it so.
+pub fn profile_without(
     stem: &str,
-    policy: DevicePolicy,
-    storage: u32,
+    features: &[crate::device::requirements::VkFeature],
 ) -> Result<DeviceProfile, String> {
     let mut desc = description(stem)?;
+    for feature in features {
+        desc.features.remove(feature);
+    }
+    let dev = Device::from_queries(desc).map_err(|e| format!("{stem}: {e}"))?;
+    Ok(dev.profile().clone())
+}
+
+/// Committed profile `stem` with `storage` storage buffers a stage
+/// (`maxPerStageDescriptorStorageBuffers`).
+pub fn profile_with_storage_buffers(stem: &str, storage: u32) -> Result<DeviceProfile, String> {
+    let mut desc = description(stem)?;
     desc.limits.max_per_stage_descriptor_storage_buffers = storage;
-    let dev = Device::new(desc, policy).map_err(|e| format!("{stem}: {e}"))?;
+    let dev = Device::from_queries(desc).map_err(|e| format!("{stem}: {e}"))?;
     Ok(dev.profile().clone())
-}
-
-/// The name [`formatless_floor`]'s profile goes by in a test's messages.
-pub const FORMATLESS_FLOOR: &str = "vk12-floor+formatless";
-
-/// `vk12-floor` derived under `policy` with the two optional features that let a shader access a
-/// storage image without its format (`shaderStorageImageReadWithoutFormat` and
-/// `shaderStorageImageWriteWithoutFormat`): the floor, which states neither, beside a device that
-/// leaves a storage texture's format to the bound view.
-pub fn formatless_floor(policy: DevicePolicy) -> Result<DeviceProfile, String> {
-    use crate::device::requirements::VkFeature;
-    let mut desc = description("vk12-floor")?;
-    desc.features.extend([
-        VkFeature::ShaderStorageImageReadWithoutFormat,
-        VkFeature::ShaderStorageImageWriteWithoutFormat,
-    ]);
-    let dev = Device::new(desc, policy).map_err(|e| format!("{FORMATLESS_FLOOR}: {e}"))?;
-    Ok(dev.profile().clone())
-}
-
-/// The storage-buffer descriptors the stage of `a` declares.
-pub fn storage_buffers(a: &FunctionArtifact) -> u32 {
-    a.interface
-        .descriptors
-        .iter()
-        .filter(|d| d.ty == crate::vk::DescriptorType::STORAGE_BUFFER)
-        .map(|d| d.count)
-        .sum()
 }
 
 /// Whether artifact `a` leaves a NaN's bits to the device, which the interpreter does not model:
-/// it records `PrecisionNote::NativeNanEncoding`, or it requires `VkProperty::MetalNanMoves`, whose
-/// measured device answers Metal's bits where the interpreter's conversions answer their own.
+/// it records `PrecisionNote::NativeNanEncoding`.
 pub fn device_nan_bits(a: &FunctionArtifact) -> bool {
     a.precision
         .contains(&crate::pipeline::artifact::PrecisionNote::NativeNanEncoding)
-        || a.requirements
-            .properties
-            .contains(&crate::device::requirements::VkProperty::MetalNanMoves)
 }
 
-/// The default policy with Metal's answers wherever a choice still offers them
-/// ([`DevicePolicy::exact_answers`]).
-pub fn exact_maths() -> DevicePolicy {
-    DevicePolicy::default().exact_answers()
+/// The colors the fragment stage of `pipe` fetches: the attachments whose element it pushes
+/// (`PushField::FetchedColor`), in push order.
+pub fn fetched_colors(pipe: &crate::pipeline::artifact::RenderPipeline) -> Vec<u32> {
+    use crate::pipeline::sym::{PushField, Stage};
+    (pipe.interface.push.iter())
+        .filter(|p| p.stage == Stage::Fragment)
+        .flat_map(|p| p.fields.iter().map(|f| f.field))
+        .filter_map(|f| match f {
+            PushField::FetchedColor { color, .. } => Some(color),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A fresh per-attempt meter with the standard caps and no deadline.
@@ -209,38 +434,30 @@ pub fn compile_given_storage_format(
 }
 
 /// The lowering inputs a fragment function compiles under for the color attachments of `r` on
-/// `p`: how they take its float outputs (`LoweringInputs::color_writes`) and which hold
-/// extended-range texels (`LoweringInputs::extended_range_colors`), as
-/// `Device::compile_render_pipeline` derives them.
+/// `p`: how they hold what it writes (`LoweringInputs::held_colors`), as
+/// `Device::compile_render_pipeline` derives it.
 pub fn fragment_inputs(
     r: &crate::pipeline::link::RenderLinkInputs,
     p: &DeviceProfile,
 ) -> LowerInputs {
     let mut inputs = LowerInputs::new();
-    inputs.color_writes = crate::pipeline::color_writes::color_writes(
-        0..r.color_attachments.len() as u32,
+    let opaque = r.opaque(p);
+    inputs.opaque_color = opaque.is_some();
+    let r = opaque.as_ref().unwrap_or(r);
+    inputs.held_colors = crate::pipeline::color_writes::held_colors(
         &r.color_attachments,
-        (r.alpha_to_coverage, r.texture_write_rounding_mode),
+        (
+            r.alpha_to_coverage,
+            r.alpha_to_one,
+            r.texture_write_rounding_mode,
+        ),
         p,
     );
-    inputs.extended_range_colors = crate::pipeline::color_writes::extended_range_colors(
-        &r.color_attachments,
-        r.texture_write_rounding_mode,
-    );
-    inputs.word_colors =
-        crate::pipeline::color_writes::word_colors(&r.color_attachments, r.alpha_to_coverage, p);
-    inputs.rotated_colors = crate::pipeline::color_writes::rotated_colors(&r.color_attachments, p);
-    inputs.alpha_in_red_colors =
-        crate::pipeline::color_writes::alpha_in_red_colors(&r.color_attachments, p);
-    inputs.rotated_factors =
-        crate::pipeline::color_writes::rotated_factors(&r.color_attachments, p);
-    inputs.rotated_blends = crate::pipeline::color_writes::rotated_blends(&r.color_attachments, p);
     inputs.texture_write_rounding = r.texture_write_rounding_mode;
     inputs
 }
 
-/// [`compile`] under lowering inputs `inputs` (a pipeline's state, such as its framebuffer
-/// fetch's).
+/// [`compile`] under lowering inputs `inputs` (a pipeline's state, such as its color writes').
 pub fn compile_with(
     bitcode: &[u8],
     entry: &str,
@@ -266,38 +483,53 @@ pub fn compile_kept(
     entry: &str,
     p: &DeviceProfile,
 ) -> Result<(Arc<FunctionArtifact>, Plan, TypedModule), Error> {
+    compile_kept_with(bitcode, entry, p, &LowerInputs::new())
+}
+
+/// [`compile_kept`] under lowering inputs `inputs`.
+pub fn compile_kept_with(
+    bitcode: &[u8],
+    entry: &str,
+    p: &DeviceProfile,
+    inputs: &LowerInputs,
+) -> Result<(Arc<FunctionArtifact>, Plan, TypedModule), Error> {
+    compile_kept_of(
+        bitcode,
+        entry,
+        p,
+        inputs,
+        &FunctionConstantValues::defaults(),
+    )
+}
+
+/// [`compile_kept`] with the function constants `consts` supplied: the artifact, plan and module a
+/// pipeline built with those values compiles, from one compile.
+pub fn compile_kept_specialized(
+    bitcode: &[u8],
+    entry: &str,
+    p: &DeviceProfile,
+    consts: &FunctionConstantValues,
+) -> Result<(Arc<FunctionArtifact>, Plan, TypedModule), Error> {
+    compile_kept_of(bitcode, entry, p, &LowerInputs::new(), consts)
+}
+
+fn compile_kept_of(
+    bitcode: &[u8],
+    entry: &str,
+    p: &DeviceProfile,
+    inputs: &LowerInputs,
+    consts: &FunctionConstantValues,
+) -> Result<(Arc<FunctionArtifact>, Plan, TypedModule), Error> {
     compile_bitcode_kept(
         bitcode,
         EntryRef::Name(entry),
+        consts,
         p,
-        &LowerInputs::new(),
+        inputs,
         &mut meter(),
         SPIRV_WORDS,
     )
-    .map(|(compiled, plan, module)| {
-        let a = compiled.artifact();
-        assert_walk_estimate(entry, &plan, a.module.words.len());
-        (Arc::new(a.clone()), plan, module)
-    })
-}
-
-/// The plan's size estimate bounds the `emitted` words of a module of the emulated simdgroup tier
-/// or of the predicated walk: checked on every such module the engine tests build through
-/// [`compile_kept`] and [`typed_module_with`] (the estimate refuses before emission, so one under
-/// the emitted words would let a module past the cap only `check_emitted` catches, and one far
-/// over refuses a module that fits).
-fn assert_walk_estimate(entry: &str, plan: &Plan, emitted: usize) {
-    assert!(
-        !walked(plan) || plan.estimate.words >= emitted as u64,
-        "{entry}: estimate {} < emitted {emitted}",
-        plan.estimate.words
-    );
-}
-
-/// The plan is of the emulated simdgroup tier or walks its body predicated.
-fn walked(plan: &Plan) -> bool {
-    plan.simd.1 == crate::device::subgroup::Tier::Emulated
-        || plan.families.simd.predication.is_some()
+    .map(|(compiled, plan, module)| (Arc::new(compiled.artifact().clone()), plan, module))
 }
 
 /// The plan and the finished typed module of entry `entry` of `bitcode` for `p`, with no function
@@ -312,8 +544,7 @@ pub fn typed_module(
     typed_module_with(bitcode, entry, p, &LowerInputs::new())
 }
 
-/// [`typed_module`] under lowering inputs `inputs` (a vertex fetch projection, a
-/// `BufferRangeLimit` variant).
+/// [`typed_module`] under lowering inputs `inputs` (a vertex fetch projection, say).
 pub fn typed_module_with(
     bitcode: &[u8],
     entry: &str,
@@ -368,26 +599,18 @@ pub fn typed_module_linked_with(
 }
 
 /// Entry `entry` of `bitcode` as a compile specializes it before selection: its function
-/// constants `consts`, its visible-function references resolved against the `linked` functions, and
-/// the order Apple's simdgroup lockstep gives threadgroup accesses made explicit for `p`. It is the
-/// compile's own entry, built by the same code, so a refusal's location (function, block,
-/// instruction) names an instruction of it.
+/// constants `consts` and its visible-function references resolved against the `linked` functions.
+/// It is the compile's own entry, built by the same code, so a refusal's
+/// location (function, block, instruction) names an instruction of it.
 pub fn specialized_entry(
     bitcode: &[u8],
     entry: &str,
-    p: &DeviceProfile,
     consts: &FunctionConstantValues,
     linked: &[LinkedSource<'_>],
     m: &mut Meter,
 ) -> Result<crate::air::Entry, Error> {
     let inputs = LowerInputs::new();
-    specialized_bitcode_entry(
-        bitcode,
-        EntryRef::Name(entry),
-        (consts, linked, &inputs),
-        p,
-        m,
-    )
+    specialized_bitcode_entry(bitcode, EntryRef::Name(entry), (consts, linked, &inputs), m)
 }
 
 fn typed_module_of(
@@ -398,28 +621,19 @@ fn typed_module_of(
     consts: &FunctionConstantValues,
 ) -> Result<(Plan, TypedModule), Error> {
     let m = &mut meter();
-    let spec = specialized_bitcode_entry(
-        bitcode,
-        EntryRef::Name(entry),
-        (consts, linked, inputs),
-        p,
-        m,
-    )?;
-    let memory = crate::memory::static_root::analyze_memory(&spec, p, m)?;
+    let spec =
+        specialized_bitcode_entry(bitcode, EntryRef::Name(entry), (consts, linked, inputs), m)?;
+    let memory = crate::memory::plan::analyze_memory(&spec, p, m)?;
     let widest = crate::lower::simd::WidestPin::Weighed;
-    let plan = crate::lower::select::select(&spec, &memory, p, (inputs, widest), m)?;
+    let uniform = crate::lower::stage_io::uniform_varyings(&spec, inputs, m)?;
+    let plan = crate::lower::select::select(&spec, &memory, p, (inputs, &uniform, widest), m)?;
     let crate::lower::emit::Emitted { mut module, .. } =
         crate::lower::emit::emit_module(&spec, &plan, m)?;
     crate::spirv::roll::roll_entry(&mut module, m)?;
-    crate::spirv::hoist::hoist_uniform_loads(&mut module, p.containment(), m)?;
+    crate::spirv::hoist::hoist_uniform_loads(&mut module, m)?;
     crate::spirv::carry::end_dead_carries(&mut module, m)?;
-    let (_, fences) = crate::spirv::helper_branches::guard_for(&mut module, p, m)?;
-    fences.apply(&mut module)?;
+    module.rederive()?;
     crate::spirv::verify::verify(&module, p, m)?;
-    if walked(&plan) {
-        let words = crate::spirv::serialize::serialize_for(module.clone(), p)?.words;
-        assert_walk_estimate(entry, &plan, words.len());
-    }
     Ok((plan, module))
 }
 
@@ -434,16 +648,11 @@ pub fn link_standalone(
 }
 
 /// Link `a` alone, relocate it, and run L3 (requirements ⊆ profile, `spirv-val` under the
-/// profile's environments and relaxations). Returns the table and the final words. A key the
-/// function reads as data left a specialization constant fails it: a read of the key's constant the
-/// entry hook did not reach, which would make a pipeline per bound value.
+/// profile's environments and relaxations). Returns the table and the final words.
 pub fn link_and_validate(
     a: &FunctionArtifact,
     p: &DeviceProfile,
 ) -> Result<(LinkTable, Vec<u32>), String> {
-    if let Some(c) = a.interface.spec.iter().find(|c| c.key.read_as_data()) {
-        return Err(format!("{:?} is still a specialization constant", c.key));
-    }
     let (table, words) = link_standalone(a, p).map_err(|e| format!("link: {e}"))?;
     check_words_valid(&words, &a.requirements, p)?;
     Ok((table, words))
@@ -471,7 +680,7 @@ fn instructions(words: &[u32]) -> Result<Vec<(crate::spv::Op, &[u32])>, String> 
             .get(..count)
             .filter(|_| count > 0)
             .ok_or("truncated instruction")?;
-        let op = crate::spv::Op::from_u32(first & 0xffff)
+        let op = crate::spirv_binary::opcode(first & 0xffff)
             .ok_or_else(|| format!("opcode {}", first & 0xffff))?;
         insts.push((op, inst));
         at = at.get(count..).unwrap_or_default();
@@ -517,7 +726,7 @@ pub struct CoherentAccesses {
     pub buffer: usize,
     /// Loads and stores of an application word through a `PhysicalStorageBuffer` pointer.
     pub device_address: usize,
-    /// `OpImageRead`, `OpImageSparseRead`, and `OpImageWrite` of a storage image.
+    /// `OpImageRead` and `OpImageWrite` of a storage image.
     pub storage_image: usize,
     /// Those of them that carry `VolatileTexel` (a volatile image under the Vulkan model).
     pub volatile_texel: usize,
@@ -601,7 +810,7 @@ pub fn interlocked_coherence(words: &[u32]) -> Result<CoherentAccesses, String> 
         let (ptr, mask_at, load) = match op {
             Op::Load => (at(inst, 3)?, 4, true),
             Op::Store => (at(inst, 1)?, 3, false),
-            Op::ImageRead | Op::ImageSparseRead | Op::ImageWrite => {
+            Op::ImageRead | Op::ImageWrite => {
                 let write = *op == Op::ImageWrite;
                 let image = at(inst, if write { 1 } else { 3 })?;
                 let ty = types.get(&image).copied().unwrap_or_default();
@@ -798,7 +1007,9 @@ pub struct MoltenVkMslArgs {
 /// and stage. Compute and fragment stages fix the subgroup size at the device's 32 (MoltenVK does
 /// unless the stage allows a varying size), graphics stages fix up cube gradients (Apple GPUs), a
 /// vertex stage flips Y (`MVK_CONFIG_SHADER_CONVERSION_FLIP_VERTEX_Y` defaults on), and a fragment
-/// stage checks discarded stores.
+/// stage checks discarded stores. A runtime-sized descriptor array takes its descriptor set
+/// layout's count in MoltenVK, which no `spirv-cross` argument states: the module it converts
+/// states one instead ([`with_layout_counts`]).
 ///
 /// Metal (`MVKDevice::getMTLCompileOptions` under the default on-demand fast math): language 4.0,
 /// and the math mode MoltenVK derives from the fast-math flags SPIRV-Cross reports for the entry
@@ -864,7 +1075,6 @@ pub fn moltenvk_msl_args(words: &[u32]) -> Result<MoltenVkMslArgs, String> {
     .chain(stage_args)
     .map(|arg| (*arg).to_owned())
     .collect::<Vec<_>>();
-
     let constants = insts
         .iter()
         .filter(|(op, _)| *op == Op::Constant)
@@ -943,6 +1153,75 @@ pub fn moltenvk_msl_args(words: &[u32]) -> Result<MoltenVkMslArgs, String> {
     Ok(MoltenVkMslArgs { spirv_cross, metal })
 }
 
+/// The count [`with_layout_counts`] gives a runtime-sized descriptor array. MoltenVK gives each its
+/// layout's; the Metal text differs only in the number.
+const LAYOUT_COUNT: u32 = 1024;
+
+/// The module `words` with [`LAYOUT_COUNT`] descriptors in each runtime-sized descriptor array.
+/// MoltenVK hands SPIRV-Cross each binding's count from its descriptor set layout, so the Metal it
+/// compiles declares an array of that size; for an array of no size SPIRV-Cross writes another
+/// form, which Metal refuses in a raster order group. A descriptor array is the `OpTypeRuntimeArray`
+/// a variable with a descriptor set points at; a buffer block's own runtime array stays.
+fn with_layout_counts(words: &[u32]) -> Result<Vec<u32>, String> {
+    use crate::spv::{Decoration, Op};
+    use std::collections::{HashMap, HashSet};
+    let insts = instructions(words)?;
+    let (mut bound, mut pointees, mut arrays) =
+        (HashSet::new(), HashMap::new(), HashSet::<u32>::new());
+    let mut uint = None;
+    for (op, inst) in &insts {
+        match (op, inst.get(1..).unwrap_or_default()) {
+            (Op::Decorate, [target, decoration, _])
+                if *decoration == Decoration::DescriptorSet as u32 =>
+            {
+                bound.insert(*target);
+            }
+            (Op::TypeInt, [id, 32, 0]) => uint = Some(*id),
+            (Op::TypePointer, [id, _, pointee]) => {
+                pointees.insert(*id, *pointee);
+            }
+            (Op::Variable, [ty, id, ..]) if bound.contains(id) => arrays.extend(pointees.get(ty)),
+            _ => {}
+        }
+    }
+    // The count's type and value go before the first array that takes them, so the module's own
+    // declaration of the type goes there where it is a later one.
+    let count = *words.get(3).ok_or("no SPIR-V header")?;
+    let uint = uint.unwrap_or(count + 1);
+    let mut sized = words[..5].to_vec();
+    sized[3] = count + 2;
+    let (mut typed, mut stated) = (false, false);
+    for (op, words) in &insts {
+        match (op, words.get(1..).unwrap_or_default()) {
+            (Op::TypeInt, [id, ..]) if *id == uint => {
+                if !typed {
+                    sized.extend(*words);
+                }
+                typed = true;
+            }
+            (Op::TypeRuntimeArray, [id, element]) if arrays.contains(id) => {
+                if !typed {
+                    sized.extend(inst(Op::TypeInt, &[uint, 32, 0]));
+                }
+                if !stated {
+                    sized.extend(inst(Op::Constant, &[uint, count, LAYOUT_COUNT]));
+                }
+                (typed, stated) = (true, true);
+                sized.extend(inst(Op::TypeArray, &[*id, *element, count]));
+            }
+            _ => sized.extend(*words),
+        }
+    }
+    Ok(sized)
+}
+
+/// The instruction `op` with `operands`.
+fn inst(op: crate::spv::Op, operands: &[u32]) -> Vec<u32> {
+    let mut words = vec![((operands.len() as u32 + 1) << 16) | op as u32];
+    words.extend_from_slice(operands);
+    words
+}
+
 /// A SPIR-V literal string: UTF-8 bytes up to the first NUL.
 fn literal_string(words: &[u32]) -> Result<String, String> {
     let bytes = words
@@ -955,8 +1234,7 @@ fn literal_string(words: &[u32]) -> Result<String, String> {
 
 /// Under `METAL2VULKAN_TEST_REQUIRE_SPIRV_CROSS=1` a run requires `spirv-cross`: a MoltenVK MSL
 /// check that cannot start it fails instead of skipping, so a host without it cannot pass those
-/// checks unseen (a host that runs them sets it, as CI's Linux job sets
-/// `METAL2VULKAN_TEST_REQUIRE_PINNED_LLVM=1` for `llvm-as`).
+/// checks unseen (a host that runs them sets it, as CI's Linux job does).
 const REQUIRE_SPIRV_CROSS: &str = "METAL2VULKAN_TEST_REQUIRE_SPIRV_CROSS";
 
 /// Run `cmd` for a MoltenVK MSL check: a tool that cannot start is `Missing` (a failure where the
@@ -987,6 +1265,7 @@ fn convert_to_msl(
 ) -> Result<PathBuf, AssembleError> {
     let spv = scratch.path().join("module.spv");
     let msl = scratch.path().join("module.metal");
+    let words = with_layout_counts(words).map_err(AssembleError::Rejected)?;
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     std::fs::write(&spv, bytes).map_err(|e| AssembleError::Missing(format!("scratch: {e}")))?;
     let mut convert = vec![spv.as_os_str()];
@@ -1046,46 +1325,18 @@ pub fn moltenvk_msl_compile(words: &[u32]) -> Result<(), AssembleError> {
     msl_tool("xcrun", &compile)
 }
 
-/// How a compiled stage reaches the command buffer's `ExecutionStatus` buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StatusReach {
-    /// It does not.
-    None,
-    /// By the device address in its push field (`PushField::ExecutionStatusAddress`).
-    Address,
-    /// Through its storage-buffer binding (`SyntheticBinding::ExecutionStatus`).
-    Binding,
-}
-
-/// How the stage of `a` reaches the `ExecutionStatus` buffer: by address or through its binding,
-/// never both (a stage with both panics).
-pub fn status_reach(a: &FunctionArtifact) -> StatusReach {
-    use crate::pipeline::sym::{PushField, ResourceKind, SyntheticBinding};
-    let address = a
-        .interface
-        .push
-        .fields
-        .iter()
-        .any(|f| f.field == PushField::ExecutionStatusAddress);
-    let binding = a.interface.descriptors.iter().any(|d| {
-        d.slot.kind == ResourceKind::Synthetic(SyntheticBinding::ExecutionStatus)
-            && d.ty == crate::vk::DescriptorType::STORAGE_BUFFER
-    });
-    match (address, binding) {
-        (false, false) => StatusReach::None,
-        (true, false) => StatusReach::Address,
-        (false, true) => StatusReach::Binding,
-        (true, true) => panic!("a stage reaches its status by address and through a binding"),
-    }
-}
-
-/// The reach of the `ExecutionStatus` buffer a stage that writes it has on `p`: by address where
-/// `p` addresses buffers, else through its binding.
-pub fn status_reach_on(p: &DeviceProfile) -> StatusReach {
-    match p.fields().buffer_access {
-        crate::device::profile::BufferAccess::Addressed => StatusReach::Address,
-        crate::device::profile::BufferAccess::Floor => StatusReach::Binding,
-    }
-}
-
+#[cfg(test)]
 mod tests;
+
+/// The number of `op` instructions in module `words`.
+pub fn count_op(words: &[u32], op: crate::spv::Op) -> usize {
+    let mut i = 5;
+    let mut n = 0;
+    while i < words.len() {
+        let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+        assert!(len > 0 && i + len <= words.len(), "malformed module");
+        n += usize::from(opcode == op as u32);
+        i += len;
+    }
+    n
+}

@@ -62,7 +62,7 @@ impl FunctionBuilder<'_> {
     /// **The bound**. The walk is the instructions between the atomic and its pointer's definition,
     /// and each lowering builds that pointer (an access chain, a texel pointer, or a device place)
     /// a few instructions before its atomics. Measured over all 14,780 indexed rows on
-    /// `moltenvk-m3`, `vk12-floor`, and `lavapipe` (release, 232,436 checks), the walk is at most
+    /// `moltenvk-m3`, `lavapipe` and a Vulkan 1.2 minimum (release, 232,436 checks), the walk is at most
     /// 5 instructions and 1.11 on average, so a per-value place fact would save nothing; the
     /// public places tests pin it (`atomic_place_scan_steps`). A lowering that reuses one place
     /// across a long block should add that fact instead.
@@ -176,7 +176,6 @@ impl FunctionBuilder<'_> {
         let p = self.atomic_ptr(o, ptr)?;
         let ok = match op {
             AtomicOp::Exchange => true,
-            AtomicOp::FAdd => p.is_float(),
             _ => p.is_int(),
         };
         if !ok {
@@ -279,14 +278,14 @@ impl FunctionBuilder<'_> {
                 | crate::spv::ImageFormat::R64i
         );
         let usage_ok = img.usage == ImageUsage::Storage;
-        if !format_ok || !usage_ok || img.dim == Dim::SubpassData {
+        if !format_ok || !usage_ok || matches!(img.dim, Dim::SubpassData | Dim::TileImageDataEXT) {
             return Err(err(OP, OperandRule::Image(ImageRule::ImageType)));
         }
         let want = match img.dim {
             Dim::D1 => 1 + u8::from(img.arrayed),
             Dim::D2 => 2 + u8::from(img.arrayed),
             Dim::D3 | Dim::Cube => 3,
-            Dim::Buffer | Dim::SubpassData => 1,
+            Dim::Buffer | Dim::SubpassData | Dim::TileImageDataEXT => 1,
         };
         match self.num(coord)? {
             Some(c) if c.is_int() && c.n == want => {}

@@ -17,10 +17,9 @@ use crate::library::Library;
 use crate::lower::select::LowerInputs;
 use crate::metal::{BindingAccess, BindingType, DataType};
 use crate::pipeline::facts::RuntimeFact;
-use crate::pipeline::testing::AssembleError;
 use crate::pipeline::{ComputePipelineDescriptor, FunctionDescriptor, StageSource};
 
-use super::engine_argument_tables::device;
+use crate::pipeline::testing::device;
 
 /// `__kernel void k(__global const float *a, __global float *c, __local float *tmp,
 /// __constant uint *n)`: `tmp[l] = a[i]`, a barrier, `c[i] = tmp[l] + get_global_offset(0) +
@@ -218,23 +217,54 @@ attributes #3 = { nounwind willreturn }\n\
 !7 = !{i32 2, i32 9, i32 0}\n\
 !8 = !{!\"Metal\", i32 1, i32 1, i32 0}\n";
 
-/// The kernel's function, or `None` (a skip) without `llvm-as`.
-fn kernel() -> Option<FunctionDescriptor> {
+/// `__kernel void lr(__read_only image1d_t a, __read_only image1d_array_t b, __global float4 *o)`:
+/// `o[0] = read_imagef(a, 2)` and `o[1] = read_imagef(b, (int2)(1, 1))`, in the shape the OpenCL
+/// compiler writes them (macOS 27.0.1).
+const LINE_READS: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\n\
+target triple = \"air64_v29-apple-macosx27.0.0\"\n\
+define void @__entry_lr(ptr addrspace(1) %0, ptr addrspace(1) %1, ptr addrspace(1) %2) #0 {\n\
+entry:\n\
+  tail call fastcc void @lr(ptr addrspace(1) %0, ptr addrspace(1) %1, ptr addrspace(1) %2)\n\
+  ret void\n}\n\
+define internal fastcc void @lr(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %o) #1 {\n\
+entry:\n\
+  %rs = tail call ptr addrspace(2) @air.get_read_sampler() #2\n\
+  %ra = tail call { <4 x float>, i8 } @air.read_texture_1d.v4f32(ptr addrspace(1) %a, ptr addrspace(2) %rs, i32 2, i32 0, i32 1) #2\n\
+  %ta = extractvalue { <4 x float>, i8 } %ra, 0\n\
+  %rb = tail call { <4 x float>, i8 } @air.read_texture_1d_array.v4f32(ptr addrspace(1) %b, ptr addrspace(2) %rs, i32 1, i32 1, i32 0, i32 1) #2\n\
+  %tb = extractvalue { <4 x float>, i8 } %rb, 0\n\
+  store <4 x float> %ta, ptr addrspace(1) %o, align 16\n\
+  %o1 = getelementptr inbounds <4 x float>, ptr addrspace(1) %o, i64 1\n\
+  store <4 x float> %tb, ptr addrspace(1) %o1, align 16\n\
+  ret void\n}\n\
+declare ptr addrspace(2) @air.get_read_sampler() #2\n\
+declare { <4 x float>, i8 } @air.read_texture_1d.v4f32(ptr addrspace(1), ptr addrspace(2), i32, i32, i32) #2\n\
+declare { <4 x float>, i8 } @air.read_texture_1d_array.v4f32(ptr addrspace(1), ptr addrspace(2), i32, i32, i32, i32) #2\n\
+attributes #0 = { nounwind }\n\
+attributes #1 = { nounwind }\n\
+attributes #2 = { nounwind readonly willreturn }\n\
+!air.kernel = !{!0}\n\
+!air.version = !{!7}\n\
+!air.language_version = !{!8}\n\
+!0 = !{ptr @__entry_lr, !1, !2}\n\
+!1 = !{}\n\
+!2 = !{!3, !4, !5}\n\
+!3 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture1d<unknown, read>\", !\"air.arg_name\", !\"a\"}\n\
+!4 = !{i32 1, !\"air.texture\", !\"air.location_index\", i32 1, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture1d_array<unknown, read>\", !\"air.arg_name\", !\"b\"}\n\
+!5 = !{i32 2, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 16, !\"air.arg_type_align_size\", i32 16, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"o\"}\n\
+!7 = !{i32 2, i32 9, i32 0}\n\
+!8 = !{!\"Metal\", i32 1, i32 1, i32 0}\n";
+
+/// The kernel's function.
+fn kernel() -> FunctionDescriptor {
     function(MODULE, "__entry_k")
 }
 
-/// Function `entry` of the module `text`, or `None` (a skip) without `llvm-as`.
-fn function(text: &str, entry: &str) -> Option<FunctionDescriptor> {
-    let bitcode = match metal2vulkan_devtools::llvm_assemble_text(text) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return None;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the module: {why}"),
-    };
+/// Function `entry` of the module `text`.
+fn function(text: &str, entry: &str) -> FunctionDescriptor {
+    let bitcode = metal2vulkan_devtools::llvm_assemble_text(text);
     let lib = Library::from_air(&bitcode).expect("library");
-    Some(FunctionDescriptor::new(lib.function(entry).expect(entry)))
+    FunctionDescriptor::new(lib.function(entry).expect("the function"))
 }
 
 /// The compute descriptor of `kernel`, in OpenCL mode where `open_cl_mode`.
@@ -280,9 +310,7 @@ fn rows(d: &ComputePipelineDescriptor) -> Vec<Row> {
 
 #[test]
 fn an_opencl_mode_pipeline_reflects_its_arguments_past_the_hidden_buffers() {
-    let Some(k) = kernel() else {
-        return;
-    };
+    let k = kernel();
     let buffer = |name: &str, index, access, size, align, ty| {
         (
             name.to_owned(),
@@ -337,7 +365,7 @@ fn an_opencl_mode_pipeline_reflects_its_arguments_past_the_hidden_buffers() {
     );
     // Without the mode the arguments are where their nodes put them, and no buffer is hidden.
     assert_eq!(
-        rows(&descriptor(StageSource::Function(k.clone()), false)),
+        rows(&descriptor(StageSource::Function(k), false)),
         [
             buffer("a", 0, BindingAccess::ReadOnly, 4, 4, float),
             buffer("c", 1, BindingAccess::ReadWrite, 4, 4, float),
@@ -345,28 +373,45 @@ fn an_opencl_mode_pipeline_reflects_its_arguments_past_the_hidden_buffers() {
             buffer("n", 2, BindingAccess::ReadOnly, 4, 4, DataType::UInt),
         ]
     );
-    // Its slot writes name the same slots: the kernel's at their moved indices, then the hidden
-    // buffers'.
-    let writes = descriptor(StageSource::Function(k), true)
-        .slot_writes(&Budget::standard())
-        .expect("slot writes");
-    let indices: Vec<_> = writes
-        .kernel_slots()
+}
+
+/// A vector of 8 or 16, a `double` and a pointer to `void` reflect as Metal answers them on an M3 Max
+/// (macOS 27.0.1, the conformance crate's probe `opencl_kernel_forms.m`): the first by data types no
+/// header declares, the last of size 0, alignment 0 (4 of a `__constant` one) and data type 0.
+#[test]
+fn an_opencl_mode_pipeline_reflects_wide_double_and_untyped_arguments() {
+    use metal2vulkan_devtools::opencl_arguments::{arguments, module, retyped};
+    let types = [
+        ("float8", Some((32, 32))),
+        ("uchar16", Some((16, 16))),
+        ("double", Some((8, 8))),
+        ("double3", Some((32, 32))),
+        ("half16", Some((32, 32))),
+        ("void", None),
+        ("ulong16", Some((128, 128))),
+        ("void", None),
+    ];
+    let text = retyped(&module(&arguments(6, 2)), &types);
+    let k = function(&text, "__entry_many");
+    let answers: Vec<_> = (rows(&descriptor(StageSource::Function(k), true))
         .iter()
-        .map(|w| (w.name.clone(), w.index))
-        .collect();
-    assert_eq!(
-        indices,
-        [
-            ("a".to_owned(), Some(3)),
-            ("c".to_owned(), Some(4)),
-            ("tmp".to_owned(), Some(0)),
-            ("n".to_owned(), Some(5)),
-            ("__global_offset_and_num_dims".to_owned(), Some(0)),
-            ("__printf_buffer".to_owned(), Some(1)),
-            ("__image_order_data_type_table".to_owned(), Some(2)),
-        ]
-    );
+        .take(8))
+    .map(|(_, _, index, _, _, buffer)| {
+        let (size, align, ty) = buffer.expect("a buffer");
+        (*index, size, align, ty.as_raw())
+    })
+    .collect();
+    let want = [
+        (3, 32, 32, 93),
+        (4, 16, 16, 108),
+        (5, 8, 8, 89),
+        (6, 32, 32, 91),
+        (7, 32, 32, 96),
+        (8, 0, 0, 0),
+        (9, 128, 128, 112),
+        (10, 0, 4, 0),
+    ];
+    assert_eq!(answers, want);
 }
 
 /// In OpenCL mode the kernel compiles, its key apart from the plain one's, and its artifact
@@ -376,9 +421,7 @@ fn an_opencl_mode_pipeline_reflects_its_arguments_past_the_hidden_buffers() {
 /// kernel.
 #[test]
 fn an_opencl_mode_kernel_compiles_in_its_mode_alone() {
-    let Some(k) = kernel() else {
-        return;
-    };
+    let k = kernel();
     let dev = device("moltenvk-m3");
     let b = Budget::standard();
     let cl = dev
@@ -420,9 +463,7 @@ fn an_opencl_mode_kernel_compiles_in_its_mode_alone() {
 /// (size 8, alignment 4 for `struct { float; int; }`). The kernel compiles.
 #[test]
 fn an_opencl_mode_argument_by_value_reflects_as_a_constant_buffer_of_its_type() {
-    let Some(v) = function(BY_VALUE, "__entry_v") else {
-        return;
-    };
+    let v = function(BY_VALUE, "__entry_v");
     let rows = rows(&descriptor(StageSource::Function(v.clone()), true));
     let own: Vec<_> = rows[..3]
         .iter()
@@ -546,9 +587,7 @@ attributes #3 = { nounwind willreturn }\n\
 #[test]
 fn an_opencl_mode_pipeline_reflects_its_images_as_the_textures_bound_of_no_data_type() {
     use crate::metal::TextureType;
-    let Some(f) = function(IMAGES, "__entry_images") else {
-        return;
-    };
+    let f = function(IMAGES, "__entry_images");
     let d = descriptor(StageSource::Function(f), true);
     let r = d.reflection(&Budget::standard()).expect("reflection");
     let textures: Vec<_> = (r.bindings().iter())
@@ -597,9 +636,7 @@ fn an_opencl_mode_pipeline_reflects_its_images_as_the_textures_bound_of_no_data_
 /// Max answers; a kernel without one answers the profile's 1024.
 #[test]
 fn a_required_work_group_size_caps_the_threadgroup() {
-    let (Some(wg), Some(k)) = (function(WG, "__entry_wg"), kernel()) else {
-        return;
-    };
+    let (wg, k) = (function(WG, "__entry_wg"), kernel());
     let dev = device("moltenvk-m3");
     let b = Budget::standard();
     let maxima = |f: FunctionDescriptor| {
@@ -624,9 +661,7 @@ fn a_required_work_group_size_caps_the_threadgroup() {
 fn an_opencl_mode_kernel_binds_its_1d_images_as_2d_textures() {
     use crate::metal::TextureType;
     use crate::pipeline::interface::SlotInterface;
-    let Some(k) = function(LINES, "__entry_lines") else {
-        return;
-    };
+    let k = function(LINES, "__entry_lines");
     let dev = device("moltenvk-m3");
     let b = Budget::standard();
     let p = dev
@@ -657,6 +692,130 @@ fn an_opencl_mode_kernel_binds_its_1d_images_as_2d_textures() {
             assert_eq!(u.feature, Feature::Lowering(LowerFamily::Texture), "{u:?}");
         }
         other => panic!("{other:?}"),
+    }
+}
+
+/// Under the identity domains a kernel of OpenCL mode reads each 1D image as the 2D texture Apple's
+/// OpenCL binds for it, with no variant: `__entry_lr`
+/// compiles and passes L3 on every profile the identity domains derive, its images the sampled
+/// float 2D and 2D-array classes' elements. On the CPU interpreter, over a 2D texture of 4 × 1 at
+/// element 3 and a 2D array of 4 × 1 and two layers at element 5, `o[0]` is texel 2 of the
+/// first's row and `o[1]` texel 1 of the second's layer 1. A 1D texture bound there is the
+/// consumer's refusal (the runtime's `Gap::OpenClLineTexture`).
+#[test]
+fn an_opencl_mode_kernels_1d_images_read_their_2d_textures_under_the_identity_domains() {
+    use super::engine_word_phases::{bounds_word, identity_profiles, slot_word};
+    use crate::lower::dispatch::region_bytes;
+    use crate::pipeline::link::{link, LinkInputs};
+    use crate::pipeline::sym::{
+        HandleClass, ImageAccess, ImageDim, ImageHandleClass, PushField, ResourceKind, SampledType,
+        SlotClass, StorageFormatClass,
+    };
+    use crate::pipeline::testing::{compile_kept_with, link_and_validate};
+    use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Resources};
+    const OUT: u64 = 0x2_0000_0000;
+    const A: u32 = 3;
+    const B: u32 = 5;
+    // The output buffer's index, past the three hidden buffers an OpenCL-mode kernel takes first.
+    const HIDDEN: u32 = 3;
+    let bitcode = metal2vulkan_devtools::llvm_assemble_text(LINE_READS);
+    let mut inputs = LowerInputs::new();
+    inputs.open_cl_mode = true;
+    let profiles = identity_profiles();
+    assert!(
+        !profiles.is_empty(),
+        "no profile the identity domains derive"
+    );
+    let class = |arrayed| {
+        ResourceKind::Heap(HandleClass::Image(ImageHandleClass {
+            dim: ImageDim::D2,
+            arrayed,
+            multisampled: false,
+            sampled_type: SampledType::Float,
+            depth_compare: false,
+            access: ImageAccess::Sampled,
+            format: StorageFormatClass::NotStorage,
+        }))
+    };
+    let texel = |layer: u32, x: u32| {
+        [
+            100.0 * layer as f32 + x as f32 + 0.5,
+            10.0 + x as f32,
+            20.0,
+            -1.0,
+        ]
+        .map(f32::to_bits)
+    };
+    for (stem, p) in profiles {
+        let (a, plan, module) = compile_kept_with(&bitcode, "__entry_lr", &p, &inputs)
+            .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
+        assert!(a.facts.contains(&RuntimeFact::OpenClMode), "{stem}");
+        let linked =
+            link(&[&a], &LinkInputs::standalone(), &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let mut sampled: Vec<_> = (linked.table.bindings.iter())
+            .filter(|(_, b)| **b == (1, 0))
+            .map(|(s, _)| s.kind)
+            .collect();
+        sampled.sort();
+        let mut want = vec![class(false), class(true)];
+        want.sort();
+        assert_eq!(sampled, want, "{stem}: the sampled classes");
+        let (Some(plane), Some(array)) = (
+            (linked.table.bindings.keys()).find(|s| s.kind == class(false)),
+            (linked.table.bindings.keys()).find(|s| s.kind == class(true)),
+        ) else {
+            panic!("{stem}: the classes' slots");
+        };
+        let push = super::identity_harness::push_block(&plan, |field| match field {
+            PushField::SlotGuestBase(s) => {
+                let word = match (s.class, s.index) {
+                    (SlotClass::Texture, 0) => u64::from(A),
+                    (SlotClass::Texture, 1) => u64::from(B),
+                    (SlotClass::Buffer, HIDDEN) => slot_word(OUT),
+                    _ => panic!("{stem}: unexpected slot {s:?}"),
+                };
+                Some(word.to_le_bytes().to_vec())
+            }
+            PushField::SlotBounds(_) => Some(bounds_word(32, 0).to_vec()),
+            PushField::DispatchRegion => Some(
+                region_bytes([0; 3], [1; 3], [1; 3])
+                    .expect("packs")
+                    .to_vec(),
+            ),
+            _ => None,
+        });
+        let mut images: Vec<Image> = (0..A)
+            .map(|e| Image::new(*plane, [1, 1, 1], 1, 1, 1).at_element(e))
+            .collect();
+        let mut line = Image::new(*plane, [4, 1, 1], 1, 1, 1).at_element(A);
+        line.texels = (0..4).map(|x| texel(0, x)).collect();
+        images.push(line);
+        images.extend((0..B).map(|e| Image::new(*array, [1, 1, 1], 1, 1, 1).at_element(e)));
+        let mut lines = Image::new(*array, [4, 1, 1], 2, 1, 1).at_element(B);
+        lines.texels = (0..2)
+            .flat_map(|l| (0..4).map(move |x| texel(l, x)))
+            .collect();
+        images.push(lines);
+        let res = Resources {
+            buffers: vec![Buffer {
+                slot: None,
+                address: Some(OUT),
+                bytes: vec![0xA5; 32],
+            }],
+            push,
+            spec: std::collections::BTreeMap::from(crate::pipeline::threadgroup_constants([
+                1, 1, 1,
+            ])),
+        };
+        let (got, _) = run_with_images(&module, &Config::default(), res, images)
+            .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let want: Vec<u8> = [texel(0, 2), texel(1, 1)]
+            .iter()
+            .flatten()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        assert_eq!(got.buffers[0], want, "{stem}");
     }
 }
 
@@ -715,19 +874,14 @@ attributes #4 = { nounwind willreturn memory(argmem: write) }\n\
 /// A `float` narrowed to a stored `half` (`vstore_half_rtz`, and a plain `fptrunc` stored) is the
 /// device's conversion, whose NaN's bits are its own (NVIDIA's 0x7fff where Metal stores 0x7e00):
 /// on every committed profile the kernel's module records `NativeNanEncoding`, which the runtime
-/// announces as `native-nan-encoding`, but where the device's narrowing is measured to move a NaN
-/// as Metal's (`DriverDeviation::MetalNanMoves`), which the module then requires.
+/// announces as `native-nan-encoding`.
 #[test]
 fn an_opencl_mode_half_store_records_the_devices_nan_encoding() {
-    use crate::device::requirements::VkProperty;
-    use crate::error::DriverDeviation;
     use crate::pipeline::PrecisionNote;
     let b = Budget::standard();
     let mut checked = 0;
     for entry in ["__entry_vsh", "__entry_trunc"] {
-        let Some(k) = function(HALF_STORES, entry) else {
-            return;
-        };
+        let k = function(HALF_STORES, entry);
         for (stem, dev) in crate::metal::format::tests::committed_devices() {
             let what = format!("{entry} on {stem}");
             let p = match dev
@@ -738,24 +892,387 @@ fn an_opencl_mode_half_store_records_the_devices_nan_encoding() {
                 Err(e) => panic!("{what}: {e}"),
             };
             let notes = &p.stage.precision_notes;
-            match dev
-                .profile()
-                .takes_driver_deviation(DriverDeviation::MetalNanMoves)
-            {
-                true => assert!(
-                    notes.contains(&PrecisionNote::NativeNanEncoding)
-                        || p.requirements
-                            .properties
-                            .contains(&VkProperty::MetalNanMoves),
-                    "{what}: {notes:?}"
-                ),
-                false => assert!(
-                    notes.contains(&PrecisionNote::NativeNanEncoding),
-                    "{what}: {notes:?}"
-                ),
-            }
+            assert!(
+                notes.contains(&PrecisionNote::NativeNanEncoding),
+                "{what}: {notes:?}"
+            );
             checked += 1;
         }
     }
     assert!(checked > 0);
+}
+
+/// `__kernel void b(__global float *x, __local float *t)` in the shape Apple's OpenCL compiler
+/// writes it (AIR 2.3): `t[l] = x[i]`, the barriers `calls` makes, then `x[i] = t[l] + 1`, for
+/// `i = get_global_id(0)` and `l = get_local_id(0)`; `defs` are the functions and declarations the
+/// calls reach. Each thread reads only what it wrote, so the program's barriers are the module's
+/// only ones.
+fn barrier_kernel(calls: &str, defs: &str) -> String {
+    format!(
+        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\n\
+target triple = \"air64_v23-apple-macosx14.0.0\"\n\
+define void @__entry_b(ptr addrspace(1) %0, ptr addrspace(3) %1) #0 {{\n\
+entry:\n\
+  tail call fastcc void @b(ptr addrspace(1) %0, ptr addrspace(3) %1)\n\
+  ret void\n}}\n\
+define internal fastcc void @b(ptr addrspace(1) %x, ptr addrspace(3) %t) #1 {{\n\
+entry:\n\
+  %i = tail call fastcc i64 @_Z13get_global_idj(i32 0)\n\
+  %l = tail call fastcc i64 @_Z12get_local_idj(i32 0)\n\
+  %px = getelementptr inbounds float, ptr addrspace(1) %x, i64 %i\n\
+  %vx = load float, ptr addrspace(1) %px, align 4\n\
+  %pt = getelementptr inbounds float, ptr addrspace(3) %t, i64 %l\n\
+  store float %vx, ptr addrspace(3) %pt, align 4\n\
+{calls}\
+  %vt = load float, ptr addrspace(3) %pt, align 4\n\
+  %r = fadd float %vt, 1.000000e+00\n\
+  store float %r, ptr addrspace(1) %px, align 4\n\
+  ret void\n}}\n\
+define internal fastcc i64 @_Z13get_global_idj(i32 %0) #2 {{\n\
+  %2 = tail call i32 @air.get_global_id.i32(i32 %0) #3\n\
+  %3 = zext i32 %2 to i64\n\
+  ret i64 %3\n}}\n\
+define internal fastcc i64 @_Z12get_local_idj(i32 %0) #2 {{\n\
+  %2 = tail call i32 @air.get_local_id.i32(i32 %0) #3\n\
+  %3 = zext i32 %2 to i64\n\
+  ret i64 %3\n}}\n\
+{defs}\
+declare i32 @air.get_global_id.i32(i32) #3\n\
+declare i32 @air.get_local_id.i32(i32) #3\n\
+attributes #0 = {{ nounwind }}\n\
+attributes #1 = {{ convergent nounwind }}\n\
+attributes #2 = {{ nounwind optsize }}\n\
+attributes #3 = {{ nounwind readnone willreturn }}\n\
+attributes #4 = {{ convergent noinline nounwind }}\n\
+attributes #5 = {{ convergent nounwind willreturn }}\n\
+!air.kernel = !{{!0}}\n\
+!air.version = !{{!5}}\n\
+!air.language_version = !{{!6}}\n\
+!0 = !{{ptr @__entry_b, !1, !2}}\n\
+!1 = !{{}}\n\
+!2 = !{{!3, !4}}\n\
+!3 = !{{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"x\"}}\n\
+!4 = !{{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 3, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"t\"}}\n\
+!5 = !{{i32 2, i32 3, i32 0}}\n\
+!6 = !{{!\"Metal\", i32 1, i32 1, i32 0}}\n"
+    )
+}
+
+/// OpenCL C's `barrier(flags)` as Apple's OpenCL compiler writes it: an internal function passing
+/// its parameter on as `air.wg.barrier`'s flags, in the two-operand form (flags, threadgroup).
+const BARRIER_TWO_OPERANDS: &str = "define internal fastcc void @_Z7barrierj(i32 %0) #4 {\n\
+  tail call void @air.wg.barrier(i32 %0, i32 1) #5\n\
+  ret void\n}\n\
+declare void @air.wg.barrier(i32, i32) #5\n";
+
+/// The same in the three-operand form (flags, `seq_cst`, threadgroup).
+const BARRIER_THREE_OPERANDS: &str = "define internal fastcc void @_Z7barrierj(i32 %0) #4 {\n\
+  call void @air.wg.barrier(i32 %0, i32 5, i32 1) #5\n\
+  ret void\n}\n\
+declare void @air.wg.barrier(i32, i32, i32) #5\n";
+
+/// `barrier(flags)` for each of OpenCL's flags `flags`, through the wrapper.
+fn wrapper_calls(flags: &[u32]) -> String {
+    flags
+        .iter()
+        .map(|f| format!("  tail call fastcc void @_Z7barrierj(i32 noundef {f})\n"))
+        .collect()
+}
+
+/// The barrier routes of a kernel's flags, each `(route, calls, defs)` of [`barrier_kernel`] with
+/// barriers of `CLK_LOCAL_MEM_FENCE` (1), `CLK_GLOBAL_MEM_FENCE` (2) and both (3), in that order:
+/// `air.wg.barrier` called with the constant; the wrapper of two operands and of three; and a
+/// function of the kernel passing its own parameter on to a wrapper (of another name), each of its
+/// three call sites binding its own flags.
+fn barrier_routes() -> [(&'static str, String, String); 4] {
+    let passed = "define internal fastcc void @step(i32 %f) #4 {\n\
+  tail call fastcc void @wait(i32 %f)\n\
+  ret void\n}\n\
+define internal fastcc void @wait(i32 %0) #4 {\n\
+  tail call void @air.wg.barrier(i32 %0, i32 1) #5\n\
+  ret void\n}\n\
+declare void @air.wg.barrier(i32, i32) #5\n";
+    [
+        (
+            "inline",
+            (1..=3)
+                .map(|f| format!("  tail call void @air.wg.barrier(i32 {f}, i32 1) #5\n"))
+                .collect(),
+            "declare void @air.wg.barrier(i32, i32) #5\n".to_owned(),
+        ),
+        (
+            "wrapper of two operands",
+            wrapper_calls(&[1, 2, 3]),
+            BARRIER_TWO_OPERANDS.to_owned(),
+        ),
+        (
+            "wrapper of three operands",
+            wrapper_calls(&[1, 2, 3]),
+            BARRIER_THREE_OPERANDS.to_owned(),
+        ),
+        (
+            "passed through a call site",
+            (1..=3)
+                .map(|f| format!("  tail call fastcc void @step(i32 {f})\n"))
+                .collect(),
+            passed.to_owned(),
+        ),
+    ]
+}
+
+/// `UniformMemory`, `WorkgroupMemory` and `ImageMemory`: the storage classes a barrier's semantics
+/// name.
+const STORAGE: u32 = 0x40 | 0x100 | 0x800;
+
+/// Each `OpControlBarrier` of module `words`, in order: its execution scope, its memory scope, the
+/// storage classes its semantics name ([`STORAGE`]), and whether its order is `AcquireRelease`.
+fn control_barriers(words: &[u32]) -> Vec<(u32, u32, u32, bool)> {
+    use crate::spirv_binary::{parse_bytes, Operand};
+    use crate::spv::Op;
+    use std::collections::BTreeMap;
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let module = parse_bytes(&bytes).expect("the module parses");
+    let constants: BTreeMap<u32, u32> = (module.instructions.iter())
+        .filter(|i| i.opcode == Op::Constant)
+        .filter_map(|i| match (i.result_id, i.operands.as_slice()) {
+            (Some(id), [Operand::Word(v)]) => Some((id, *v)),
+            _ => None,
+        })
+        .collect();
+    let value = |o: &Operand| match o {
+        Operand::IdScope(id) | Operand::IdMemorySemantics(id) => *constants
+            .get(id)
+            .unwrap_or_else(|| panic!("%{id} is no 32-bit constant")),
+        other => panic!("{other:?} is no scope or semantics"),
+    };
+    (module.instructions.iter())
+        .filter(|i| i.opcode == Op::ControlBarrier)
+        .map(|i| {
+            let [exec, memory, semantics] = i.operands.as_slice() else {
+                panic!("{i:?}");
+            };
+            let s = value(semantics);
+            (value(exec), value(memory), s & STORAGE, s & 0x8 != 0)
+        })
+        .collect()
+}
+
+/// Every committed profile's device, by stem; one `Device::from_queries` refuses is left out.
+fn runtime_devices() -> Vec<(String, crate::device::Device)> {
+    crate::metal::format::tests::committed_descriptions()
+        .into_iter()
+        .filter_map(|(stem, desc)| Some((stem, crate::device::Device::from_queries(desc).ok()?)))
+        .collect()
+}
+
+/// In OpenCL mode an `air.wg.barrier`'s flags are OpenCL's `cl_mem_fence_flags`, as Apple's
+/// `cl_kernel.h` defines them: `CLK_LOCAL_MEM_FENCE` (1) orders threadgroup memory
+/// (`WorkgroupMemory`, and no `UniformMemory`), `CLK_GLOBAL_MEM_FENCE` (2) device memory
+/// (`UniformMemory`) and both (3) both, by every route the flags reach the barrier: a constant, a
+/// wrapper of two operands or of three, and a parameter each call site binds. Without the mode the
+/// same AIR's flags are Metal's `mem_flags`: 1 is `mem_device` and 2 `mem_threadgroup`. Each
+/// barrier is `OpControlBarrier(Workgroup, Workgroup, AcquireRelease | ..)` in the pipeline's
+/// module, on every committed profile that takes threadgroup memory, under the runtime's policy.
+#[test]
+fn an_opencl_mode_barrier_orders_the_memory_its_opencl_flags_name() {
+    let b = Budget::standard();
+    let devices = runtime_devices();
+    let (uniform, workgroup) = (0x40, 0x100);
+    let barrier = |storage| (2, 2, storage, true);
+    let opencl = [
+        barrier(workgroup),
+        barrier(uniform),
+        barrier(uniform | workgroup),
+    ];
+    let metal = [
+        barrier(uniform),
+        barrier(workgroup),
+        barrier(uniform | workgroup),
+    ];
+    let mut compiled = std::collections::BTreeSet::new();
+    for (route, calls, defs) in barrier_routes() {
+        let k = function(&barrier_kernel(&calls, &defs), "__entry_b");
+        for (stem, dev) in &devices {
+            for (open_cl_mode, want) in [(true, &opencl), (false, &metal)] {
+                let what = format!("{route}, OpenCL mode {open_cl_mode}, on {stem}");
+                let d = descriptor(StageSource::Function(k.clone()), open_cl_mode);
+                let p = match dev.compile_compute_pipeline(&d, &b) {
+                    Ok(p) => p,
+                    Err(e)
+                        if crate::spirv::testing::refuses_threadgroup_memory(&e, dev.profile()) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => panic!("{what}: {e}"),
+                };
+                assert_eq!(control_barriers(&p.stage.spirv), want, "{what}");
+                compiled.insert(stem.clone());
+            }
+        }
+    }
+    for stem in ["amd-780m-radv", "nvidia-rtx50-linux", "lavapipe"] {
+        assert!(compiled.contains(stem), "{stem}: {compiled:?}");
+    }
+}
+
+/// In OpenCL mode a barrier whose flags set a bit `cl_mem_fence_flags` does not name (4, which
+/// Metal's `mem_flags` read as `mem_texture`) is refused as an intrinsic outside the modeled set,
+/// as a constant and through the wrapper; without the mode the same AIR orders texture memory
+/// (`ImageMemory`), on the 780M's profile under the runtime's policy.
+#[test]
+fn an_opencl_mode_barrier_of_a_flag_opencl_does_not_name_is_refused() {
+    let b = Budget::standard();
+    let (_, dev) = (runtime_devices().into_iter())
+        .find(|(stem, _)| stem == "amd-780m-radv")
+        .expect("the 780M's profile");
+    let routes = [
+        (
+            "inline",
+            "  tail call void @air.wg.barrier(i32 4, i32 1) #5\n".to_owned(),
+            "declare void @air.wg.barrier(i32, i32) #5\n",
+        ),
+        ("wrapper", wrapper_calls(&[4]), BARRIER_TWO_OPERANDS),
+    ];
+    for (route, calls, defs) in routes {
+        let k = function(&barrier_kernel(&calls, defs), "__entry_b");
+        let refused = dev
+            .compile_compute_pipeline(&descriptor(StageSource::Function(k.clone()), true), &b)
+            .map(|_| ());
+        match refused {
+            Err(Error::Unsupported(u)) => {
+                assert_eq!(u.feature, Feature::UnknownIntrinsic, "{route}: {u:?}");
+            }
+            other => panic!("{route}: {other:?}"),
+        }
+        let metal = dev
+            .compile_compute_pipeline(&descriptor(StageSource::Function(k), false), &b)
+            .unwrap_or_else(|e| panic!("{route} without the mode: {e}"));
+        assert_eq!(
+            control_barriers(&metal.stage.spirv),
+            [(2, 2, 0x800, true)],
+            "{route} without the mode"
+        );
+    }
+}
+
+/// In OpenCL mode an `air.simdgroup.barrier` keeps Metal's flags: Apple's `cl_kernel.h` declares no
+/// barrier of a simdgroup on `cl_mem_fence_flags`, and the simdgroup barrier canonicalization
+/// writes itself (an asynchronous copy's wait, `mem_threadgroup`) is Metal's. `mem_threadgroup`
+/// (2) orders threadgroup memory (`WorkgroupMemory`) alone in both modes, on the 780M's profile
+/// under the runtime's policy.
+#[test]
+fn an_opencl_mode_simdgroup_barrier_keeps_metals_flags() {
+    let b = Budget::standard();
+    let (_, dev) = (runtime_devices().into_iter())
+        .find(|(stem, _)| stem == "amd-780m-radv")
+        .expect("the 780M's profile");
+    let calls = "  tail call void @air.simdgroup.barrier(i32 2, i32 4) #5\n";
+    let defs = "declare void @air.simdgroup.barrier(i32, i32) #5\n";
+    let k = function(&barrier_kernel(calls, defs), "__entry_b");
+    for open_cl_mode in [true, false] {
+        let p = dev
+            .compile_compute_pipeline(
+                &descriptor(StageSource::Function(k.clone()), open_cl_mode),
+                &b,
+            )
+            .unwrap_or_else(|e| panic!("OpenCL mode {open_cl_mode}: {e}"));
+        let storage: Vec<u32> = (control_barriers(&p.stage.spirv).into_iter())
+            .map(|(_, _, storage, _)| storage)
+            .collect();
+        assert_eq!(storage, [0x100], "OpenCL mode {open_cl_mode}");
+    }
+}
+
+/// The pipeline of OpenCL mode of the kernel of `pointers` pointers and `values` values
+/// (`metal2vulkan_devtools::opencl_arguments`).
+fn many(pointers: usize, values: usize) -> ComputePipelineDescriptor {
+    use metal2vulkan_devtools::opencl_arguments::{arguments, module};
+    let f = function(&module(&arguments(pointers, values)), "__entry_many");
+    descriptor(StageSource::Function(f), true)
+}
+
+/// A kernel of OpenCL mode takes its buffer arguments at plain indices however many there are, as
+/// its AIR states them: 3 past each argument's own, past Metal's 31 included. It compiles for
+/// every kind of device, one that binds a kernel's buffers and one that addresses them, and
+/// reaches every slot past the table at its address: set 0 binds slots of the table alone. The
+/// limit is 1,024 arguments, and one more is `AbiError::SlotPastTable`, which a plain pipeline
+/// answers past 31.
+#[test]
+fn an_opencl_mode_kernel_takes_arguments_past_metals_buffer_table() {
+    use crate::air::error::{AbiError, InputErrorKind};
+    use crate::pipeline::sym::{PushField, SlotClass};
+    use crate::pipeline::BindingSource;
+    let b = Budget::standard();
+    let mut forms = [0; 2];
+    for stem in [
+        "moltenvk-m3",
+        "lavapipe",
+        "amd-780m-radv",
+        "nvidia-rtx50-linux",
+        "intel-irisxe-anv",
+    ] {
+        let dev = device(stem);
+        let binds = dev.profile().binds_kernel_buffers();
+        forms[usize::from(binds)] += 1;
+        for (pointers, values) in [
+            (28, 0),
+            (29, 0),
+            (31, 0),
+            (32, 0),
+            (36, 0),
+            (2, 34),
+            (200, 56),
+        ] {
+            let what = format!("{stem}: {pointers} pointers, {values} values");
+            let d = many(pointers, values);
+            let own = rows(&d)
+                .iter()
+                .filter(|(name, ..)| name.starts_with('a'))
+                .map(|(_, _, index, ..)| *index)
+                .collect::<Vec<_>>();
+            let want: Vec<u32> = (3..3 + (pointers + values) as u32).collect();
+            assert_eq!(own, want, "{what}: reflected indices");
+            let made = (dev.compile_compute_pipeline(&d, &b))
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+            let slots = &made.interface.slots;
+            for index in want {
+                assert!(
+                    slots
+                        .keys()
+                        .any(|s| s.class == SlotClass::Buffer && s.index == index),
+                    "{what}: slot {index} is no slot of the interface"
+                );
+            }
+            let bound: Vec<u32> = (made.layout.sets.iter())
+                .filter(|set| set.set == 0)
+                .flat_map(|set| &set.bindings)
+                .filter_map(|binding| match binding.source {
+                    BindingSource::Buffer(slot) => Some(slot.index),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(!bound.is_empty(), binds, "{what}: {bound:?}");
+            assert!(bound.iter().all(|&slot| slot < 31), "{what}: {bound:?}");
+            let addressed = |index: u32| {
+                (made.interface.push.iter().flat_map(|p| &p.fields))
+                    .any(|f| matches!(f.field, PushField::SlotGuestBase(s) if s.index == index))
+            };
+            for index in 31..3 + (pointers + values) as u32 {
+                assert!(addressed(index), "{what}: slot {index} has no address");
+            }
+        }
+    }
+    println!("devices that address and that bind a kernel's buffers: {forms:?}");
+    assert!(forms[0] > 0 && forms[1] > 0, "{forms:?}");
+    let dev = device("moltenvk-m3");
+    let compiled = |d: &ComputePipelineDescriptor| dev.compile_compute_pipeline(d, &b).map(|_| ());
+    let past = |d: &ComputePipelineDescriptor| match compiled(d) {
+        Err(Error::InvalidInput(e)) => e.kind == InputErrorKind::Abi(AbiError::SlotPastTable),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(compiled(&many(1, 1023)), Ok(()));
+    assert!(past(&many(1, 1024)));
+    let mut plain = many(32, 0);
+    plain.open_cl_mode_enabled = false;
+    assert!(past(&plain));
 }

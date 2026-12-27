@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::cache::{write_hex, Hash256};
 use crate::device::requirements::Requirements;
 use crate::device::subgroup::SubgroupRequirement;
-use crate::pipeline::artifact::{ModuleStats, PrecisionNote, Reconvergence, StrategyCensus};
+use crate::pipeline::artifact::{ModuleStats, PrecisionNote, StrategyCensus};
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::{AttributeFetch, SlotInterface, StageInterface};
 use crate::pipeline::lower_inputs::VertexFetch;
@@ -76,30 +76,12 @@ pub struct CompiledFunction(Arc<FunctionArtifact>, Arc<LastRelocation>);
 #[derive(Default)]
 pub(crate) struct LastRelocation(std::sync::Mutex<Option<Relocated>>);
 
-/// One relocation: what link assigned, the words that came out, and a digest of those words a
-/// caller asked for.
+/// One relocation: what link assigned, and the words that came out.
 struct Relocated {
     /// The value link assigned to each of the module's relocation slots, in `relocs` order: the
     /// whole of what the words depend on besides the module itself.
     assigned: Vec<u32>,
     words: Arc<[u32]>,
-    /// The digest of `words`, with the function that derived it: a caller that hashes words some
-    /// other way derives again rather than reading a digest its own function did not make
-    /// ([`CompiledFunction::relocated_words_digest`]). Cleared with the words it describes, so
-    /// it can never name another relocation's.
-    digest: Option<(fn(&[u32]) -> Hash256, Hash256)>,
-}
-
-/// What a relocation slot can say about a digest of some words by some function
-/// ([`LastRelocation::digest_of`]).
-enum DigestOf {
-    /// It holds those very words and that function's digest of them.
-    Kept(Hash256),
-    /// It holds those very words and no digest of them by that function, so one derived now
-    /// belongs in it.
-    Wanted,
-    /// The words are not the ones it holds, so it has nothing to say about them.
-    Other,
 }
 
 impl LastRelocation {
@@ -110,46 +92,13 @@ impl LastRelocation {
         (kept.assigned == assigned).then(|| Arc::clone(&kept.words))
     }
 
-    /// Keep `words` as the relocation that assigned `assigned`, replacing what the slot held
-    /// (and the digest of the words it held).
+    /// Keep `words` as the relocation that assigned `assigned`, replacing what the slot held.
     pub(crate) fn keep(&self, assigned: Vec<u32>, words: &Arc<[u32]>) {
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(Relocated {
             assigned,
             words: Arc::clone(words),
-            digest: None,
         });
-    }
-
-    /// What the slot has for a digest of `words` by `derive` ([`DigestOf`]). The words are the
-    /// slot's only if they are the same allocation: a relocation hands back the very `Arc` it
-    /// kept, so an equal copy of the words is a different caller's and answers `Other`.
-    fn digest_of(&self, words: &Arc<[u32]>, derive: fn(&[u32]) -> Hash256) -> DigestOf {
-        let slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(kept) = slot.as_ref() else {
-            return DigestOf::Other;
-        };
-        if !Arc::ptr_eq(&kept.words, words) {
-            return DigestOf::Other;
-        }
-        match kept.digest {
-            Some((made_by, digest)) if std::ptr::fn_addr_eq(made_by, derive) => {
-                DigestOf::Kept(digest)
-            }
-            _ => DigestOf::Wanted,
-        }
-    }
-
-    /// Keep `digest`, which `derive` produced over `words`, if the slot still holds those very
-    /// words; drop it if the slot has moved on, since a digest only ever describes the words
-    /// beside it.
-    fn keep_digest(&self, words: &Arc<[u32]>, derive: fn(&[u32]) -> Hash256, digest: Hash256) {
-        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(kept) = slot.as_mut() {
-            if Arc::ptr_eq(&kept.words, words) {
-                kept.digest = Some((derive, digest));
-            }
-        }
     }
 }
 
@@ -183,56 +132,6 @@ impl CompiledFunction {
         &self.1
     }
 
-    /// The digest `derive` gives for `words`, where `words` are the final SPIR-V of this
-    /// function's last relocation -- the very `Arc` a pipeline's stage took from it -- and
-    /// `None` where they are not.
-    ///
-    /// A pipeline state that names a stage's module by a digest of its words asks here first: a
-    /// sweep of states over one function pair takes the same words on every creation (the
-    /// relocation slot gives back the same allocation), so without this each creation hashes
-    /// words byte-identical to the previous creation's. Pass the words a stage of the pipeline
-    /// holds and the function that would have hashed them.
-    ///
-    /// **A miss costs no `derive` call at all.** `None` is answered from the slot alone: no
-    /// hash is taken, and the caller is free to derive or not. That is what a caller in a hot
-    /// path needs to know, and it is also why the caller's own function stays the only
-    /// derivation of a stage's words that ever runs -- nothing here hashes words any other way,
-    /// so nothing keyed on such a digest can take a different value from this.
-    ///
-    /// **The digest a caller gets is always one its own `derive` produced.** The slot keeps the
-    /// function beside the digest and answers only where that function is this call's, so two
-    /// callers that hash differently never read each other's digest: a mismatch derives again
-    /// and replaces what the slot held.
-    ///
-    /// **On comparing `fn` pointers**, which is not guaranteed stable: identical-code folding
-    /// may merge two functions into one address, and one `fn` item may have several addresses
-    /// across codegen units. Both directions are harmless here. Two addresses for one function
-    /// make a mismatch, which costs a hash and gives the same digest. The dangerous direction --
-    /// two *different* hash functions reading as one -- cannot occur, because folding merges
-    /// only identical machine code and identical machine code cannot produce different digests.
-    ///
-    /// `derive` is the caller's, so it is **never called while the slot is locked**: one that
-    /// reached back into this compiled function would otherwise deadlock. The slot is locked and
-    /// read, released, `derive` is called, and the digest is stored only if the slot still holds
-    /// those words. Two threads deriving at once is benign -- the same words give the same
-    /// digest, and the last store wins.
-    pub fn relocated_words_digest(
-        &self,
-        words: &Arc<[u32]>,
-        derive: fn(&[u32]) -> crate::cache::Hash256,
-    ) -> Option<crate::cache::Hash256> {
-        match self.1.digest_of(words, derive) {
-            DigestOf::Kept(digest) => Some(digest),
-            DigestOf::Other => None,
-            // Derived with the slot released: `derive` is the caller's and may reach anywhere.
-            DigestOf::Wanted => {
-                let digest = derive(words);
-                self.1.keep_digest(words, derive, digest);
-                Some(digest)
-            }
-        }
-    }
-
     /// The key the function was compiled under.
     pub fn key(&self) -> &FunctionCompileKey {
         &self.0.key
@@ -241,17 +140,6 @@ impl CompiledFunction {
     /// The per-function artifact (internal).
     pub(crate) fn artifact(&self) -> &FunctionArtifact {
         &self.0
-    }
-
-    /// The constant data the function reads through its pipeline constant blob (the bytes of
-    /// `WriteSource::ConstantBlob`), `None` where it reads none.
-    pub fn constant_blob(&self) -> Option<&[u8]> {
-        self.0.blob.as_deref()
-    }
-
-    /// Where each push field of the function lives in the stage's push-constant block.
-    pub fn push_placement(&self) -> &crate::pipeline::PushPlacement {
-        &self.0.interface.push
     }
 
     /// The stage the function compiled as.
@@ -281,11 +169,6 @@ impl CompiledFunction {
         &self.0.strategies
     }
 
-    /// The reconvergence the function's module relies on (`StageModule::reconvergence`).
-    pub fn reconvergence(&self) -> Reconvergence {
-        self.0.reconvergence
-    }
-
     /// What the function's module contains: its functions, blocks, instructions, structured
     /// constructs and loops, as its linked stage states them (`StageModule::stats`). Linking the
     /// function resolves its symbols and adds no instruction, so these are the counts of the
@@ -310,45 +193,35 @@ impl CompiledFunction {
     /// otherwise in another partition of its grid into threadgroups, as it holds threadgroup
     /// memory, a barrier, a fence or atomic of threadgroup or simdgroup scope, a simdgroup or quad
     /// function, or reads a builtin of the partition. Decided from its AIR alone. A kernel that
-    /// does not runs any grid in threadgroups of a consumer's choosing (`LoweringInputs`'s
-    /// `flat_grid`); one that does runs a grid that is not a whole number of threadgroups on its
-    /// partial-threadgroups variant (`partial_threadgroups`) or split. `true` for a function that
+    /// does not runs any grid in threadgroups of a consumer's choosing; one that does runs a grid
+    /// that is not a whole number of threadgroups on its partial-threadgroups variant
+    /// (`LoweringInputs::partial_threadgroups`) or split. `true` for a function that
     /// is not a kernel.
     pub fn observes_threadgroup_partition(&self) -> bool {
         !self.0.kernel.partition_oblivious
     }
 
-    /// Whether the function, a kernel, observes its threadgroup partition through its simdgroups
-    /// alone: its only observations are barriers of simdgroup execution scope, fences and atomics
-    /// of simdgroup scope, simdgroup and quad functions, `is_uniform`, the simdgroup size, and the
-    /// builtins `thread_index_in_simdgroup`, `thread_index_in_quadgroup` and
-    /// `threads_per_simdgroup`. It computes the same in any partition that keeps its threadgroups,
-    /// so a one-row grid in threadgroups of one row may run flat in the call's threadgroups
-    /// (`LoweringInputs`'s `call_threadgroups`). `false` for a kernel that does not observe its
-    /// partition ([`observes_threadgroup_partition`](Self::observes_threadgroup_partition)).
-    /// Decided as that one is.
-    pub fn observes_partition_through_simdgroups_alone(&self) -> bool {
-        self.0.kernel.partition_simdgroups
+    /// Whether the function, a kernel, is image-only: it samples, gathers or reads a texture, and
+    /// loads, stores and updates atomically nothing in device memory, through no load, store,
+    /// atomic or call but a texture or sampler operation on a pointer into the `device` address
+    /// space. Loads of `constant` memory and texture writes are allowed. Decided from its AIR
+    /// alone. A runtime may run such a kernel that does not observe its threadgroup partition
+    /// ([`observes_threadgroup_partition`](Self::observes_threadgroup_partition)) in square
+    /// workgroups. `false` for a function that is not a kernel.
+    pub fn is_image_only(&self) -> bool {
+        self.0.kernel.image_only
     }
 
-    /// The function's own `[[max_total_threads_per_threadgroup(n)]]` (`air.max_work_group_size`),
-    /// `None` without one: the most threads Metal compiles a threadgroup of the function for.
-    pub fn max_total_threads_attribute(&self) -> Option<u32> {
-        self.0.kernel.max_total_threads.filter(|&n| n > 0)
-    }
-
-    /// A kernel's required work-group size (`air.work_group_size`), `None` without one: Metal
-    /// caps the pipeline's `maxTotalThreadsPerThreadgroup` at its product. RedNavi's C ABI
-    /// reports the cap to its plug-in.
-    pub fn required_work_group_size(&self) -> Option<[u32; 3]> {
-        self.0.kernel.work_group_size
-    }
-
-    /// Bytes of the static part of the kernel's threadgroup memory, before Metal's rounding up
-    /// to 16: what `staticThreadgroupMemoryLength` reports once rounded. RedNavi's C ABI reports
-    /// it to its plug-in.
-    pub fn static_threadgroup_bytes(&self) -> u64 {
-        self.0.kernel.static_threadgroup_bytes
+    /// Where a fragment function linked after this vertex function pushes its fields on
+    /// `Device::from_queries`' profile (`LoweringInputs::push_base`): this function's push end, a
+    /// multiple of 4; where it pushes nothing, 24 for a post-tessellation function (past its
+    /// pipeline's control stage's push range) and 0 for any other. Each fragment field is placed
+    /// at the next offset aligned to it, so a four-byte field may take the bytes below an
+    /// eight-byte one. A consumer compiling a render pipeline's fragment function on its own
+    /// compiles it under this offset.
+    pub fn fragment_push_base(&self) -> u32 {
+        let interface = &self.0.interface;
+        crate::lower::push::fragment_base(&interface.push, interface.tessellation.is_some())
     }
 
     /// Whether the function is a vertex function whose module writes its `[[point_size]]`
@@ -356,6 +229,16 @@ impl CompiledFunction {
     /// pipeline of the line or triangle input primitive topology class.
     pub fn writes_point_size(&self) -> bool {
         self.0.interface.writes_point_size()
+    }
+
+    /// Whether the function is a fragment function that may read `[[position]]`'s z or w, read
+    /// from its stage's built-in inputs and the lanes its module reads of them: where a fragment
+    /// function observes the viewport's depth range, which Metal maps its position's z through
+    /// unclamped. `false` for any other function.
+    pub fn reads_position_depth(&self) -> bool {
+        let io = &self.0.interface.io;
+        io.position_depth
+            && (io.builtins).contains(&crate::pipeline::stage_io::StageBuiltin::FragCoord)
     }
 
     /// The samplers a pipeline state of the function numbers for it, in Metal's order
@@ -371,13 +254,6 @@ impl CompiledFunction {
         &self.0.interface.slots
     }
 
-    /// The function's `[[threadgroup(n)]]` arguments (kernels): each Metal index and the
-    /// alignment the arena gives it. RedNavi's C ABI reports them to its plug-in, which sizes
-    /// and binds the threadgroup memory; the slot map does not carry them.
-    pub fn threadgroup_arguments(&self) -> &[crate::pipeline::ThreadgroupArgument] {
-        &self.0.interface.threadgroup
-    }
-
     /// How the function fetches each attribute it reads, by Metal attribute index: a vertex
     /// function's `[[attribute(n)]]` inputs, by fixed-function vertex input or in the shader, and a
     /// kernel's `[[stage_in]]` attributes, in the shader. Empty for a function that reads none.
@@ -391,7 +267,7 @@ impl CompiledFunction {
             VertexFetch::Pulled { buffer_index, .. } => {
                 Some((input.index, AttributeFetch::Pulled { buffer_index }))
             }
-            VertexFetch::FixedFunction => None,
+            VertexFetch::FixedFunction | VertexFetch::SignedFixedFunction => None,
         });
         let stage_in = io.stage_in.iter().map(|input| {
             (
@@ -405,22 +281,29 @@ impl CompiledFunction {
     }
 
     /// Whether the function writes memory another invocation or a later command can read: it
-    /// stores to a buffer or a texture, or updates one atomically. A render pipeline whose colors
-    /// the device draws in more than one group refuses such a function, which each group's draw
-    /// would run again ([`ColorGroup`](crate::pipeline::ColorGroup)).
+    /// stores to a buffer or a texture, or updates one atomically.
     pub fn writes_memory(&self) -> bool {
         self.0.interface.writes_memory
     }
 
-    /// Whether the function reads the resident root table: it has a device-address slot or a
-    /// dynamic root, so the binder builds the table with an entry for each such slot.
-    pub fn reads_resident_roots(&self) -> bool {
-        self.0.interface.needs_pointer_translation
+    /// Push-constant field placement for the compiled stage.
+    pub fn push_placement(&self) -> &crate::pipeline::PushPlacement {
+        &self.0.interface.push
     }
 
-    /// Whether the function looks texture or sampler handles up in the handle table.
-    pub fn resolves_handles(&self) -> bool {
-        self.0.interface.needs_handle_translation
+    /// Static constant data read through `PushField::ConstantDataAddress`, if any.
+    pub fn constant_blob(&self) -> Option<&[u8]> {
+        self.0.constant_data.as_deref()
+    }
+
+    /// Static threadgroup memory in bytes (before 16-byte rounding).
+    pub fn static_threadgroup_bytes(&self) -> u64 {
+        self.0.kernel.static_threadgroup_bytes
+    }
+
+    /// `reqd_work_group_size(x, y, z)` attribute, if declared.
+    pub fn required_work_group_size(&self) -> Option<[u32; 3]> {
+        self.0.kernel.work_group_size
     }
 }
 
@@ -438,17 +321,12 @@ pub struct FunctionArtifact {
     /// Runtime facts the function depends on.
     pub facts: Vec<RuntimeFact>,
     pub subgroup: SubgroupRequirement,
-    pub reconvergence: Reconvergence,
     pub precision: Vec<PrecisionNote>,
     pub strategies: StrategyCensus,
     /// What the finalize verifier counted of the module: what its linked stage states as
     /// `StageModule::stats`.
     pub stats: ModuleStats,
-    /// Constant data the function reads through `WriteSource::ConstantBlob`.
-    pub blob: Option<Arc<[u8]>>,
     pub requirements: Requirements,
-    /// Specialization and variant bits the function can take.
-    pub variant_bits: u32,
     /// The fingerprint of the profile it was compiled for: a pipeline links it only for that
     /// profile (`DescriptorError::ForeignCompiledFunction`), and a cache load only on a device of
     /// that profile.
@@ -460,21 +338,14 @@ pub struct FunctionArtifact {
     /// compiled function answers its reflection without its AIR. `None` where a binding's answer
     /// is unmeasured (the reflection refuses it).
     pub(crate) reflection: Option<crate::reflection::StageReflection>,
-    /// What the stage may store through each slot its arguments bind, from the entry the function
-    /// compiled (`reflection::entry_slot_writes` over it), so a pipeline of the compiled function
-    /// answers it without its AIR. Never absent: the answer reads each parameter's role, declared
-    /// access and slot alone and derives no type description, so no unmeasured argument type can
-    /// take it away, and a per-slot gap is one undetermined answer among the others
-    /// (`SlotWritability::Unknown`).
-    pub(crate) slot_writes: Vec<crate::reflection::SlotWrite>,
-    /// The notes of `precision` that hold only under some specializations, with their
-    /// conditions: what its linked stage states as `StageModule::specialized_notes`.
-    pub specialized: Vec<crate::pipeline::artifact::SpecializedNote>,
+    /// The constant data the function reads at `PushField::ConstantDataAddress`
+    /// (`StageModule::constant_data`).
+    pub constant_data: Option<Arc<[u8]>>,
 }
 
-/// What a kernel's `ComputePipelineMetalInfo`, and an object or mesh function's
-/// `MeshPipelineMetalInfo`, need from its compile. A vertex or fragment function has the default:
-/// no attribute, not flattened, no threadgroup memory.
+/// What a kernel's `ComputePipelineMetalInfo`, and an object or mesh function's checks against its
+/// mesh descriptor, need from its compile. A vertex or fragment function has the default: no
+/// attribute, not flattened, no threadgroup memory.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct KernelFacts {
@@ -496,13 +367,10 @@ pub struct KernelFacts {
     /// threadgroup memory, no barrier, no fence or atomic of threadgroup or simdgroup scope, no
     /// simdgroup or quad function, and no builtin of the partition.
     pub partition_oblivious: bool,
-    /// The kernel observes its threadgroup partition through its simdgroups alone: its only
-    /// observations are barriers of simdgroup execution scope, fences and atomics of simdgroup
-    /// scope, simdgroup and quad functions, `is_uniform`, the simdgroup size, and the builtins
-    /// `thread_index_in_simdgroup`, `thread_index_in_quadgroup` and `threads_per_simdgroup`. It
-    /// computes the same in any partition that keeps its threadgroups, so a one-dimensional
-    /// dispatch of the call's threadgroups may run flat (`LoweringInputs::call_threadgroups`).
-    /// `false` for a kernel that does not observe its partition
-    /// ([`partition_oblivious`](Self::partition_oblivious)). Decided as that one is.
-    pub partition_simdgroups: bool,
+    /// The kernel reads an image and loads, stores and updates atomically nothing in device
+    /// memory (`pipeline::compile`'s `images`): it samples, gathers or reads a texture, and no
+    /// load, store or atomic, and no call but a texture or sampler operation, goes through a
+    /// pointer into the `device` address space. Loads of `constant` memory and texture writes are
+    /// allowed. Decided from the entry's AIR alone; `false` for a function that is not a kernel.
+    pub image_only: bool,
 }

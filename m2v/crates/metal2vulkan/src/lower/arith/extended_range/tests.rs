@@ -3,19 +3,15 @@
 //! (the device's `Pow`, which the interpreter does not model) checked in the module and against
 //! Metal's tables.
 
-use super::blend::{extended_ranges, native, NativeBlend};
-use super::{
-    decode, encode, encode_keeping, tile_read, tile_value, SOURCE_RANGE, SRGB_SOURCE_RANGE,
-};
-use crate::error::Error;
+use super::{decode, encode};
 use crate::lower::arith::{FloatFmt, Form, Held};
 use crate::lower::stage_io::extended_color::bfloat_output;
 use crate::metal::format::extended_srgb::{SRGB_DECODE_STEPS, SRGB_ENCODE_FIRST};
 use crate::metal::format::padded_srgb::{R10X6_SRGB_ENCODE_FIRST, RG10X12_SRGB_WRITE_CODES};
 use crate::metal::format::ExtendedRange;
-use crate::metal::{BlendFactor, BlendOperation, ColorWriteMask, TextureWriteRoundingMode};
-use crate::pipeline::lower_inputs::{BlendEquation, ExtendedRangeColor};
-use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+use crate::metal::TextureWriteRoundingMode;
+use crate::pipeline::lower_inputs::ExtendedRangeColor;
+use crate::pipeline::testing::{buffer_slot, spirv_insts};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{GlobalId, TypeId, Value};
@@ -24,16 +20,6 @@ use crate::spirv::ir::{
     natural_layout, BinOp, ConvOp, ExecMode, ExecModel, IoDir, LayoutRule, MemAccess, StorageClass,
     Type, TypedModule,
 };
-
-/// The linear and `_sRGB` forms of `BGR10_XR`, `BGRA10_XR` and the two-plane format.
-pub(crate) const EVERY_FORM: [ExtendedRange; 6] = [
-    ExtendedRange::Bgr10 { srgb: false },
-    ExtendedRange::Bgr10 { srgb: true },
-    ExtendedRange::Bgra10 { srgb: false },
-    ExtendedRange::Bgra10 { srgb: true },
-    ExtendedRange::Planes { srgb: false },
-    ExtendedRange::Planes { srgb: true },
-];
 
 /// What a test kernel computes of each invocation's words.
 #[derive(Clone, Copy)]
@@ -44,42 +30,11 @@ enum Op {
     DecodeHalf,
     /// The encode of a `vec4` of `f32` bits.
     Encode,
-    /// The tile value of a raw texel.
-    Tile,
-    /// The blend under an equation of a write of the channels of a mask (`blend::native`) of a
-    /// source (words 4 to 7, `f32` bits) over the tile value of a raw texel (words 0 to 3), the
-    /// blend color words 8 to 11 (`f32` bits, as the encoder set it), the second source words 12
-    /// to 15 (`f32` bits).
-    Blend(BlendEquation, ColorWriteMask),
-    /// Metal's read of a tile holding a `vec4` of `f32` bits ([`tile_read`]).
-    TileRead,
     /// A render pass's store of a fragment function's output (`vec4` of `f32` bits, of the
     /// format, `half` values held as `f32`) to a bfloat attachment of a pipeline at
     /// `textureWriteRoundingMode` `NearestEven` where the flag is set
     /// (`stage_io::extended_color::bfloat_output`).
     Output(bool, FloatFmt),
-    /// The encode of a `vec4` of `f32` bits (words 4 to 7) over a raw texel (words 0 to 3) that
-    /// keeps its channels the flags name, red first ([`encode_keeping`]).
-    Keep([bool; 4]),
-}
-
-impl Op {
-    /// The words an invocation reads.
-    fn words(self) -> u32 {
-        match self {
-            Op::Blend(..) => 16,
-            Op::Keep(_) => 8,
-            _ => 4,
-        }
-    }
-}
-
-fn slot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
-    }
 }
 
 fn storage_buffer(b: &mut ModuleBuilder, index: u32, elem: TypeId) -> BResult<GlobalId> {
@@ -92,7 +47,7 @@ fn storage_buffer(b: &mut ModuleBuilder, index: u32, elem: TypeId) -> BResult<Gl
         members: [rta].into(),
         layout: Some(layout),
     })?;
-    b.resource(slot(index), StorageClass::StorageBuffer, block)
+    b.resource(buffer_slot(index), StorageClass::StorageBuffer, block)
 }
 
 /// Word `k` of invocation `i`'s `n` words in `buf`.
@@ -133,9 +88,9 @@ fn kernel(form: ExtendedRange, op: Op) -> BResult<TypedModule> {
     let gid = f.module().global_value(id)?;
     let gid = f.load(gid, MemAccess::default())?;
     let i = f.composite_extract(gid, &[0])?;
-    let mut lanes = Vec::with_capacity(8);
-    for k in 0..op.words() {
-        let at = word(&mut f, input, (i, op.words()), k)?;
+    let mut lanes = Vec::with_capacity(4);
+    for k in 0..4 {
+        let at = word(&mut f, input, (i, 4), k)?;
         lanes.push(f.load(at, MemAccess::default())?);
     }
     let x = f.composite_construct(uvec4, &lanes[..4])?;
@@ -152,15 +107,6 @@ fn kernel(form: ExtendedRange, op: Op) -> BResult<TypedModule> {
             let v = decode(&mut f, form, x, true)?;
             f.convert(ConvOp::Bitcast, v, uvec4)?
         }
-        Op::Tile => {
-            let v = tile_value(&mut f, form, x)?;
-            f.convert(ConvOp::Bitcast, v, uvec4)?
-        }
-        Op::TileRead => {
-            let held = f.convert(ConvOp::Bitcast, x, vec4)?;
-            let v = tile_read(&mut f, form, held)?;
-            f.convert(ConvOp::Bitcast, v, uvec4)?
-        }
         Op::Output(nearest_even, fmt) => {
             let v = f.convert(ConvOp::Bitcast, x, vec4)?;
             let rounding = match nearest_even {
@@ -173,23 +119,6 @@ fn kernel(form: ExtendedRange, op: Op) -> BResult<TypedModule> {
                 lanes: 4,
             };
             bfloat_output(&mut f, e, lanes, v)?
-        }
-        Op::Keep(kept) => {
-            let v = f.composite_construct(uvec4, &lanes[4..8])?;
-            let v = f.convert(ConvOp::Bitcast, v, vec4)?;
-            encode_keeping(&mut f, form, v, (x, kept))?
-        }
-        Op::Blend(eq, mask) => {
-            let b = NativeBlend::of(&eq, mask).expect("a blend");
-            let s = f.composite_construct(uvec4, &lanes[4..8])?;
-            let s = f.convert(ConvOp::Bitcast, s, vec4)?;
-            let c = f.composite_construct(uvec4, &lanes[8..12])?;
-            let s1 = f.composite_construct(uvec4, &lanes[12..16])?;
-            let s1 = f.convert(ConvOp::Bitcast, s1, vec4)?;
-            let d = tile_value(&mut f, form, x)?;
-            let ranges = extended_ranges(form);
-            let v = native(&mut f, &b, ranges, (s, Some(s1), d), Some(c))?;
-            f.convert(ConvOp::Bitcast, v, uvec4)?
         }
     };
     for k in 0..4u32 {
@@ -207,8 +136,7 @@ fn kernel(form: ExtendedRange, op: Op) -> BResult<TypedModule> {
     b.finalize()
 }
 
-fn run<const N: usize>(form: ExtendedRange, op: Op, lanes: &[[u32; N]]) -> Vec<[u32; 4]> {
-    assert_eq!(N as u32, op.words());
+fn run(form: ExtendedRange, op: Op, lanes: &[[u32; 4]]) -> Vec<[u32; 4]> {
     let m = kernel(form, op).expect("kernel");
     let bytes: Vec<u8> = lanes
         .iter()
@@ -218,12 +146,12 @@ fn run<const N: usize>(form: ExtendedRange, op: Op, lanes: &[[u32; N]]) -> Vec<[
     let res = Resources {
         buffers: vec![
             Buffer {
-                slot: Some(slot(0)),
+                slot: Some(buffer_slot(0)),
                 address: None,
                 bytes,
             },
             Buffer {
-                slot: Some(slot(1)),
+                slot: Some(buffer_slot(1)),
                 address: None,
                 bytes: vec![0xAB; lanes.len() * 16],
             },
@@ -429,14 +357,12 @@ fn module_words(m: TypedModule) -> Vec<u32> {
 /// Whether `words` hold a `GLSL.std.450` `Pow` and an initialized `Private` variable (a table).
 fn pow_and_table(words: &[u32]) -> (bool, bool) {
     let (mut pow, mut table) = (false, false);
-    let mut at = 5;
-    while at < words.len() {
-        let (count, op) = ((words[at] >> 16) as usize, words[at] & 0xFFFF);
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
         // `OpExtInst` 12 (instruction number 26, `Pow`); `OpVariable` 59 with an initializer in
         // `Private` (6).
-        pow |= op == 12 && words.get(at + 4) == Some(&26);
-        table |= op == 59 && count == 5 && words.get(at + 3) == Some(&6);
-        at += count.max(1);
+        pow |= op == 12 && inst.get(4) == Some(&26);
+        table |= op == 59 && inst.len() == 5 && inst.get(3) == Some(&6);
     }
     (pow, table)
 }
@@ -459,9 +385,6 @@ fn srgb_forms_take_the_transfer_by_the_devices_pow() {
         if form != ExtendedRange::Rg10X12Srgb {
             ops.extend([Op::Decode, Op::DecodeHalf]);
         }
-        if form.srgb() {
-            ops.push(Op::Tile);
-        }
         for op in ops {
             let words = module_words(kernel(form, op).expect("kernel"));
             assert_eq!(pow_and_table(&words), (true, false), "{form:?}");
@@ -474,9 +397,14 @@ fn srgb_forms_take_the_transfer_by_the_devices_pow() {
 /// The MSL transfer in `f64` (`f32` lanes of the device differ by its `Pow`'s error): the encode
 /// of `x` in `[0, 1]`, and the decode.
 fn srgb_encode(x: f64) -> f64 {
+    srgb_encode_by(x, 1.0 / 2.4)
+}
+
+/// [`srgb_encode`] with `power` for `1 / 2.4`.
+fn srgb_encode_by(x: f64, power: f64) -> f64 {
     match x < 0.003_130_8 {
         true => 12.92 * x,
-        false => 1.055 * x.powf(1.0 / 2.4) - 0.055,
+        false => 1.055 * x.powf(power) - 0.055,
     }
 }
 
@@ -489,9 +417,10 @@ fn srgb_decode(c: f64) -> f64 {
 }
 
 /// The transfer meets Metal's measured tables within `DevicePackConversion`'s bound, as the
-/// module docs state: half a `2^-13` step of every extended-range decode step, a code of every
-/// encode on the `2^-13` grid (32 of them apart), a code of `R10Unorm_X6_sRGB`'s encode, and a code
-/// of `RG10Unorm_X12_sRGB`'s write of every linear code (36 apart).
+/// module docs state: half a `2^-13` step of every extended-range decode step, every encode on the
+/// `2^-13` grid with the extended-range forms' power (32 of them a code apart with `1 / 2.4`), a
+/// code of `R10Unorm_X6_sRGB`'s encode, and a code of `RG10Unorm_X12_sRGB`'s write of every linear
+/// code (36 apart).
 #[test]
 fn the_transfer_meets_metals_tables_within_the_note() {
     for (n, &s) in SRGB_DECODE_STEPS.iter().enumerate() {
@@ -502,10 +431,10 @@ fn the_transfer_meets_metals_tables_within_the_note() {
     let mut apart = 0;
     for i in 0..=2 * 8192u32 {
         let x = f64::from(i) / 8192.0;
-        let ours = (srgb_encode(x) * 510.0).round_ties_even().min(639.0) as i64;
+        let code = |t: f64| (t * 510.0).round_ties_even().min(639.0) as i64;
         let metal = first(&SRGB_ENCODE_FIRST, i);
-        assert!((ours - metal).abs() <= 1, "{x}");
-        apart += usize::from(ours != metal);
+        assert_eq!(code(srgb_encode_by(x, super::XR_SRGB_POWER)), metal, "{x}");
+        apart += usize::from(code(srgb_encode(x)) != metal);
     }
     assert_eq!(apart, 32);
     for i in 0..=8192u32 {
@@ -547,406 +476,23 @@ fn half(h: u16) -> f32 {
     crate::float16::f16_bits_to_f32(h)
 }
 
-/// The tile value of a texel of linear `form` whose codes are `rgba` (a two-plane form's alpha its
-/// byte), as the module docs of `tile_value` state the rule: a code above 1022 as 1022, each lane
-/// the device's value narrowed to `half`, nearest even. The `_sRGB` forms' are the device's
-/// (the interpreter models no `Pow`).
-pub(crate) fn tile_model(form: ExtendedRange, rgba: [u32; 4]) -> [f32; 4] {
-    assert!(
-        !form.srgb() && !form.padded() && !form.bfloat(),
-        "{form:?}: not a linear form"
-    );
-    let color = |c: u32| color_value(c.min(1022));
-    [
-        color(rgba[0]),
-        color(rgba[1]),
-        color(rgba[2]),
-        alpha_value(form, rgba[3]),
-    ]
-    .map(|v| to_half(f64::from(v), false))
-}
-
-/// Every code of every channel of the linear forms reads its tile value, whatever the bits Metal
-/// does not read hold: a code above 1022 as 1022, each lane narrowed to `half`. The ends are the
-/// blend's source range.
-#[test]
-fn every_code_reads_its_tile_value() {
-    for form in LINEAR {
-        let alpha = |c: u32| match form {
-            ExtendedRange::Planes { .. } => c % 256,
-            _ => c,
-        };
-        let codes = |c: u32| [c, 1023 - c, (c * 7) % 1024, alpha(c)];
-        let lanes: Vec<[u32; 4]> = (0..1024u32).map(|c| raw(form, codes(c), c * 13)).collect();
-        let got = run(form, Op::Tile, &lanes);
-        for (c, g) in (0..1024u32).zip(&got) {
-            let want = tile_model(form, codes(c));
-            assert_eq!(*g, want.map(f32::to_bits), "{form:?} code {c}");
-        }
-        // Codes 0, 1022 and 1023: the source range's ends.
-        let (lo, hi) = SOURCE_RANGE;
-        assert_eq!(f32::from_bits(got[0][0]), lo, "{form:?}");
-        assert_eq!(f32::from_bits(got[0][1]), hi, "{form:?}");
-        assert_eq!(f32::from_bits(got[1][1]), hi, "{form:?}");
-    }
-}
-
-/// A splitmix64 stream.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    /// A source lane: mostly an `f32` off the `half` grid in `[-1.5, 2.5)`, sometimes a NaN, an
-    /// infinity or a value far past the format's range.
-    fn source(&mut self) -> f32 {
-        match self.next() % 16 {
-            0 => f32::NAN,
-            1 => f32::INFINITY,
-            2 => f32::NEG_INFINITY,
-            3 => 1e30,
-            _ => (self.next() >> 40) as f32 / (1u64 << 24) as f32 * 4.0 - 1.5,
-        }
-    }
-}
-
-/// Every blend factor.
-const FACTORS: [BlendFactor; 19] = [
-    BlendFactor::Zero,
-    BlendFactor::One,
-    BlendFactor::SourceColor,
-    BlendFactor::OneMinusSourceColor,
-    BlendFactor::SourceAlpha,
-    BlendFactor::OneMinusSourceAlpha,
-    BlendFactor::DestinationColor,
-    BlendFactor::OneMinusDestinationColor,
-    BlendFactor::DestinationAlpha,
-    BlendFactor::OneMinusDestinationAlpha,
-    BlendFactor::SourceAlphaSaturated,
-    BlendFactor::BlendColor,
-    BlendFactor::OneMinusBlendColor,
-    BlendFactor::BlendAlpha,
-    BlendFactor::OneMinusBlendAlpha,
-    BlendFactor::Source1Color,
-    BlendFactor::OneMinusSource1Color,
-    BlendFactor::Source1Alpha,
-    BlendFactor::OneMinusSource1Alpha,
-];
-
-/// Every blend operation.
-const OPERATIONS: [BlendOperation; 5] = [
-    BlendOperation::Add,
-    BlendOperation::Subtract,
-    BlendOperation::ReverseSubtract,
-    BlendOperation::Min,
-    BlendOperation::Max,
-];
-
-/// The device's blend (`blend::native`) of source `s`, second source `s1` and blend color `c`
-/// over tile value `d` into `form`, storing the channels `mask`: each of `s`, `s1` and `c` clamped
-/// to the form's range (color lanes to its source range, alpha to `[0, 1]`, a NaN to the low end;
-/// a padded form's not clamped), then each class's `S·Fs op D·Fd` in `f32`, in the equation's order, each factor, product and
-/// sum rounded once to `f32`, a factor of one its operand; `Min` and `Max` of the source and the
-/// destination; a lane the mask does not store `d`'s.
-fn native_model(
-    form: ExtendedRange,
-    eq: &BlendEquation,
-    mask: ColorWriteMask,
-    (s, s1, c): ([f32; 4], [f32; 4], [f32; 4]),
-    d: [f32; 4],
-) -> [f32; 4] {
-    use BlendFactor as F;
-    let (lo, hi) = match form {
-        ExtendedRange::Bgra10 { srgb: true } => SRGB_SOURCE_RANGE,
-        _ => SOURCE_RANGE,
-    };
-    let clamp = |v: [f32; 4]| -> [f32; 4] {
-        std::array::from_fn(|k| {
-            let (lo, hi) = if k == 3 { (0.0, 1.0) } else { (lo, hi) };
-            match v[k] {
-                _ if form.padded() => v[k],
-                x if x.is_nan() => lo,
-                x => x.clamp(lo, hi),
-            }
-        })
-    };
-    let (s, s1, c) = (clamp(s), clamp(s1), clamp(c));
-    let factor = |f: BlendFactor, alpha: bool, k: usize| -> Option<f32> {
-        Some(match f {
-            F::Zero => 0.0,
-            F::One => return None,
-            F::SourceAlphaSaturated if alpha => return None,
-            F::SourceColor => s[k],
-            F::OneMinusSourceColor => 1.0 - s[k],
-            F::SourceAlpha => s[3],
-            F::OneMinusSourceAlpha => 1.0 - s[3],
-            F::DestinationColor => d[k],
-            F::OneMinusDestinationColor => 1.0 - d[k],
-            F::DestinationAlpha => d[3],
-            F::OneMinusDestinationAlpha => 1.0 - d[3],
-            F::SourceAlphaSaturated => s[3].min(1.0 - d[3]),
-            F::BlendColor => c[k],
-            F::OneMinusBlendColor => 1.0 - c[k],
-            F::BlendAlpha => c[3],
-            F::OneMinusBlendAlpha => 1.0 - c[3],
-            F::Source1Color => s1[k],
-            F::OneMinusSource1Color => 1.0 - s1[k],
-            F::Source1Alpha => s1[3],
-            F::OneMinusSource1Alpha => 1.0 - s1[3],
-            F::Unspecialized => unreachable!("no placeholder is drawn"),
-        })
-    };
-    let class =
-        |(fs, fd, op): (BlendFactor, BlendFactor, BlendOperation), alpha: bool, k: usize| {
-            let source = factor(fs, alpha, k).map_or(s[k], |f| s[k] * f);
-            let destination = factor(fd, alpha, k).map_or(d[k], |f| d[k] * f);
-            match op {
-                BlendOperation::Min => s[k].min(d[k]),
-                BlendOperation::Max => s[k].max(d[k]),
-                BlendOperation::Subtract => source - destination,
-                BlendOperation::ReverseSubtract => destination - source,
-                _ => source + destination,
-            }
-        };
-    let color = [
-        ColorWriteMask::RED,
-        ColorWriteMask::GREEN,
-        ColorWriteMask::BLUE,
-    ]
-    .into_iter()
-    .any(|c| mask.contains(c));
-    let rgb = (eq.source_rgb, eq.destination_rgb, eq.rgb_operation);
-    let a = (eq.source_alpha, eq.destination_alpha, eq.alpha_operation);
-    std::array::from_fn(|k| match k {
-        3 if mask.contains(ColorWriteMask::ALPHA) => class(a, true, 3),
-        3 => d[3],
-        _ if color => class(rgb, false, k),
-        _ => d[k],
-    })
-}
-
-/// A blend into an extended-range attachment, the linear padded forms' among them, is the
-/// device's arithmetic (`blend::native`): over sources off the `half` grid, NaNs, infinities and
-/// values past the range, random texels, blend colors and second sources, every factor as each of
-/// the four factors and every operation for color and for alpha, under every class of write mask,
-/// each lane holds the `f32` model's bits ([`native_model`]): the clamp (none for a padded form),
-/// then `S·Fs op D·Fd` in the equation's order, nothing rounded to `half` between the steps. Metal's own forms (its lerps and common factors, its fused pairs and a `half` rounding
-/// after each step) miss these bits at most lanes.
-#[test]
-fn every_blend_is_the_devices_arithmetic() {
-    let masks = [
-        ColorWriteMask::ALL,
-        ColorWriteMask::RED
-            .union(ColorWriteMask::GREEN)
-            .union(ColorWriteMask::BLUE),
-        ColorWriteMask::ALPHA,
-        ColorWriteMask::GREEN,
-    ];
-    let mut rng = Rng(0x5EED_B1E4D);
-    let mut checked = 0usize;
-    for (fi, form) in EVERY_FORM.into_iter().chain(PADDED).enumerate() {
-        for (i, &f) in FACTORS.iter().enumerate() {
-            let k = i + fi;
-            let eq = BlendEquation {
-                source_rgb: f,
-                destination_rgb: FACTORS[(k * 7 + 3) % FACTORS.len()],
-                rgb_operation: OPERATIONS[k % OPERATIONS.len()],
-                source_alpha: FACTORS[(k * 5 + 1) % FACTORS.len()],
-                destination_alpha: f,
-                alpha_operation: OPERATIONS[(k + 2) % OPERATIONS.len()],
-            };
-            let mask = masks[k % masks.len()];
-            let lanes: Vec<[u32; 16]> = (0..24)
-                .map(|_| {
-                    let codes: [u32; 4] = std::array::from_fn(|c| match c {
-                        3 if !matches!(form, ExtendedRange::Bgra10 { .. }) => {
-                            (rng.next() % 256) as u32
-                        }
-                        _ => (rng.next() % 1024) as u32,
-                    });
-                    let texel = raw(form, codes, rng.next() as u32);
-                    let mut w = [0u32; 16];
-                    w[..4].copy_from_slice(&texel);
-                    for x in w[4..].iter_mut() {
-                        *x = rng.source().to_bits();
-                    }
-                    w
-                })
-                .collect();
-            let tiles = run(
-                form,
-                Op::Tile,
-                &lanes
-                    .iter()
-                    .map(|w| [w[0], w[1], w[2], w[3]])
-                    .collect::<Vec<_>>(),
-            );
-            let got = run(form, Op::Blend(eq, mask), &lanes);
-            for ((w, tile), got) in lanes.iter().zip(tiles).zip(got) {
-                let f = |a: &[u32]| -> [f32; 4] { std::array::from_fn(|k| f32::from_bits(a[k])) };
-                let d = f(&tile);
-                let want = native_model(
-                    form,
-                    &eq,
-                    mask,
-                    (f(&w[4..8]), f(&w[12..16]), f(&w[8..12])),
-                    d,
-                );
-                let same = (0..4).all(|k| {
-                    want[k].to_bits() == got[k]
-                        || (want[k].is_nan() && f32::from_bits(got[k]).is_nan())
-                });
-                assert!(
-                    same,
-                    "{form:?} {eq:?} {mask:?}: source {:?}, tile {d:?}: {:?} where the device's \
-                     arithmetic gives {want:?}",
-                    f(&w[4..8]),
-                    got.map(f32::from_bits)
-                );
-                checked += 1;
-            }
-        }
-    }
-    assert_eq!(
-        checked,
-        (EVERY_FORM.len() + PADDED.len()) * FACTORS.len() * 24
-    );
-}
-
-/// The linear padded forms.
-const PADDED: [ExtendedRange; 2] = [ExtendedRange::R10X6, ExtendedRange::Rg10X12];
-
-/// Every code of a linear padded form reads its tile value, a blend's destination: the device's
-/// decode (`float(c)` times the `f32` nearest `1 / 1023`) narrowed to `half`, nearest even, blue 0
-/// and alpha 1, whatever the low 6 bits hold. Code 1023 is one: a padded form's tile holds every
-/// code, where an extended-range form's holds none above 1022.
-#[test]
-fn every_padded_code_reads_its_tile_value() {
-    let value = |c: u32| c as f32 * reciprocal(1023.0);
-    for form in PADDED {
-        let lanes: Vec<[u32; 4]> = (0..1024u32)
-            .map(|c| raw(form, [c, 1023 - c, 0, 0], c * 13))
-            .collect();
-        let got = run(form, Op::Tile, &lanes);
-        for (c, g) in (0..1024u32).zip(&got) {
-            let green = match form {
-                ExtendedRange::Rg10X12 => value(1023 - c),
-                _ => 0.0,
-            };
-            let want = [value(c), green, 0.0, 1.0].map(|v| to_half(f64::from(v), false).to_bits());
-            assert_eq!(*g, want, "{form:?} code {c}");
-        }
-        assert_eq!(f32::from_bits(got[1023][0]), 1.0, "{form:?}");
-    }
-}
-
-/// A write to a linear padded form under a mask of some of its channels keeps the others' codes
-/// ([`encode_keeping`]): each kept word its code in the top 10 bits, each written word the code of
-/// the value (`RoundEven(clamp(v, 0, 1) · 1023)`, a NaN 0), and every word's low 6 bits zero, as
-/// Metal's pass stores each word of a tile it writes.
-#[test]
-fn a_masked_padded_write_keeps_the_other_codes() {
-    let mut rng = Rng(0x000C_0DE5);
-    let code = |v: f32| {
-        let v = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
-        round_even(f64::from(v * 1023.0)) as u32
-    };
-    for form in PADDED {
-        for kept in [[true, false, false, false], [false, true, false, false]] {
-            let lanes: Vec<[u32; 8]> = (0..256)
-                .map(|_| {
-                    let old = raw(
-                        form,
-                        [(rng.next() % 1024) as u32, (rng.next() % 1024) as u32, 0, 0],
-                        rng.next() as u32,
-                    );
-                    let mut w = [0u32; 8];
-                    w[..4].copy_from_slice(&old);
-                    for x in w[4..].iter_mut() {
-                        *x = rng.source().to_bits();
-                    }
-                    w
-                })
-                .collect();
-            let got = run(form, Op::Keep(kept), &lanes);
-            for (w, g) in lanes.iter().zip(&got) {
-                let word = |lane: usize| match kept[lane] {
-                    true => w[lane] >> 6 << 6,
-                    false => code(f32::from_bits(w[4 + lane])) << 6,
-                };
-                let green = match form {
-                    ExtendedRange::Rg10X12 => word(1),
-                    _ => 0,
-                };
-                assert_eq!(*g, [word(0), green, 0, 0], "{form:?} {kept:?} words {w:x?}");
-            }
-        }
-    }
-}
-
-/// A blend's placeholder factor or operation is refused as the placeholder it is; every other
-/// factor and operation is built, under every write mask.
-#[test]
-fn every_blend_is_built_but_a_placeholder() {
-    use super::blend::NativeBlend;
-    for &fs in &FACTORS {
-        for op in OPERATIONS {
-            let eq = BlendEquation {
-                source_rgb: fs,
-                destination_rgb: BlendFactor::OneMinusSourceAlpha,
-                rgb_operation: op,
-                source_alpha: BlendFactor::One,
-                destination_alpha: fs,
-                alpha_operation: op,
-            };
-            for mask in [
-                ColorWriteMask::ALL,
-                ColorWriteMask::RED,
-                ColorWriteMask::ALPHA,
-            ] {
-                assert!(NativeBlend::of(&eq, mask).is_ok(), "{eq:?} {mask:?}");
-            }
-        }
-    }
-    let placeholder = BlendEquation {
-        source_rgb: BlendFactor::Unspecialized,
-        destination_rgb: BlendFactor::Zero,
-        rgb_operation: BlendOperation::Add,
-        source_alpha: BlendFactor::One,
-        destination_alpha: BlendFactor::Zero,
-        alpha_operation: BlendOperation::Add,
-    };
-    assert!(matches!(
-        NativeBlend::of(&placeholder, ColorWriteMask::ALL),
-        Err(Error::InvalidDescriptor(_))
-    ));
-    let op = BlendEquation {
-        rgb_operation: BlendOperation::Unspecialized,
-        source_rgb: BlendFactor::One,
-        ..placeholder
-    };
-    assert!(matches!(
-        NativeBlend::of(&op, ColorWriteMask::ALL),
-        Err(Error::InvalidDescriptor(_))
-    ));
-}
-
 /// A padded 10-bit form reads every 16-bit word as `float(c)` of the code `c` in its top 10 bits
 /// times the `f32` nearest `1 / 1023` (a `half` result that value narrowed to nearest even), blue
 /// 0 and alpha 1, whatever the low 6 bits hold (every word; `RG10Unorm_X12_sRGB` reads its codes
 /// so too); and writes `RoundEven(clamp(v, 0, 1) · 1023)` of the `f32` product (a NaN 0) in its
 /// word's top 10 bits, the low 6 bits zero (a grid, and three `f32`s about every midpoint, each
-/// lane). The product misses Metal's correctly rounded quotient at some codes.
+/// lane). The product is Metal's correctly rounded quotient but at 24 of the 1,024 codes, where it
+/// is one `f32` step below: the worst case the module docs state.
 #[test]
 fn padded_forms_read_and_write_the_devices_codes() {
     let value = |w: u32| (w >> 6) as f32 * reciprocal(1023.0);
-    let mut apart = 0;
+    let quotient = |w: u32| (f64::from(w >> 6) / 1023.0) as f32;
+    let low = (0..1024u32).filter(|c| {
+        let steps = quotient(c << 6).to_bits() - value(c << 6).to_bits();
+        assert!(steps <= 1, "code {c}: {steps} steps");
+        steps == 1
+    });
+    assert_eq!(low.count(), 24);
     for form in [
         ExtendedRange::R10X6,
         ExtendedRange::Rg10X12,
@@ -968,7 +514,6 @@ fn padded_forms_read_and_write_the_devices_codes() {
             assert_eq!(*f, want.map(f32::to_bits), "{form:?} words {l:x?}");
             let want = want.map(|v| to_half(f64::from(v), false).to_bits());
             assert_eq!(*h, want, "{form:?} half, words {l:x?}");
-            apart += usize::from(value(l[0]) != (f64::from(l[0] >> 6) / 1023.0) as f32);
         }
         if form == ExtendedRange::Rg10X12Srgb {
             continue;
@@ -998,7 +543,6 @@ fn padded_forms_read_and_write_the_devices_codes() {
             assert_eq!(*g, [code(r) << 6, green, 0, 0], "{form:?} values {r}, {gr}");
         }
     }
-    assert!(apart > 0, "the product never misses the quotient");
 }
 
 /// Metal's `float` of bfloat code `c`, as bits (`metal::format::ExtendedRange::R16Bfloat`): the
@@ -1215,46 +759,53 @@ fn bfloat_attachments_store_metals_codes() {
     }
 }
 
-/// A read of what the tile holds clamps as Metal's does (an Apple M4: unblended
-/// `half` writes read back by a fetch): each color lane to the form's source range, a NaN to its
-/// low end, the infinities and values past the range to its ends; alpha to `[0, 1]`, a NaN to 0;
-/// a subnormal `half` kept; `BGR10_XR`'s alpha one.
+/// The step the `BGR10_XR_sRGB` writer rounds a magnitude to, in `1 / 8192`s, encoded as the shader
+/// does, each operation in `f32`, stores Metal's code at every one of the 16,385 steps, with a
+/// `Pow` up to 6 `f32` steps from the exact power on either side. A step that a device could store
+/// the neighbour of takes its code from the shader's own rows ([`super::BGR10_SRGB_NEAR_TIES`]).
 #[test]
-fn a_read_of_the_tile_clamps_as_metals_does() {
-    let (n, inf) = (f32::NAN, f32::INFINITY);
-    let subnormal = crate::float16::f16_bits_to_f32(7);
-    let written: [[f32; 4]; 5] = [
-        [n, -inf, inf, -0.5],
-        [inf, n, -inf, n],
-        [-inf, 3.0, n, 2.0],
-        [10000.0, -3.0, 0.25, inf],
-        [2.0, -1.0, subnormal, 0.5],
-    ];
-    for form in [
-        ExtendedRange::Bgra10 { srgb: false },
-        ExtendedRange::Bgra10 { srgb: true },
-        ExtendedRange::Bgr10 { srgb: true },
-        ExtendedRange::Planes { srgb: false },
-    ] {
-        let (lo, hi) = match form {
-            ExtendedRange::Bgra10 { srgb: true } => SRGB_SOURCE_RANGE,
-            _ => SOURCE_RANGE,
+fn bgr10_srgb_writes_store_metals_code_whatever_the_devices_pow() {
+    let metal = |step: u32| SRGB_ENCODE_FIRST.partition_point(|&f| u32::from(f) <= step) as u32 - 1;
+    let encoded = |step: u32, off: i32| {
+        let x = step as f32 / 8192.0;
+        let t = match x < 0.003_130_8 {
+            true => x * 12.92,
+            false => {
+                let p = f64::from(x).powf(f64::from(super::XR_SRGB_POWER as f32)) as f32;
+                f32::from_bits(p.to_bits().wrapping_add_signed(off)) * 1.055 - 0.055
+            }
         };
-        let a = |v: f32| match form {
-            ExtendedRange::Bgr10 { .. } => 1.0,
-            _ => v,
-        };
-        let want: [[f32; 4]; 5] = [
-            [lo, lo, hi, a(0.0)],
-            [hi, lo, lo, a(0.0)],
-            [lo, hi, lo, a(1.0)],
-            [hi, lo, 0.25, a(1.0)],
-            [hi, lo, subnormal, a(0.5)],
-        ];
-        let lanes: Vec<[u32; 4]> = written.iter().map(|w| w.map(f32::to_bits)).collect();
-        let got = run(form, Op::TileRead, &lanes);
-        for ((w, g), want) in written.iter().zip(&got).zip(&want) {
-            assert_eq!(*g, want.map(f32::to_bits), "{form:?}: {w:?}");
+        (t * 510.0).round_ties_even().min(639.0) as u32
+    };
+    let rows = super::BGR10_SRGB_NEAR_TIES;
+    for (step, code) in rows {
+        assert_eq!(code, metal(step), "row {step}");
+    }
+    for step in 0..=2 * 8192 {
+        if rows.iter().any(|&(row, _)| row == step) {
+            continue;
+        }
+        for off in -6..=6 {
+            assert_eq!(
+                encoded(step, off),
+                metal(step),
+                "step {step}, Pow off by {off}"
+            );
         }
     }
+}
+
+/// The `BGR10_XR_sRGB` writer compares a channel with its rows alone (32 of them before the
+/// transfer had the table's power).
+#[test]
+fn a_bgr10_srgb_write_holds_a_compare_a_row() {
+    let words =
+        module_words(kernel(ExtendedRange::Bgr10 { srgb: true }, Op::Encode).expect("kernel"));
+    let (mut compares, mut at) = (0, 5);
+    while at < words.len() {
+        // `OpIEqual` 170.
+        compares += usize::from(words[at] & 0xFFFF == 170);
+        at += (words[at] >> 16).max(1) as usize;
+    }
+    assert_eq!(compares, 5);
 }

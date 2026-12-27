@@ -8,11 +8,10 @@
 //!   draws `dfr_color` (a color 0 input in group 0) and `dfr_buffer` (a buffer in group 0) over
 //!   five colors, and `dfr_output` (a color 0 input of a color 0 output in group 0) over one, with
 //!   the read dead as with it live. Specialized dead, each compiles on every profile here without
-//!   an interlock, including a device without one, passing L3; specialized live, each takes the
-//!   pixel interlock where the device has it, and is refused where it has neither interlock but
-//!   orders a color read in rasterization order. On a device with neither ordered fetch form
-//!   (`vk12-floor`) the group on `dfr_output`'s color orders only what its read orders there: the
-//!   input attachment, between draws, compiled without an interlock and noted
+//!   an interlock, including a device without one, passing L3. Specialized live, `dfr_buffer`
+//!   takes the pixel interlock where the device has it and is refused where it has none. On
+//!   every device the group on the color of `dfr_color` and `dfr_output` orders only what the read
+//!   orders: the fetch, between draws, compiled without an interlock and noted
 //!   (`PrecisionNote::UnorderedFetchWithinDraw`).
 //! - **A color input without an attachment** is Metal's pipeline error whether or not the body
 //!   reads it ("Shaders reads from a color attachment whose pixel format is
@@ -20,15 +19,14 @@
 //!   a pipeline of color 0 alone): `InvalidDescriptor(ColorAttachment)` at that index, dead or
 //!   live. With color 1 in the pipeline, the dead read compiles and reads nothing.
 //!
-//! The misses are counted by kind before a test fails. `llvm-as` assembles the fixtures; a missing
-//! tool skips visibly. No GPU is used.
+//! The misses are counted by kind before a test fails. No GPU is used.
 
 use std::collections::BTreeMap;
 
 use crate::budget::Budget;
 use crate::cache::VariantKey;
 use crate::device::requirements::VkFeature;
-use crate::device::{Device, DevicePolicy};
+use crate::device::Device;
 use crate::error::{DescriptorError, Error, Feature, MetalAnswer};
 use crate::library::{FunctionConstantValue, FunctionConstantValues, Library};
 use crate::metal::{DataType, PixelFormat};
@@ -37,21 +35,11 @@ use crate::pipeline::compile::StageEntries;
 use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
 };
-use crate::pipeline::testing::{description, engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{
+    check_stages, description, engine_fixture, fetched_colors, spirv_insts,
+};
 use crate::pipeline::PrecisionNote;
-use crate::spirv::testing::check_words_valid;
 use crate::vk;
-
-fn fixture(name: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}.ll: {why}"),
-    }
-}
 
 /// The committed profile `stem` as a device, without `features`.
 fn device_without(stem: &str, features: &[VkFeature]) -> Device {
@@ -59,21 +47,17 @@ fn device_without(stem: &str, features: &[VkFeature]) -> Device {
     for f in features {
         assert!(desc.features.remove(f), "{stem} has {f:?}");
     }
-    Device::new(desc, DevicePolicy::default()).expect("device")
+    Device::from_queries(desc).expect("device")
 }
 
 /// The devices of the raster order tests, each with whether it has the pixel interlock.
 fn devices() -> Vec<(&'static str, Device, bool)> {
-    let neither = [
-        VkFeature::FragmentShaderPixelInterlock,
-        VkFeature::FragmentShaderSampleInterlock,
-    ];
     vec![
         ("lavapipe", device_without("lavapipe", &[]), true),
         ("moltenvk-m3", device_without("moltenvk-m3", &[]), true),
         (
             "moltenvk-m3 without interlock",
-            device_without("moltenvk-m3", &neither),
+            device_without("moltenvk-m3", &[VkFeature::FragmentShaderPixelInterlock]),
             false,
         ),
     ]
@@ -113,26 +97,16 @@ fn specialized(
 /// Whether `words` interlocks: an interlock execution mode (`PixelInterlockOrderedEXT` 5366 to
 /// `ShadingRateInterlockUnorderedEXT` 5371) or an `OpBeginInvocationInterlockEXT` (5364).
 fn interlocks(words: &[u32]) -> bool {
-    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_EXECUTION_MODE: u32 = crate::spv::Op::ExecutionMode as u32;
     const OP_BEGIN_INTERLOCK: u32 = 5364;
-    let mut at = 5;
-    while at < words.len() {
-        let len = (words[at] >> 16) as usize;
-        let op = words[at] & 0xffff;
-        let mode = words.get(at + 2).copied().unwrap_or(0);
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xffff;
+        let mode = inst.get(2).copied().unwrap_or(0);
         if op == OP_BEGIN_INTERLOCK || (op == OP_EXECUTION_MODE && (5366..=5371).contains(&mode)) {
             return true;
         }
-        at += len.max(1);
     }
     false
-}
-
-/// Whether `dev` orders framebuffer fetch in neither form: no rasterization-order color attachment
-/// access and no pixel interlock.
-fn unordered(dev: &Device) -> bool {
-    let f = dev.profile().fragment();
-    !f.rasterization_order_color_access && !f.pixel_interlock
 }
 
 fn fragment(p: &RenderPipeline) -> &[u32] {
@@ -143,25 +117,19 @@ fn fragment(p: &RenderPipeline) -> &[u32] {
     &m.expect("a fragment stage").spirv
 }
 
-fn validate(p: &RenderPipeline, dev: &Device, what: &str) {
-    for m in &p.stages {
-        check_words_valid(&m.spirv, &p.requirements, dev.profile())
-            .unwrap_or_else(|e| panic!("{what} {:?}: L3: {e}", m.stage));
-    }
-}
-
 /// A raster order group on an input the specialized body never reads orders nothing (the module
 /// docs): dead, `dfr_color`, `dfr_buffer` (five colors) and `dfr_output` (one) compile without an
 /// interlock on `lavapipe`, `moltenvk-m3` and `moltenvk-m3` without either interlock, and
-/// `dfr_output` on `vk12-floor` (no interlock); live, each interlocks where the device has the
-/// pixel interlock, and is refused on `moltenvk-m3` without either interlock. `dfr_output` live on
-/// `vk12-floor`, which has neither ordered fetch form, reads its color as the input attachment
-/// without an interlock, its fragment stage noting `UnorderedFetchWithinDraw`.
+/// `dfr_output` on `runtime-floor` (no interlock). Live, `dfr_buffer` interlocks where the device
+/// has the pixel interlock and is refused on `moltenvk-m3` without either interlock; `dfr_color`
+/// and `dfr_output` fetch their color (`PushField::FetchedColor`) without an interlock on every
+/// device, the fragment stage noting `UnorderedFetchWithinDraw`.
 #[test]
 fn a_raster_order_group_on_an_input_dead_after_specialization_takes_no_interlock() {
-    let (Some(vs), Some(fs)) = (fixture("color_groups"), fixture("dfk_dead_rog")) else {
-        return;
-    };
+    let (vs, fs) = (
+        engine_fixture("color_groups"),
+        engine_fixture("dfk_dead_rog"),
+    );
     let budget = Budget::standard();
     let mut cases: Vec<(String, Device, bool, &str, Vec<usize>)> = Vec::new();
     for (name, dev, interlock) in devices() {
@@ -173,12 +141,15 @@ fn a_raster_order_group_on_an_input_dead_after_specialization_takes_no_interlock
         }
         cases.push((name.to_owned(), dev, interlock, "dfr_output", vec![0]));
     }
-    let floor = Device::new(
-        description("vk12-floor").expect("profile"),
-        DevicePolicy::default(),
-    )
-    .expect("device");
-    cases.push(("vk12-floor".to_owned(), floor, false, "dfr_output", vec![0]));
+    let floor =
+        Device::from_queries(description("runtime-floor").expect("profile")).expect("device");
+    cases.push((
+        "runtime-floor".to_owned(),
+        floor,
+        false,
+        "dfr_output",
+        vec![0],
+    ));
     let mut misses = BTreeMap::<String, Vec<String>>::new();
     let mut checked = 0;
     for (name, dev, interlock, entry, colors) in &cases {
@@ -188,7 +159,7 @@ fn a_raster_order_group_on_an_input_dead_after_specialization_takes_no_interlock
                 misses.entry("interlocked".into()).or_default().push(what);
             }
             Ok(p) => {
-                validate(&p, dev, &what);
+                check_stages(&p, dev, &what);
                 checked += 1;
             }
             Err(Error::Unsupported(u)) if u.feature == Feature::RasterOrderGroups => {
@@ -203,24 +174,24 @@ fn a_raster_order_group_on_an_input_dead_after_specialization_takes_no_interlock
         let live =
             dev.compile_render_pipeline(&specialized(&vs, &fs, entry, colors, true), &budget);
         match (interlock, live) {
-            (true, Ok(p)) => {
-                assert!(interlocks(fragment(&p)), "{what}: no interlock");
-                validate(&p, dev, &what);
-            }
-            // Neither ordered fetch form: the group orders the color read alone, which is ordered
-            // between draws there.
-            (false, Ok(p)) if unordered(dev) => {
+            // Fetch ordered between draws alone: a group on a color read orders that read alone,
+            // which is ordered between draws.
+            (_, Ok(p)) if *entry != "dfr_buffer" => {
                 assert!(!interlocks(fragment(&p)), "{what}: interlocked");
-                assert_eq!(p.graphics.input_attachments.len(), 1, "{what}");
+                assert_eq!(fetched_colors(&p), [0], "{what}");
                 let noted = (p.stages.iter()).any(|m| {
                     m.precision_notes
                         .contains(&PrecisionNote::UnorderedFetchWithinDraw)
                 });
                 assert!(noted, "{what}: not noted");
-                validate(&p, dev, &what);
+                check_stages(&p, dev, &what);
             }
-            // What the device lacks: the interlock, or a fetch form for a color read.
-            (false, Err(Error::Unsupported(_))) => {}
+            (true, Ok(p)) => {
+                assert!(interlocks(fragment(&p)), "{what}: no interlock");
+                check_stages(&p, dev, &what);
+            }
+            // What the device lacks: the interlock.
+            (false, Err(Error::Unsupported(u))) if u.feature == Feature::RasterOrderGroups => {}
             (_, other) => panic!("{what}: {:?}", other.map(|_| ())),
         }
     }
@@ -238,9 +209,10 @@ fn a_raster_order_group_on_an_input_dead_after_specialization_takes_no_interlock
 /// color 1 in the pipeline, the dead read compiles.
 #[test]
 fn a_color_input_without_an_attachment_is_refused_dead_or_live() {
-    let (Some(vs), Some(fs)) = (fixture("color_groups"), fixture("dfk_dead_rog")) else {
-        return;
-    };
+    let (vs, fs) = (
+        engine_fixture("color_groups"),
+        engine_fixture("dfk_dead_rog"),
+    );
     let budget = Budget::standard();
     let mut misses = BTreeMap::<String, Vec<String>>::new();
     for stem in ["lavapipe", "moltenvk-m3"] {
@@ -276,9 +248,8 @@ fn a_color_input_without_an_attachment_is_refused_dead_or_live() {
         let p = dev
             .compile_render_pipeline(&d, &budget)
             .unwrap_or_else(|e| panic!("dfr_lacks dead with color 1 on {stem}: {e}"));
-        assert!(p.graphics.input_attachments.is_empty(), "{stem}");
-        assert!(p.graphics.storage_attachments.is_empty(), "{stem}");
-        validate(&p, &dev, stem);
+        assert!(fetched_colors(&p).is_empty(), "{stem}");
+        check_stages(&p, &dev, stem);
     }
     for (kind, whats) in &misses {
         eprintln!("{}: {kind} (first: {})", whats.len(), whats[0]);

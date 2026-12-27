@@ -17,16 +17,14 @@
 //! `uv` center perspective, `k` center without perspective, `h` centroid, `id` flat, `d` and `v`
 //! center, `a` sample).
 //!
-//! The module is our own: `xcrun metal -S -emit-llvm` of the MSL in [`MODULE`]'s comment,
-//! written with opaque pointers and without its alias metadata. `llvm-as` assembles it; a
-//! missing tool skips visibly. No GPU is used.
+//! The module is our own: `xcrun metal -S -emit-llvm` of the MSL in [`MODULE`]'s comment, written
+//! with opaque pointers and without its alias metadata. `llvm-as` assembles it. No GPU is used.
 
+use crate::pipeline::testing::{check_stages, device};
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use crate::budget::Budget;
 use crate::cache::VariantKey;
-use crate::device::{Device, DeviceDescription, DevicePolicy};
 use crate::error::{DescriptorError, Error, RuntimeInput};
 use crate::library::Library;
 use crate::metal::{PixelFormat, VertexFormat, VertexStepFunction};
@@ -37,9 +35,7 @@ use crate::pipeline::descriptor::{
 use crate::pipeline::lower_inputs::{LoweringInputs, VertexFetch};
 use crate::pipeline::stage_io::{Interpolation, IoRole};
 use crate::pipeline::sym::VaryingKey;
-use crate::pipeline::testing::AssembleError;
-use crate::pipeline::{RenderPipeline, StageEntries};
-use crate::spirv::testing::check_words_valid;
+use crate::pipeline::StageEntries;
 
 /// The module, from
 ///
@@ -169,24 +165,8 @@ attributes #2 = { nounwind willreturn memory(none) }
 !45 = !{!"Metal", i32 3, i32 1, i32 0}
 "#;
 
-fn module() -> Option<Vec<u8>> {
-    match metal2vulkan_devtools::llvm_assemble_text(MODULE) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the module: {why}"),
-    }
-}
-
-fn device(stem: &str) -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let description = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::new(description, DevicePolicy::default()).expect("device")
+fn module() -> Vec<u8> {
+    metal2vulkan_devtools::llvm_assemble_text(MODULE)
 }
 
 fn function(bc: &[u8], name: &str) -> FunctionDescriptor {
@@ -225,14 +205,6 @@ fn keys(names: &[&str]) -> BTreeSet<VaryingKey> {
         .collect()
 }
 
-/// Every stage of `p` passes L3 on `dev`.
-fn valid(p: &RenderPipeline, dev: &Device, what: &str) {
-    for m in &p.stages {
-        check_words_valid(&m.spirv, &p.requirements, dev.profile())
-            .unwrap_or_else(|e| panic!("{what} {:?}: L3: {e}", m.stage));
-    }
-}
-
 /// Whether the key flow's vertex inputs fetch attribute 0 in fixed function.
 fn fixed_function(inputs: &LoweringInputs) -> bool {
     inputs
@@ -249,15 +221,14 @@ fn fixed_function(inputs: &LoweringInputs) -> bool {
 /// them flat, where its key and the compiled pipeline's agree. A fixed-function attribute
 /// stepped per instance or at a constant step is in the vertex function's key exactly where it
 /// makes a varying alike; a pulled one is not, because its element index is already a constant in
-/// the shader. So the key moves with the device: the constant step is a fixed-function binding on
-/// `nvidia-rtx5080-laptop` and `amd-780m-radv` and pulled on `lavapipe` and `moltenvk-m3`, and the
-/// varyings written alike are the same set either way.
+/// the shader. `moltenvk-m3` pulls the constant step's attribute (a stride of 0 breaks the
+/// portability subset's stride rule), where every other cell fetches it in fixed function; every
+/// cell makes its key and pipeline, and is compiled and linked.
 #[test]
 fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex() {
-    let Some(bc) = module() else {
-        return;
-    };
+    let bc = module();
     let budget = Budget::standard();
+    let mut pulled = Vec::new();
     for stem in [
         "nvidia-rtx5080-laptop",
         "amd-780m-radv",
@@ -274,10 +245,26 @@ fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex()
             let what = format!("{stem} {step:?} at {samples}");
             let stepped = step != VertexStepFunction::PerVertex;
             let d = pipeline(&bc, step, samples);
-            let k = dev
-                .render_variant_key(&d, &VariantKey::new(), &budget, &StageEntries::new())
-                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let k =
+                match dev.render_variant_key(&d, &VariantKey::new(), &budget, &StageEntries::new())
+                {
+                    Ok(k) => k,
+                    Err(e) => panic!("{what}: {e}"),
+                };
             let vertex_inputs = k.vertex_inputs.clone().expect("vertex inputs");
+            if !fixed_function(&vertex_inputs) {
+                pulled.push(what.clone());
+                assert!(
+                    matches!(
+                        vertex_inputs
+                            .vertex_fetch
+                            .as_ref()
+                            .and_then(|p| p.attributes.get(&0)),
+                        Some(VertexFetch::Pulled { .. })
+                    ),
+                    "{what}"
+                );
+            }
             // A constant step makes an attribute alike at every vertex as a per-instance step
             // does, so both are listed where the device fetches them in fixed function.
             let instanced = stepped && fixed_function(&vertex_inputs);
@@ -343,7 +330,7 @@ fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex()
                 .compile_render_variant(&d, &VariantKey::new(), &budget)
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(pipe.key, k.pipeline, "{what}");
-            valid(&pipe, &dev, &what);
+            check_stages(&pipe, &dev, &what);
 
             // The stages compiled on their own link as the pipeline.
             let mut separate = d.clone();
@@ -369,6 +356,10 @@ fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex()
             }
         }
     }
+    assert_eq!(
+        pulled,
+        ["moltenvk-m3 Constant at 1", "moltenvk-m3 Constant at 4"]
+    );
 }
 
 /// A fragment function compiled to read flat a varying its pipeline's vertex function does not
@@ -376,9 +367,7 @@ fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex()
 /// never a wrong read. One compiled to read fewer of them flat links.
 #[test]
 fn a_fragment_compiled_for_another_vertex_function_is_refused() {
-    let Some(bc) = module() else {
-        return;
-    };
+    let bc = module();
     let budget = Budget::standard();
     let dev = device("nvidia-rtx5080-laptop");
     let reader = function(&bc, "flt_fragment");

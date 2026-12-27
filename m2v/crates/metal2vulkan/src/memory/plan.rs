@@ -5,12 +5,10 @@
 //!
 //! - **Representations**: the [`Repr`] of every pointer value, which `select` demotes it to. A
 //!   buffer pointer is wide exactly when one of its roots is in the root component of `Dynamic`
-//!   (`super::roots::wide_roots`), so a pointer and its operands share one width. On a profile with
-//!   device addresses (Profile A), a buffer slot root whose pointer escapes (stored as a value, or
-//!   `ptrtoint`) joins that component: its address may come back as a loaded pointer, and a wide
-//!   pointer's guest address is exact. On Profile F it stays static, and its stored or converted
-//!   address is `SlotGuestBase` plus its displacement. Such a slot's window is `Whole` when its own
-//!   accesses give none.
+//!   (`super::roots::wide_roots`), so a pointer and its operands share one width. A buffer slot
+//!   root whose pointer escapes (stored as a value, or `ptrtoint`) stays static, and its stored or
+//!   converted address is `SlotGuestBase` plus its displacement. Such a slot's window is `Whole`
+//!   when its own accesses give none.
 //! - **Slots**: every buffer or argument-buffer parameter an instruction reaches, and every
 //!   accessed element of a buffer table (an `array_ref` of buffers), with its access set, its
 //!   proven [`Window`], and whether it needs its guest base (`PushField::SlotGuestBase`:
@@ -33,38 +31,33 @@
 //!   lowered representation, an open one a buffer pointer as its 8-byte guest address.
 //! - **Constant globals**: a closed, type-consistent constant is a `Private` variable with its
 //!   initializer, unless its type would take the function's typed objects past
-//!   `alloca::MAX_UNSHARED`; any other one is placed in the **constant blob**, the byte image the
-//!   artifact carries (`WriteSource::ConstantBlob`).
-//! - **Needs**: dynamic roots, the handle classes that need the handle table, and whether a guest
-//!   base is needed.
+//!   `alloca::MAX_UNSHARED`; any other one is placed in the **constant blob**, a `Private` array of
+//!   the module (`memory::blob`).
 //!
-//! Profile F (`BufferAccess::Floor`) has no device addresses, so a dereference of a pointer whose
-//! root set contains `Dynamic` is refused here, naming what the profile lacks of Profile A's
-//! `bufferDeviceAddress` and `shaderInt64`. Every other refusal of a represented construct belongs
-//! to the family that lowers it.
+//! Every refusal of a represented construct belongs to the family that lowers it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::abi_index::AbiIndex;
+use super::alloca::{self, Strides};
 use super::provenance::{
     self, grow, imageblock_cell, twos, CellFacts, Class, ConstForm, Extent, HandleClass,
     OffsetRange, PrivForm, Provenance, Repr, Root, RootSetId, RootSets, RootUse, Shape,
     ALIGN_LOG_CAP,
 };
 use super::window;
-use crate::air::abi::{AbiInt, Access, ImageblockKind, ParamRole};
+use crate::air::abi::{self, AbiInt, ImageblockArg, ImageblockKind, ParamRole};
 use crate::air::ir::{
-    AddrSpace, Const, ConstId, GlobalId, InstId, InstKind, Type, TypeId, TypeLayouts, Value,
-    ValueId, ValueIndex,
+    AddrSpace, Const, ConstId, Global, GlobalId, InstId, InstKind, Type, TypeId, TypeLayouts,
+    Value, ValueId, ValueIndex,
 };
 use crate::air::Entry;
 use crate::budget::{tree_bytes, vec_bytes, Meter};
-use crate::device::profile::BufferAccess;
 use crate::device::DeviceProfile;
-use crate::error::{Error, Feature, InternalError, InternalKind, Limit, LowerFamily, Unsupported};
+use crate::error::{invariant, AccessCause, Error, Feature, ImageblockCause, Limit, Unsupported};
 use crate::pipeline::interface::{AccessSet, Window};
-use crate::pipeline::sym::{SlotClass, SlotRef};
+use crate::pipeline::sym::{SlotClass, SlotRef, Stage};
 
 /// One buffer slot the entry reaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,18 +69,12 @@ pub struct SlotPlan {
     /// the table's argument-table range. `None` for a buffer parameter.
     pub element: Option<u32>,
     pub space: AddrSpace,
-    /// The ABI's declared access.
-    pub declared: Access,
-    /// `air.arg_type_size`, when stated.
-    pub arg_size: Option<u32>,
-    /// `air.buffer_size` (a sized pointee), when stated.
-    pub buffer_size: Option<u32>,
     /// An argument buffer (`air.indirect_buffer`).
     pub argument_buffer: bool,
     /// What the function's accesses do (an atomic reads and writes).
     pub access: AccessSet,
-    /// What the function's accesses through a dynamic root may do to the slot: on a profile with
-    /// device addresses, a slot whose address escapes may come back as a loaded or converted
+    /// What the function's accesses through a dynamic root may do to the slot: a slot whose
+    /// address escapes may come back as a loaded or converted
     /// pointer, which every access of the dynamic root may be. It writes where some such access
     /// writes, and reads where some reads or writes: a store through a device address merges its
     /// partial words with two atomics, which read the word they modify, and whether one does is
@@ -100,6 +87,14 @@ pub struct SlotPlan {
     pub window: Option<Window>,
     /// The slot's guest base address is observed.
     pub guest_base: bool,
+    /// The function may keep the slot's address past its run: a pointer into the slot, or into the
+    /// buffer table it is an element of, becomes an integer, is stored into memory that is not
+    /// followed or is an atomic's value, or goes to an operation that records it or may
+    /// ([`RootUse::escapes`], [`RootUse::handed`]). A pointer the function only accesses memory
+    /// through, compares, or holds in a private cell and loads back is not kept; where one that may
+    /// be any of several is kept, each of them is. No lowering reads it, and no artifact holds it
+    /// (`Device::kept_buffer_addresses`).
+    pub kept: bool,
 }
 
 /// An object in an arena.
@@ -150,11 +145,18 @@ pub struct ArenaLayout {
     pub dynamic: Vec<DynamicRegion>,
     /// The threadgroup arena's imageblock, last.
     pub imageblock: Option<ImageblockRegion>,
+    /// Why the threadgroup arena has no imageblock where the entry's imageblock parameters give
+    /// it none: the cause a use of the imageblock refuses with (`lower::access::imageblock`).
+    pub imageblock_refused: Option<ImageblockCause>,
     /// The arena keeps its first word ([`NULL_WORD`] bytes) for the null pointer: no object lies
     /// at offset 0, so a pointer into it that may be null is null at offset 0, the value zero
     /// bytes hold. The private arena keeps it when some pointer into it may be null
     /// (`lower::access::local`).
     pub null_word: bool,
+    /// The private arena lives in device memory the runtime owns, one slot a thread
+    /// (`RuntimeFact::PrivateArena`), not in the driver's scratch: a kernel's private memory past
+    /// the floor ([`Planner::private_memory`]).
+    pub device: bool,
 }
 
 impl ArenaLayout {
@@ -276,14 +278,31 @@ pub struct SharedPlan {
     pub global: GlobalId,
     pub ty: TypeId,
     /// The variable's bytes of workgroup memory, an upper bound
-    /// ([`super::alloca::TypedTy::held_bytes`] rounded up to 16).
+    /// ([`super::alloca::TypedTy::held_bytes`] rounded up to 16), its sink leaf included.
     pub bytes: u64,
+    /// The flat form of an object some access indexes at an offset that is not one constant
+    /// (`RootUse::indexed`): its type a nest of arrays over one scalar or vector leaf, declared as
+    /// `leaves + 1` leaves, the last the sink (`lower::access::local`).
+    pub flat: Option<FlatShared>,
 }
 
-/// Where a program-scope constant lives.
+/// A typed threadgroup object declared flat ([`SharedPlan::flat`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FlatShared {
+    /// The leaf: the scalar or vector type the nest of arrays holds.
+    pub leaf: TypeId,
+    /// The object's leaves: the product of its arrays' lengths.
+    pub leaves: u32,
+    /// The leaf's size in Metal's layout, a power of two.
+    pub leaf_bytes: u32,
+}
+
+/// Where a program-scope constant, or a thread-local global, lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConstGlobalForm {
-    /// A `Private` variable with its constant initializer, accessed by typed access chains.
+    /// A `Private` variable with its initializer, accessed by typed access chains: a constant's,
+    /// which nothing writes, or a thread-local global's (`Global::thread_local`), which each
+    /// thread holds and writes as its own, from the initializer, as Metal runs it.
     Private,
     /// At `offset` in the constant blob.
     Blob { offset: u64 },
@@ -301,15 +320,18 @@ pub struct ConstGlobalPlan {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConstantBlob {
     pub bytes: Arc<[u8]>,
+    /// The pipeline holds the bytes, a multiple of 16 of them, in memory the function reads at a
+    /// pushed address, not the module (`memory::blob`, `Planner::const_globals`).
+    pub device: bool,
 }
 
-/// What the function needs from the binder and the device.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MemNeeds {
-    /// Some buffer pointer may have a dynamic root (a resident-set lookup).
-    pub dynamic_roots: bool,
-    /// The classes of handles loaded from memory, which need the handle table.
-    pub handle_table: Option<Vec<HandleClass>>,
+/// The program-scope constants placed ([`Planner::place_consts`]): each one's form, and the
+/// initializer, type and offset of each in the blob, `len` bytes long.
+#[derive(Default)]
+struct PlacedConsts {
+    globals: Vec<ConstGlobalPlan>,
+    blob: Vec<(ConstId, TypeId, usize)>,
+    len: usize,
 }
 
 /// The memory plan of one entry.
@@ -327,10 +349,13 @@ pub struct MemoryPlan {
     /// The offset range of every pointer value and the base-2 logarithm of the alignment its
     /// offset is known to have (`PtrFact::align`), sorted by value.
     pub offsets: Vec<(ValueId, OffsetRange, u8)>,
-    /// The device and constant pointer values whose offset is a constant plus one dynamic
-    /// multiple of a stride (`Shape::Strided`: one dynamic element index), with that base and
-    /// stride, sorted by value.
-    pub strided: Vec<(ValueId, i64, u64)>,
+    /// The device and constant pointer values whose offset is a constant plus a dynamic multiple of
+    /// each of some strides (`Shape::Strided`: one dynamic index a nested array level), with that
+    /// base and those strides, sorted by value.
+    pub strided: Vec<(ValueId, i64, Strides)>,
+    /// The offset shape of every pointer value into a typed object, sorted by value: what typed
+    /// the object's accesses, and so what each access's chain is made of.
+    pub shapes: Vec<(ValueId, alloca::Shape)>,
     /// The root set of every pointer value, sorted by value (a representation names it only for
     /// buffer pointers and handles).
     pub root_sets: Vec<(ValueId, RootSetId)>,
@@ -351,9 +376,12 @@ pub struct MemoryPlan {
     pub typed_allocas: Vec<AllocaPlan>,
     /// The bytes of private memory a thread holds where a driver backs it with scratch memory,
     /// which selection holds to the device's Function storage: the private arena (its pointers
-    /// merge, escape, or reinterpret its bytes), and each typed alloca (a recursion's call stacks
+    /// merge, escape, or reinterpret its bytes) unless it lives in device memory
+    /// ([`ArenaLayout::device`]), and each typed alloca (a recursion's call stacks
     /// among them) and each constant held as a `Private` variable that some access indexes at run
-    /// time, each at its allocation size. An object reached only at constant offsets counts
+    /// time, each at its allocation size, and the constant blob where it is the module's
+    /// `Private` words (`memory::blob`) and some access reaches it at an offset only the run
+    /// knows, at their size. An object reached only at constant offsets counts
     /// nothing: a driver holds its parts in registers. Nothing is shared between objects whose
     /// lives do not overlap, so the sum is conservative.
     pub private_bytes: u64,
@@ -362,7 +390,6 @@ pub struct MemoryPlan {
     /// ([`MemoryPlan::const_global`]).
     pub const_index: Vec<(GlobalId, u32)>,
     pub blob: Option<ConstantBlob>,
-    pub needs: MemNeeds,
     /// Which allocas forward the pointers stored into them (pointer cells).
     pub cells: CellFacts,
     /// The GEPs into array fields, sorted, each with its extent (`provenance::array_geps`):
@@ -480,9 +507,9 @@ impl MemoryPlan {
         1 << base.min(self.offset_twos(v))
     }
 
-    /// `(base, stride)` when the offset of device or constant pointer value `v` is `base + k ·
-    /// stride` for one dynamic element index `k` (`Shape::Strided`); `None` for any other shape.
-    pub fn strided(&self, v: Value) -> Option<(i64, u64)> {
+    /// `(base, strides)` when the offset of device or constant pointer value `v` is `base` plus a
+    /// dynamic multiple of each stride (`Shape::Strided`); `None` for any other shape.
+    pub fn strided(&self, v: Value) -> Option<(i64, Strides)> {
         let id = self.values.id(v)?;
         let at = self
             .strided
@@ -490,7 +517,14 @@ impl MemoryPlan {
             .ok()?;
         self.strided
             .get(at)
-            .map(|(_, base, stride)| (*base, *stride))
+            .map(|(_, base, strides)| (*base, *strides))
+    }
+
+    /// The offset shape of pointer value `v` into a typed object; `None` for any other value.
+    pub fn shape(&self, v: Value) -> Option<alloca::Shape> {
+        let id = self.values.id(v)?;
+        let at = self.shapes.binary_search_by_key(&id, |(v, _)| *v).ok()?;
+        self.shapes.get(at).map(|(_, shape)| *shape)
     }
 
     /// The roots pointer value `v` may point into.
@@ -543,7 +577,8 @@ impl MemoryPlan {
     pub fn retained_bytes(&self) -> usize {
         self.repr.capacity() * std::mem::size_of::<Option<Repr>>()
             + self.offsets.capacity() * std::mem::size_of::<(ValueId, OffsetRange, u8)>()
-            + self.strided.capacity() * std::mem::size_of::<(ValueId, i64, u64)>()
+            + self.strided.capacity() * std::mem::size_of::<(ValueId, i64, Strides)>()
+            + self.shapes.capacity() * std::mem::size_of::<(ValueId, alloca::Shape)>()
             + self.root_sets.capacity() * std::mem::size_of::<(ValueId, RootSetId)>()
             + self.sets.retained_bytes()
             + self.slots.capacity() * std::mem::size_of::<SlotPlan>()
@@ -585,31 +620,20 @@ impl MemoryPlan {
     }
 }
 
-fn invariant(detail: &str) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
-}
-
-fn not_lowered() -> Error {
-    Unsupported::not_implemented(Feature::Lowering(LowerFamily::Access)).into()
+/// The access family's refusal of the structure `cause` names.
+fn not_lowered(cause: AccessCause) -> Error {
+    Unsupported::access(cause).into()
 }
 
 fn too_large() -> Error {
     Unsupported::not_representable(Feature::ThreadgroupMemorySize).into()
 }
 
-/// The class of a handle-array parameter when `roots` is exactly that parameter.
-fn handle_array_root(abi: &AbiIndex, roots: &[Root]) -> Option<HandleClass> {
-    match roots {
-        [Root::Param(p)] => abi.handle_array(*p),
-        _ => None,
-    }
-}
-
 /// Each slot's root with its index ([`MemoryPlan::slot_roots`]), sorted by root: of equal roots
 /// the first slot is kept, which a scan of the slots would find. One work unit per slot.
 fn slot_roots(slots: &[SlotPlan], m: &mut Meter) -> Result<Vec<(Root, u32)>, Error> {
     let mut out = Vec::new();
-    m.reserve(&mut out, slots.len())?;
+    m.reserve_exact(&mut out, slots.len())?;
     for (i, s) in slots.iter().enumerate() {
         m.tick(1)?;
         let root = match s.element {
@@ -634,7 +658,7 @@ fn const_index(
     m: &mut Meter,
 ) -> Result<Vec<(GlobalId, u32)>, Error> {
     let mut out = Vec::new();
-    m.reserve(&mut out, const_globals.len())?;
+    m.reserve_exact(&mut out, const_globals.len())?;
     for (i, c) in const_globals.iter().enumerate() {
         m.tick(1)?;
         let i = u32::try_from(i).map_err(|_| invariant("more constants than u32"))?;
@@ -673,6 +697,17 @@ fn round_up(value: u64, align: u64) -> Option<u64> {
     value.checked_next_multiple_of(align)
 }
 
+/// The pipeline stage of an AIR entry point.
+pub fn stage_of(e: &Entry) -> Stage {
+    match e.ep.stage {
+        abi::Stage::Kernel { .. } => Stage::Kernel,
+        abi::Stage::Vertex { .. } => Stage::Vertex,
+        abi::Stage::Fragment { .. } => Stage::Fragment,
+        abi::Stage::Object { .. } => Stage::Object,
+        abi::Stage::Mesh { .. } => Stage::Mesh,
+    }
+}
+
 /// Analyze the memory of `e` for profile `p`.
 ///
 /// Every table the analysis builds is charged to the ledger before it is reserved. The working
@@ -688,21 +723,21 @@ pub fn analyze_memory(e: &Entry, p: &DeviceProfile, m: &mut Meter) -> Result<Mem
     Ok(plan)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the memory analyses this thread has run.
+    pub(crate) static ANALYSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn analyze(e: &Entry, p: &DeviceProfile, m: &mut Meter) -> Result<MemoryPlan, Error> {
+    #[cfg(test)]
+    ANALYSES.set(ANALYSES.get() + 1);
     let layouts = TypeLayouts::new(&e.layout, e.module.types(), m)?;
     let prov = provenance::analyze(e, &layouts, m)?;
-    if let (Some((b, id)), BufferAccess::Floor) = (prov.dynamic_deref, p.fields().buffer_access) {
-        let err: Error =
-            Unsupported::needs_any_of(Feature::DereferenceLoadedPointer, vec![p.addressed_needs()])
-                .into();
-        return Err(provenance::located(err, e, b, id));
-    }
-    let addressed = p.fields().buffer_access == BufferAccess::Addressed;
     Planner {
         e,
         layouts,
         prov,
-        addressed,
         p,
     }
     .plan(m)
@@ -712,9 +747,9 @@ fn analyze(e: &Entry, p: &DeviceProfile, m: &mut Meter) -> Result<MemoryPlan, Er
 struct Reprs {
     repr: Vec<Option<Repr>>,
     offsets: Vec<(ValueId, OffsetRange, u8)>,
-    strided: Vec<(ValueId, i64, u64)>,
+    strided: Vec<(ValueId, i64, Strides)>,
+    shapes: Vec<(ValueId, alloca::Shape)>,
     root_sets: Vec<(ValueId, RootSetId)>,
-    handle_table: Option<Vec<HandleClass>>,
 }
 
 /// How a typed object would hold a type ([`Planner::fit`]).
@@ -733,8 +768,6 @@ struct Planner<'a> {
     /// Moved into the plan: the access leaves read GEP strides and store sizes from it.
     layouts: TypeLayouts,
     prov: Provenance,
-    /// The profile reaches memory by device address (Profile A): escaping roots are wide.
-    addressed: bool,
     /// The profile, whose held forms decide which allocas a typed object can hold.
     p: &'a DeviceProfile,
 }
@@ -766,11 +799,11 @@ impl Planner<'_> {
     }
 
     /// What the accesses through the dynamic root may do to a buffer slot whose root has uses
-    /// `u` ([`SlotPlan::wide`]): on a profile with device addresses, an escaping slot is in the
-    /// dynamic root's reach, so it is written where the dynamic root is written, and read where it
-    /// is read or written (a store through a device address may merge).
+    /// `u` ([`SlotPlan::wide`]): an escaping slot is in the dynamic root's reach, so it is written
+    /// where the dynamic root is written, and read where it is read or written (a store through a
+    /// device address may merge).
     fn wide_access(&self, u: &RootUse) -> AccessSet {
-        if !(self.addressed && u.escapes) {
+        if !u.escapes {
             return AccessSet::UNUSED;
         }
         let d = self.uses(Root::Dynamic);
@@ -786,19 +819,26 @@ impl Planner<'_> {
         let slots = self.slots(dynamic, m)?;
         // The unshared type size the function's typed objects may still declare.
         let mut room = super::alloca::MAX_UNSHARED;
-        let (const_globals, blob) = self.const_globals(&mut room, m)?;
+        let wide_roots = self.wide_roots(dynamic, m)?;
+        let (const_globals, blob, const_bytes) = self.const_globals(&wide_roots, &mut room, m)?;
         let tg_arena = self.threadgroup_arena(&[], m)?;
-        let (priv_arena, typed_allocas, fragment_values) = self.allocas(&mut room, m)?;
+        let (priv_arena, typed_allocas, fragment_values, private_bytes) =
+            self.private_memory(&mut room, const_bytes, m)?;
         let tg_metal_static = tg_arena.static_size;
         let (tg_arena, typed_shared) = self.typed_threadgroup(tg_arena, &mut room, m)?;
-        let private_bytes = self.private_bytes(&priv_arena, &typed_allocas, &const_globals, m)?;
         let Reprs {
             repr,
             offsets,
             strided,
+            shapes,
             root_sets,
-            handle_table,
-        } = self.reprs(&const_globals, &typed_allocas, &typed_shared, dynamic, m)?;
+        } = self.reprs(
+            &const_globals,
+            &typed_allocas,
+            &typed_shared,
+            &wide_roots,
+            m,
+        )?;
         let slot_roots = slot_roots(&slots, m)?;
         let const_index = const_index(&const_globals, m)?;
         let Planner { prov, layouts, .. } = self;
@@ -809,6 +849,7 @@ impl Planner<'_> {
             sets: prov.sets.into_table(),
             offsets,
             strided,
+            shapes,
             root_sets,
             slots,
             slot_roots,
@@ -821,10 +862,6 @@ impl Planner<'_> {
             const_globals,
             const_index,
             blob,
-            needs: MemNeeds {
-                dynamic_roots: dynamic,
-                handle_table,
-            },
             cells: prov.cells,
             abi: prov.abi,
             array_geps: prov.array_geps,
@@ -833,19 +870,49 @@ impl Planner<'_> {
         })
     }
 
+    /// The private arena, the typed allocas, the `<64 x T>` instructions that are fragments
+    /// ([`Planner::allocas`]) and the private bytes ([`Planner::private_bytes`]). Under the
+    /// identity domains, whose consumer supplies the memory (`PushField::PrivateArenaAddress`), a
+    /// kernel without a call stack whose private bytes pass the floor every device holds
+    /// (`device::function_storage::FLOOR`) keeps its private memory in device memory instead: every
+    /// alloca an access indexes at run time goes in the arena, which lives in the runtime's memory
+    /// ([`ArenaLayout::device`]) and leaves the private bytes. The kernel's own bytes decide, never
+    /// a device fact; the bytes left are held to the floor as before.
+    fn private_memory(
+        &self,
+        room: &mut u64,
+        const_bytes: u64,
+        m: &mut Meter,
+    ) -> Result<(ArenaLayout, Vec<AllocaPlan>, Vec<InstId>, u64), Error> {
+        let start = *room;
+        let (arena, typed, values) = self.allocas(room, false, m)?;
+        let bytes = self.private_bytes(&arena, &typed, const_bytes, m)?;
+        let kernel = stage_of(self.e) == Stage::Kernel;
+        let floor = crate::device::function_storage::FLOOR;
+        if !kernel || self.e.call_stack.is_some() || bytes <= floor {
+            return Ok((arena, typed, values, bytes));
+        }
+        *room = start;
+        let (mut arena, typed, values) = self.allocas(room, true, m)?;
+        arena.device = true;
+        let bytes = self.private_bytes(&arena, &typed, const_bytes, m)?;
+        Ok((arena, typed, values, bytes))
+    }
+
     /// The bytes of private memory a thread holds where a driver backs it with scratch memory
-    /// ([`MemoryPlan::private_bytes`]): the private arena's size, and the allocation size of each
-    /// typed alloca and each `Private` constant some access indexes at run time. An alloca that
-    /// holds simdgroup matrices as fragments holds each as its two elements
-    /// ([`super::fragment::bytes`]).
+    /// ([`MemoryPlan::private_bytes`]): the private arena's size where it is not in device memory,
+    /// the allocation size of each typed alloca some access indexes at run time, and the
+    /// constants' `const_bytes` ([`Planner::const_bytes`]). An alloca that holds simdgroup matrices
+    /// as fragments holds each as its two elements ([`super::fragment::bytes`]).
     fn private_bytes(
         &self,
         arena: &ArenaLayout,
         typed: &[AllocaPlan],
-        consts: &[ConstGlobalPlan],
+        const_bytes: u64,
         m: &mut Meter,
     ) -> Result<u64, Error> {
-        let mut bytes = arena.static_size;
+        let mut bytes = if arena.device { 0 } else { arena.static_size };
+        bytes = bytes.saturating_add(const_bytes);
         for a in typed
             .iter()
             .filter(|a| self.uses(Root::Alloca(a.inst)).indexed)
@@ -855,22 +922,53 @@ impl Planner<'_> {
             } else {
                 self.layouts.alloc_size(a.ty)
             };
-            let size = size.ok_or_else(not_lowered)?;
+            let size = size.ok_or_else(|| not_lowered(AccessCause::PrivateType))?;
             bytes = bytes.saturating_add(size.saturating_mul(a.count));
         }
-        let private = |c: &&ConstGlobalPlan| c.form == ConstGlobalForm::Private;
-        let indexed = |c: &&ConstGlobalPlan| self.uses(Root::Global(c.global)).indexed;
-        for c in consts.iter().filter(private).filter(indexed) {
+        Ok(bytes)
+    }
+
+    /// The allocation size of the `Private` constants of `placed` that `counted` takes.
+    fn private_consts(
+        &self,
+        placed: &PlacedConsts,
+        counted: impl Fn(GlobalId, &Global) -> bool,
+    ) -> Result<u64, Error> {
+        let mut bytes = 0u64;
+        for c in &placed.globals {
             let global = self
                 .e
                 .module
                 .global(c.global)
                 .ok_or_else(|| invariant("a constant global out of range"))?;
+            if c.form != ConstGlobalForm::Private || !counted(c.global, global) {
+                continue;
+            }
             let size = self
                 .layouts
                 .alloc_size(global.value_ty)
-                .ok_or_else(not_lowered)?;
+                .ok_or_else(|| not_lowered(AccessCause::GlobalVariable))?;
             bytes = bytes.saturating_add(size);
+        }
+        Ok(bytes)
+    }
+
+    /// The bytes of the constants `placed` a thread holds where a driver backs its private memory
+    /// with scratch memory: the allocation size of each `Private` constant some access indexes at
+    /// run time, and the size of the module's words of the blob, unless the pipeline holds it
+    /// (`device`), where some access reaches them at an offset only the run knows.
+    fn const_bytes(&self, placed: &PlacedConsts, device: bool) -> Result<u64, Error> {
+        let indexed = |g: GlobalId, _: &Global| self.uses(Root::Global(g)).indexed;
+        let mut bytes = self.private_consts(placed, indexed)?;
+        // A blob offset only the run knows: an index, or a pointer that merges with another
+        // root's or is read back from a cell.
+        let run_time = |c: &ConstGlobalPlan| {
+            let u = self.uses(Root::Global(c.global));
+            u.indexed || u.merged || u.stored
+        };
+        let in_blob = |c: &&ConstGlobalPlan| matches!(c.form, ConstGlobalForm::Blob { .. });
+        if !device && placed.globals.iter().filter(in_blob).any(run_time) {
+            bytes = bytes.saturating_add(super::blob::padded(placed.len as u64));
         }
         Ok(bytes)
     }
@@ -927,26 +1025,6 @@ impl Planner<'_> {
         result.map(|()| out)
     }
 
-    /// Every buffer slot root (a parameter or a buffer-table element) whose pointer escapes,
-    /// paired with the dynamic root: the sets that join it to the dynamic component, on a profile
-    /// with device addresses only (Profile F has no root entries; its escaping roots stay static).
-    /// A constant global's address has no guest address to escape as (the blob is no resident
-    /// allocation), so it stays out and its stored pointer is refused. A working table charged to
-    /// the ledger.
-    fn escaping_roots(&self, m: &mut Meter) -> Result<Vec<[Root; 2]>, Error> {
-        let mut out = Vec::new();
-        if !self.addressed {
-            return Ok(out);
-        }
-        for (r, u) in &self.prov.uses {
-            if u.escapes && matches!(r, Root::Param(_) | Root::BufferElement { .. }) {
-                grow(&mut out, 1, m)?;
-                out.push([*r, Root::Dynamic]);
-            }
-        }
-        Ok(out)
-    }
-
     /// Whether some buffer (device or constant space, byte class) pointer has a dynamic root
     /// (a set is sorted, so each is one search).
     fn any_dynamic_buffer_root(&self) -> bool {
@@ -955,7 +1033,7 @@ impl Planner<'_> {
     }
 
     fn slots(&self, dynamic: bool, m: &mut Meter) -> Result<Vec<SlotPlan>, Error> {
-        let stage = super::static_root::stage_of(self.e);
+        let stage = stage_of(self.e);
         let mut slots = Vec::new();
         for b in &self.e.ep.params {
             let (arg, argument_buffer) = match &b.role {
@@ -970,10 +1048,29 @@ impl Planner<'_> {
             if !matches!(arg.space, AddrSpace::Device | AddrSpace::Constant) {
                 return Err(invariant("a buffer role outside device and constant space"));
             }
-            let slot = |index: u32| SlotRef {
-                stage,
-                class: SlotClass::Buffer,
-                index,
+            // The parameter's own use: a buffer table's for each of its elements, whose pointers
+            // a table that leaves the function takes along.
+            let table = u;
+            let keeps = |u: &RootUse| u.escapes || u.handed;
+            let slot = |index, element, u: &RootUse, size| SlotPlan {
+                slot: SlotRef {
+                    stage,
+                    class: SlotClass::Buffer,
+                    index,
+                },
+                param: b.param,
+                element,
+                space: arg.space,
+                argument_buffer,
+                access: AccessSet {
+                    read: u.read,
+                    write: u.write,
+                },
+                wide: self.wide_access(u),
+                atomic: u.atomic,
+                window: escaped_window(window::window(u.extent, size, dynamic), u),
+                guest_base: u.escapes || u.cross_compare,
+                kept: keeps(u) || keeps(&table),
             };
             if self.prov.abi.buffer_table(b.param).is_some() {
                 // A buffer table: one slot per element an access reaches. The table itself is only
@@ -981,7 +1078,7 @@ impl Planner<'_> {
                 let (AbiInt::Const(first), AbiInt::Const(_)) =
                     (arg.location.index, arg.location.count)
                 else {
-                    return Err(not_lowered());
+                    return Err(not_lowered(AccessCause::UnfixedLocation));
                 };
                 let range = Root::BufferElement {
                     param: b.param,
@@ -997,53 +1094,24 @@ impl Planner<'_> {
                     if !eu.referenced {
                         continue;
                     }
-                    let index = first.checked_add(element).ok_or_else(not_lowered)?;
+                    let index = first
+                        .checked_add(element)
+                        .ok_or_else(|| not_lowered(AccessCause::OffsetWidth))?;
                     grow(&mut slots, 1, m)?;
-                    slots.push(SlotPlan {
-                        slot: slot(index),
-                        param: b.param,
-                        element: Some(element),
-                        space: arg.space,
-                        declared: arg.access,
-                        // The metadata's sizes describe the table argument, not its elements.
-                        arg_size: None,
-                        buffer_size: None,
-                        argument_buffer,
-                        access: AccessSet {
-                            read: eu.read,
-                            write: eu.write,
-                        },
-                        wide: self.wide_access(eu),
-                        atomic: eu.atomic,
-                        window: escaped_window(window::window(eu.extent, None, dynamic), eu),
-                        guest_base: eu.escapes || eu.cross_compare,
-                    });
+                    slots.push(slot(index, Some(element), eu, None));
                 }
                 continue;
             }
-            let (AbiInt::Const(index), AbiInt::Const(1)) = (arg.location.index, arg.location.count)
+            let (AbiInt::Const(index), AbiInt::Const(count)) =
+                (arg.location.index, arg.location.count)
             else {
-                return Err(not_lowered());
+                return Err(not_lowered(AccessCause::UnfixedLocation));
             };
+            if count != 1 {
+                return Err(not_lowered(AccessCause::BufferArray));
+            }
             grow(&mut slots, 1, m)?;
-            slots.push(SlotPlan {
-                slot: slot(index),
-                param: b.param,
-                element: None,
-                space: arg.space,
-                declared: arg.access,
-                arg_size: b.ty.size,
-                buffer_size: arg.buffer_size,
-                argument_buffer,
-                access: AccessSet {
-                    read: u.read,
-                    write: u.write,
-                },
-                wide: self.wide_access(&u),
-                atomic: u.atomic,
-                window: escaped_window(window::window(u.extent, arg.buffer_size, dynamic), &u),
-                guest_base: u.escapes || u.cross_compare,
-            });
+            slots.push(slot(index, None, &u, arg.buffer_size));
         }
         Ok(slots)
     }
@@ -1062,7 +1130,7 @@ impl Planner<'_> {
             if self.prov.abi.buffer_table(b.param).is_some()
                 && (u.escapes || u.merged || u.cross_compare)
             {
-                return Err(not_lowered());
+                return Err(not_lowered(AccessCause::ArgumentTable));
             }
             if let ParamRole::Threadgroup(arg) = &b.role {
                 let space = self
@@ -1075,7 +1143,7 @@ impl Planner<'_> {
                     })
                     .and_then(|&t| self.e.module.types().ptr_space(t));
                 if space == Some(AddrSpace::Thread) || arg.location.count != AbiInt::Const(1) {
-                    return Err(not_lowered());
+                    return Err(not_lowered(AccessCause::ArgumentTable));
                 }
             }
         }
@@ -1086,7 +1154,16 @@ impl Planner<'_> {
         self.e.static_samplers.iter().any(|(s, _)| *s == g)
     }
 
-    /// The form of every program-scope constant an instruction reaches, and the blob.
+    /// The form of every program-scope constant an instruction reaches, the blob, and the
+    /// constants' private bytes ([`Planner::const_bytes`]).
+    ///
+    /// Constants of 4 KiB or more together
+    /// ([`PIPELINE_BYTES`](super::blob::PIPELINE_BYTES)) are the pipeline's, all of them
+    /// ([`ConstantBlob::device`]): the blob then also holds each typed one, and none counts as
+    /// private memory. So no module holds a constant of that size, which a driver would store
+    /// element by element in each pipeline it makes. The function's own constants decide, never a
+    /// device fact. A blob that holds a wide root (`wide_roots`) is the pipeline's too, whatever
+    /// its size, and moves no other constant.
     ///
     /// The blob is shared with the artifact, so it is allocated once, at its final length, after
     /// every constant is placed. Placing checks every blob-form constant's initializer for every
@@ -1099,29 +1176,46 @@ impl Planner<'_> {
     /// and the writer's own charges can still meet the ledger cap after the blob is allocated.
     fn const_globals(
         &self,
+        wide_roots: &BTreeSet<Root>,
         room: &mut u64,
         m: &mut Meter,
-    ) -> Result<(Vec<ConstGlobalPlan>, Option<ConstantBlob>), Error> {
-        let mut out = Vec::new();
-        // Each blob-form constant's initializer, type, and offset, and the blob's length.
-        let mut placed: Vec<(ConstId, TypeId, usize)> = Vec::new();
-        let mut len = 0usize;
-        self.place_consts(room, &mut out, &mut placed, &mut len, m)?;
-        if placed.is_empty() {
-            return Ok((out, None));
+    ) -> Result<(Vec<ConstGlobalPlan>, Option<ConstantBlob>, u64), Error> {
+        let start = *room;
+        let mut placed = self.place_consts(room, false, m)?;
+        let shared = |_: GlobalId, global: &Global| !global.thread_local;
+        let module = (self.private_consts(&placed, shared)?)
+            .saturating_add(super::blob::padded(placed.len as u64));
+        let moved = module >= super::blob::PIPELINE_BYTES;
+        // A pointer that is either a constant or an address is that address: the constant has one
+        // where the pipeline holds it. It merges, so it is in the blob already.
+        let device = moved || wide_roots.iter().any(|r| matches!(r, Root::Global(_)));
+        if moved {
+            *room = start;
+            placed = self.place_consts(room, true, m)?;
         }
-        // One allocation of the `len` bytes placing charged: the iterator's length is exact.
+        let private = self.const_bytes(&placed, device)?;
+        let PlacedConsts { globals, blob, len } = placed;
+        if blob.is_empty() {
+            return Ok((globals, None, private));
+        }
+        // One allocation of the `len` bytes placing charged, padded to 16 where the pipeline holds
+        // them: the iterator's length is exact.
+        let len = if device {
+            len.next_multiple_of(16)
+        } else {
+            len
+        };
         let mut bytes: Arc<[u8]> = std::iter::repeat_n(0u8, len).collect();
-        let blob = Arc::get_mut(&mut bytes)
+        let written = Arc::get_mut(&mut bytes)
             .ok_or_else(|| invariant("the constant blob is shared before it is written"))?;
-        for &(init, ty, at) in &placed {
-            self.serialize(init, ty, blob, at, m)?;
+        for &(init, ty, at) in &blob {
+            self.serialize(init, ty, written, at, m)?;
         }
-        Ok((out, Some(ConstantBlob { bytes })))
+        Ok((globals, Some(ConstantBlob { bytes, device }), private))
     }
 
-    /// Decide the form of each program-scope constant into `out`, and place each blob-form one
-    /// at its offset in `placed`, `len` the blob's length so far.
+    /// Decide the form of each program-scope constant, and place each blob-form one at its
+    /// offset. With `moved`, each constant is in the blob but a thread's own object.
     ///
     /// Every blob-form constant's initializer is checked for the writer's refusals
     /// ([`Planner::blob_nodes`]) before any constant's bytes are charged, and only then are the
@@ -1132,11 +1226,10 @@ impl Planner<'_> {
     fn place_consts(
         &self,
         room: &mut u64,
-        out: &mut Vec<ConstGlobalPlan>,
-        placed: &mut Vec<(ConstId, TypeId, usize)>,
-        len: &mut usize,
+        moved: bool,
         m: &mut Meter,
-    ) -> Result<(), Error> {
+    ) -> Result<PlacedConsts, Error> {
+        let mut out = PlacedConsts::default();
         // Each placed constant's end in the blob and the nodes writing it visits; the working
         // list's bytes are released once it is charged.
         let mut costs: Vec<(usize, u64)> = Vec::new();
@@ -1156,11 +1249,11 @@ impl Planner<'_> {
                     // A thread-local global is each thread's own object (the reader reads one only
                     // in the thread space).
                     AddrSpace::Thread if global.thread_local => {}
-                    // No corpus row has device or other thread-space globals; memory has no model.
-                    _ => return Err(not_lowered()),
+                    // Memory has no model of a device or another thread-space global.
+                    _ => return Err(not_lowered(AccessCause::GlobalVariable)),
                 }
                 let Some(init) = global.init else {
-                    return Err(not_lowered());
+                    return Err(not_lowered(AccessCause::GlobalVariable));
                 };
                 // A pointer stored into a pointer cell is read back without its definitions,
                 // which the typed form's access chains are read from. A thread-local global's
@@ -1169,35 +1262,43 @@ impl Planner<'_> {
                 let closed = !u.merged && !u.escapes && !u.stored && !u.cross_compare && !shared;
                 // A type no typed object holds stays `Private`: selection refuses it, as before,
                 // which only sends a typed object past the room to the blob.
-                let private =
-                    closed && u.typed && self.fit(global.value_ty, room, m)? != Fit::OverRoom;
+                let moved = moved && !global.thread_local;
+                let private = closed
+                    && u.typed
+                    && !moved
+                    && self.fit(global.value_ty, room, m)? != Fit::OverRoom;
                 let form = if private {
                     ConstGlobalForm::Private
                 } else if global.thread_local {
                     // The blob is read-only and shared by every thread: no form for a thread's own
                     // object.
-                    return Err(not_lowered());
+                    return Err(not_lowered(AccessCause::GlobalVariable));
                 } else {
-                        let align = self.global_align(g, global.value_ty)?;
-                        let size = self
-                            .layouts
-                            .alloc_size(global.value_ty)
-                            .ok_or_else(not_lowered)?;
-                        let offset = round_up(*len as u64, align).ok_or_else(not_lowered)?;
-                        let end = offset.checked_add(size).ok_or_else(not_lowered)?;
-                        let end = usize::try_from(end).map_err(|_| not_lowered())?;
-                        // The initializer's refusals; its bytes and its writing's work are charged
-                        // once every initializer is checked.
-                        let nodes = self.blob_nodes(init, global.value_ty, m)?;
-                        let at = usize::try_from(offset).map_err(|_| not_lowered())?;
-                        grow(placed, 1, m)?;
-                        placed.push((init, global.value_ty, at));
-                        provenance::push_working(&mut costs, (end, nodes), &mut working, m)?;
-                        *len = end;
-                        ConstGlobalForm::Blob { offset }
-                    };
-                grow(out, 1, m)?;
-                out.push(ConstGlobalPlan { global: g, form });
+                    let align = self.global_align(g, global.value_ty)?;
+                    let size = self
+                        .layouts
+                        .alloc_size(global.value_ty)
+                        .ok_or_else(|| not_lowered(AccessCause::GlobalVariable))?;
+                    let offset = round_up(out.len as u64, align)
+                        .ok_or_else(|| not_lowered(AccessCause::OffsetWidth))?;
+                    let end = offset
+                        .checked_add(size)
+                        .ok_or_else(|| not_lowered(AccessCause::OffsetWidth))?;
+                    let end =
+                        usize::try_from(end).map_err(|_| not_lowered(AccessCause::OffsetWidth))?;
+                    // The initializer's refusals; its bytes and its writing's work are charged
+                    // once every initializer is checked.
+                    let nodes = self.blob_nodes(init, global.value_ty, m)?;
+                    let at = usize::try_from(offset)
+                        .map_err(|_| not_lowered(AccessCause::OffsetWidth))?;
+                    grow(&mut out.blob, 1, m)?;
+                    out.blob.push((init, global.value_ty, at));
+                    provenance::push_working(&mut costs, (end, nodes), &mut working, m)?;
+                    out.len = end;
+                    ConstGlobalForm::Blob { offset }
+                };
+                grow(&mut out.globals, 1, m)?;
+                out.globals.push(ConstGlobalPlan { global: g, form });
             }
             // Each constant's bytes, then the work of writing it, in placement order.
             let mut charged = 0usize;
@@ -1209,7 +1310,7 @@ impl Planner<'_> {
             Ok(())
         })();
         m.release(working);
-        placing
+        placing.map(|()| out)
     }
 
     fn global_align(&self, g: GlobalId, ty: TypeId) -> Result<u64, Error> {
@@ -1218,7 +1319,10 @@ impl Planner<'_> {
             .module
             .global(g)
             .ok_or_else(|| invariant("a global out of range"))?;
-        let abi = self.layouts.abi_align(ty).ok_or_else(not_lowered)?;
+        let abi = self
+            .layouts
+            .abi_align(ty)
+            .ok_or_else(|| not_lowered(AccessCause::Initializer))?;
         Ok(global.align.map_or(abi, |a| a.bytes().max(abi)))
     }
 
@@ -1259,8 +1363,12 @@ impl Planner<'_> {
                         let parts: Box<[(ConstId, TypeId)]> = match &k.value {
                             Const::Null | Const::Undef | Const::Poison => Box::new([]),
                             Const::Int(_) | Const::Float(_) => {
-                                let n = self.layouts.store_size(ty).ok_or_else(not_lowered)?;
-                                usize::try_from(n).map_err(|_| not_lowered())?;
+                                let n = self
+                                    .layouts
+                                    .store_size(ty)
+                                    .ok_or_else(|| not_lowered(AccessCause::Initializer))?;
+                                usize::try_from(n)
+                                    .map_err(|_| not_lowered(AccessCause::OffsetWidth))?;
                                 Box::new([])
                             }
                             Const::Aggregate(elems) => {
@@ -1268,8 +1376,7 @@ impl Planner<'_> {
                                 let bytes = elems
                                     .len()
                                     .saturating_mul(2 * std::mem::size_of::<(ConstId, TypeId)>());
-                                m.charge(bytes)?;
-                                held = held.saturating_add(bytes);
+                                m.hold::<u8>(&mut held, bytes)?;
                                 let at = self.parts_at(ty, elems.len())?;
                                 elems
                                     .iter()
@@ -1295,8 +1402,7 @@ impl Planner<'_> {
                         .map(|&p| n.saturating_add(p))
                         .ok_or_else(|| invariant("a constant's part was not walked"))
                 })?;
-                m.charge(entry)?;
-                held = held.saturating_add(entry);
+                m.hold::<u8>(&mut held, entry)?;
                 nodes.insert(key, below);
             }
             nodes
@@ -1320,33 +1426,45 @@ impl Planner<'_> {
         let types = self.e.module.types();
         let (at, count) = match types.get(ty) {
             Some(Type::Struct { fields, .. }) => {
-                let offs = self.layouts.field_offsets(ty).ok_or_else(not_lowered)?;
+                let offs = self
+                    .layouts
+                    .field_offsets(ty)
+                    .ok_or_else(|| not_lowered(AccessCause::Initializer))?;
                 (PartsAt::Fields(fields, offs), fields.len().min(offs.len()))
             }
             Some(Type::Array { elem, len }) => {
-                let stride = self.layouts.alloc_size(*elem).ok_or_else(not_lowered)?;
+                let stride = self
+                    .layouts
+                    .alloc_size(*elem)
+                    .ok_or_else(|| not_lowered(AccessCause::Initializer))?;
                 let count = usize::try_from(*len).unwrap_or(usize::MAX);
                 (PartsAt::Strided(*elem, stride), count)
             }
             Some(Type::Vector { elem, len }) => {
-                let lane = self.layouts.store_size(*elem).ok_or_else(not_lowered)?;
+                let lane = self
+                    .layouts
+                    .store_size(*elem)
+                    .ok_or_else(|| not_lowered(AccessCause::Initializer))?;
                 let bits = match types.get(*elem) {
                     Some(Type::Int(w)) => u64::from(*w),
                     _ => lane.saturating_mul(8),
                 };
                 if lane.checked_mul(8) != Some(bits) {
-                    return Err(not_lowered());
+                    return Err(not_lowered(AccessCause::Initializer));
                 }
                 (PartsAt::Strided(*elem, lane), *len as usize)
             }
-            _ => return Err(not_lowered()),
+            _ => return Err(not_lowered(AccessCause::Initializer)),
         };
         if count != n {
             return Err(invariant("an aggregate constant of the wrong arity"));
         }
         // Each part within the aggregate's bytes; a part of no known size refuses where it is
         // written, as before.
-        let total = self.layouts.store_size(ty).ok_or_else(not_lowered)?;
+        let total = self
+            .layouts
+            .store_size(ty)
+            .ok_or_else(|| not_lowered(AccessCause::Initializer))?;
         let last = match at {
             PartsAt::Fields(..) => 0..n,
             PartsAt::Strided(..) => n.saturating_sub(1)..n,
@@ -1386,7 +1504,7 @@ impl Planner<'_> {
             .store_size(ty)
             .and_then(|n| usize::try_from(n).ok())
             .and_then(|n| at.checked_add(n))
-            .ok_or_else(not_lowered)?;
+            .ok_or_else(|| not_lowered(AccessCause::Initializer))?;
         let mut stack = vec![(c, ty, at)];
         while let Some((c, ty, at)) = stack.pop() {
             let k = consts
@@ -1395,8 +1513,12 @@ impl Planner<'_> {
             match &k.value {
                 Const::Null | Const::Undef | Const::Poison => {}
                 Const::Int(v) | Const::Float(v) => {
-                    let n = self.layouts.store_size(ty).ok_or_else(not_lowered)?;
-                    let n = usize::try_from(n).map_err(|_| not_lowered())?;
+                    let n = self
+                        .layouts
+                        .store_size(ty)
+                        .ok_or_else(|| not_lowered(AccessCause::Initializer))?;
+                    let n =
+                        usize::try_from(n).map_err(|_| not_lowered(AccessCause::OffsetWidth))?;
                     let bytes = v.to_le_bytes();
                     let to = at
                         .checked_add(n)
@@ -1421,7 +1543,8 @@ impl Planner<'_> {
                         .ok_or_else(|| invariant("a constant's part out of range"))?;
                     grow(&mut stack, elems.len(), m)?;
                     for (&e, (t, off)) in elems.iter().zip(placed) {
-                        let off = usize::try_from(off).map_err(|_| not_lowered())?;
+                        let off = usize::try_from(off)
+                            .map_err(|_| not_lowered(AccessCause::OffsetWidth))?;
                         stack.push((e, t, at.saturating_add(off)));
                     }
                     m.release(placed_bytes);
@@ -1460,7 +1583,7 @@ impl Planner<'_> {
             let size = self
                 .layouts
                 .alloc_size(global.value_ty)
-                .ok_or_else(not_lowered)?;
+                .ok_or_else(|| not_lowered(AccessCause::GlobalVariable))?;
             let align = self.global_align(g, global.value_ty)?.max(METAL_TG_ALIGN);
             objects.push((ArenaObject::Global(g), size, align));
         }
@@ -1471,7 +1594,7 @@ impl Planner<'_> {
                 continue;
             };
             let AbiInt::Const(index) = arg.location.index else {
-                return Err(not_lowered());
+                return Err(not_lowered(AccessCause::UnfixedLocation));
             };
             // Metal threadgroup lengths are multiples of 16 bytes; every region starts on one.
             grow(&mut arena.dynamic, 1, m)?;
@@ -1481,8 +1604,43 @@ impl Planner<'_> {
                 align: 16,
             });
         }
-        arena.imageblock = self.imageblock();
+        (arena.imageblock, arena.imageblock_refused) = match self.imageblock() {
+            Ok(region) => (region, None),
+            Err(cause) => (None, Some(cause)),
+        };
         Ok(arena)
+    }
+
+    /// The flat form of a threadgroup object of type `ty` ([`FlatShared`]): `ty` a nest of one or
+    /// more arrays over one scalar or vector leaf whose size in Metal's layout is a power of two,
+    /// its leaves at most `u32::MAX - 1`. `None` for any other type.
+    fn flat_shared(&self, ty: TypeId) -> Option<FlatShared> {
+        let types = self.e.module.types();
+        let (mut leaf, mut leaves, mut depth) = (ty, 1u64, 0u32);
+        while let Some(Type::Array { elem, len }) = types.get(leaf) {
+            leaves = leaves.checked_mul(*len)?;
+            leaf = *elem;
+            depth += 1;
+            if depth > super::alloca::MAX_DEPTH {
+                return None;
+            }
+        }
+        let scalar_or_vector = match types.get(leaf) {
+            Some(Type::Vector { elem, .. }) => types
+                .get(*elem)
+                .is_some_and(|t| t.is_float() || matches!(t, Type::Int(_))),
+            Some(t) => t.is_float() || matches!(t, Type::Int(_)),
+            None => false,
+        };
+        let leaf_bytes = self.layouts.alloc_size(leaf)?;
+        let leaves = u32::try_from(leaves)
+            .ok()
+            .filter(|n| *n > 0 && *n < u32::MAX)?;
+        (depth > 0 && scalar_or_vector && leaf_bytes.is_power_of_two()).then_some(FlatShared {
+            leaf,
+            leaves,
+            leaf_bytes: u32::try_from(leaf_bytes).ok()?,
+        })
     }
 
     /// The static threadgroup globals held as typed objects, and the arena of the rest (`full`
@@ -1502,13 +1660,17 @@ impl Planner<'_> {
     ///
     /// Only a kernel's static objects, without `[[threadgroup(n)]]` regions or an imageblock: Metal
     /// reports its static length (`tg_metal_static`), and the encoder's lengths must fit beside
-    /// it, which the binder checks against the reported length. A held object may take more bytes
+    /// it, which the consumer checks against the reported length. A held object may take more bytes
     /// than Metal's (a `half`'s four), so an object is typed only while the function's workgroup
     /// memory stays within the device's limit with the whole arena counted, and only where the
     /// held object takes at most twice its own bytes (no 8-bit leaf held in four times them).
     /// Without a threadgroup pointer of no known object (`Root::Dynamic`: loaded, or an integer
     /// address), as such a pointer could address any byte of Metal's layout. The objects take
-    /// their unshared type size from `room`, as typed allocas do.
+    /// their unshared type size from `room`, as typed allocas do. An object some access indexes
+    /// at an offset that is not one constant is typed only where it is a nest of arrays over one
+    /// scalar or vector leaf of a power-of-two size, declared flat with one sink leaf after its
+    /// own ([`FlatShared`]); any other such object (a struct, or arrays of one) stays in the
+    /// arena, whose sink contains it.
     fn typed_threadgroup(
         &self,
         full: ArenaLayout,
@@ -1544,6 +1706,13 @@ impl Planner<'_> {
                 if !plain || self.e.module.types().holds_pointer(ty) {
                     continue;
                 }
+                let flat = match u.indexed {
+                    true => match self.flat_shared(ty) {
+                        Some(f) => Some(f),
+                        None => continue,
+                    },
+                    false => None,
+                };
                 let Some(shape) = super::alloca::typed_ty(self.e, self.p, ty, false, m)?.ok()
                 else {
                     continue;
@@ -1551,11 +1720,17 @@ impl Planner<'_> {
                 let unshared = shape.unshared();
                 let held = shape.held_bytes(m);
                 shape.release(m);
-                let bytes = held?.checked_next_multiple_of(16).unwrap_or(u64::MAX);
+                let held = held?;
                 let twice = e.size.saturating_mul(2).checked_next_multiple_of(16);
-                if twice.is_none_or(|t| bytes > t) {
+                if twice.is_none_or(|t| held.checked_next_multiple_of(16).is_none_or(|b| b > t)) {
                     continue;
                 }
+                // A flat object's sink: one more leaf, in its held form.
+                let sink = flat.map_or(0, |f| held / u64::from(f.leaves));
+                let bytes = held
+                    .saturating_add(sink)
+                    .checked_next_multiple_of(16)
+                    .unwrap_or(u64::MAX);
                 let Some(grown) = total.checked_add(bytes).filter(|t| *t <= available) else {
                     continue;
                 };
@@ -1569,6 +1744,7 @@ impl Planner<'_> {
                     global: g,
                     ty,
                     bytes,
+                    flat,
                 });
             }
             Ok(())
@@ -1734,12 +1910,16 @@ impl Planner<'_> {
         Ok((order?, known))
     }
 
-    /// The threadgroup arena's imageblock region, when it has a model.
+    /// The threadgroup arena's imageblock region, when it has a model; `None` for an entry with
+    /// no imageblock, and the cause where its imageblock parameters give it none, which
+    /// `lower::access::imageblock` refuses a use with.
     ///
     /// A kernel's explicit imageblock parameter: exactly one explicit imageblock with an
     /// `air.imageblock_data_size` and a power-of-two `air.arg_type_align_size`, unaliased.
-    /// `air.imageblock_data` names no imageblock, so a kernel with two has none;
-    /// `lower::access::imageblock` refuses a use without one. The cell stride is the data size
+    /// `air.imageblock_data` names no imageblock, so a kernel with two has none
+    /// ([`ImageblockCause::TwoImageblocks`]); one without a data size is
+    /// [`ImageblockCause::DataSize`], and another layout without a model
+    /// [`ImageblockCause::Layout`]. The cell stride is the data size
     /// rounded up to the alignment (Metal's own sizes already are multiples): the layout is
     /// unobservable, and a stride that is not would misalign every other cell's fields. A cell
     /// pointer may reach past the data size (a `{half v}` cell stored as a `half2`, a slice of a
@@ -1752,7 +1932,7 @@ impl Planner<'_> {
     /// texels at their offsets); with only one implicit imageblock, its layout's members' extent
     /// rounded up to a word. No function observes the stride. `lower::access::tile` checks the layouts against each other and the
     /// attachments.
-    fn imageblock(&self) -> Option<ImageblockRegion> {
+    fn imageblock(&self) -> Result<Option<ImageblockRegion>, ImageblockCause> {
         let of = |kind: ImageblockKind| {
             self.e.ep.params.iter().filter_map(move |b| match &b.role {
                 ParamRole::Imageblock(arg) if arg.kind == kind => Some((b, arg)),
@@ -1764,13 +1944,13 @@ impl Planner<'_> {
         let (first_explicit, second_explicit) = (explicit.next(), explicit.next());
         let (first_implicit, second_implicit) = (implicit.next(), implicit.next());
         if second_explicit.is_some() || second_implicit.is_some() {
-            return None;
+            return Err(ImageblockCause::TwoImageblocks);
         }
+        let layout = ImageblockCause::Layout;
         match (first_explicit, first_implicit) {
-            // An unaliased explicit imageblock beside an implicit one has no model.
             (Some((b, arg)), implicit) if arg.alias_implicit || implicit.is_none() => {
-                let size = arg.data_size.filter(|n| *n > 0)?;
-                let align = b.ty.align.filter(|a| a.is_power_of_two())?;
+                let size = (arg.data_size.filter(|n| *n > 0)).ok_or(ImageblockCause::DataSize)?;
+                let align = (b.ty.align.filter(|a| a.is_power_of_two())).ok_or(layout)?;
                 // A tile function's cells are whole words, which its staging zeroes where no
                 // attachment texel covers them (`lower::access::tile`).
                 let align = if arg.alias_implicit {
@@ -1780,27 +1960,33 @@ impl Planner<'_> {
                 };
                 let size = match arg.alias_implicit {
                     true => size,
-                    false => size.max(self.imageblock_reach()?),
+                    false => size.max(self.imageblock_reach().ok_or(layout)?),
                 };
-                Some(ImageblockRegion {
+                Ok(Some(ImageblockRegion {
                     param: b.param,
-                    cell_bytes: size.checked_next_multiple_of(align)?,
-                })
+                    cell_bytes: size.checked_next_multiple_of(align).ok_or(layout)?,
+                }))
             }
-            (None, Some((b, arg))) => {
-                let layout = self.e.structs.get(usize::try_from(arg.layout?.0).ok()?)?;
-                let mut end = 0u32;
-                for m in &layout.members {
-                    let n = m.size.checked_mul(m.array_len.max(1))?;
-                    end = end.max(m.offset.checked_add(n)?);
-                }
-                Some(ImageblockRegion {
-                    param: b.param,
-                    cell_bytes: end.checked_next_multiple_of(4)?.max(4),
-                })
-            }
-            _ => None,
+            (None, Some((b, arg))) => Ok(Some(ImageblockRegion {
+                param: b.param,
+                cell_bytes: self.implicit_cell_bytes(arg).ok_or(layout)?,
+            })),
+            (None, None) => Ok(None),
+            // An unaliased explicit imageblock beside an implicit one has no model.
+            (Some(_), _) => Err(layout),
         }
+    }
+
+    /// An implicit imageblock's cell bytes: its layout's members' extent rounded up to a word,
+    /// `None` for a layout it does not name or past 4 GiB.
+    fn implicit_cell_bytes(&self, arg: &ImageblockArg) -> Option<u32> {
+        let layout = self.e.structs.get(usize::try_from(arg.layout?.0).ok()?)?;
+        let mut end = 0u32;
+        for m in &layout.members {
+            let n = m.size.checked_mul(m.array_len.max(1))?;
+            end = end.max(m.offset.checked_add(n)?);
+        }
+        Some(end.checked_next_multiple_of(4)?.max(4))
     }
 
     /// The end of the widest access through a kernel's cell pointers (`air.imageblock_data`):
@@ -1934,7 +2120,8 @@ impl Planner<'_> {
     }
 
     /// The private arena and the typed allocas, in instruction order. An alloca a typed object
-    /// cannot hold, or one past `room`, has its place in the arena.
+    /// cannot hold, or one past `room`, has its place in the arena; so, where `device`, does one an
+    /// access indexes at run time ([`Planner::private_memory`]).
     ///
     /// An alloca that holds simdgroup matrices is typed only when they hold fragments
     /// (`memory::fragment`): the candidates are found in a first pass over the room, and the held
@@ -1944,6 +2131,7 @@ impl Planner<'_> {
     fn allocas(
         &self,
         room: &mut u64,
+        device: bool,
         m: &mut Meter,
     ) -> Result<(ArenaLayout, Vec<AllocaPlan>, Vec<InstId>), Error> {
         let body = self
@@ -1953,7 +2141,7 @@ impl Planner<'_> {
             .and_then(|f| f.body.as_ref())
             .ok_or_else(|| invariant("the entry function has no body"))?;
         let mut charged = 0;
-        let placed = self.place_allocas(body, room, &mut charged, m);
+        let placed = self.place_allocas(body, (room, device), &mut charged, m);
         m.release(charged);
         placed
     }
@@ -1961,7 +2149,7 @@ impl Planner<'_> {
     fn place_allocas(
         &self,
         body: &crate::air::ir::Body,
-        room: &mut u64,
+        (room, device): (&mut u64, bool),
         charged: &mut usize,
         m: &mut Meter,
     ) -> Result<(ArenaLayout, Vec<AllocaPlan>, Vec<InstId>), Error> {
@@ -1986,13 +2174,8 @@ impl Planner<'_> {
             let InstKind::Alloca { ty, count, align } = &inst.kind else {
                 continue;
             };
-            let count = match count {
-                Value::Const(c) => match self.e.module.consts().get(*c).map(|k| &k.value) {
-                    Some(Const::Int(n)) => *n,
-                    _ => return Err(not_lowered()),
-                },
-                _ => return Err(not_lowered()),
-            };
+            let count =
+                (self.e.module.int(*count)).ok_or_else(|| not_lowered(AccessCause::AllocaCount))?;
             // A type with a member no typed object holds (a chunked vector) has a place in the
             // arena, whose leaves hold every such member; so does a simdgroup matrix's `<64 x
             // half>` storage that holds more than fragments.
@@ -2000,6 +2183,7 @@ impl Planner<'_> {
             let fragments = held.contains(&id);
             let typed_here = match shape {
                 Some(_) if fragments => true,
+                Some(_) if device && self.uses(Root::Alloca(id)).indexed => false,
                 Some((_, size, false)) => match room.checked_sub(size) {
                     Some(left) => {
                         *room = left;
@@ -2024,10 +2208,13 @@ impl Planner<'_> {
             let size = self
                 .layouts
                 .alloc_size(*ty)
-                .ok_or_else(not_lowered)?
+                .ok_or_else(|| not_lowered(AccessCause::PrivateType))?
                 .checked_mul(count)
                 .ok_or(Error::LimitExceeded(Limit::PrivateArenaBytes))?;
-            let abi = self.layouts.abi_align(*ty).ok_or_else(not_lowered)?;
+            let abi = self
+                .layouts
+                .abi_align(*ty)
+                .ok_or_else(|| not_lowered(AccessCause::PrivateType))?;
             let align = align.map_or(abi, |a| a.bytes().max(abi));
             arena
                 .place(ArenaObject::Alloca(id), size, align, m)
@@ -2045,8 +2232,12 @@ impl Planner<'_> {
     /// Whether some pointer into the private arena may be null: a root set holds an alloca and
     /// the null root (a `phi` or `select` of an alloca's address and null, or a pointer a cell
     /// may hold null at). Such an alloca is merged, so it is never typed: its pointers are
-    /// private-arena offsets. One work unit per interned set.
+    /// private-arena offsets. So may one whose bits are an integer (`CellFacts::spilled`): no
+    /// object's may be null's 0. One work unit per interned set.
     fn private_may_be_null(&self, m: &mut Meter) -> Result<bool, Error> {
+        if self.prov.cells.spilled {
+            return Ok(true);
+        }
         for roots in self.prov.sets.iter() {
             m.tick(1)?;
             if roots.first() == Some(&Root::Null)
@@ -2058,39 +2249,40 @@ impl Planner<'_> {
         Ok(false)
     }
 
+    /// The wide roots, of a function where a buffer pointer has a dynamic root (`dynamic`): the
+    /// component of that root over the buffer pointers' root sets, so a pointer and every operand
+    /// it is computed from share one width. A buffer root whose pointer escapes stays static: a
+    /// loaded pointer is the device address it holds, and an escaping root's stored or converted
+    /// address is `SlotGuestBase` plus its displacement.
+    ///
+    /// Each distinct set is joined once, so the union-find reads the roots of the interned sets,
+    /// not of every pointer.
+    fn wide_roots(&self, dynamic: bool, m: &mut Meter) -> Result<BTreeSet<Root>, Error> {
+        if !dynamic {
+            return Ok(BTreeSet::new());
+        }
+        let mut charged = 0;
+        let distinct = self.distinct_buffer_root_sets(&mut charged, m);
+        let wide = distinct.and_then(|distinct| {
+            let sets = distinct.iter().map(|id| self.prov.sets.get(*id));
+            super::roots::wide_roots(sets, m)
+        });
+        m.release(charged);
+        wide
+    }
+
     /// The representation of every pointer value, the offsets, and the handle-table classes.
     fn reprs(
         &self,
         const_globals: &[ConstGlobalPlan],
         typed_allocas: &[AllocaPlan],
         typed_shared: &[SharedPlan],
-        dynamic: bool,
+        wide_roots: &BTreeSet<Root>,
         m: &mut Meter,
     ) -> Result<Reprs, Error> {
-        // The wide roots: the component of the dynamic root over the buffer pointers' root sets, so
-        // a pointer and every operand it is computed from share one width. A buffer root whose
-        // pointer escapes (stored as a value, or `ptrtoint`) joins it: its address can come back as
-        // a loaded pointer, and a wide pointer's guest address is exact.
-        //
-        // Each distinct set is joined once, so the union-find reads the roots of the interned
-        // sets, not of every pointer.
-        let escaping = self.escaping_roots(m)?;
-        let wide_roots = if dynamic || !escaping.is_empty() {
-            let mut charged = 0;
-            let distinct = self.distinct_buffer_root_sets(&mut charged, m);
-            let wide = distinct.and_then(|distinct| {
-                let sets = distinct.iter().map(|id| self.prov.sets.get(*id));
-                let joined = escaping.iter().map(|pair| pair.as_slice());
-                super::roots::wide_roots(sets.chain(joined), m)
-            });
-            m.release(charged);
-            wide?
-        } else {
-            BTreeSet::new()
-        };
         let values = self.prov.values;
         let mut repr: Vec<Option<Repr>> = Vec::new();
-        m.reserve(&mut repr, values.len())?;
+        m.reserve_exact(&mut repr, values.len())?;
         repr.resize(values.len(), None);
         let mut offsets = Vec::new();
         m.reserve(
@@ -2098,12 +2290,12 @@ impl Planner<'_> {
             self.prov.facts.len() + self.prov.const_facts.len(),
         )?;
         let mut strided = Vec::new();
+        let mut shapes = Vec::new();
         let mut root_sets = Vec::new();
         m.reserve(
             &mut root_sets,
             self.prov.facts.len() + self.prov.const_facts.len(),
         )?;
-        let mut handles = BTreeSet::new();
         let types = self.e.module.types();
         // The two lookup maps below (`InstId` and `GlobalId` keys are both `u32` newtypes).
         m.charge(
@@ -2157,18 +2349,13 @@ impl Planner<'_> {
                 return Err(invariant("a pointer fact on a non-pointer value"));
             };
             let roots = self.prov.sets.get(f.roots);
-            let array = handle_array_root(&self.prov.abi, roots);
+            let array = self.prov.abi.handle_arrays(roots);
             let table = buffer_table_root(&self.prov.abi, roots);
             let r = match (class, *space) {
-                (Class::Handle(class), _) => {
-                    if has_dynamic(roots) {
-                        handles.insert(class);
-                    }
-                    Repr::Handle {
-                        class,
-                        cands: f.roots,
-                    }
-                }
+                (Class::Handle(class), _) => Repr::Handle {
+                    class,
+                    cands: f.roots,
+                },
                 (Class::Byte | Class::Unknown, _) if array.is_some() => Repr::HandleArray {
                     class: array.ok_or_else(|| invariant("a handle array without a class"))?,
                 },
@@ -2186,12 +2373,12 @@ impl Planner<'_> {
                 // implicit imageblock.
                 (_, AddrSpace::ThreadgroupImageblock) => {
                     if !roots.iter().all(|r| imageblock_cell(self.e, *r)) {
-                        let feature = if self.tile_shading() {
-                            Feature::TileShading
+                        let refusal = if self.tile_shading() {
+                            Unsupported::not_implemented(Feature::TileShading)
                         } else {
-                            Feature::Imageblocks
+                            Unsupported::imageblocks(ImageblockCause::CellPointer)
                         };
-                        return Err(Unsupported::not_implemented(feature).into());
+                        return Err(refusal.into());
                     }
                     Repr::TgPtr
                 }
@@ -2268,25 +2455,30 @@ impl Planner<'_> {
                 *slot = Some(r);
             }
             if let (Repr::BufPtr { .. }, Shape::Strided { base, strides }) = (r, f.shape) {
-                let mut each = strides.iter();
-                if let (Some(stride), None) = (each.next(), each.next()) {
-                    grow(&mut strided, 1, m)?;
-                    strided.push((v, base, stride));
-                }
+                grow(&mut strided, 1, m)?;
+                strided.push((v, base, strides));
+            }
+            let typed = matches!(
+                r,
+                Repr::TgTyped(_) | Repr::PrivPtr(PrivForm::Typed(_)) | Repr::ConstPtr(_)
+            );
+            if let Some(shape) = f.shape.known().filter(|_| typed) {
+                grow(&mut shapes, 1, m)?;
+                shapes.push((v, shape));
             }
             offsets.push((v, f.range, f.align));
             root_sets.push((v, f.roots));
         }
         offsets.sort_unstable_by_key(|(v, _, _)| *v);
         strided.sort_unstable_by_key(|(v, _, _)| *v);
+        shapes.sort_unstable_by_key(|(v, _)| *v);
         root_sets.sort_unstable_by_key(|(v, _)| *v);
-        let handle_table = (!handles.is_empty()).then(|| handles.into_iter().collect());
         Ok(Reprs {
             repr,
             offsets,
             strided,
+            shapes,
             root_sets,
-            handle_table,
         })
     }
 }

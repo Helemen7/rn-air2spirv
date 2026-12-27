@@ -6,19 +6,15 @@
 //! location, colors at their attachments, and both modules pass L3 under the pipeline's table.
 //! The pipeline-level refusals (a foreign projection, a color attachment of another class, a
 //! dual-source blend without its second output) are typed. A kernel reached by device address
-//! states that the binder must build the resident root table. No GPU is used.
-//!
-//! `llvm-as` assembles the fixtures; a missing tool skips visibly.
+//! states that the consumer must build the resident root table. No GPU is used.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::budget::SPIRV_WORDS;
-use crate::device::requirements::{FormatUsage, VkFeature};
-use crate::device::{Device, DeviceDescription, DevicePolicy, DeviceProfile};
-use crate::error::{
-    DescriptorError, Error, Feature, LowerFamily, MetalAnswer, Needs, RuntimeInput,
-};
+use crate::device::requirements::FormatUsage;
+use crate::device::DeviceProfile;
+use crate::error::{DescriptorError, Error, Feature, MetalAnswer, RuntimeInput};
 use crate::library::{FunctionArtifact, FunctionConstantValues};
 use crate::metal::{BlendFactor, PixelFormat, VertexFormat};
 use crate::pipeline::compile::{compile_bitcode, EntryRef};
@@ -31,45 +27,18 @@ use crate::pipeline::link::{link, LinkInputs, Linked, RenderLinkInputs};
 use crate::pipeline::lower_inputs::{LoweringInputs, VertexFetch};
 use crate::pipeline::relocate::relocate;
 use crate::pipeline::stage_io::{IoNumeric, IoRole};
-use crate::pipeline::sym::{ResourceKind, ResourceSlot, SlotClass, SlotRef, Stage, VaryingKey};
+use crate::pipeline::sym::VaryingKey;
 use crate::pipeline::testing::{
-    compile, engine_dir, fragment_inputs, link_and_validate, llvm_assemble, meter, profile,
-    AssembleError,
+    compile, engine_dir, fragment_inputs, llvm_assemble, meter, profile,
 };
-use crate::spirv::testing::{check_words_valid, committed_profiles, spirv_dis};
+use crate::spirv::testing::{check_words_valid, spirv_dis};
 use crate::vk;
 
 /// Profiles whose format tables list the fixture's vertex and attachment formats.
-const PROFILES: [&str; 3] = ["moltenvk-m3", "lavapipe", "amd-rdna3-radv"];
+const PROFILES: [&str; 3] = ["moltenvk-m3", "lavapipe", "amd-780m-radv"];
 
-fn assemble(name: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(name)) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
-}
-
-fn prof(stem: &str) -> DeviceProfile {
-    profile(stem, DevicePolicy::default()).expect("committed profile")
-}
-
-/// Committed profile `stem` without buffer robustness: its containment is checked in the shader.
-fn without_robustness(stem: &str) -> DeviceProfile {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    desc.features.remove(&VkFeature::RobustBufferAccess);
-    desc.features.remove(&VkFeature::RobustBufferAccess2);
-    Device::new(desc, DevicePolicy::default())
-        .expect("device")
-        .profile()
-        .clone()
+fn assemble(name: &str) -> Vec<u8> {
+    llvm_assemble(&engine_dir().join(name))
 }
 
 /// The vertex descriptor of `stage_io_vertex`'s `Attributes`: one interleaved per-vertex buffer.
@@ -166,15 +135,14 @@ fn validate_all(l: &Linked, stages: &[&FunctionArtifact], p: &DeviceProfile) -> 
 }
 
 /// The fixture's vertex and fragment entries link as one render pipeline on every profile with
-/// the formats: dense attribute locations in `VertexInputState`, fragment inputs at their vertex
-/// outputs' locations, colors at their attachments, and L3 on both relocated modules.
+/// the formats, under the identity domains (where the attributes are fixed function): dense
+/// attribute locations in `VertexInputState`, fragment inputs at their vertex outputs' locations,
+/// colors at their attachments, and L3 on both relocated modules.
 #[test]
 fn a_vertex_fragment_pipeline_links_end_to_end() {
-    let Some(bc) = assemble("stage_io.ll") else {
-        return;
-    };
+    let bc = assemble("stage_io.ll");
     for stem in PROFILES {
-        let p = prof(stem);
+        let p = profile(stem).expect("profile");
         assert!(
             p.supports_format(vk::Format::R32G32B32_SFLOAT, FormatUsage::VertexBuffer),
             "{stem} lists vertex formats"
@@ -232,20 +200,19 @@ fn a_vertex_fragment_pipeline_links_end_to_end() {
     }
 }
 
-/// Pipeline-level refusals: a stage compiled under another projection, a signed-integer
-/// attribute format (pulled, which is not lowered yet), and a color attachment whose numeric
-/// class differs from the output's.
+/// Pipeline-level refusals: a stage compiled under another projection (a signed-integer attribute
+/// format's), and a color attachment whose numeric class differs from the output's.
 #[test]
 fn pipeline_mismatches_are_typed_refusals() {
-    let Some(bc) = assemble("stage_io.ll") else {
-        return;
-    };
-    let p = prof("moltenvk-m3");
+    let bc = assemble("stage_io.ll");
+    let p = profile("moltenvk-m3").expect("profile");
     let v = vertex_under(&bc, &vertex_descriptor(), &p).expect("vertex");
-    let f = compile(&bc, "stage_io_fragment", &p).expect("fragment");
-    // Attribute 4 as a signed format: its projection is pulled, so the fixed-function stage is
-    // foreign to the descriptor; compiled under that projection it is fetched in the shader
-    // and links.
+    // The fragment compiled for the attachments' color writes, which every change below keeps.
+    let targets = render_inputs(vertex_descriptor());
+    let f = compile_with(&bc, "stage_io_fragment", &p, &fragment_inputs(&targets, &p))
+        .expect("fragment");
+    // Attribute 4 as a signed format: its projection differs, so the stage compiled for the
+    // unsigned one is foreign to the descriptor; compiled under that projection it links.
     let mut signed = vertex_descriptor();
     signed.attributes.insert(
         4,
@@ -255,9 +222,8 @@ fn pipeline_mismatches_are_typed_refusals() {
         link(&[&v, &f], &render(&render_inputs(signed.clone())), &p).unwrap_err(),
         Error::InvalidDescriptor(DescriptorError::VertexAttribute { attribute: 4 })
     );
-    let pulled = vertex_under(&bc, &signed, &p).expect("pulled attribute");
-    assert!(pulled.interface.io.pulled.iter().any(|x| x.index == 4));
-    link(&[&pulled, &f], &render(&render_inputs(signed.clone())), &p).expect("pulled links");
+    let own = vertex_under(&bc, &signed, &p).expect("signed attribute");
+    link(&[&own, &f], &render(&render_inputs(signed.clone())), &p).expect("its own links");
     let mut r = render_inputs(vertex_descriptor());
     // A float attachment for the `uint4` output: Metal's pipeline error.
     r.color_attachments[2] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
@@ -292,12 +258,10 @@ fn pipeline_mismatches_are_typed_refusals() {
 /// the function still writes the location.
 #[test]
 fn a_color_without_an_attachment_is_written_nowhere() {
-    let Some(bc) = assemble("stage_io.ll") else {
-        return;
-    };
+    let bc = assemble("stage_io.ll");
     let uint_output = "OpTypePointer Output %v4uint";
     for stem in PROFILES {
-        let p = prof(stem);
+        let p = profile(stem).expect("profile");
         let v = vertex_under(&bc, &vertex_descriptor(), &p).expect("vertex");
         let attached = render_inputs(vertex_descriptor());
         let mut r = attached.clone();
@@ -353,73 +317,6 @@ fn a_color_without_an_attachment_is_written_nowhere() {
     }
 }
 
-/// Without buffer robustness nothing bounds fixed-function vertex input
-/// (`VUID-vkCmdDraw-None-02721`), so the projection pulls every attribute. On each profile with
-/// its robustness removed, the fixture's descriptor (the one `a_vertex_fragment_pipeline_links_end_to_end`
-/// fetches fixed function) links with no fixed-function binding or attribute, every attribute is
-/// pulled from buffer 0 through a read-only storage descriptor, and both modules pass L3. The
-/// vertex stage compiled with fixed-function input for the same profile is another pipeline's:
-/// link refuses it against the descriptor.
-#[test]
-fn without_buffer_robustness_every_attribute_is_pulled() {
-    let Some(bc) = assemble("stage_io.ll") else {
-        return;
-    };
-    for stem in PROFILES {
-        let p = without_robustness(stem);
-        let d = vertex_descriptor();
-        let v = vertex_under(&bc, &d, &p).unwrap_or_else(|e| panic!("{stem}: vertex: {e}"));
-        let attrs = v.interface.io.attributes();
-        assert_eq!(attrs.len(), 4, "{stem}");
-        assert!(
-            attrs.values().all(|(_, f)| matches!(
-                f,
-                VertexFetch::Pulled {
-                    buffer_index: 0,
-                    ..
-                }
-            )),
-            "{stem}: {attrs:?}"
-        );
-        assert!(v.interface.io.inputs.is_empty(), "{stem}");
-        let r = render_inputs(d);
-        let f =
-            compile_with(&bc, "stage_io_fragment", &p, &fragment_inputs(&r, &p)).expect("fragment");
-        let l = link(&[&v, &f], &render(&r), &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
-        validate_all(&l, &[&v, &f], &p);
-        assert!(l.vertex_input.bindings.is_empty(), "{stem}");
-        assert!(l.vertex_input.attributes.is_empty(), "{stem}");
-        let pulled: Vec<(u32, u32)> = l
-            .vertex_input
-            .pulled
-            .iter()
-            .map(|a| (a.attribute, a.buffer_index))
-            .collect();
-        assert_eq!(pulled, [(0, 0), (1, 0), (4, 0), (7, 0)], "{stem}");
-        let source = ResourceSlot {
-            stage: Stage::Vertex,
-            kind: ResourceKind::Buffer,
-            index: 0,
-        };
-        assert!(
-            v.interface
-                .descriptors
-                .iter()
-                .any(|b| b.slot == source && b.ty == vk::DescriptorType::STORAGE_BUFFER),
-            "{stem}: buffer 0's storage descriptor"
-        );
-        // The same function with fixed-function input, as `compile_function` builds it from the
-        // default lowering inputs: not this descriptor's stage on this profile.
-        let fixed = compile(&bc, "stage_io_vertex", &p).expect("fixed-function vertex");
-        assert!(fixed.interface.io.pulled.is_empty(), "{stem}");
-        assert_eq!(
-            link(&[&fixed, &f], &render(&r), &p).unwrap_err(),
-            Error::InvalidDescriptor(DescriptorError::VertexAttribute { attribute: 0 }),
-            "{stem}"
-        );
-    }
-}
-
 /// `signed_color`'s targets: a float color at 0, a signed-integer one at 1, an unsigned-integer
 /// one at 2.
 fn signed_targets() -> RenderLinkInputs {
@@ -453,11 +350,9 @@ fn color_class(a: &FunctionArtifact, attachment: u32) -> Option<IoNumeric> {
 /// (`ColorAttachment`); a narrower integer output to one is `NotImplemented`.
 #[test]
 fn a_signed_integer_attachment_takes_an_int_output() {
-    let Some(bc) = assemble("signed_color.ll") else {
-        return;
-    };
+    let bc = assemble("signed_color.ll");
     for stem in PROFILES {
-        let p = prof(stem);
+        let p = profile(stem).expect("profile");
         for format in [
             vk::Format::R32G32B32A32_SINT,
             vk::Format::R32G32_UINT,
@@ -494,23 +389,22 @@ fn a_signed_integer_attachment_takes_an_int_output() {
         let mut r = RenderLinkInputs::new();
         r.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Sint));
         inputs.signed_color_attachments = [0].into();
-        inputs.color_writes = fragment_inputs(&r, &p).color_writes;
+        inputs.held_colors = fragment_inputs(&r, &p).held_colors;
         let whole = compile_with(&bc, "signed_color_f", &p, &inputs).expect("int4 return");
         assert_eq!(color_class(&whole, 0), Some(IoNumeric::Sint), "{stem}");
         let l = link(&[&v, &whole], &render(&r), &p).expect("int4 pipeline");
         validate_all(&l, &[&v, &whole], &p);
-        // A narrow signed output under the input is not lowered; without it, it compiles.
-        match compile_with(&bc, "narrow_signed_color_f", &p, &inputs) {
-            Err(Error::Unsupported(u)) => assert_eq!(
-                (u.feature, u.needs),
-                (
-                    Feature::Lowering(LowerFamily::StageIo),
-                    Needs::NotImplemented
-                ),
-                "{stem}"
-            ),
-            got => panic!("{stem}: a narrow signed output: {:?}", got.map(|_| ())),
-        }
+        // A narrow signed output's lanes are sign-extended into the `int4`; without the input it is
+        // a `uint` output, as the whole return is.
+        let narrow = compile_with(&bc, "narrow_signed_color_f", &p, &inputs).expect("short4");
+        assert_eq!(color_class(&narrow, 0), Some(IoNumeric::Sint), "{stem}");
+        let l = link(&[&v, &narrow], &render(&r), &p).expect("short4 pipeline");
+        let words = validate_all(&l, &[&v, &narrow], &p);
+        let text = spirv_dis(&words[1]);
+        assert!(
+            text.contains("OpShiftRightArithmetic %v4int"),
+            "{stem}: the sign extension\n{text}"
+        );
         compile(&bc, "narrow_signed_color_f", &p).expect("narrow output for an unsigned target");
         // Another pipeline's stage: compiled without the attachment, or linked to a `uint` one.
         let plain = compile(&bc, "signed_targets_f", &p).expect("fragment without the input");
@@ -541,18 +435,18 @@ fn a_signed_integer_attachment_takes_an_int_output() {
 /// attachment; the dual-source entry links, the single-output one is refused.
 #[test]
 fn dual_source_blending_needs_the_second_output() {
-    let Some(bc) = assemble("stage_io.ll") else {
-        return;
-    };
-    let p = prof("moltenvk-m3");
+    let bc = assemble("stage_io.ll");
+    let p = profile("moltenvk-m3").expect("profile");
     let v = compile(&bc, "stage_io_vertex_position", &p).expect("vertex");
-    let dual = compile(&bc, "stage_io_fragment_dual_source", &p).expect("dual source");
-    let single = compile(&bc, "stage_io_fragment_point", &p).expect("single output");
     let mut r = RenderLinkInputs::new();
     let mut blend = ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm);
     blend.blending_enabled = true;
     blend.destination_rgb_blend_factor = BlendFactor::OneMinusSource1Color;
     r.color_attachments[0] = Some(blend);
+    let inputs = fragment_inputs(&r, &p);
+    let dual =
+        compile_with(&bc, "stage_io_fragment_dual_source", &p, &inputs).expect("dual source");
+    let single = compile_with(&bc, "stage_io_fragment_point", &p, &inputs).expect("single output");
     let l = link(&[&v, &dual], &render(&r), &p).expect("dual-source pipeline");
     validate_all(&l, &[&v, &dual], &p);
     assert_eq!(
@@ -569,43 +463,11 @@ fn dual_source_blending_needs_the_second_output() {
     );
 }
 
-/// A function that reaches a buffer by device address reads the resident root table, and says so in
-/// its interface and in the pipeline's; one that does not, does not.
-#[test]
-fn a_device_address_slot_needs_pointer_translation() {
-    let Some(bc) = assemble("store_const.ll") else {
-        return;
-    };
-    let mut inputs = LoweringInputs::new();
-    inputs.psb_slots.insert(SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Buffer,
-        index: 0,
-    });
-    let mut addressed = 0;
-    for (stem, p) in committed_profiles().expect("profiles") {
-        let plain = compile(&bc, "store_const", &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
-        assert!(!plain.interface.needs_pointer_translation, "{stem}");
-        let Ok(a) = compile_with(&bc, "store_const", &p, &inputs) else {
-            // No buffer device address on this profile: the variant is refused (typed).
-            continue;
-        };
-        addressed += 1;
-        assert!(a.interface.needs_pointer_translation, "{stem}");
-        let l = link(&[&a], &LinkInputs::compute(), &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
-        assert!(l.interface.needs_pointer_translation, "{stem}");
-        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
-    }
-    assert!(addressed > 0, "some committed profile has device addresses");
-}
-
 /// The fixture's vertex function compiles fixed function for the descriptor's attributes.
 #[test]
 fn the_projection_of_the_fixture_is_fixed_function() {
-    let Some(bc) = assemble("stage_io.ll") else {
-        return;
-    };
-    let p = prof("moltenvk-m3");
+    let bc = assemble("stage_io.ll");
+    let p = profile("moltenvk-m3").expect("profile");
     let v = vertex_under(&bc, &vertex_descriptor(), &p).expect("vertex");
     let attrs = v.interface.io.attributes();
     assert_eq!(attrs.len(), 4);
@@ -616,28 +478,25 @@ fn the_projection_of_the_fixture_is_fixed_function() {
 }
 
 /// A fragment function's write to a half-float channel records the device's NaN encoding
-/// (`PrecisionNote::DeviceNanEncoding`) only where the profile's driver is not measured to store
-/// Metal's NaN: a `float` output's everywhere but MoltenVK, whose conversion is Metal's (the
-/// output's own NaN reaches the device's conversion, which no other driver is measured with), a
-/// `half` output's everywhere, its widening's NaN the device's (NVIDIA's on the RTX 5080 Laptop
-/// GPU stores `0x7fff`). A write to an `RGBA8Unorm` attachment records none.
+/// (`PrecisionNote::DeviceNanEncoding`) on every profile: a `float` output's, whose own NaN
+/// reaches the device's conversion, and a `half` output's, its widening's NaN the device's
+/// (NVIDIA's on the RTX 5080 Laptop GPU stores `0x7fff`). A write to an `RGBA8Unorm` attachment
+/// records none.
 #[test]
 fn half_float_writes_note_the_nan_encoding_where_the_device_rewrites_it() {
     use crate::pipeline::artifact::PrecisionNote;
-    let Some(bc) = assemble("rt6_samples.ll") else {
-        return;
-    };
+    let bc = assemble("rt6_samples.ll");
     let note = PrecisionNote::DeviceNanEncoding;
     for (stem, float_note, half_note) in [
         ("lavapipe", true, true),
         ("gate-lavapipe-x86_64", true, true),
-        ("amd-rdna3-radv", true, true),
+        ("amd-780m-radv", true, true),
         ("intel-irisxe-rplp-anv", true, true),
         ("nvidia-rtx50-linux", true, true),
         ("nvidia-rtx5080-laptop", true, true),
-        ("moltenvk-m3", false, true),
+        ("moltenvk-m3", true, true),
     ] {
-        let p = prof(stem);
+        let p = profile(stem).expect("profile");
         let v = compile(&bc, "rt6_fill_vertex", &p).expect("vertex");
         for (entry, noted) in [
             ("rt6_fill_rgba32float", float_note),
@@ -653,12 +512,7 @@ fn half_float_writes_note_the_nan_encoding_where_the_device_rewrites_it() {
                 let f = compile_with(&bc, entry, &p, &fragment_inputs(&r, &p))
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                 let l = link(&[&v, &f], &render(&r), &p).unwrap_or_else(|e| panic!("{what}: {e}"));
-                let g = l.graphics.as_ref().expect("graphics");
-                let (notes, _) = crate::pipeline::color_writes::pipeline_writes(
-                    &f,
-                    &g.color_attachments,
-                    g.alpha_to_coverage,
-                );
+                let (notes, _) = crate::pipeline::compile::api::stage_notes(&f, &l);
                 assert_eq!(notes.contains(&note), want, "{what}: {notes:?}");
             }
         }
@@ -674,12 +528,10 @@ fn half_float_writes_note_the_nan_encoding_where_the_device_rewrites_it() {
 #[test]
 fn constant_colors_without_a_nan_record_no_nan_encoding() {
     use crate::pipeline::artifact::PrecisionNote;
-    let Some(bc) = assemble("ncw_constant_colors.ll") else {
-        return;
-    };
+    let bc = assemble("ncw_constant_colors.ll");
     let note = PrecisionNote::DeviceNanEncoding;
     for stem in ["lavapipe", "moltenvk-m3"] {
-        let p = prof(stem);
+        let p = profile(stem).expect("profile");
         let v = compile(&bc, "ncw_vertex", &p).expect("vertex");
         for (entry, color, noted) in [
             ("ncw_constant_half", 0, false),
@@ -695,13 +547,9 @@ fn constant_colors_without_a_nan_record_no_nan_encoding() {
                 Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
             let f = compile_with(&bc, entry, &p, &fragment_inputs(&r, &p))
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
-            assert_eq!(
-                f.precision.contains(&note),
-                noted,
-                "{what}: {:?}",
-                f.precision
-            );
             let l = link(&[&v, &f], &render(&r), &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let (notes, _) = crate::pipeline::compile::api::stage_notes(&f, &l);
+            assert_eq!(notes.contains(&note), noted, "{what}: {notes:?}");
             validate_all(&l, &[&v, &f], &p);
         }
     }
@@ -713,23 +561,21 @@ fn constant_colors_without_a_nan_record_no_nan_encoding() {
 /// valid; a `half` output, already a half, rounds nothing. Under alpha-to-coverage the alpha rounds too, and a pipeline whose function rounds it
 /// records `PrecisionNote::CoverageReadsRoundedAlpha`. After a blend of other factors the device
 /// rounds the blend's result, which Metal rounds to nearest even: the channels are written as
-/// computed and the module announces `PrecisionNote::BlendedWriteRounding` (no device conversion
-/// noted), MoltenVK's too.
+/// computed and the pipeline's fragment stage announces `PrecisionNote::BlendedWriteRounding` (no
+/// device conversion noted), MoltenVK's too.
 #[test]
 fn half_attachments_round_to_nearest_even_under_mode_two() {
     use crate::metal::{BlendFactor, TextureWriteRoundingMode};
     use crate::pipeline::artifact::PrecisionNote;
     use crate::pipeline::color_writes::HALF_NEAREST;
-    let Some(bc) = assemble("rt6_samples.ll") else {
-        return;
-    };
+    let bc = assemble("rt6_samples.ll");
     for stem in [
         "moltenvk-m3",
         "lavapipe",
         "amd-780m-radv",
         "nvidia-rtx5080-laptop",
     ] {
-        let p = prof(stem);
+        let p = profile(stem).expect("profile");
         let v = compile(&bc, "rt6_fill_vertex", &p).expect("vertex");
         let mut r = RenderLinkInputs::new();
         r.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
@@ -746,24 +592,18 @@ fn half_attachments_round_to_nearest_even_under_mode_two() {
             let f = compile_with(&bc, entry, &p, &fragment_inputs(r, &p))
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(
-                f.interface.io.color_writes.get(&0),
-                Some(&[Some(HALF_NEAREST); 4]),
+                f.interface.io.held(0).rules,
+                [Some(HALF_NEAREST); 4],
                 "{what}"
             );
             let float = entry == "rt6_fill_rgba32float";
             assert_eq!(f.interface.io.rounded_colors.contains(&0), float, "{what}");
-            assert!(
-                !f.precision.contains(&PrecisionNote::DeviceColorConversion),
-                "{what}: {:?}",
-                f.precision
-            );
             let l = link(&[&v, &f], &render(r), &p).unwrap_or_else(|e| panic!("{what}: {e}"));
             validate_all(&l, &[&v, &f], &p);
-            let g = l.graphics.as_ref().expect("graphics");
-            let (notes, _) = crate::pipeline::color_writes::pipeline_writes(
-                &f,
-                &g.color_attachments,
-                g.alpha_to_coverage,
+            let (notes, _) = crate::pipeline::compile::api::stage_notes(&f, &l);
+            assert!(
+                !notes.contains(&PrecisionNote::DeviceColorConversion),
+                "{what}: {notes:?}"
             );
             assert_eq!(
                 notes.contains(&PrecisionNote::CoverageReadsRoundedAlpha),
@@ -784,140 +624,215 @@ fn half_attachments_round_to_nearest_even_under_mode_two() {
         )
         .unwrap_or_else(|e| panic!("{stem} blended: {e}"));
         assert!(
-            f.precision.contains(&PrecisionNote::BlendedWriteRounding)
-                && !f.precision.contains(&PrecisionNote::DeviceColorConversion),
-            "{stem} blended: {:?}",
-            f.precision
-        );
-        assert!(
             !f.interface.io.rounded_colors.contains(&0),
             "{stem} blended"
         );
         let l = link(&[&v, &f], &render(&blended), &p)
             .unwrap_or_else(|e| panic!("{stem} blended: {e}"));
         validate_all(&l, &[&v, &f], &p);
+        let (notes, _) = crate::pipeline::compile::api::stage_notes(&f, &l);
+        assert!(
+            notes.contains(&PrecisionNote::BlendedWriteRounding)
+                && !notes.contains(&PrecisionNote::DeviceColorConversion),
+            "{stem} blended: {notes:?}"
+        );
     }
 }
 
-/// A fragment function's `float` texture write that Apple's `textureWriteRoundingMode` 2 stores
-/// otherwise (owned fixture `tob_renders`: `tob_write` into a 2D texture, `tob_write_buffer` into a
-/// texture buffer) records the mode it compiled under in `StageIo::texture_write_rounding` where
-/// its slot's storage choice declares no format (none at all, or `UNDEFINED`), a half-float format
-/// (by the profile's class, and rounding toward zero) or a packed small-float one, and nothing
-/// where it declares another (`R8G8B8A8_UNORM`). At the default mode such a stage links, valid.
-/// Under `NearestEven` one whose choice declares such a format is refused naming
-/// `PrivateRenderField::TextureWriteRounding`, and one whose bound texture decides states
-/// `RuntimeFact::StorageTextureWriteRounding` (`halves`: a `float` write) and links, valid, for the
-/// binder to refuse such a texture at the draw. A stage compiled under the other mode does not link
-/// (`NeedsInput(ColorWrites)`). A stage that records nothing, and a fragment function that writes
-/// no texture (`tob_solid`), compile and link alike at either mode.
+/// A two-plane YCbCr attachment a pass renders through its image of `half`s takes a `float`
+/// output's red, green and blue rounded to nearest even in the function at either rounding mode,
+/// on every profile that renders it (`metal::format::write_conversion`): listed as rounded, its
+/// alpha written as computed, no device conversion noted, and the pipeline links valid; a `half`
+/// output, already a half, rounds nothing. After a blend of other factors the device's blending
+/// rounds the result into the `half`: the channels are written as computed and the pipeline's
+/// fragment stage notes `PrecisionNote::DeviceColorConversion`.
 #[test]
-fn mode_two_refuses_fragment_texture_writes_it_would_round() {
-    use crate::error::PrivateRenderField;
+fn ycbcr_attachments_round_to_nearest_even_at_either_mode() {
     use crate::metal::TextureWriteRoundingMode as Mode;
-    use crate::pipeline::facts::RuntimeFact;
-    use crate::pipeline::lower_inputs::{StorageImageChoice, StorageImageClass};
-    let Some(bc) = assemble("tob_renders.ll") else {
-        return;
-    };
-    let slot = SlotRef {
-        stage: Stage::Fragment,
-        class: SlotClass::Texture,
-        index: 0,
-    };
-    let refused = |e: &Error| {
-        matches!(e, Error::Unsupported(u) if u.feature
-            == Feature::PrivateRenderState(PrivateRenderField::TextureWriteRounding)
-            && u.needs == Needs::NotImplemented)
-    };
-    let stated = RuntimeFact::StorageTextureWriteRounding { slot, halves: true };
-    let choice = |f: vk::Format, c: StorageImageClass| Some(StorageImageChoice::new(f, c));
-    let identity = StorageImageClass::Identity;
-    // Where the write goes: the bound texture decides, the choice declares such a format, or
-    // another.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Goes {
-        Bound,
-        Declared,
-        Other,
+    use crate::pipeline::artifact::PrecisionNote;
+    use crate::pipeline::color_writes::HALF_NEAREST;
+    let bc = assemble("rt6_samples.ll");
+    let pf = PixelFormat::RGB84202P;
+    let usages = [FormatUsage::ColorAttachment].into();
+    let mut rendered = 0;
+    for stem in [
+        "moltenvk-m3",
+        "lavapipe",
+        "amd-780m-radv",
+        "nvidia-rtx5080-laptop",
+    ] {
+        let p = profile(stem).expect("profile");
+        if crate::metal::format::vk_format(pf, &usages, &p).is_err() {
+            println!("{stem}: no {pf:?} attachment");
+            continue;
+        }
+        rendered += 1;
+        let v = compile(&bc, "rt6_fill_vertex", &p).expect("vertex");
+        for mode in [Mode::TowardZero, Mode::NearestEven] {
+            let mut r = RenderLinkInputs::new();
+            r.color_attachments[0] = Some(ColorAttachmentDescriptor::new(pf));
+            r.texture_write_rounding_mode = mode;
+            for entry in ["rt6_fill_rgba32float", "rt6_fill_rgba16float"] {
+                let what = format!("{stem} {mode:?} {entry}");
+                let f = compile_with(&bc, entry, &p, &fragment_inputs(&r, &p))
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let nearest = Some(HALF_NEAREST);
+                assert_eq!(
+                    f.interface.io.held(0).rules,
+                    [nearest, nearest, nearest, None],
+                    "{what}"
+                );
+                let float = entry == "rt6_fill_rgba32float";
+                assert_eq!(f.interface.io.rounded_colors.contains(&0), float, "{what}");
+                let l = link(&[&v, &f], &render(&r), &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+                validate_all(&l, &[&v, &f], &p);
+                let (notes, _) = crate::pipeline::compile::api::stage_notes(&f, &l);
+                assert!(
+                    !notes.contains(&PrecisionNote::DeviceColorConversion),
+                    "{what}: {notes:?}"
+                );
+            }
+            let mut blended = r.clone();
+            if let Some(a) = blended.color_attachments[0].as_mut() {
+                a.blending_enabled = true;
+                a.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha;
+            }
+            let what = format!("{stem} {mode:?} blended");
+            let f = compile_with(
+                &bc,
+                "rt6_fill_rgba32float",
+                &p,
+                &fragment_inputs(&blended, &p),
+            )
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(!f.interface.io.rounded_colors.contains(&0), "{what}");
+            let l =
+                link(&[&v, &f], &render(&blended), &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            validate_all(&l, &[&v, &f], &p);
+            let (notes, _) = crate::pipeline::compile::api::stage_notes(&f, &l);
+            assert!(
+                notes.contains(&PrecisionNote::DeviceColorConversion),
+                "{what}: {notes:?}"
+            );
+        }
     }
+    assert!(rendered > 0, "no profile renders {pf:?}");
+}
+
+/// A fragment function's `float` texture write that Apple's `textureWriteRoundingMode` 2 may store
+/// otherwise (owned fixture `tob_renders`: `tob_write` into a 2D texture, `tob_write_buffer` into a
+/// texture buffer) records the mode it compiled under in `StageIo::texture_write_rounding`: its
+/// slot's storage declares no format. At either mode such a stage compiles and links, valid; a
+/// stage compiled under the other mode does not link (`NeedsInput(ColorWrites)`). A fragment
+/// function that writes no texture (`tob_solid`) records nothing and no
+/// `PrecisionNote::DeviceColorConversion` over an `RGBA32Float` attachment, and compiles and links
+/// alike at either mode.
+#[test]
+fn mode_two_fragment_texture_writes_round_as_metal_or_the_device() {
+    use crate::metal::TextureWriteRoundingMode as Mode;
+    use crate::pipeline::artifact::PrecisionNote;
+    let bc = assemble("tob_renders.ll");
+    // Whether the write records the mode, and whether it records the note at the default mode
+    // and at mode 2 (`None`: not held, a formatless slot's note being its clauses').
     for stem in ["lavapipe", "amd-780m-radv"] {
-        let p = prof(stem);
+        let p = profile(stem).expect("profile");
         let v = compile(&bc, "tob_rect", &p).expect("vertex");
         let mut r = RenderLinkInputs::new();
-        r.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+        r.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
         let mut two = r.clone();
         two.texture_write_rounding_mode = Mode::NearestEven;
         let cases = [
-            ("tob_write", None, Goes::Bound),
-            (
-                "tob_write",
-                choice(vk::Format::UNDEFINED, identity),
-                Goes::Bound,
-            ),
-            (
-                "tob_write",
-                choice(vk::Format::R16G16B16A16_SFLOAT, identity),
-                Goes::Declared,
-            ),
-            (
-                "tob_write",
-                choice(vk::Format::B10G11R11_UFLOAT_PACK32, identity),
-                Goes::Declared,
-            ),
-            (
-                "tob_write",
-                choice(vk::Format::R8G8B8A8_UNORM, identity),
-                Goes::Other,
-            ),
-            ("tob_write_buffer", None, Goes::Bound),
-            ("tob_solid", None, Goes::Other),
+            ("tob_write", true, None),
+            ("tob_write_buffer", true, None),
+            ("tob_solid", false, Some([false, false])),
         ];
-        for (entry, choice, goes) in cases {
-            let what = format!("{stem} {entry} {choice:?}");
+        for (entry, records, notes) in cases {
+            let what = format!("{stem} {entry}");
             let inputs = |r: &RenderLinkInputs| {
                 let mut inputs = fragment_inputs(r, &p);
-                if let Some(c) = choice {
-                    inputs.storage_images.insert(slot, c);
-                }
+                // The fragment's push fields follow the vertex function's.
+                inputs.push_base = (v.interface.push.push_range).map_or(0, |(at, size)| at + size);
                 inputs
             };
-            // The default mode: recorded where it may be such, linked, valid.
-            let f =
-                compile_with(&bc, entry, &p, &inputs(&r)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            for (k, mode, ri, ro) in [
+                (0, Mode::TowardZero, &r, &two),
+                (1, Mode::NearestEven, &two, &r),
+            ] {
+                let what = format!("{what} {mode:?}");
+                // Recorded where it may be such, linked, valid.
+                let f = compile_with(&bc, entry, &p, &inputs(ri))
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(
+                    f.interface.io.texture_write_rounding,
+                    records.then_some(mode),
+                    "{what}"
+                );
+                if let Some(notes) = notes {
+                    let noted = f.precision.contains(&PrecisionNote::DeviceColorConversion);
+                    assert_eq!(noted, notes[k], "{what}: {:?}", f.precision);
+                }
+                let l = link(&[&v, &f], &render(ri), &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+                validate_all(&l, &[&v, &f], &p);
+                // Compiled under one mode, into a pipeline of the other.
+                match link(&[&v, &f], &render(ro), &p) {
+                    Err(e) if records => {
+                        assert_eq!(e, Error::NeedsInput(RuntimeInput::ColorWrites), "{what}")
+                    }
+                    Ok(_) if !records => {}
+                    other => panic!("{what}: {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// An integer past a channel's range is the device's conversion, and noted: a texel written to an
+/// argument buffer's texture, whose format the function does not know, and a color output wider
+/// than a channel of its attachment. A write through a slot saturates in the shader, and an output
+/// as wide as its channels stores as it is, so neither is noted.
+#[test]
+fn integers_past_a_channel_s_range_are_noted_as_the_device_s() {
+    use crate::pipeline::artifact::PrecisionNote::DeviceColorConversion;
+    let bc = assemble("integer_channel_writes.ll");
+    for stem in ["amd-780m-radv", "nvidia-rtx5080-laptop", "lavapipe"] {
+        let p = profile(stem).expect("profile");
+        for (entry, noted) in [
+            ("icw_uint", false),
+            ("icw_int", false),
+            ("icw_held_uint", true),
+            ("icw_held_int", true),
+        ] {
+            let f = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{stem} {entry}: {e}"));
+            let notes = &f.precision;
             assert_eq!(
-                f.interface.io.texture_write_rounding,
-                (goes != Goes::Other).then_some(Mode::TowardZero),
-                "{what}"
+                notes.contains(&DeviceColorConversion),
+                noted,
+                "{stem} {entry}: {notes:?}"
             );
-            assert!(!f.facts.contains(&stated), "{what}");
+        }
+        let v = compile(&bc, "icw_vertex", &p).expect("vertex");
+        for (entry, pf, noted) in [
+            ("icw_color_uint", PixelFormat::R8Uint, true),
+            ("icw_color_uint", PixelFormat::RGB10A2Uint, true),
+            ("icw_color_uint", PixelFormat::RGBA32Uint, false),
+            ("icw_color_int", PixelFormat::RG16Sint, true),
+            ("icw_color_int", PixelFormat::R32Sint, false),
+        ] {
+            let what = format!("{stem} {entry} {pf:?}");
+            let mut r = RenderLinkInputs::new();
+            r.color_attachments[0] = Some(ColorAttachmentDescriptor::new(pf));
+            let mut inputs = fragment_inputs(&r, &p);
+            if entry == "icw_color_int" {
+                inputs.signed_color_attachments.insert(0);
+            }
+            let f = compile_with(&bc, entry, &p, &inputs).unwrap_or_else(|e| panic!("{what}: {e}"));
             let l = link(&[&v, &f], &render(&r), &p).unwrap_or_else(|e| panic!("{what}: {e}"));
-            validate_all(&l, &[&v, &f], &p);
-            // Compiled under the default's mode, into a pipeline of mode 2.
-            match link(&[&v, &f], &render(&two), &p) {
-                Err(e) if goes != Goes::Other => {
-                    assert_eq!(e, Error::NeedsInput(RuntimeInput::ColorWrites), "{what}")
-                }
-                Ok(_) if goes == Goes::Other => {}
-                other => panic!("{what}: {other:?}"),
-            }
-            // Mode 2: refused where declared, stated where the bound texture decides.
-            match (compile_with(&bc, entry, &p, &inputs(&two)), goes) {
-                (Err(e), Goes::Declared) => assert!(refused(&e), "{what}: {e}"),
-                (Ok(f), Goes::Bound | Goes::Other) => {
-                    let bound = goes == Goes::Bound;
-                    assert_eq!(
-                        f.interface.io.texture_write_rounding,
-                        bound.then_some(Mode::NearestEven),
-                        "{what}"
-                    );
-                    assert_eq!(f.facts.contains(&stated), bound, "{what}");
-                    let l = link(&[&v, &f], &render(&two), &p)
-                        .unwrap_or_else(|e| panic!("{what}: mode 2: {e}"));
-                    validate_all(&l, &[&v, &f], &p);
-                }
-                (other, _) => panic!("{what}: mode 2: {:?}", other.map(|_| ())),
-            }
+            let (notes, _) = crate::pipeline::compile::api::stage_notes(&f, &l);
+            assert_eq!(
+                notes.contains(&DeviceColorConversion),
+                noted,
+                "{what}: {notes:?}"
+            );
         }
     }
 }
@@ -925,71 +840,31 @@ fn mode_two_refuses_fragment_texture_writes_it_would_round() {
 /// A fragment function's output to a normalized or small float attachment is written as computed
 /// on every profile, its conversion the device's: nothing rounds (no `OpIsNan` of a rounding), the
 /// attachment is not listed as rounded, and its blend of one and zero takes no Vulkan blend, as
-/// Metal's stores the output as written. Where the profile's
-/// driver is measured to convert a `float` output to a half-float or unsigned small float channel
-/// as Metal does (`MetalSmallFloatColorWrites`: RADV on the Radeon 780M, ANV on the Iris Xe of
-/// RPL-P and the UHD 770 of RPL-S, NVIDIA's on the RTX 3090), or an output to a 16-bit unorm or
-/// snorm channel (`MetalNorm16ColorWrites`: the 780M; a blended snorm channel's NaN aside), the
-/// module requires the property and records no `PrecisionNote::DeviceColorConversion` (a small
-/// float's NaN, as computed, is the device's: `PrecisionNote::DeviceNanEncoding`); elsewhere (the
-/// RTX 5080 Laptop GPU, lavapipe; a `half` output to `RG11B10Float`) it records the conversion and
-/// requires neither, but for a `half` output to a half-float channel, a half already, which records
-/// none.
+/// Metal's stores the output as written. The pipeline's fragment stage records
+/// `PrecisionNote::DeviceColorConversion` but for a `half` output to a half-float channel, a half
+/// already, which records none.
 #[test]
-fn measured_color_conversions_are_left_to_the_device() {
-    use crate::device::requirements::VkProperty;
+fn color_conversions_are_left_to_the_device() {
     use crate::pipeline::artifact::PrecisionNote;
-    let Some(bc) = assemble("rt6_samples.ll") else {
-        return;
-    };
-    let small = VkProperty::MetalSmallFloatColorWrites;
-    let norm16 = VkProperty::MetalNorm16ColorWrites;
-    // The RTX 3090 (not a committed capture): the RTX 5080 Laptop GPU's capture with its id.
-    let rtx_3090 = {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../metal2vulkan-validation/profiles/nvidia-rtx5080-laptop.json");
-        let text = std::fs::read_to_string(path).expect("profile");
-        let mut d = DeviceDescription::from_khronos_json(&text, None).expect("description");
-        d.device_id = crate::device::driver_facts::NVIDIA_RTX_3090;
-        Device::new(d, DevicePolicy::default())
-            .expect("device")
-            .profile()
-            .clone()
-    };
-    for (stem, p, small_taken, norm16_taken) in [
-        ("amd-780m-radv", prof("amd-780m-radv"), true, true),
-        (
-            "intel-irisxe-rplp-anv",
-            prof("intel-irisxe-rplp-anv"),
-            true,
-            false,
-        ),
-        ("rtx-3090", rtx_3090, true, false),
-        (
-            "intel-uhd770-rpls-anv",
-            prof("intel-uhd770-rpls-anv"),
-            true,
-            false,
-        ),
-        (
-            "nvidia-rtx5080-laptop",
-            prof("nvidia-rtx5080-laptop"),
-            false,
-            false,
-        ),
-        ("lavapipe", prof("lavapipe"), false, false),
+    let bc = assemble("rt6_samples.ll");
+    for stem in [
+        "amd-780m-radv",
+        "intel-irisxe-rplp-anv",
+        "nvidia-rtx5080-laptop",
+        "lavapipe",
     ] {
+        let p = profile(stem).expect("profile");
         let v = compile(&bc, "rt6_fill_vertex", &p).expect("vertex");
         for (entry, float) in [
             ("rt6_fill_rgba32float", true),
             ("rt6_fill_rgba16float", false),
         ] {
-            for (pf, property, taken) in [
-                (PixelFormat::RGBA16Float, small, small_taken && float),
-                (PixelFormat::R16Float, small, small_taken && float),
-                (PixelFormat::RG11B10Float, small, small_taken && float),
-                (PixelFormat::RGBA16Unorm, norm16, norm16_taken),
-                (PixelFormat::RG16Snorm, norm16, norm16_taken),
+            for pf in [
+                PixelFormat::RGBA16Float,
+                PixelFormat::R16Float,
+                PixelFormat::RG11B10Float,
+                PixelFormat::RGBA16Unorm,
+                PixelFormat::RG16Snorm,
             ] {
                 for blended in [false, true] {
                     let what = format!("{stem} {entry} {pf:?} blended {blended}");
@@ -1005,29 +880,15 @@ fn measured_color_conversions_are_left_to_the_device() {
                     let text = spirv_dis(&words[1]);
                     assert!(!text.contains("OpIsNan"), "{what}\n{text}");
                     assert!(!f.interface.io.rounded_colors.contains(&0), "{what}");
-                    // A blended snorm channel's NaN is Metal's -1.0, which no device stores.
-                    let taken = taken && !(blended && pf == PixelFormat::RG16Snorm);
-                    assert_eq!(
-                        f.requirements.properties.contains(&property),
-                        taken,
-                        "{what}"
-                    );
                     // A `half` output to a half-float channel is a half already.
                     let held =
                         !float && matches!(pf, PixelFormat::RGBA16Float | PixelFormat::R16Float);
+                    let (notes, _) = crate::pipeline::compile::api::stage_notes(&f, &l);
                     assert_eq!(
-                        f.precision.contains(&PrecisionNote::DeviceColorConversion),
-                        !taken && !held,
-                        "{what}: {:?}",
-                        f.precision
+                        notes.contains(&PrecisionNote::DeviceColorConversion),
+                        !held,
+                        "{what}: {notes:?}"
                     );
-                    if taken && property == small {
-                        assert!(
-                            f.precision.contains(&PrecisionNote::DeviceNanEncoding),
-                            "{what}: {:?}",
-                            f.precision
-                        );
-                    }
                     let blend = l.graphics.as_ref().expect("graphics").color_attachments[0]
                         .as_ref()
                         .expect("attachment")
@@ -1049,14 +910,12 @@ fn measured_color_conversions_are_left_to_the_device() {
 /// profile.
 #[test]
 fn the_graphics_state_states_what_the_vertex_function_writes() {
-    let (Some(ob3), Some(rt6)) = (
+    let (ob3, rt6) = (
         assemble("ob3_index_buffer.ll"),
         assemble("rt6_render_state.ll"),
-    ) else {
-        return;
-    };
+    );
     for stem in ["lavapipe", "moltenvk-m3"] {
-        let p = prof(stem);
+        let p = profile(stem).expect("profile");
         let mut r = RenderLinkInputs::new();
         r.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
         let white = compile_with(&rt6, "rt6_white", &p, &fragment_inputs(&r, &p))
@@ -1087,4 +946,287 @@ fn the_graphics_state_states_what_the_vertex_function_writes() {
             }
         }
     }
+}
+
+/// End-to-end AIR -> SPIR-V link and standalone artifact round-trip for `halfN -> floatN`
+/// (`1..=4` lanes) and `bfloat2 -> bfloat2`: every float varying stays 32-bit without
+/// `StorageInputOutput16`, while `float2 -> half2` and `bfloat2 -> float2` stay refused.
+#[test]
+fn half_to_float_varyings_compile_link_and_validate_end_to_end() {
+    use crate::budget::Budget;
+    use crate::device::{requirements::VkFeature, Device};
+    use crate::error::{Cause, RefusalBasis, Unsupported, VaryingCause};
+    use crate::library::{CompiledFunction, Library};
+    use crate::pipeline::descriptor::{FunctionDescriptor, RenderPipelineDescriptor, StageSource};
+    use crate::pipeline::testing::{description, llvm_assemble_text};
+    use crate::spirv_binary::{parse_bytes, Operand};
+    use crate::spv::{Decoration, Op, StorageClass};
+
+    #[derive(Clone, Copy, Debug)]
+    enum S {
+        Half,
+        BFloat,
+        Float,
+    }
+    let names = |s: S, n: u32| {
+        let (ll, m, c0) = match s {
+            S::Half => ("half", "half", "0xH3400"),
+            S::BFloat => ("bfloat", "bfloat", "0xR3E80"),
+            S::Float => ("float", "float", "2.500000e-01"),
+        };
+        let ty = if n == 1 {
+            ll.to_owned()
+        } else {
+            format!("<{n} x {ll}>")
+        };
+        let msl = if n == 1 {
+            m.to_owned()
+        } else {
+            format!("{m}{n}")
+        };
+        (ll, ty, msl, c0)
+    };
+    let vertex_ir = |s: S, n: u32, uniform: bool| -> String {
+        let (ll, ty, msl, c0) = names(s, n);
+        let out = format!("<{{ <4 x float>, {ty} }}>");
+        let (params, pmd, body, val) = if uniform {
+            let v = if n == 1 {
+                c0.to_owned()
+            } else {
+                format!("<{}>", vec![format!("{ll} {c0}"); n as usize].join(", "))
+            };
+            ("", "!5 = !{}\n", String::new(), v)
+        } else {
+            let mut b = String::from(match s {
+                S::Float => "  %f = uitofp i32 %id to float\n  %e = fadd float %f, 2.500000e-01\n",
+                S::Half => "  %f = uitofp i32 %id to float\n  %h = fptrunc float %f to half\n  %e = fadd half %h, 0xH3400\n",
+                S::BFloat => "  %f = uitofp i32 %id to float\n  %bf = fptrunc float %f to bfloat\n  %e = fadd bfloat %bf, 0xR3E80\n",
+            });
+            let mut v = "%e".to_owned();
+            if n > 1 {
+                v = "zeroinitializer".to_owned();
+                for i in 0..n {
+                    b.push_str(&format!(
+                        "  %v{i} = insertelement {ty} {v}, {ll} %e, i32 {i}\n"
+                    ));
+                    v = format!("%v{i}");
+                }
+            }
+            ("i32 %id", "!5 = !{!6}\n!6 = !{i32 0, !\"air.vertex_id\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"id\"}\n", b, v)
+        };
+        format!(
+            "target triple = \"air64-apple-macosx14.0.0\"\ndefine {out} @vs({params}) {{\n{body}\
+  %p = insertvalue {out} undef, <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, 0\n\
+  %o = insertvalue {out} %p, {ty} {val}, 1\n  ret {out} %o\n}}\n\
+!air.vertex = !{{!0}}\n!0 = !{{ptr @vs, !1, !5}}\n!1 = !{{!2, !3}}\n\
+!2 = !{{!\"air.position\", !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"position\"}}\n\
+!3 = !{{!\"air.vertex_output\", !\"user(slot8)\", !\"air.arg_type_name\", !\"{msl}\", !\"air.arg_name\", !\"v\"}}\n{pmd}"
+        )
+    };
+    let fragment_ir = |s: S, n: u32, interp: &str| -> String {
+        let (_, ty, msl, _) = names(s, n);
+        let (ext, l) = if n == 1 {
+            (String::new(), "%v")
+        } else {
+            (format!("  %l = extractelement {ty} %v, i32 0\n"), "%l")
+        };
+        let cvt = match s {
+            S::Float => format!("fadd float {l}, 0.0"),
+            S::Half => format!("fpext half {l} to float"),
+            S::BFloat => format!("fpext bfloat {l} to float"),
+        };
+        format!(
+            "target triple = \"air64-apple-macosx14.0.0\"\ndefine <4 x float> @fs({ty} %v) {{\n{ext}  %x = {cvt}\n\
+  %c = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %x, i32 0\n  ret <4 x float> %c\n}}\n\
+!air.fragment = !{{!0}}\n!0 = !{{ptr @fs, !1, !3}}\n!1 = !{{!2}}\n\
+!2 = !{{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"color\"}}\n\
+!3 = !{{!4}}\n!4 = !{{i32 0, !\"air.fragment_input\", !\"user(slot8)\", {interp}, !\"air.arg_type_name\", !\"{msl}\", !\"air.arg_name\", !\"v\"}}\n"
+        )
+    };
+    let asm = |text: &str| Some(llvm_assemble_text(text));
+    let var_shape = |words: &[u32], sc: StorageClass| -> (u32, u32) {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let m = parse_bytes(&bytes).expect("parse");
+        let def = |id| {
+            m.instructions
+                .iter()
+                .find(|i| i.result_id == Some(id))
+                .expect("def")
+        };
+        let mut found = None;
+        for i in &m.instructions {
+            let (Op::Decorate, [Operand::IdRef(id), Operand::Word(d), Operand::Word(0)]) =
+                (i.opcode, i.operands.as_slice())
+            else {
+                continue;
+            };
+            if *d != Decoration::Location as u32 {
+                continue;
+            }
+            let v = def(*id);
+            if v.opcode != Op::Variable || v.operands[0] != Operand::Word(sc as u32) {
+                continue;
+            }
+            let [_, Operand::IdRef(pt)] = def(v.result_type.unwrap()).operands.as_slice() else {
+                panic!("ptr")
+            };
+            let pt = def(*pt);
+            let shape = match (pt.opcode, pt.operands.as_slice()) {
+                (Op::TypeFloat, [Operand::Word(w)]) => (*w, 1),
+                (Op::TypeVector, [Operand::IdRef(e), Operand::Word(n)]) => {
+                    let e = def(*e);
+                    assert_eq!(e.opcode, Op::TypeFloat);
+                    let [Operand::Word(w)] = e.operands.as_slice() else {
+                        panic!("width")
+                    };
+                    (*w, *n)
+                }
+                _ => panic!("expected float"),
+            };
+            assert!(found.replace(shape).is_none());
+        }
+        found.expect("varying at Location 0")
+    };
+
+    const PERSP: &str = "!\"air.center\", !\"air.perspective\"";
+    const NOPERSP: &str = "!\"air.center\", !\"air.no_perspective\"";
+    const FLAT: &str = "!\"air.flat\"";
+    let budget = Budget::standard();
+    let sfn = |bc: &[u8], name: &str| {
+        let lib = Library::from_air(bc).expect("lib");
+        FunctionDescriptor::new(lib.function(name).expect("fn"))
+    };
+    let pipe = |vs, fs| {
+        let mut d = RenderPipelineDescriptor::new(vs);
+        d.fragment = Some(fs);
+        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+        d
+    };
+
+    // Assemble each AIR pair once and compile across all three profiles.
+    let mut assembled = Vec::new();
+    for (vs_s, fs_s, n, interp, uniform) in [
+        (S::Half, S::Float, 1, PERSP, false),
+        (S::Half, S::Float, 2, NOPERSP, false),
+        (S::Half, S::Float, 2, PERSP, true),
+        (S::Half, S::Float, 3, PERSP, false),
+        (S::Half, S::Float, 4, FLAT, false),
+        (S::BFloat, S::BFloat, 2, PERSP, false),
+    ] {
+        let Some(vs_bc) = asm(&vertex_ir(vs_s, n, uniform)) else {
+            return;
+        };
+        let Some(fs_bc) = asm(&fragment_ir(fs_s, n, interp)) else {
+            return;
+        };
+        assembled.push((vs_s, fs_s, n, vs_bc, fs_bc));
+    }
+
+    for stem in ["lavapipe", "moltenvk-m3", "runtime-floor"] {
+        let dev = Device::from_queries(description(stem).expect("profile")).expect("device");
+        for (vs_s, fs_s, n, vs_bc, fs_bc) in &assembled {
+            let d = pipe(
+                StageSource::Function(sfn(vs_bc, "vs")),
+                StageSource::Function(sfn(fs_bc, "fs")),
+            );
+            let c = dev
+                .compile_render_pipeline(&d, &budget)
+                .unwrap_or_else(|e| panic!("{stem} {vs_s:?}{n}->{fs_s:?}{n}: {e}"));
+            assert!(!c
+                .requirements
+                .features
+                .contains(&VkFeature::StorageInputOutput16));
+            for m in &c.stages {
+                check_words_valid(&m.spirv, &c.requirements, dev.profile())
+                    .unwrap_or_else(|e| panic!("{stem} {:?}: {e}", m.stage));
+            }
+            let spv = |st| &c.stages.iter().find(|m| m.stage == st).unwrap().spirv;
+            assert_eq!(
+                var_shape(spv(vk::ShaderStage::VERTEX), StorageClass::Output),
+                (32, *n)
+            );
+            assert_eq!(
+                var_shape(spv(vk::ShaderStage::FRAGMENT), StorageClass::Input),
+                (32, *n)
+            );
+            assert_eq!(
+                dev.render_pipeline_key(&d, &budget).unwrap().pipeline,
+                c.key
+            );
+        }
+    }
+
+    // Standalone compiled stages round-tripped through artifact bytes preserve `IoType::bfloat`.
+    let want_bw = |u: Unsupported| -> Error {
+        Unsupported {
+            cause: Some(Cause::UnmatchedVarying(VaryingCause::BitWidth)),
+            ..u
+        }
+        .into()
+    };
+    let want_bfloat = want_bw(Unsupported::not_implemented(Feature::UnmatchedVarying));
+    let want_narrow = want_bw(Unsupported::not_representable(Feature::UnmatchedVarying));
+    let dev = Device::from_queries(description("lavapipe").expect("profile")).expect("device");
+    let p = dev.profile();
+    let mut r = RenderLinkInputs::new();
+    r.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+    let rt = |ir: String, name: &str, inp: &LoweringInputs| -> Option<CompiledFunction> {
+        let bc = asm(&ir)?;
+        let f = dev
+            .compile_function(&sfn(&bc, name), inp, &budget)
+            .expect(name);
+        Some(CompiledFunction::from_bytes(&f.to_bytes(), &dev).expect("round-trip"))
+    };
+    let Some(vs_h2) = rt(vertex_ir(S::Half, 2, false), "vs", &LoweringInputs::new()) else {
+        return;
+    };
+    let Some(vs_bf2) = rt(vertex_ir(S::BFloat, 2, false), "vs", &LoweringInputs::new()) else {
+        return;
+    };
+    let Some(vs_f2) = rt(vertex_ir(S::Float, 2, false), "vs", &LoweringInputs::new()) else {
+        return;
+    };
+    let Some(fs_f2) = rt(
+        fragment_ir(S::Float, 2, PERSP),
+        "fs",
+        &fragment_inputs(&r, p),
+    ) else {
+        return;
+    };
+    let Some(fs_h2) = rt(
+        fragment_ir(S::Half, 2, PERSP),
+        "fs",
+        &fragment_inputs(&r, p),
+    ) else {
+        return;
+    };
+    let c = dev
+        .compile_render_pipeline(
+            &pipe(
+                StageSource::Compiled(vs_h2),
+                StageSource::Compiled(fs_f2.clone()),
+            ),
+            &budget,
+        )
+        .expect("standalone half2->float2");
+    for m in &c.stages {
+        check_words_valid(&m.spirv, &c.requirements, p)
+            .unwrap_or_else(|e| panic!("standalone {:?}: {e}", m.stage));
+    }
+    let bf_err = dev
+        .compile_render_pipeline(
+            &pipe(StageSource::Compiled(vs_bf2), StageSource::Compiled(fs_f2)),
+            &budget,
+        )
+        .expect_err("bfloat2->float2 refused");
+    assert_eq!(bf_err.basis(), Some(RefusalBasis::Ours));
+    assert_eq!(bf_err, want_bfloat);
+    let narrow_err = dev
+        .compile_render_pipeline(
+            &pipe(StageSource::Compiled(vs_f2), StageSource::Compiled(fs_h2)),
+            &budget,
+        )
+        .expect_err("float2->half2 refused");
+    assert_eq!(narrow_err.basis(), Some(RefusalBasis::MetalMeasured));
+    assert_eq!(narrow_err, want_narrow);
 }

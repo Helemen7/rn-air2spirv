@@ -15,7 +15,7 @@ use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, Dangling};
 use crate::spirv::ids::{BlockId, GlobalId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ConvOp, GlslOp, GroupArith, MemAccess, QuadDirection, ShuffleOp,
+    BinOp, Constant, Contraction, ConvOp, GlslOp, GroupArith, MemAccess, QuadDirection, ShuffleOp,
     Type, UnOp,
 };
 
@@ -62,6 +62,43 @@ pub(super) fn exclusive(op: GroupOp) -> bool {
     )
 }
 
+/// Whether `g` is a `half` simdgroup sum or product. Metal's is a tree of `half` operations: in
+/// round `d` (1, 2, 4, 8, 16) each aligned block of `2d` lanes holds its lower and upper halves'
+/// results combined and rounded to `half`, a lane that takes no part counting as the identity
+/// (measured on an M3 Max over all 32 lanes and over three masks of them,
+/// `metal2vulkan_devtools::half_simd_reductions`). Every tier computes that tree: the subgroup
+/// tiers by shuffles ([`tree_fold`]), the emulated tier by its exchange rounds
+/// (`workgroup::tree_fold`), rather than the device's reduction of the `f32` values rounded once.
+pub(super) fn half_tree(g: &GroupPlan) -> bool {
+    g.scope == GroupScope::Simdgroup
+        && matches!(g.op, GroupOp::Sum | GroupOp::Product)
+        && matches!(g.arith, Some(GroupArith::FAdd | GroupArith::FMul))
+        && g.form.float_fmt() == Some(FloatFmt::Half)
+}
+
+/// Whether `g` is a simdgroup sum, product, prefix sum or prefix product, which the subgroup tiers
+/// compute as a tree of shuffles over the lanes that take part ([`tree_fold`], [`tree_scan`]), with
+/// ordinary arithmetic, and never by the device's subgroup arithmetic: that is slower than the
+/// tree on every NVIDIA card measured and faster on the AMD and Intel cards measured, no Vulkan
+/// query tells them apart, and no form is taken at a loss on one card for a gain on another (the
+/// runtime README's known gaps hold the figures). A product and a prefix form take the same form
+/// as a sum.
+pub(super) fn shuffle_tree(g: &GroupPlan) -> bool {
+    g.scope == GroupScope::Simdgroup
+        && (matches!(g.op, GroupOp::Sum | GroupOp::Product) || scan(g.op))
+}
+
+/// Whether the module computes a `half` operation of form `f` on the device's 16-bit instructions,
+/// as it computes `half` `+` and `*` (`lower::arith`): the profile has `shaderFloat16`
+/// (`narrow::half_in_16_bits`) and `f` is a `half` of one to four lanes, the forms
+/// `ops::f16_binary` takes. The 16-bit instruction keeps its rounding on a driver that folds a
+/// conversion's round trip, where an `f32` operation rounded by the conversion pair would not.
+pub(super) fn sixteen_bit_half(fb: &mut FunctionBuilder<'_>, f: Form) -> bool {
+    f.float_fmt() == Some(FloatFmt::Half)
+        && (1..=4).contains(&f.lanes)
+        && fb.module().sixteen_bit_half()
+}
+
 /// Whether `g` is an operation this module emits with the form it was selected for: a `bool`
 /// vote or `is_first`, a simdgroup's 64-bit ballot and active mask, a quad's 32-bit-container
 /// (`ushort`) ballot and active mask, and a combining operation for every reduction and prefix
@@ -72,7 +109,7 @@ pub(super) fn check(g: &GroupPlan) -> Result<(), ()> {
     let form = match (g.scope, g.op) {
         (_, G::All | G::Any | G::IsFirst) => f.is_bool() && f.lanes == 1,
         (GroupScope::Simdgroup, G::Ballot | G::ActiveThreadsMask) => {
-            (f.is_int() || f.is_wide()) && f.container() == 64 && f.lanes == 1
+            f.is_int() && f.container() == 64 && f.lanes == 1
         }
         (GroupScope::Quad, G::Ballot | G::ActiveThreadsMask) => {
             f.is_int() && f.container() == 32 && f.lanes == 1
@@ -96,6 +133,8 @@ pub fn direct_ops(g: &GroupPlan) -> OpBits {
         (_, G::BroadcastFirst | G::Ballot | G::ActiveThreadsMask) => OpBits::BALLOT,
         (_, G::All | G::Any) => OpBits::VOTE,
         (_, G::IsFirst) => OpBits::BASIC,
+        _ if shuffle_tree(g) => tree_ops(g),
+        (_, op) if scan(op) => OpBits::BALLOT.union(OpBits::SHUFFLE),
         (_, op) if combines(op) => OpBits::ARITHMETIC,
         _ => OpBits::SHUFFLE,
     }
@@ -109,17 +148,32 @@ pub fn cluster_ops(g: &GroupPlan) -> OpBits {
         (GroupScope::Quad, _) => quad_ops(g),
         (_, G::BroadcastFirst) => OpBits::BALLOT.union(OpBits::SHUFFLE),
         (_, G::All | G::Any | G::Ballot | G::IsFirst | G::ActiveThreadsMask) => OpBits::BALLOT,
+        _ if shuffle_tree(g) => tree_ops(g),
         (_, op) if scan(op) => OpBits::BALLOT.union(OpBits::SHUFFLE),
         (_, op) if combines(op) => OpBits::CLUSTERED,
         _ => OpBits::SHUFFLE,
     }
 }
 
+/// The operation classes of a simdgroup sum, product or prefix form ([`shuffle_tree`]) in every
+/// subgroup tier: shuffles, and the quad class where the stage takes quad instructions
+/// (`GroupPlan::quad_swaps`), whose quad swaps read the other block of rounds one and two where
+/// every lane takes part ([`other_block`]). The quad class picks only that instruction: a stage
+/// without it reads those blocks by shuffle-xors, the same lanes.
+fn tree_ops(g: &GroupPlan) -> OpBits {
+    if g.quad_swaps {
+        OpBits::SHUFFLE.union(OpBits::QUAD)
+    } else {
+        OpBits::SHUFFLE
+    }
+}
+
 /// Quads are the same in every tier: aligned groups of four subgroup lanes. A reduction, a
 /// prefix sum or product and the first active lane's broadcast read the quad's lanes by shuffles
-/// under the ballot of its active lanes, in Metal's order; a vote is the quad's bits of the ballot.
-/// A broadcast or shuffle-xor by a constant lane or mask is Vulkan's quad class where the stage
-/// takes it, and a shuffle elsewhere.
+/// under the ballot of its active lanes, in Metal's order, and a vote, `is_first`, the ballot and
+/// the active mask are the quad's bits of the ballot; a fragment's are quad instructions alone
+/// ([`fragment_quad`]). A broadcast or shuffle-xor by a constant lane or mask is Vulkan's quad
+/// class where the stage takes it, and a shuffle elsewhere.
 fn quad_ops(g: &GroupPlan) -> OpBits {
     use GroupOp as G;
     match (g.op, g.konst) {
@@ -138,14 +192,17 @@ fn quad_ops(g: &GroupPlan) -> OpBits {
 /// constant 0, which is the value itself, nor a fragment's read within its quad, which reads a
 /// lane only where that lane's quad vote says it takes part, [`fragment_quad`]). Such a read names
 /// a lane that may not take part, so where its group may be partly live it reads through the
-/// ballot of the live lanes ([`Lane::read_from`], `super::partly_live`). The other operations
-/// read only active lanes: the first active lane's broadcast, the reductions, prefix sums, votes
-/// and ballots.
+/// ballot of the live lanes ([`Lane::read_from`], `super::partly_live`). So does a simdgroup sum,
+/// product, prefix sum or prefix product ([`shuffle_tree`]), whose rounds read other lanes'
+/// partials by their index ([`tree_fold`], [`tree_scan`]). The other operations read only active
+/// lanes: the first active lane's broadcast, the other reductions, a quad's prefix sums, votes and
+/// ballots.
 pub fn reads_lanes(g: &GroupPlan) -> bool {
     use GroupOp as G;
     match (g.op, g.scope, g.konst) {
         (G::ShuffleXor, GroupScope::Quad, Some(0)) => false,
         _ if fragment_quad(g) => false,
+        _ if shuffle_tree(g) => true,
         (
             G::Broadcast
             | G::Shuffle
@@ -163,21 +220,27 @@ pub fn reads_lanes(g: &GroupPlan) -> bool {
     }
 }
 
-/// Whether `g` is a fragment's quad operation that reads only its own quad, as every one does but
-/// a fill by a constant modulo whose segment ([`constant_fill_width`]) is wider than the quad. It
-/// reads the quad through quad instructions alone ([`quad_votes`], [`quad_lanes`]).
-pub(super) fn fragment_quad(g: &GroupPlan) -> bool {
-    let wide = matches!(
+/// Whether `g` is a fill by a constant modulo whose segment ([`constant_fill_width`]) is wider than
+/// a quad, which reads past the quad in either scope.
+pub(super) fn wide_fill(g: &GroupPlan) -> bool {
+    matches!(
         (g.op, g.konst),
         (GroupOp::ShuffleAndFillUp | GroupOp::ShuffleAndFillDown, Some(m))
             if constant_fill_width(m) > 4
-    );
-    g.helpers && g.scope == GroupScope::Quad && !wide
+    )
 }
 
-/// The census name of a group strategy. A float sum or product and a float prefix sum or product,
-/// whose association order is the device's (`PrecisionNote::ReductionOrder`), name their float
-/// format, so the census states the reductions a comparison class tolerates.
+/// Whether `g` is a fragment's quad operation that reads only its own quad, as every one does but
+/// a [`wide_fill`]. It reads the quad through quad instructions alone ([`quad_votes`],
+/// [`quad_lanes`]).
+pub(super) fn fragment_quad(g: &GroupPlan) -> bool {
+    g.helpers && g.scope == GroupScope::Quad && !wide_fill(g)
+}
+
+/// The census name of a group strategy. A float sum or product and a float prefix sum or product
+/// name their float format, so the census states the reductions a comparison class tolerates:
+/// their association order can differ from Metal's (`PrecisionNote::ReductionOrder`) but for a
+/// `half` simdgroup sum or product, Metal's tree on every tier ([`half_tree`]).
 pub(super) fn name(g: &GroupPlan) -> &'static str {
     use GroupOp as G;
     let fadd = match g.arith {
@@ -260,6 +323,12 @@ pub(super) fn words(g: &GroupPlan) -> u32 {
             // fragment's quad votes), three combinations and the result's rounding
             // ([`quad_tree`]).
             op if combines(op) && g.scope == GroupScope::Quad => 512 + 4 * round,
+            // Five rounds, each a read of the other block's partial (through the active lanes'
+            // ballot where the group may be partly live) and its rounded step ([`tree_fold`]).
+            _ if shuffle_tree(g) => 5 * (192 + ops::f16_binary_words(g.form).max(16 + round)),
+            // A float minimum's or maximum's NaN test with its `bool` types, the identity's
+            // constant and its select, the vote, and the vote's select ([`reduce`]).
+            op if combines(op) && nan_vote(g) => 136 + 16 * lanes + round,
             op if combines(op) => 64 + round,
             G::All | G::Any => 128,
             // A fragment's quad's four votes and their bits, or four reads and their selects
@@ -332,23 +401,14 @@ pub(super) enum Exchange {
     Workgroup(Published),
 }
 
-pub(super) fn k(fb: &mut FunctionBuilder<'_>, n: u32) -> BResult<SValue> {
-    let c = fb.u32_const(n)?;
-    fb.module().const_value(c)
-}
-
 pub(super) fn bin_k(fb: &mut FunctionBuilder<'_>, op: BinOp, a: SValue, n: u32) -> BResult<SValue> {
-    let n = k(fb, n)?;
+    let n = fb.u32_value(n)?;
     fb.binary(op, a, n)
 }
 
 fn true_(fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
     let b = fb.module().ty(Type::Bool)?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty: b,
-        bits: ConstBits(1),
-    })?;
-    fb.module().const_value(c)
+    fb.scalar_value(b, 1)
 }
 
 pub(super) fn shuffle(fb: &mut FunctionBuilder<'_>, v: SValue, src: SValue) -> BResult<SValue> {
@@ -378,12 +438,17 @@ impl Lane {
     /// The 32-bit ballot word of `pred` that covers the calling lane's simdgroup (bit `i` is
     /// Metal lane `i`): word `L >> 5` of the subgroup ballot in a cluster, word 0 otherwise.
     fn word(&self, fb: &mut FunctionBuilder<'_>, pred: SValue) -> BResult<SValue> {
-        let b = fb.group_ballot(pred)?;
+        let ballot = fb.group_ballot(pred)?;
+        self.ballot_word(fb, ballot)
+    }
+
+    /// The word of `ballot` that covers the calling lane's simdgroup, as [`Lane::word`] takes it.
+    fn ballot_word(&self, fb: &mut FunctionBuilder<'_>, ballot: SValue) -> BResult<SValue> {
         if self.cluster {
             let i = bin_k(fb, BinOp::ShiftRightLogical, self.l, 5)?;
-            fb.vector_extract_dynamic(b, i)
+            fb.vector_extract_dynamic(ballot, i)
         } else {
-            fb.composite_extract(b, &[0])
+            fb.composite_extract(ballot, &[0])
         }
     }
 
@@ -493,18 +558,16 @@ impl Lane {
     }
 
     /// Read `v` from the lane `from` when `ok`, else from the calling lane (Metal keeps the
-    /// lane's own value where the source is outside its simdgroup or quad), through `live` as
-    /// [`Lane::read_from`] reads.
+    /// lane's own value where the source is outside its simdgroup or quad).
     fn read_or_own(
         &self,
         fb: &mut FunctionBuilder<'_>,
-        live: Option<Live>,
         v: SValue,
         ok: SValue,
         from: SValue,
     ) -> BResult<SValue> {
         let src = fb.select(ok, from, self.l)?;
-        self.read_from(fb, live, v, src)
+        shuffle(fb, v, src)
     }
 
     /// Value `v` of lane `src`. With `live` (a partly live group operation's
@@ -604,7 +667,6 @@ pub(super) fn emit(
         return Err(cx.fail("a simd instruction out of the value range"));
     };
     let x = match s {
-        SimdStrategy::Width(form) => ops::splat(fb, *form, u64::from(SIMD_WIDTH))?,
         SimdStrategy::Assumed => true_(fb)?,
         SimdStrategy::VectorVote { all } => {
             let a = args(cx, fb, at)?;
@@ -659,6 +721,34 @@ pub(super) fn post(fb: &mut FunctionBuilder<'_>, g: &GroupPlan, r: SValue) -> BR
     }
 }
 
+/// A reduction by the device's subgroup arithmetic in `mode` (the subgroup, or a 32-lane
+/// cluster). A float minimum or maximum without `nnan` ([`nan_vote`]) never hands the group
+/// instruction a NaN, and answers a NaN where every lane whose value it uses is NaN, as Metal
+/// does: Metal answers the minimum or maximum of the active lanes' numbers where any active lane
+/// holds one, and a NaN where none does.
+///
+/// - **NaN lanes beside numbers.** Each lane whose operand is NaN gives the instruction the
+///   reduction's identity in its place, `+inf` for a minimum and `-inf` for a maximum, by an
+///   `OpSelect`. SPIR-V's `OpGroupNonUniformFMin` and `OpGroupNonUniformFMax` choose the number of
+///   a NaN and a number (section 3.3.24), and the Vulkan spec lists their precision as "Correct
+///   result" and assumes no `NotNaN` for them where the entry declares `SignedZeroInfNanPreserve`
+///   at their width, which it does here (`arith::fp_env`); yet a device can answer a NaN or
+///   another lane's number there under that mode (the runtime's `simd_nan` device test shows
+///   which). The identity changes
+///   no answer the instruction owes: a minimum over numbers and `+inf` is the minimum of the
+///   numbers, `+inf` where those are `+inf` alone, and a maximum likewise.
+/// - **NaN lanes alone.** The instruction then sees only identities and answers one, where SPIR-V
+///   makes it poison over NaN operands alone. So the lanes vote, by a `LogicalAnd` reduction of
+///   whether each one's operand is NaN in the same `mode`, over the same lanes (the tangle, which
+///   holds only the lanes that execute it), per component, and where the vote holds the lane takes
+///   its own operand, a NaN, by an `OpSelect`. Which NaN that is can differ from Metal's
+///   (`PrecisionNote::NativeMinMax`).
+///
+/// On a device without `SignedZeroInfNanPreserve` at the width the device may assume no operand
+/// is a NaN and fold the test, so the answer there is the device's
+/// (`PrecisionNote::DeviceSignedZeroInfNan`, which the call records then, `arith::fp_env`). A call
+/// carrying `nnan` hands the instruction its operands as they are: LLVM makes a NaN operand poison
+/// there.
 fn reduce(
     fb: &mut FunctionBuilder<'_>,
     g: &GroupPlan,
@@ -667,8 +757,215 @@ fn reduce(
 ) -> BResult<SValue> {
     let op = g.arith.ok_or_else(dangling)?;
     let x = pre(fb, g, v)?;
-    let r = fb.group_arith(op, mode, x)?;
+    let r = if nan_vote(g) {
+        let nan = fb.unary(UnOp::IsNan, x)?;
+        let identity = if op == GroupArith::FMin {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        };
+        let identity = ops::fsplat(fb, g.form, identity)?;
+        let numbers = fb.select(nan, identity, x)?;
+        let r = fb.group_arith(op, mode, numbers)?;
+        let all = fb.group_arith(GroupArith::LogicalAnd, mode, nan)?;
+        fb.select(all, x, r)?
+    } else {
+        fb.group_arith(op, mode, x)?
+    };
     post(fb, g, r)
+}
+
+/// Whether reduction `g` votes on its NaN operands ([`reduce`]): a float minimum or maximum whose
+/// call carries no `nnan` (`GroupPlan::nans`).
+fn nan_vote(g: &GroupPlan) -> bool {
+    g.nans && matches!(g.arith, Some(GroupArith::FMin | GroupArith::FMax))
+}
+
+/// A simdgroup sum or product on a subgroup tier ([`shuffle_tree`]), as Metal's tree: in round `d`
+/// (1, 2, 4, 8, 16) each lane reads the partial of the other `d`-lane block of its aligned `2d`
+/// lanes by one shuffle ([`other_block`]) and combines it with its own block's partial, which
+/// every lane of its block holds. A block with no lane that takes part leaves the lane's partial
+/// as it is, as Metal's tree counts such a lane as the identity. Addition and multiplication are
+/// exactly commutative, so every lane of the `2d` lanes holds the same partial whichever block it
+/// is in. Where every lane of the simdgroup executes the block (no `live`) the read is of lane
+/// `m ^ d`, by a quad swap in rounds 1 and 2 where the stage takes quad instructions and a
+/// shuffle-xor by `d` otherwise; where the group may be partly live (`super::partly_live`) it
+/// reads the block's first lane that takes part by `live`'s ballot. So no read names a lane that
+/// does not take part, and the tree emits no subgroup arithmetic. A narrow float partial is
+/// rounded to its format each round (for `half`, Metal's tree, [`half_tree`]), and a narrow
+/// integer masked to its width at the end ([`post`]).
+fn tree_fold(
+    fb: &mut FunctionBuilder<'_>,
+    ln: &Lane,
+    live: Option<Live>,
+    g: &GroupPlan,
+    v: SValue,
+) -> BResult<SValue> {
+    let tree = Tree::new(fb, g)?;
+    let m = ln.metal(fb)?;
+    let active = match live {
+        Some(live) => Some(ln.ballot_word(fb, live.ballot)?),
+        None => None,
+    };
+    let x = pre(fb, g, v)?;
+    let mut acc = tree.enter(fb, x)?;
+    for d in (0..SIMD_WIDTH.trailing_zeros()).map(|r| 1u32 << r) {
+        let (theirs, some) = other_block(fb, ln, g, m, active, d, acc)?;
+        let r = tree.combine(fb, acc, theirs)?;
+        acc = match some {
+            Some(some) => fb.select(some, r, acc)?,
+            None => r,
+        };
+    }
+    tree.leave(fb, g, acc)
+}
+
+/// How [`tree_fold`]'s and [`tree_scan`]'s rounds hold and combine the partials. A `half` held
+/// where the module computes `half` on the device's 16-bit instructions ([`sixteen_bit_half`]) is
+/// held at 16 bits: the operand narrowed once on the way in and the result widened once on the way
+/// out, both exact since they are `half` values, and each round the device's 16-bit operation,
+/// whose rounding a driver that folds a conversion's round trip keeps. Another `half` is held in
+/// `f32`, each round's result rounded to `half` by the module's rounding (`narrow::round`), as
+/// `half` arithmetic is (`lower::arith`): the `f32` product of two `half` values is exact and their
+/// `f32` sum rounds to the `half` their sum does (24 bits hold twice `half`'s 11 and two more); a
+/// `bfloat` the same, rounded to `bfloat`. Every other form is combined as it is held. A float
+/// round is rounded on its own (`NoContraction`), so no device fuses the operand's multiply into
+/// the first round's addition, which Metal's reduction would not.
+struct Tree {
+    op: BinOp,
+    form: Form,
+    narrow: bool,
+    sixteen: bool,
+}
+
+impl Tree {
+    fn new(fb: &mut FunctionBuilder<'_>, g: &GroupPlan) -> BResult<Self> {
+        let op = match g.arith {
+            Some(GroupArith::FAdd) => BinOp::FAdd,
+            Some(GroupArith::FMul) => BinOp::FMul,
+            Some(GroupArith::IAdd) => BinOp::IAdd,
+            Some(GroupArith::IMul) => BinOp::IMul,
+            _ => return Err(dangling()),
+        };
+        let narrow = matches!(op, BinOp::FAdd | BinOp::FMul)
+            && matches!(g.form.float_fmt(), Some(FloatFmt::Half | FloatFmt::BFloat));
+        let sixteen = g.form.float_fmt() == Some(FloatFmt::Half) && sixteen_bit_half(fb, g.form);
+        Ok(Tree {
+            op,
+            form: g.form,
+            narrow,
+            sixteen,
+        })
+    }
+
+    /// The operand as the tree holds it.
+    fn enter(&self, fb: &mut FunctionBuilder<'_>, v: SValue) -> BResult<SValue> {
+        if !self.sixteen {
+            return Ok(v);
+        }
+        let h = ops::float_ty(fb, self.form.lanes, 16)?;
+        fb.convert(ConvOp::FConvert, v, h)
+    }
+
+    /// One round: the two blocks' partials combined, rounded on its own, and a narrow float held
+    /// in `f32` rounded to its format.
+    fn combine(&self, fb: &mut FunctionBuilder<'_>, a: SValue, b: SValue) -> BResult<SValue> {
+        let r = match self.op {
+            op @ (BinOp::FAdd | BinOp::FMul) => fb.binary_with(op, a, b, Contraction::Forbidden)?,
+            op => fb.binary(op, a, b)?,
+        };
+        if self.narrow && !self.sixteen {
+            narrow::round(fb, self.form, r)
+        } else {
+            Ok(r)
+        }
+    }
+
+    /// The operation's identity as the tree holds it: `-0` for a float sum (`-0 + x` is `x` for
+    /// every `x`, `+0` included, but a subnormal the device flushes), 0 for an integer one, and 1
+    /// for a product (`1 · x` is `x` but for the same).
+    fn identity(&self, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+        match (self.op, self.sixteen) {
+            (BinOp::FAdd, true) => ops::f16_splat(fb, self.form.lanes, 0x8000),
+            (BinOp::FMul, true) => ops::f16_splat(fb, self.form.lanes, 0x3c00),
+            (BinOp::FAdd, false) => ops::fsplat(fb, self.form, -0.0),
+            (BinOp::FMul, false) => ops::fsplat(fb, self.form, 1.0),
+            (BinOp::IMul, _) => ops::splat(fb, self.form, 1),
+            _ => ops::splat(fb, self.form, 0),
+        }
+    }
+
+    /// The result, held as the form holds it again: widened from 16 bits, and an integer masked
+    /// to its width ([`post`]); a narrow float is rounded already.
+    fn leave(&self, fb: &mut FunctionBuilder<'_>, g: &GroupPlan, acc: SValue) -> BResult<SValue> {
+        if self.sixteen {
+            let w = ops::float_ty(fb, self.form.lanes, 32)?;
+            fb.convert(ConvOp::FConvert, acc, w)
+        } else if self.narrow {
+            Ok(acc)
+        } else {
+            post(fb, g, acc)
+        }
+    }
+}
+
+/// The lane a move of `g`, which takes a value from one lane of a group of `width` lanes (a
+/// simdgroup's or a quad's), reads for the calling lane `own`. `lane` answers the calling lane's
+/// number in the group and `at` the lane of a number in it. The lane operand is the selected
+/// constant, or the operand's low bits. A shuffle up or down past the group's edge reads `own`.
+pub(super) fn move_source(
+    fb: &mut FunctionBuilder<'_>,
+    (own, width): (SValue, u32),
+    lane: impl FnOnce(&mut FunctionBuilder<'_>) -> BResult<SValue>,
+    at: impl FnOnce(&mut FunctionBuilder<'_>, SValue) -> BResult<SValue>,
+    g: &GroupPlan,
+    a: &[SValue],
+) -> BResult<SValue> {
+    use GroupOp as G;
+    let by = || nth(a, 1);
+    let wrapped = |fb: &mut FunctionBuilder<'_>, i| bin_k(fb, BinOp::BitwiseAnd, i, width - 1);
+    let within = |fb: &mut FunctionBuilder<'_>| match g.konst {
+        Some(i) => fb.u32_value(i),
+        None => wrapped(fb, by()?),
+    };
+    let i = match g.op {
+        G::ShuffleXor => {
+            let mask = within(fb)?;
+            return fb.binary(BinOp::BitwiseXor, own, mask);
+        }
+        // The source is at or below the calling lane, which exists.
+        G::ShuffleUp => {
+            let d = by()?;
+            let lane = lane(fb)?;
+            let inside = fb.binary(BinOp::ULessThanEqual, d, lane)?;
+            let from = fb.binary(BinOp::ISub, own, d)?;
+            return fb.select(inside, from, own);
+        }
+        G::ShuffleDown => {
+            let d = by()?;
+            let lane = lane(fb)?;
+            let t = fb.binary(BinOp::IAdd, lane, d)?;
+            let w = fb.u32_value(width)?;
+            let inside = fb.binary(BinOp::ULessThan, t, w)?;
+            let from = fb.binary(BinOp::IAdd, own, d)?;
+            return fb.select(inside, from, own);
+        }
+        G::ShuffleRotateDown => {
+            let lane = lane(fb)?;
+            let t = fb.binary(BinOp::IAdd, lane, by()?)?;
+            wrapped(fb, t)?
+        }
+        // Rotate up by `d` is rotate down by the width less `d`: the lane `(lane - d) mod width`,
+        // which the wrapping subtraction's low bits are.
+        G::ShuffleRotateUp => {
+            let lane = lane(fb)?;
+            let t = fb.binary(BinOp::ISub, lane, by()?)?;
+            wrapped(fb, t)?
+        }
+        // A broadcast or a shuffle.
+        _ => within(fb)?,
+    };
+    at(fb, i)
 }
 
 /// A simdgroup operation; `live` is a partly live lane read's [`Lane::live_lanes`]
@@ -683,55 +980,22 @@ fn simd_op(
     use GroupOp as G;
     // The value operand (absent for `is_first` and the active mask).
     let v = || nth(a, 0);
-    let last = SIMD_WIDTH - 1;
     match g.op {
-        G::Broadcast | G::Shuffle => {
-            let i = bin_k(fb, BinOp::BitwiseAnd, nth(a, 1)?, last)?;
-            let src = ln.absolute(fb, i)?;
-            ln.read_from(fb, live, v()?, src)
-        }
         // A mask below 32 keeps the exchange inside the 32-lane cluster; a partly live one reads
         // the lane it names through the live lanes.
-        G::ShuffleXor => {
-            let m = bin_k(fb, BinOp::BitwiseAnd, nth(a, 1)?, last)?;
-            match live {
-                Some(_) => {
-                    let src = fb.binary(BinOp::BitwiseXor, ln.l, m)?;
-                    ln.read_from(fb, live, v()?, src)
-                }
-                None => fb.group_shuffle(ShuffleOp::Xor, v()?, m),
-            }
+        G::ShuffleXor if live.is_none() => {
+            let m = bin_k(fb, BinOp::BitwiseAnd, nth(a, 1)?, SIMD_WIDTH - 1)?;
+            fb.group_shuffle(ShuffleOp::Xor, v()?, m)
         }
-        G::ShuffleUp => {
-            let d = nth(a, 1)?;
-            let m = ln.metal(fb)?;
-            let ok = fb.binary(BinOp::ULessThanEqual, d, m)?;
-            let from = fb.binary(BinOp::ISub, ln.l, d)?;
-            ln.read_or_own(fb, live, v()?, ok, from)
-        }
-        G::ShuffleDown => {
-            let d = nth(a, 1)?;
-            let m = ln.metal(fb)?;
-            let t = fb.binary(BinOp::IAdd, m, d)?;
-            let w = k(fb, SIMD_WIDTH)?;
-            let ok = fb.binary(BinOp::ULessThan, t, w)?;
-            let from = fb.binary(BinOp::IAdd, ln.l, d)?;
-            ln.read_or_own(fb, live, v()?, ok, from)
-        }
-        G::ShuffleRotateDown => {
-            let m = ln.metal(fb)?;
-            let t = fb.binary(BinOp::IAdd, m, nth(a, 1)?)?;
-            let t = bin_k(fb, BinOp::BitwiseAnd, t, last)?;
-            let src = ln.absolute(fb, t)?;
-            ln.read_from(fb, live, v()?, src)
-        }
-        // Rotate up by `d` is rotate down by the width less `d`: the lane `(m - d) mod 32`, which
-        // the wrapping subtraction's low five bits are.
-        G::ShuffleRotateUp => {
-            let m = ln.metal(fb)?;
-            let t = fb.binary(BinOp::ISub, m, nth(a, 1)?)?;
-            let t = bin_k(fb, BinOp::BitwiseAnd, t, last)?;
-            let src = ln.absolute(fb, t)?;
+        G::Broadcast
+        | G::Shuffle
+        | G::ShuffleXor
+        | G::ShuffleUp
+        | G::ShuffleDown
+        | G::ShuffleRotateDown
+        | G::ShuffleRotateUp => {
+            let at = |fb: &mut FunctionBuilder<'_>, i| ln.absolute(fb, i);
+            let src = move_source(fb, (ln.l, SIMD_WIDTH), |fb| ln.metal(fb), at, g, a)?;
             ln.read_from(fb, live, v()?, src)
         }
         G::ShuffleAndFillUp | G::ShuffleAndFillDown => fill(fb, ln, live, g, a),
@@ -745,16 +1009,9 @@ fn simd_op(
         G::PrefixInclusiveSum
         | G::PrefixExclusiveSum
         | G::PrefixInclusiveProduct
-        | G::PrefixExclusiveProduct => {
-            if ln.cluster {
-                cluster_scan(fb, ln, g, v()?)
-            } else if exclusive(g.op) {
-                reduce(fb, g, v()?, GroupMode::ExclusiveScan)
-            } else {
-                reduce(fb, g, v()?, GroupMode::InclusiveScan)
-            }
-        }
-        G::Sum | G::Product | G::Min | G::Max | G::And | G::Or | G::Xor => {
+        | G::PrefixExclusiveProduct => tree_scan(fb, ln, live, g, v()?),
+        G::Sum | G::Product => tree_fold(fb, ln, live, g, v()?),
+        G::Min | G::Max | G::And | G::Or | G::Xor => {
             let mode = if ln.cluster {
                 GroupMode::Clustered(SIMD_WIDTH)
             } else {
@@ -768,7 +1025,7 @@ fn simd_op(
                 let act = ln.active(fb)?;
                 fb.binary(BinOp::IEqual, w, act)
             } else {
-                let zero = k(fb, 0)?;
+                let zero = fb.u32_value(0)?;
                 fb.binary(BinOp::INotEqual, w, zero)
             }
         }
@@ -776,7 +1033,7 @@ fn simd_op(
         // Metal's `simd_vote`: bit `i` is Metal lane `i`, zero-extended to the 64-bit result.
         G::Ballot => {
             let w = ln.word(fb, v()?)?;
-            crate::lower::arith::wide::zext_word(fb, g.form, w)
+            crate::lower::arith::ops::zext_word(fb, g.form, w)
         }
         G::IsFirst if ln.cluster => {
             let act = ln.active(fb)?;
@@ -788,7 +1045,7 @@ fn simd_op(
         // Metal's `simd_active_threads_mask`: the ballot of `true`, bit `i` Metal lane `i`.
         G::ActiveThreadsMask => {
             let w = ln.active(fb)?;
-            crate::lower::arith::wide::zext_word(fb, g.form, w)
+            crate::lower::arith::ops::zext_word(fb, g.form, w)
         }
     }
 }
@@ -801,8 +1058,9 @@ fn simd_op(
 /// only keeps the wrap arithmetic from underflowing (old-engine authored cases
 /// `shift-a-whole-simd-cluster-out-through-the-fill`, `filter_error_map_SIMD`).
 ///
-/// A partly live fill (`live`) reads both values of a source that does not take part as all-zero
-/// bits (Metal's answer past the thread count).
+/// A partly live fill (`live`) reads both values of a source that does not take part through the
+/// calling lane ([`Lane::cell_source`]), and a fragment's fill within its quad reads them by quad
+/// instructions ([`quad_read`]): MSL leaves the values undefined, and they are not promised.
 fn fill(
     fb: &mut FunctionBuilder<'_>,
     ln: &Lane,
@@ -855,14 +1113,14 @@ pub(super) fn fill_source(
     modulo: SValue,
 ) -> BResult<(SValue, SValue)> {
     let (modulo, moves) = match g.konst {
-        Some(m) => (k(fb, constant_fill_width(m))?, None),
+        Some(m) => (fb.u32_value(constant_fill_width(m))?, None),
         None => {
             let width = match g.scope {
                 GroupScope::Simdgroup => SIMD_WIDTH,
                 GroupScope::Quad => 4,
             };
-            let zero = k(fb, 0)?;
-            let one = k(fb, 1)?;
+            let zero = fb.u32_value(0)?;
+            let one = fb.u32_value(1)?;
             let below = fb.binary(BinOp::ISub, modulo, one)?;
             let bits = fb.binary(BinOp::BitwiseAnd, modulo, below)?;
             let power = fb.binary(BinOp::IEqual, bits, zero)?;
@@ -941,10 +1199,10 @@ fn quad_votes(
 
 /// The quad's four bits of a fragment's quad `votes` ([`quad_votes`]): bit `j` is quad lane `j`'s.
 fn quad_word(fb: &mut FunctionBuilder<'_>, votes: &[SValue]) -> BResult<SValue> {
-    let zero = k(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let mut word = zero;
     for (j, &on) in (0..).zip(votes) {
-        let bit = k(fb, 1 << j)?;
+        let bit = fb.u32_value(1 << j)?;
         let bit = fb.select(on, bit, zero)?;
         word = fb.binary(BinOp::BitwiseOr, word, bit)?;
     }
@@ -976,7 +1234,7 @@ fn quad_lanes(
         None => {
             let values = (0..4)
                 .map(|j| {
-                    let i = k(fb, j)?;
+                    let i = fb.u32_value(j)?;
                     fb.group_quad_broadcast(x, i)
                 })
                 .collect::<BResult<Vec<_>>>()?;
@@ -1000,7 +1258,7 @@ fn quad_read(fb: &mut FunctionBuilder<'_>, ln: &Lane, x: SValue, src: SValue) ->
     let lanes = quad_lanes(fb, ln, x)?;
     if ln.whole {
         let lane = |j: usize| lanes.get(j).map(|&(y, _)| y).ok_or_else(dangling);
-        let zero = k(fb, 0)?;
+        let zero = fb.u32_value(0)?;
         let odd = bin_k(fb, BinOp::BitwiseAnd, src, 1)?;
         let odd = fb.binary(BinOp::INotEqual, odd, zero)?;
         let low = bin_k(fb, BinOp::BitwiseAnd, src, 2)?;
@@ -1023,9 +1281,9 @@ fn quad_read(fb: &mut FunctionBuilder<'_>, ln: &Lane, x: SValue, src: SValue) ->
 /// instructions, which run over all four lanes.
 fn whole_ballot(fb: &mut FunctionBuilder<'_>, ln: &Lane, pred: SValue) -> BResult<SValue> {
     let q = bin_k(fb, BinOp::BitwiseAnd, ln.l, 3)?;
-    let one = k(fb, 1)?;
+    let one = fb.u32_value(1)?;
     let bit = fb.binary(BinOp::ShiftLeftLogical, one, q)?;
-    let zero = k(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let own = fb.select(pred, bit, zero)?;
     let across = fb.group_quad_swap(own, QuadDirection::Horizontal)?;
     let pair = fb.binary(BinOp::BitwiseOr, own, across)?;
@@ -1051,14 +1309,14 @@ fn quad_reduce(
         let word = ln.active(fb)?;
         let act = ln.quad_bits(fb, word)?;
         let base = bin_k(fb, BinOp::BitwiseAnd, ln.l, !3)?;
-        let zero = k(fb, 0)?;
+        let zero = fb.u32_value(0)?;
         let mut lanes = Vec::with_capacity(4);
         for j in 0..4 {
             let bit = bin_k(fb, BinOp::ShiftRightLogical, act, j)?;
             let bit = bin_k(fb, BinOp::BitwiseAnd, bit, 1)?;
             let on = fb.binary(BinOp::INotEqual, bit, zero)?;
             let from = bin_k(fb, BinOp::BitwiseOr, base, j)?;
-            lanes.push((ln.read_or_own(fb, None, x, on, from)?, on));
+            lanes.push((ln.read_or_own(fb, x, on, from)?, on));
         }
         lanes
     };
@@ -1100,12 +1358,11 @@ fn nth_lane(lanes: &[(SValue, SValue)], i: usize) -> BResult<(SValue, SValue)> {
 }
 
 /// The lanes a [`lane_scan`] reads: the word of the group's active lanes (bit `j` is the group's
-/// lane `j`), the calling lane's index in the group, the group's first lane, and its width.
+/// lane `j`), the calling lane's index in the group, how it reads them, and the group's width.
 struct Span {
     act: SValue,
     m: SValue,
     reads: LaneReads,
-    width: u32,
 }
 
 /// How a [`lane_scan`] reads the group's lane `j`: by a shuffle from the group's first lane
@@ -1116,25 +1373,126 @@ enum LaneReads {
     Quad(Vec<SValue>),
 }
 
-/// A `Cluster32` prefix sum or product: [`lane_scan`] over the 32-lane cluster. An exclusive float
-/// sum with no contribution is `+0`, the identity of Vulkan's scans.
-fn cluster_scan(
+/// A simdgroup prefix sum or product on a subgroup tier ([`shuffle_tree`]), as [`tree_fold`]'s
+/// rounds with a prefix beside the total: in round `d` each lane reads the total of the other
+/// `d`-lane block of its aligned `2d` lanes by one shuffle ([`other_block`]), adds it to its own
+/// block's total, and where the other block is the lower one adds it to its prefix too, so after
+/// five rounds each lane holds the combination of the lanes that take part at or below it. An
+/// exclusive form first takes the value of the next lane below that takes part (the identity where
+/// there is none), so the same rounds give the lanes below it. Where every lane of the simdgroup
+/// executes the block (no `live`), the lanes are the simdgroup's; where it may be partly live
+/// (`super::partly_live`), the ballot's. An exclusive float sum with no lane below is `+0`, the
+/// identity of Vulkan's scans.
+fn tree_scan(
     fb: &mut FunctionBuilder<'_>,
     ln: &Lane,
+    live: Option<Live>,
     g: &GroupPlan,
     v: SValue,
 ) -> BResult<SValue> {
-    let act = ln.active(fb)?;
+    let tree = Tree::new(fb, g)?;
     let m = ln.metal(fb)?;
-    let zero = k(fb, 0)?;
-    let base = ln.absolute(fb, zero)?;
-    let span = Span {
-        act,
-        m,
-        reads: LaneReads::Shuffle { base },
-        width: SIMD_WIDTH,
+    let zero = fb.u32_value(0)?;
+    let active = match live {
+        Some(live) => Some(ln.ballot_word(fb, live.ballot)?),
+        None => None,
     };
-    lane_scan(fb, ln, g, v, span, true)
+    let x = pre(fb, g, v)?;
+    let x = tree.enter(fb, x)?;
+    let (x, below) = if exclusive(g.op) {
+        let (src, some) = match active {
+            None => {
+                let some = fb.binary(BinOp::INotEqual, m, zero)?;
+                let prev = bin_k(fb, BinOp::ISub, m, 1)?;
+                (fb.select(some, prev, m)?, some)
+            }
+            Some(active) => {
+                let one = fb.u32_value(1)?;
+                let own = fb.binary(BinOp::ShiftLeftLogical, one, m)?;
+                let mask = fb.binary(BinOp::ISub, own, one)?;
+                let lower = fb.binary(BinOp::BitwiseAnd, active, mask)?;
+                let some = fb.binary(BinOp::INotEqual, lower, zero)?;
+                let prev = fb.glsl(GlslOp::FindUMsb, &[lower])?;
+                (fb.select(some, prev, m)?, some)
+            }
+        };
+        let at = ln.absolute(fb, src)?;
+        let theirs = shuffle(fb, x, at)?;
+        let identity = tree.identity(fb)?;
+        (fb.select(some, theirs, identity)?, Some(some))
+    } else {
+        (x, None)
+    };
+    let mut total = x;
+    let mut prefix = x;
+    for d in (0..SIMD_WIDTH.trailing_zeros()).map(|r| 1u32 << r) {
+        let (theirs, some) = other_block(fb, ln, g, m, active, d, total)?;
+        let upper = bin_k(fb, BinOp::BitwiseAnd, m, d)?;
+        let upper = fb.binary(BinOp::INotEqual, upper, zero)?;
+        let both = tree.combine(fb, theirs, total)?;
+        let with = tree.combine(fb, theirs, prefix)?;
+        let (both, take) = match some {
+            Some(some) => (
+                fb.select(some, both, total)?,
+                fb.binary(BinOp::LogicalAnd, some, upper)?,
+            ),
+            None => (both, upper),
+        };
+        prefix = fb.select(take, with, prefix)?;
+        total = both;
+    }
+    let r = tree.leave(fb, g, prefix)?;
+    match below {
+        Some(some) if matches!(g.arith, Some(GroupArith::FAdd)) => {
+            let pz = ops::fsplat(fb, g.form, 0.0)?;
+            fb.select(some, r, pz)
+        }
+        _ => Ok(r),
+    }
+}
+
+/// The partial `value` of the other `d`-lane block of Metal lane `m`'s aligned `2d` lanes, as
+/// [`tree_fold`] and [`tree_scan`] read it in round `d`, and where the group may be partly live
+/// whether that block has a lane that takes part. Every lane of a block that takes part holds the
+/// block's partial, so where every lane of the simdgroup executes the block (no `active`) it is
+/// read from lane `m ^ d`, which keeps inside the 32-lane cluster: in rounds 1 and 2 by
+/// `OpGroupNonUniformQuadSwap` (horizontal, vertical) where the stage takes quad instructions
+/// (`GroupPlan::quad_swaps`), which a device maps to its cheapest moves within a quad, and
+/// otherwise by a shuffle-xor by the constant `d`. Where the group may be partly live (`active`,
+/// the ballot's word of the simdgroup) it is read from the lowest lane of that block that takes
+/// part, `(m ^ d) & !(d - 1)` plus the lowest set bit of its ballot bits, and from the lane itself
+/// where the block has none.
+fn other_block(
+    fb: &mut FunctionBuilder<'_>,
+    ln: &Lane,
+    g: &GroupPlan,
+    m: SValue,
+    active: Option<SValue>,
+    d: u32,
+    value: SValue,
+) -> BResult<(SValue, Option<SValue>)> {
+    let Some(active) = active else {
+        let read = match d {
+            1 if g.quad_swaps => fb.group_quad_swap(value, QuadDirection::Horizontal)?,
+            2 if g.quad_swaps => fb.group_quad_swap(value, QuadDirection::Vertical)?,
+            _ => {
+                let mask = fb.u32_value(d)?;
+                fb.group_shuffle(ShuffleOp::Xor, value, mask)?
+            }
+        };
+        return Ok((read, None));
+    };
+    let other = bin_k(fb, BinOp::BitwiseXor, m, d)?;
+    let start = bin_k(fb, BinOp::BitwiseAnd, other, !(d - 1))?;
+    let bits = fb.binary(BinOp::ShiftRightLogical, active, start)?;
+    let bits = bin_k(fb, BinOp::BitwiseAnd, bits, (1 << d) - 1)?;
+    let zero = fb.u32_value(0)?;
+    let some = fb.binary(BinOp::INotEqual, bits, zero)?;
+    let low = fb.glsl(GlslOp::FindILsb, &[bits])?;
+    let first = fb.binary(BinOp::IAdd, start, low)?;
+    let src = fb.select(some, first, m)?;
+    let at = ln.absolute(fb, src)?;
+    Ok((shuffle(fb, value, at)?, Some(some)))
 }
 
 /// A quad prefix sum or product in every subgroup tier: [`lane_scan`] over the quad, Metal's order
@@ -1148,7 +1506,7 @@ fn quad_scan(fb: &mut FunctionBuilder<'_>, ln: &Lane, g: &GroupPlan, v: SValue) 
         None
     };
     let act = match &lanes {
-        Some(_) if ln.whole => k(fb, 0xF)?,
+        Some(_) if ln.whole => fb.u32_value(0xF)?,
         Some(lanes) => {
             let votes: Vec<SValue> = lanes.iter().map(|&(_, on)| on).collect();
             quad_word(fb, &votes)?
@@ -1165,29 +1523,24 @@ fn quad_scan(fb: &mut FunctionBuilder<'_>, ln: &Lane, g: &GroupPlan, v: SValue) 
             base: bin_k(fb, BinOp::BitwiseAnd, ln.l, !3)?,
         },
     };
-    let span = Span {
-        act,
-        m,
-        reads,
-        width: 4,
-    };
-    lane_scan(fb, ln, g, v, span, false)
+    let span = Span { act, m, reads };
+    lane_scan(fb, ln, g, v, span)
 }
 
 /// A prefix sum or product over a group of lanes read one by one: the sum or product, in
 /// increasing lane order, of the values of the group's active lanes below the calling lane (and
 /// the calling lane itself when inclusive). Each step reads one lane when it is included and the
-/// calling lane otherwise, so no step reads an inactive lane, and inactive lanes contribute
-/// nothing whatever the divergence. The empty answer is the operation's identity: `-0` for a float
-/// sum, or `+0` where `plus_zero` (the cluster's), and 1 for a product, Metal's answer for the
-/// first active lane (measured).
+/// calling lane otherwise, so no step reads an inactive lane (a fragment's quad step takes its
+/// lane's [`quad_lanes`] value, which the step's select keeps only where the lane is included),
+/// and inactive lanes contribute nothing whatever the divergence. The empty answer is the
+/// operation's identity: `-0` for a float sum, and 1
+/// for a product, Metal's answer for the first active lane (measured).
 fn lane_scan(
     fb: &mut FunctionBuilder<'_>,
     ln: &Lane,
     g: &GroupPlan,
     v: SValue,
     span: Span,
-    plus_zero: bool,
 ) -> BResult<SValue> {
     let inclusive = !exclusive(g.op);
     let float = g.form.is_float();
@@ -1198,7 +1551,7 @@ fn lane_scan(
         (true, false) => BinOp::IMul,
         (true, true) => BinOp::FMul,
     };
-    let one = k(fb, 1)?;
+    let one = fb.u32_value(1)?;
     let own = fb.binary(BinOp::ShiftLeftLogical, one, span.m)?;
     let below = fb.binary(BinOp::ISub, own, one)?;
     let lanes = if inclusive {
@@ -1207,23 +1560,23 @@ fn lane_scan(
         below
     };
     let include = fb.binary(BinOp::BitwiseAnd, lanes, span.act)?;
-    let zero = k(fb, 0)?;
-    // `-0` is the identity of a float sum (`-0 + x == x` for every `x`, `+0` included), and 1 of a
-    // product.
+    let zero = fb.u32_value(0)?;
+    // `-0` is the identity of a float sum (`-0 + x` is `x` for every `x`, `+0` included, but a
+    // subnormal the device flushes), and 1 of a product (`1 · x` is `x` but for the same).
     let mut acc = match (product, float) {
         (false, true) => ops::fsplat(fb, g.form, -0.0)?,
         (false, false) => ops::splat(fb, g.form, 0)?,
         (true, true) => ops::fsplat(fb, g.form, 1.0)?,
         (true, false) => ops::splat(fb, g.form, 1)?,
     };
-    for j in 0..span.width {
+    for j in 0..4 {
         let bit = bin_k(fb, BinOp::ShiftRightLogical, include, j)?;
         let bit = bin_k(fb, BinOp::BitwiseAnd, bit, 1)?;
         let on = fb.binary(BinOp::INotEqual, bit, zero)?;
         let x = match &span.reads {
             LaneReads::Shuffle { base } => {
                 let from = bin_k(fb, BinOp::BitwiseOr, *base, j)?;
-                ln.read_or_own(fb, None, v, on, from)?
+                ln.read_or_own(fb, v, on, from)?
             }
             LaneReads::Quad(values) => nth(values, j as usize)?,
         };
@@ -1237,12 +1590,7 @@ fn lane_scan(
     }
     if float && !inclusive && !product {
         let some = fb.binary(BinOp::INotEqual, include, zero)?;
-        acc = if plus_zero {
-            let pz = ops::fsplat(fb, g.form, 0.0)?;
-            fb.select(some, acc, pz)?
-        } else {
-            minus_zero_unless(fb, g.form, some, acc)?
-        };
+        acc = minus_zero_unless(fb, g.form, some, acc)?;
     }
     post(fb, g, acc)
 }
@@ -1290,17 +1638,11 @@ fn quad_op(
     let v = || nth(a, 0);
     let quad_lane = |fb: &mut FunctionBuilder<'_>| bin_k(fb, BinOp::BitwiseAnd, ln.l, 3);
     let quad_base = |fb: &mut FunctionBuilder<'_>| bin_k(fb, BinOp::BitwiseAnd, ln.l, !3);
-    // The quad lane a broadcast reads or the mask a shuffle-xor applies: the constant one, or
-    // the operand's low two bits.
-    let operand = |fb: &mut FunctionBuilder<'_>| match g.konst {
-        Some(c) => k(fb, c),
-        None => bin_k(fb, BinOp::BitwiseAnd, nth(a, 1)?, 3),
-    };
     // A whole quad's broadcast or shuffle-xor by a constant lane or mask is its quad instruction.
     let instructions = (g.quad_instructions || ln.whole) && live.is_none();
     match (g.op, g.konst) {
         (G::Broadcast, Some(i)) if instructions => {
-            let i = k(fb, i)?;
+            let i = fb.u32_value(i)?;
             fb.group_quad_broadcast(v()?, i)
         }
         (G::ShuffleXor, Some(0)) => v(),
@@ -1314,6 +1656,37 @@ fn quad_op(
         }
         // A fragment's read names a lane of its quad ([`quad_read`]): up and down by `d` keep the
         // calling lane's value past the quad's edge, a rotation wraps within it.
+        (G::ShuffleDown, _) if g.helpers => {
+            let q = quad_lane(fb)?;
+            let from = fb.binary(BinOp::IAdd, q, nth(a, 1)?)?;
+            let ok = bin_k(fb, BinOp::ULessThan, from, 4)?;
+            let src = fb.select(ok, from, q)?;
+            quad_read(fb, ln, v()?, src)
+        }
+        (
+            G::Broadcast
+            | G::Shuffle
+            | G::ShuffleXor
+            | G::ShuffleUp
+            | G::ShuffleRotateDown
+            | G::ShuffleRotateUp,
+            _,
+        ) if g.helpers => {
+            let q = quad_lane(fb)?;
+            let src = move_source(fb, (q, 4), |_| Ok(q), |_, i| Ok(i), g, a)?;
+            quad_read(fb, ln, v()?, src)
+        }
+        (G::ShuffleXor, _) if live.is_none() => {
+            let m = match g.konst {
+                Some(x) => fb.u32_value(x)?,
+                None => bin_k(fb, BinOp::BitwiseAnd, nth(a, 1)?, 3)?,
+            };
+            fb.group_shuffle(ShuffleOp::Xor, v()?, m)
+        }
+        // A lane-varying lane or mask, a constant one where the stage takes no quad
+        // instructions, or a partly live read: the shuffle from the lane the quad instruction
+        // reads, quad lane `i` of the caller's quad or the caller's lane xor the mask (which stays
+        // in its quad).
         (
             G::Broadcast
             | G::Shuffle
@@ -1323,93 +1696,18 @@ fn quad_op(
             | G::ShuffleRotateDown
             | G::ShuffleRotateUp,
             _,
-        ) if g.helpers => {
-            let q = quad_lane(fb)?;
-            let src = match g.op {
-                G::Broadcast | G::Shuffle => operand(fb)?,
-                G::ShuffleXor => {
-                    let m = operand(fb)?;
-                    fb.binary(BinOp::BitwiseXor, q, m)?
-                }
-                G::ShuffleUp => {
-                    let d = nth(a, 1)?;
-                    let ok = fb.binary(BinOp::ULessThanEqual, d, q)?;
-                    let from = fb.binary(BinOp::ISub, q, d)?;
-                    fb.select(ok, from, q)?
-                }
-                G::ShuffleDown => {
-                    let from = fb.binary(BinOp::IAdd, q, nth(a, 1)?)?;
-                    let ok = bin_k(fb, BinOp::ULessThan, from, 4)?;
-                    fb.select(ok, from, q)?
-                }
-                G::ShuffleRotateDown => {
-                    let t = fb.binary(BinOp::IAdd, q, nth(a, 1)?)?;
-                    bin_k(fb, BinOp::BitwiseAnd, t, 3)?
-                }
-                _ => {
-                    let t = fb.binary(BinOp::ISub, q, nth(a, 1)?)?;
-                    bin_k(fb, BinOp::BitwiseAnd, t, 3)?
-                }
+        ) => {
+            let at = |fb: &mut FunctionBuilder<'_>, i| {
+                let base = quad_base(fb)?;
+                fb.binary(BinOp::BitwiseOr, base, i)
             };
-            quad_read(fb, ln, v()?, src)
-        }
-        // A lane-varying lane or mask, a constant one where the stage takes no quad
-        // instructions, or a partly live read: the shuffle from the lane the quad instruction
-        // reads, quad lane `i` of the caller's quad or the caller's lane xor the mask (which stays
-        // in its quad).
-        (G::Broadcast | G::Shuffle, _) => {
-            let i = operand(fb)?;
-            let base = quad_base(fb)?;
-            let src = fb.binary(BinOp::BitwiseOr, base, i)?;
-            ln.read_from(fb, live, v()?, src)
-        }
-        (G::ShuffleXor, _) => {
-            let m = operand(fb)?;
-            match live {
-                Some(_) => {
-                    let src = fb.binary(BinOp::BitwiseXor, ln.l, m)?;
-                    ln.read_from(fb, live, v()?, src)
-                }
-                None => fb.group_shuffle(ShuffleOp::Xor, v()?, m),
-            }
-        }
-        (G::ShuffleUp, _) => {
-            let d = nth(a, 1)?;
-            let q = quad_lane(fb)?;
-            let ok = fb.binary(BinOp::ULessThanEqual, d, q)?;
-            let from = fb.binary(BinOp::ISub, ln.l, d)?;
-            ln.read_or_own(fb, live, v()?, ok, from)
-        }
-        (G::ShuffleDown, _) => {
-            let d = nth(a, 1)?;
-            let q = quad_lane(fb)?;
-            let t = fb.binary(BinOp::IAdd, q, d)?;
-            let four = k(fb, 4)?;
-            let ok = fb.binary(BinOp::ULessThan, t, four)?;
-            let from = fb.binary(BinOp::IAdd, ln.l, d)?;
-            ln.read_or_own(fb, live, v()?, ok, from)
-        }
-        (G::ShuffleRotateDown, _) => {
-            let q = quad_lane(fb)?;
-            let t = fb.binary(BinOp::IAdd, q, nth(a, 1)?)?;
-            let t = bin_k(fb, BinOp::BitwiseAnd, t, 3)?;
-            let base = quad_base(fb)?;
-            let src = fb.binary(BinOp::BitwiseOr, base, t)?;
-            ln.read_from(fb, live, v()?, src)
-        }
-        // Rotate up by `d` is the quad lane `(q - d) mod 4`, the wrapping subtraction's low bits.
-        (G::ShuffleRotateUp, _) => {
-            let q = quad_lane(fb)?;
-            let t = fb.binary(BinOp::ISub, q, nth(a, 1)?)?;
-            let t = bin_k(fb, BinOp::BitwiseAnd, t, 3)?;
-            let base = quad_base(fb)?;
-            let src = fb.binary(BinOp::BitwiseOr, base, t)?;
+            let src = move_source(fb, (ln.l, 4), quad_lane, at, g, a)?;
             ln.read_from(fb, live, v()?, src)
         }
         (G::ShuffleAndFillUp | G::ShuffleAndFillDown, _) => fill(fb, ln, live, g, a),
         // A whole quad's first lane is its lane 0.
         (G::BroadcastFirst, _) if ln.whole => {
-            let zero = k(fb, 0)?;
+            let zero = fb.u32_value(0)?;
             fb.group_quad_broadcast(v()?, zero)
         }
         // A fragment's quad's first lane that takes part ([`quad_lanes`]), the calling lane at the
@@ -1449,7 +1747,7 @@ fn quad_op(
             let word = ln.word(fb, v()?)?;
             let held = ln.quad_bits(fb, word)?;
             if g.op == G::Any {
-                let zero = k(fb, 0)?;
+                let zero = fb.u32_value(0)?;
                 return fb.binary(BinOp::INotEqual, held, zero);
             }
             let word = ln.active(fb)?;
@@ -1458,7 +1756,7 @@ fn quad_op(
         }
         // A whole quad's lanes all take part: its first is lane 0, and its ballot is its four
         // lanes' bits ([`whole_ballot`]).
-        (G::ActiveThreadsMask, _) if ln.whole => k(fb, 0xF),
+        (G::ActiveThreadsMask, _) if ln.whole => fb.u32_value(0xF),
         (G::IsFirst, _) if ln.whole => {
             let q = quad_lane(fb)?;
             bin_k(fb, BinOp::IEqual, q, 0)

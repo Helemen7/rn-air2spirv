@@ -24,25 +24,24 @@
 //! the 8-bit instruction, declare no table, and note `DevicePackConversion`. The interpreter's `Pow`
 //! is one answer of Vulkan's bound (the `f64` power rounded once), not the device's, so their
 //! values are the device lanes' (the validation crate's authored cases of the same fixtures).
-//!
-//! `llvm-as` assembles the modules; without it the tests skip visibly.
+
+use std::collections::BTreeSet;
 
 use crate::air::{self, SpecRequest};
-use crate::device::profile::FloatFunctions;
 use crate::lower::emit::emit_module;
 use crate::lower::select::{select, LowerInputs};
 use crate::lower::simd::WidestPin;
-use crate::memory::static_root::analyze_memory;
+use crate::memory::plan::analyze_memory;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, engine_dir, exact_maths, link_and_validate, llvm_assemble, meter, profile,
-    typed_module, AssembleError, Scratch,
+    compile, engine_dir, link_and_validate, llvm_assemble, llvm_assemble_text, meter, profile,
+    spirv_insts, typed_module,
 };
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 use crate::spirv::ir::StorageClass;
 
-const PROFILES: [&str; 3] = ["moltenvk-m3", "lunarg-desktop-baseline-2023", "vk12-floor"];
+const PROFILES: [&str; 2] = ["moltenvk-m3", "runtime-floor"];
 
 /// `GLSL.std.450` instruction numbers.
 const FSIGN: u32 = 6;
@@ -62,12 +61,8 @@ struct Kernel {
     has: &'static [u32],
     lacks: &'static [u32],
     /// Whether the module takes the device's instruction for a function Metal defines otherwise,
-    /// recording `NativeTranscendentals` wherever the device's functions are not Metal's own.
+    /// recording `NativeTranscendentals`.
     native: bool,
-    /// Whether the instruction on MoltenVK is not Metal's own function for the call
-    /// (`DeviceTranscendentals` there): MSL's precise `tanh` for `fast::tanh`, its `float` one
-    /// rounded for a `half` one.
-    off_metal: bool,
     /// The stored word on the interpreter, when it models the kernel.
     want: Option<u32>,
 }
@@ -79,7 +74,6 @@ const KERNELS: [Kernel; 7] = [
         has: &[TANH],
         lacks: &[EXP2],
         native: true,
-        off_metal: true,
         want: None,
     },
     Kernel {
@@ -88,7 +82,6 @@ const KERNELS: [Kernel; 7] = [
         has: &[TANH],
         lacks: &[EXP2],
         native: false,
-        off_metal: false,
         want: None,
     },
     Kernel {
@@ -97,7 +90,6 @@ const KERNELS: [Kernel; 7] = [
         has: &[TANH],
         lacks: &[EXP2],
         native: true,
-        off_metal: true,
         want: None,
     },
     Kernel {
@@ -106,7 +98,6 @@ const KERNELS: [Kernel; 7] = [
         has: &[FSIGN],
         lacks: &[],
         native: true,
-        off_metal: false,
         want: Some(0xBF80_0000),
     },
     Kernel {
@@ -115,7 +106,6 @@ const KERNELS: [Kernel; 7] = [
         has: &[FSIGN],
         lacks: &[],
         native: true,
-        off_metal: false,
         want: Some(0xBF80_0000),
     },
     Kernel {
@@ -124,7 +114,6 @@ const KERNELS: [Kernel; 7] = [
         has: &[SIN, ROUND_EVEN],
         lacks: &[],
         native: false,
-        off_metal: false,
         want: None,
     },
     Kernel {
@@ -133,7 +122,6 @@ const KERNELS: [Kernel; 7] = [
         has: &[SIN, ROUND_EVEN],
         lacks: &[],
         native: false,
-        off_metal: false,
         want: None,
     },
 ];
@@ -161,42 +149,27 @@ fn module() -> String {
     s
 }
 
-fn assemble() -> Option<Vec<u8>> {
-    let scratch = Scratch::new("m2v-metal-math");
-    let dir = scratch.path();
-    let ll = dir.join("metal_math.ll");
-    std::fs::write(&ll, module()).expect("write");
-    let assembled = llvm_assemble(&ll);
-    match assembled {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(t)) => {
-            eprintln!("SKIPPED: {t}");
-            None
-        }
-        Err(AssembleError::Rejected(e)) => panic!("llvm-as rejected the module: {e}"),
-    }
+fn assemble() -> Vec<u8> {
+    llvm_assemble_text(&module())
 }
 
 /// The `GLSL.std.450` instruction numbers of every `OpExtInst` in `words`, and whether an
 /// `OpFDiv` occurs.
 fn ext_insts(words: &[u32]) -> (Vec<u32>, bool) {
     let (mut ext, mut div) = (Vec::new(), false);
-    let mut i = 5;
-    while i < words.len() {
-        let (len, op) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
         if op == crate::spv::Op::ExtInst as u32 {
-            ext.push(words[i + 4]);
+            ext.push(inst[4]);
         }
         div |= op == crate::spv::Op::FDiv as u32;
-        i += len;
     }
     (ext, div)
 }
 
 /// The stored word of `entry` on the interpreter.
 fn interpret(bitcode: &[u8], entry: &str, stem: &str) -> u32 {
-    let p = profile(stem, exact_maths()).expect("profile");
+    let p = profile(stem).expect("profile");
     let mut m = meter();
     let decoded = air::decode(bitcode, &mut m).expect("decode");
     let req = SpecRequest {
@@ -210,11 +183,12 @@ fn interpret(bitcode: &[u8], entry: &str, stem: &str) -> u32 {
         &spec,
         &memory,
         &p,
-        (&LowerInputs::new(), WidestPin::Weighed),
+        (&LowerInputs::new(), &BTreeSet::new(), WidestPin::Weighed),
         &mut m,
     )
     .expect("select");
-    let module = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    let mut module = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    module.rederive().expect("the module's records");
     let res = Resources {
         buffers: vec![Buffer {
             slot: Some(ResourceSlot {
@@ -228,6 +202,7 @@ fn interpret(bitcode: &[u8], entry: &str, stem: &str) -> u32 {
         push: vec![0; 4],
         spec: Default::default(),
     };
+    let res = super::identity_harness::bind(&module, res, &Default::default());
     let out = run(&module, &Config::default(), res)
         .unwrap_or_else(|e| panic!("{entry}: interpreter: {e}"));
     let b = out.buffers.first().expect("buffer");
@@ -236,11 +211,9 @@ fn interpret(bitcode: &[u8], entry: &str, stem: &str) -> u32 {
 
 #[test]
 fn metal_math_variants_select_their_forms() {
-    let Some(bitcode) = assemble() else {
-        return;
-    };
+    let bitcode = assemble();
     for stem in PROFILES {
-        let p = profile(stem, exact_maths()).expect("profile");
+        let p = profile(stem).expect("profile");
         for k in &KERNELS {
             let what = format!("{} on {stem}", k.name);
             let a = compile(&bitcode, k.name, &p).unwrap_or_else(|e| panic!("{what}: {e:?}"));
@@ -259,21 +232,16 @@ fn metal_math_variants_select_their_forms() {
                     "{what}: GLSL.std.450 {i} present ({ext:?})"
                 );
             }
-            let metal = p.fields().float_functions == FloatFunctions::Metal;
             assert!(!div, "{what}: OpFDiv");
-            // The device's instruction: noted `NativeTranscendentals` wherever the device's
-            // functions are not Metal's own. On MoltenVK `sign` is MSL's own; `fast::tanh` is
-            // MSL's precise `tanh`, and a `half` `tanh` MSL's `float` one rounded to `half`.
+            // The device's instruction: noted `NativeTranscendentals`.
             if k.native {
-                assert_eq!(
+                assert!(
                     a.precision.contains(&PrecisionNote::NativeTranscendentals),
-                    !metal,
                     "{what}: {:?}",
                     a.precision
                 );
-                assert_eq!(
-                    a.precision.contains(&PrecisionNote::DeviceTranscendentals),
-                    metal && k.off_metal,
+                assert!(
+                    !a.precision.contains(&PrecisionNote::DeviceTranscendentals),
                     "{what}: {:?}",
                     a.precision
                 );
@@ -293,14 +261,7 @@ fn metal_math_variants_select_their_forms() {
 /// (no initialized `Private` variable), and records `DevicePackConversion`.
 #[test]
 fn srgb_fixtures_take_the_transfer_by_the_devices_pow() {
-    let assembled = |stem: &str| match llvm_assemble(&engine_dir().join(format!("{stem}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(t)) => {
-            eprintln!("SKIPPED: {t}");
-            None
-        }
-        Err(AssembleError::Rejected(e)) => panic!("llvm-as rejected {stem}: {e}"),
-    };
+    let assembled = |stem: &str| Some(llvm_assemble(&engine_dir().join(format!("{stem}.ll"))));
     let (Some(decode_bc), Some(encode_bc)) = (
         assembled("a1_srgb_decode_all_bytes"),
         assembled("a1_srgb_encode_sweep"),
@@ -308,7 +269,7 @@ fn srgb_fixtures_take_the_transfer_by_the_devices_pow() {
         return;
     };
     for stem in PROFILES {
-        let p = profile(stem, exact_maths()).expect("profile");
+        let p = profile(stem).expect("profile");
         for (bc, entry, instruction) in [
             (&decode_bc, "a1_srgb_decode_all_bytes", UNPACK_UNORM_4X8),
             (&encode_bc, "a1_srgb_encode_sweep", PACK_UNORM_4X8),

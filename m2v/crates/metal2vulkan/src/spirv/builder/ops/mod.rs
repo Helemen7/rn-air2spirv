@@ -10,14 +10,12 @@
 //! [`memory`] (access chains, array length, copies, calls), [`atomic`] (atomics, texel pointers,
 //! barriers), [`image`] (sampling, fetch, gather, read/write, queries, derivatives), [`group`]
 //! (subgroup operations), [`glsl`] (`GLSL.std.450`), [`misc`] (undef, helper invocation,
-//! interlock), [`mesh`] (a mesh pipeline's output counts and launch), [`geometry`] (a geometry
-//! entry's vertices and primitives), and [`ray`] (ray queries).
+//! interlock), [`mesh`] (a mesh pipeline's output counts and launch), and [`ray`] (ray queries).
 
 pub mod arith;
 pub mod atomic;
 pub mod composite;
 pub mod convert;
-pub mod geometry;
 pub mod glsl;
 pub mod group;
 pub mod image;
@@ -34,8 +32,7 @@ use crate::spirv::builder::module::BlockDraft;
 use crate::spirv::error::{BResult, BuildError, EntryRule, OperandRule};
 use crate::spirv::ids::{ConstId, TypeId, Value};
 use crate::spirv::ir::{
-    ConstBits, ConstKind, Constant, EntryPoint, ExecMode, ExecModel, Inst, ModelNeed, Terminator,
-    Type, ValueOrigin,
+    ConstKind, EntryPoint, ExecMode, ExecModel, Inst, ModelNeed, Terminator, Type, ValueOrigin,
 };
 
 /// The component class of a scalar or vector.
@@ -116,7 +113,6 @@ impl FunctionBuilder<'_> {
             Type::Bool => (Kind::Bool, 1),
             Type::Int { width, signed } => (Kind::Int { signed: *signed }, *width),
             Type::Float { width } => (Kind::Float, *width),
-            Type::Float8 { .. } => (Kind::Float, 8),
             _ => return Ok(None),
         };
         Ok(Some(Num {
@@ -153,35 +149,46 @@ impl FunctionBuilder<'_> {
         self.vec_of(b, n)
     }
 
-    /// `elem` itself when `n == 1`, else the vector of `n` of it.
+    /// [`ModuleBuilder::vec_of`](crate::spirv::builder::ModuleBuilder::vec_of).
     pub(crate) fn vec_of(&mut self, elem: TypeId, n: u8) -> BResult<TypeId> {
-        if n == 1 {
-            Ok(elem)
-        } else {
-            self.module().ty(Type::Vector { elem, len: n })
-        }
+        self.module().vec_of(elem, n)
     }
 
-    /// Intern the unsigned integer of `width` bits.
+    /// [`ModuleBuilder::uint_ty`](crate::spirv::builder::ModuleBuilder::uint_ty).
     pub(crate) fn uint_ty(&mut self, width: u8) -> BResult<TypeId> {
-        self.module().ty(Type::Int {
-            width,
-            signed: false,
-        })
+        self.module().uint_ty(width)
     }
 
-    /// Intern the 32-bit float.
+    /// [`ModuleBuilder::f32_ty`](crate::spirv::builder::ModuleBuilder::f32_ty).
     pub(crate) fn f32_ty(&mut self) -> BResult<TypeId> {
-        self.module().ty(Type::Float { width: 32 })
+        self.module().f32_ty()
     }
 
-    /// Intern the unsigned 32-bit constant `v`.
+    /// [`ModuleBuilder::u32_const`](crate::spirv::builder::ModuleBuilder::u32_const).
     pub(crate) fn u32_const(&mut self, v: u32) -> BResult<ConstId> {
-        let ty = self.uint_ty(32)?;
-        self.module().constant(Constant::Scalar {
-            ty,
-            bits: ConstBits(u64::from(v)),
-        })
+        self.module().u32_const(v)
+    }
+
+    /// [`ModuleBuilder::scalar_value`](crate::spirv::builder::ModuleBuilder::scalar_value).
+    pub(crate) fn scalar_value(&mut self, ty: TypeId, bits: u64) -> BResult<Value> {
+        self.module().scalar_value(ty, bits)
+    }
+
+    /// [`ModuleBuilder::u32_value`](crate::spirv::builder::ModuleBuilder::u32_value).
+    pub(crate) fn u32_value(&mut self, v: u32) -> BResult<Value> {
+        self.module().u32_value(v)
+    }
+
+    /// The value of the unsigned 64-bit constant `v`.
+    pub(crate) fn u64_value(&mut self, v: u64) -> BResult<Value> {
+        let ty = self.uint_ty(64)?;
+        self.scalar_value(ty, v)
+    }
+
+    /// The value of the 32-bit float constant `v`.
+    pub(crate) fn f32_value(&mut self, v: f32) -> BResult<Value> {
+        let ty = self.f32_ty()?;
+        self.scalar_value(ty, u64::from(v.to_bits()))
     }
 
     /// The bits of `v` when it is a plain (non-specialization) scalar constant.
@@ -269,40 +276,12 @@ pub(super) fn check_entry_model(
                     ExecModel::GLCompute | ExecModel::TaskEXT | ExecModel::MeshEXT
                 ),
                 ModelNeed::Mesh => entry.model == ExecModel::MeshEXT,
-                ModelNeed::Geometry => entry.model == ExecModel::Geometry,
             };
             if !ok {
-                return Err(BuildError::Entry(EntryRule::InstructionForModel(model_op(
-                    &node.inst,
-                ))));
+                let op = node.inst.opcode();
+                return Err(BuildError::Entry(EntryRule::InstructionForModel(op)));
             }
         }
     }
     Ok(())
-}
-
-/// The opcode of an instruction that has a [`ModelNeed`], for error reporting.
-fn model_op(inst: &Inst) -> crate::spv::Op {
-    use crate::spv::Op;
-    match inst {
-        Inst::ImageSample { form, .. } => form.to_spirv(),
-        Inst::ImageQueryLod { .. } => Op::ImageQueryLod,
-        Inst::Derivative { op, .. } => op.to_spirv(),
-        Inst::DemoteToHelperInvocation => Op::DemoteToHelperInvocation,
-        Inst::IsHelperInvocation => Op::IsHelperInvocationEXT,
-        Inst::BeginInterlock => Op::BeginInvocationInterlockEXT,
-        Inst::ImageRead { .. } => Op::ImageRead,
-        Inst::EndInterlock => Op::EndInvocationInterlockEXT,
-        Inst::AtomicLoad { .. } => Op::AtomicLoad,
-        Inst::AtomicStore { .. } => Op::AtomicStore,
-        Inst::Atomic { op, .. } => op.to_spirv(),
-        Inst::AtomicCompareExchange { .. } => Op::AtomicCompareExchange,
-        Inst::ControlBarrier { .. } => Op::ControlBarrier,
-        Inst::MemoryBarrier { .. } => Op::MemoryBarrier,
-        Inst::Group { op, .. } => op.to_spirv(),
-        Inst::SetMeshOutputs { .. } => Op::SetMeshOutputsEXT,
-        Inst::EmitVertex => Op::EmitVertex,
-        Inst::EndPrimitive => Op::EndPrimitive,
-        _ => Op::ExtInst,
-    }
 }

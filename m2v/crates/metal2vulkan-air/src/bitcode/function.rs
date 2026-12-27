@@ -33,14 +33,17 @@
 //! bit is malformed. A call's calling convention is checked (C or fast) and not stored: the
 //! callee's is.
 //!
-//! The typed-pointer spellings without an explicit type (pre-3.7 writers) of `load`, `call` and
-//! `getelementptr inbounds` (`INBOUNDS_GEP_OLD`) take the type from their pointer operand, as
-//! LLVM's reader does: every value carries LLVM's type id (`types::TypeIds`), its arguments'
+//! The typed-pointer spellings without an explicit type (pre-3.7 writers) of `load`, `load atomic`,
+//! `call` and `getelementptr` (`GEP_OLD`, `INBOUNDS_GEP_OLD`), and the value's type of `STORE_OLD`,
+//! `STOREATOMIC_OLD`, `ATOMICRMW_OLD` and `CMPXCHG_OLD`, take the type from their pointer operand,
+//! as LLVM's reader does: every value carries LLVM's type id (`types::TypeIds`), its arguments'
 //! from the function type, a constant's from its `SETTYPE`, a global's or function's a pointer
 //! to the object it addresses, an instruction's as the reader's `ResTypeID` gives it
 //! (`llvm/lib/Bitcode/Reader/BitcodeReader.cpp` at `llvmorg-23.1.2`), and the record's type is
-//! that id's contained type. The same spellings of `alloca` and `load atomic`, and the older
-//! `STORE_OLD` and `GEP_OLD` (a GEP that is not inbounds), stay refused.
+//! that id's contained type. An `alloca` without the explicit-type bit names the pointer type it
+//! yields, whose pointee it allocates. A `CMPXCHG_OLD` that does not state whether it is weak
+//! (pre-3.5 writers) yields the loaded value alone, where the IR's yields it with the success bit,
+//! and stays refused.
 //!
 //! # Calls
 //!
@@ -48,18 +51,23 @@
 //! declaration is classified once when its module record is read, and each call binds its immediate
 //! operands. A declaration whose own type is not the intrinsic's signature binds no call:
 //! [`IntrinsicError::DeclaredSignatureMismatch`] names that declaration, at the function whose
-//! body calls it, so the report says which spelling of the operation was read and where. Calls to the markers `llvm.lifetime.*`, `llvm.assume`, and
-//! `llvm.experimental.noalias.scope.decl` are dropped: their operands are read and checked (the
-//! last one's `metadata` operand must name metadata), they take a record number, which
-//! attachments refer to, but no instruction. So is a call of the one inline assembly MSL accepts,
-//! `asm sideeffect "", ""` of type `void ()`, which assembles to nothing (`executes_nothing`); a
-//! call of any other inline assembly stays an indirect call through its constant. Metadata
-//! operands of any other call are refused.
+//! body calls it, so the report says which spelling of the operation was read and where. Calls
+//! to the markers `llvm.lifetime.*`, `llvm.assume`, `llvm.experimental.noalias.scope.decl`, and
+//! the debug markers `llvm.dbg.value` and `llvm.dbg.declare` are dropped: their operands are read
+//! and checked (each `metadata` operand must name module or function metadata), they take a
+//! record number, which attachments refer to, but no instruction. So is a call of the one inline
+//! assembly MSL accepts, `asm sideeffect "", ""` of type `void ()`, which assembles to nothing
+//! (`executes_nothing`); a call of any other inline assembly stays an indirect call through its
+//! constant. Metadata operands of any other call are refused.
 //!
 //! # Metadata
 //!
 //! A function's own `METADATA` block is decoded with the module-half decoder into a scratch
-//! arena whose ids continue after the module's. Attachments keep only `!llvm.loop` (as
+//! arena whose ids continue after the module's. A `METADATA_VALUE` there may name one of the
+//! function's arguments or instructions (`LocalAsMetadata`, a debug marker's location), kept as
+//! [`Md::Local`] with its type checked; LLVM writes the block before the instructions, so an
+//! instruction it names is checked once the body is read, as a forward reference is: a value no
+//! instruction of that type defines is `BadValueRef`. Attachments keep only `!llvm.loop` (as
 //! [`LoopHints`], on terminators) and `!range` (as [`RangeMd`], on loads and calls); every other
 //! kind is dropped. `USELIST` blocks are skipped: use-list order is an optimizer hint with no
 //! semantics (a deviation, which lists no `USELIST` disposition; `llvm-as` writes them by default).
@@ -68,21 +76,22 @@ use std::collections::HashMap;
 
 use super::attrs::AttrList;
 use super::codes::*;
-use super::constants::{self, binop, int_flags, ConstCx};
+use super::constants::{self, binop, cast_op, int_flags, ConstCx};
 use super::enum_attrs::SiteEnums;
 use super::metadata::{self, MdCx, MdIds, MdKinds, MdValue, OperandType};
+use super::module::align;
 use super::stream::{signed_vbr, Item, Stream};
-use super::types::{grow, BitcodeTypes, TypeIds, NO_TYPE_ID};
+use super::types::{BitcodeTypes, TypeIds, NO_TYPE_ID};
 use super::ModuleValue;
 use crate::budget::Meter;
 use crate::error::{BitcodeError, DiagName, InputError, InputErrorKind, IntrinsicError, Location};
 use crate::error::{Error, Feature, Limit};
 use crate::intrinsics::{self, Bound, DeclClass, LegacyAlignmentError};
 use crate::ir::{
-    AddrSpace, Align, Arena, Atomic, AtomicRmwOp, Block, BlockId, Body, Call, CallAttrs, Callee,
-    CastOp, Const, ConstId, ConstTable, FastMath, FloatPredicate, FuncId, Function, Inst, InstId,
-    InstKind, IntFlags, IntPredicate, LoopHints, Md, MdId, Ordering, ParamAttrs, RangeMd, Sym,
-    Symbols, SyncScope, TailKind, Type, TypeId, TypeTable, Unroll, Value,
+    AddrSpace, Arena, Atomic, AtomicRmwOp, Block, BlockId, Body, Call, CallAttrs, Callee, CastOp,
+    Const, ConstId, ConstTable, FastMath, FloatPredicate, FuncId, Function, Inst, InstId, InstKind,
+    IntFlags, IntPredicate, LoopHints, Md, MdId, Ordering, ParamAttrs, RangeMd, Sym, Symbols,
+    SyncScope, TailKind, Type, TypeId, TypeTable, Unroll, Value,
 };
 
 const B: u32 = FUNCTION_BLOCK;
@@ -140,8 +149,6 @@ pub(crate) struct FnCx<'c> {
     pub inst_total: &'c mut u64,
     /// Collect each call's uninterpreted enum attributes ([`DecodedBody::call_enums`]).
     pub keep_enums: bool,
-    /// Collect the constants each dropped marker call named ([`DecodedBody::marker_consts`]).
-    pub keep_marker_operands: bool,
 }
 
 /// A decoded body and the argument names from the function's symbol table.
@@ -152,9 +159,6 @@ pub(crate) struct DecodedBody {
     /// With [`FnCx::keep_enums`], each call with uninterpreted enum attributes and those
     /// attributes by position.
     pub call_enums: Vec<(InstId, SiteEnums)>,
-    /// With [`FnCx::keep_marker_operands`], every constant operand of a dropped marker call, in
-    /// call order (repeats included).
-    pub marker_consts: Vec<ConstId>,
 }
 
 /// Decode the `FUNCTION` block just entered, for function `func`.
@@ -184,6 +188,7 @@ pub(crate) fn decode(
         declared: None,
         block_start: 0,
         forward: Vec::new(),
+        md_ahead: Vec::new(),
         local_md: Arena::new(),
         bb_names: Vec::new(),
         param_names: Vec::new(),
@@ -191,7 +196,6 @@ pub(crate) fn decode(
         records: 0,
         dropped: Vec::new(),
         call_enums: Vec::new(),
-        marker_consts: Vec::new(),
         ret,
         func,
     };
@@ -237,6 +241,9 @@ struct FnDecoder {
     block_start: u32,
     /// Forward references: `(value id, expected type)`, by placeholder index.
     forward: Vec<(u32, TypeId)>,
+    /// The values the function's metadata named before the body defined them, `(value id,
+    /// expected type)`: each must be an instruction of that type ([`MdValue::Ahead`]).
+    md_ahead: Vec<(u32, TypeId)>,
     /// The function's own metadata, ids from the module's metadata count.
     local_md: Arena<MdId, Md>,
     bb_names: Vec<(u32, Sym)>,
@@ -248,8 +255,6 @@ struct FnDecoder {
     dropped: Vec<u32>,
     /// Calls with uninterpreted enum attributes, when the context keeps them.
     call_enums: Vec<(InstId, SiteEnums)>,
-    /// The constant operands of the dropped marker calls, when the context keeps them.
-    marker_consts: Vec<ConstId>,
     ret: TypeId,
     /// The function this block defines, to name it where a declaration mismatch is reported.
     func: FuncId,
@@ -335,7 +340,7 @@ impl FnDecoder {
             usize::try_from(id)
                 .ok()
                 .and_then(|i| values.get(i))
-                .and_then(|v| v.id)
+                .map(|v| v.id)
         };
         let mut ccx = ConstCx {
             bc_types: cx.bc_types,
@@ -374,13 +379,18 @@ impl FnDecoder {
         let FnDecoder {
             local,
             module_count,
+            next,
             local_md,
+            md_ahead,
             ..
         } = self;
-        let (local, module_count) = (&*local, *module_count);
+        let (local, module_count, next) = (&*local, *module_count, *next);
         let consts = &*cx.consts;
         let types = &*cx.types;
         let (bc_types, values) = (cx.bc_types, cx.values);
+        // `METADATA_VALUE: [type, value id]`, the value absolute. A function-local argument or
+        // instruction is `LocalAsMetadata`, which the IR does not model; one the body defines
+        // later (LLVM writes the block before the instructions) is checked by `finish`.
         let value = |ty: u64, id: u64| -> MdValue {
             let Some(want) = bc_types.ty(ty) else {
                 return MdValue::Bad;
@@ -388,10 +398,13 @@ impl FnDecoder {
             let Ok(id) = u32::try_from(id) else {
                 return MdValue::Bad;
             };
+            if id >= next {
+                return MdValue::Ahead(id, want);
+            }
             match lookup(values, consts, module_count, local, id) {
                 Some((Value::Const(c), t)) if t == want => MdValue::Const(c),
-                Some((Value::Const(_), _)) | None => MdValue::Bad,
-                Some(_) => MdValue::Local,
+                Some((Value::Arg(_) | Value::Inst(_), t)) if t == want => MdValue::Local,
+                _ => MdValue::Bad,
             }
         };
         let operand_type = |ty: u64| operand_type(bc_types, types, ty);
@@ -402,6 +415,7 @@ impl FnDecoder {
             named: &mut named,
             ids: cx.md_ids,
             kinds: None,
+            ahead: Some(md_ahead),
         };
         metadata::decode(s, &mut mcx, &value, &operand_type, &|_| false, m)?;
         if !named.is_empty() {
@@ -543,7 +557,7 @@ impl FnDecoder {
             return Ok(None);
         }
         let mut ranges = Vec::new();
-        m.reserve(&mut ranges, ops.len() / 2)?;
+        m.reserve_exact(&mut ranges, ops.len() / 2)?;
         let int = |op: &Option<MdId>| -> Option<u64> {
             let Some(Md::Value(c)) = self.md(cx, (*op)?) else {
                 return None;
@@ -584,15 +598,15 @@ impl FnDecoder {
                 Item::Record { code, .. } => match code {
                     VST_ENTRY => {
                         let id = s.op(VB, code, 0)?;
-                        let name = s.chars(m, VB, code, 1)?;
+                        let name = s.text(VB, code, 1)?;
                         match id.checked_sub(module_count) {
                             Some(a) if a < nparams => {
-                                let sym = cx.symbols.intern(&name, m)?;
+                                let sym = cx.symbols.intern_ops(name, m)?;
                                 let slot = usize::try_from(a)
                                     .ok()
                                     .and_then(|a| self.param_names.get_mut(a))
                                     .ok_or_else(|| s.malformed(VB, code))?;
-                                *slot = Some(sym);
+                                *slot = sym;
                             }
                             Some(_) if id < next => {}
                             _ => return Err(s.err(BitcodeError::BadValueRef)),
@@ -600,12 +614,11 @@ impl FnDecoder {
                     }
                     VST_BBENTRY => {
                         let bb = s.op32(VB, code, 0)?;
-                        let name = s.chars(m, VB, code, 1)?;
+                        let sym = s.symbol(cx.symbols, m, VB, code, 1)?;
                         if self.declared.is_none_or(|n| bb >= n) {
                             return Err(s.malformed(VB, code));
                         }
-                        let sym = cx.symbols.intern(&name, m)?;
-                        grow(m, &mut self.bb_names)?;
+                        m.grow(&mut self.bb_names, 1)?;
                         self.bb_names.push((bb, sym));
                     }
                     VST_FNENTRY => return Err(s.malformed(VB, code)),
@@ -643,7 +656,7 @@ impl FnDecoder {
             .ok()
             .filter(|&k| k < u32::MAX / 2)
             .ok_or(Error::LimitExceeded(Limit::InstructionCount))?;
-        grow(m, &mut self.forward)?;
+        m.grow(&mut self.forward, 1)?;
         self.forward.push((id, ty));
         Ok(Value::Inst(InstId::new(u32::MAX - k)))
     }
@@ -715,6 +728,24 @@ impl FnDecoder {
         Ok((self.forward(id, ty, m)?, ty, tid))
     }
 
+    /// A relative operand whose type is the pointee of the pointer operand of type `ptr`, with its
+    /// type and type id (`popValue` of `getContainedTypeID(PtrTypeID)`).
+    fn pointee(
+        &mut self,
+        s: &Stream<'_>,
+        cx: &FnCx<'_>,
+        r: &mut Ops<'_>,
+        ptr: (TypeId, u32),
+        m: &mut Meter,
+    ) -> Result<(Value, TypeId, u32), Error> {
+        let tid = pointee_id(s, cx, r.code, ptr)?;
+        let ty = cx
+            .type_ids
+            .ty(cx.bc_types, tid)
+            .ok_or_else(|| s.err(BitcodeError::BadType))?;
+        Ok((self.typed(s, cx, r, ty, m)?, ty, tid))
+    }
+
     /// A defined value by absolute id (switch cases, alloca sizes).
     fn absolute(&self, s: &Stream<'_>, cx: &FnCx<'_>, id: u64, ty: TypeId) -> Result<Value, Error> {
         u32::try_from(id)
@@ -752,11 +783,11 @@ impl FnDecoder {
                 .map_err(|_| Error::LimitExceeded(Limit::InstructionCount))?,
         );
         let terminator = kind.is_terminator();
-        grow(m, &mut self.insts)?;
+        m.grow(&mut self.insts, 1)?;
         self.insts.push(Inst { ty, kind });
         if !matches!(cx.types.get(ty), Some(Type::Void)) {
-            grow(m, &mut self.local)?;
-            grow(m, &mut self.local_type_ids)?;
+            m.grow(&mut self.local, 1)?;
+            m.grow(&mut self.local_type_ids, 1)?;
             self.local.push((Value::Inst(id), ty));
             self.local_type_ids.push(tid);
             self.next = self
@@ -766,7 +797,7 @@ impl FnDecoder {
         }
         if terminator {
             let end = InstId::new(id.raw() + 1);
-            grow(m, &mut self.blocks)?;
+            m.grow(&mut self.blocks, 1)?;
             self.blocks.push(Block {
                 start: InstId::new(self.block_start),
                 end,
@@ -805,7 +836,7 @@ impl FnDecoder {
     fn drop_call(&mut self, s: &Stream<'_>, cx: &mut FnCx<'_>, m: &mut Meter) -> Result<(), Error> {
         let record = self.records;
         self.count_record(s, cx, FUNC_CALL, m)?;
-        grow(m, &mut self.dropped)?;
+        m.grow(&mut self.dropped, 1)?;
         self.dropped.push(record);
         Ok(())
     }
@@ -880,22 +911,8 @@ impl FnDecoder {
                 let to_raw = r.next(s)?;
                 let to = bc_ty(s, cx, to_raw)?;
                 let op = match r.next(s)? {
-                    0 => CastOp::Trunc,
-                    1 => CastOp::ZExt,
-                    2 => CastOp::SExt,
-                    3 => CastOp::FPToUI,
-                    4 => CastOp::FPToSI,
-                    5 => CastOp::UIToFP,
-                    6 => CastOp::SIToFP,
-                    7 => CastOp::FPTrunc,
-                    8 => CastOp::FPExt,
-                    9 => CastOp::PtrToInt,
-                    10 => CastOp::IntToPtr,
-                    11 => CastOp::Bitcast,
-                    12 => CastOp::AddrSpaceCast,
-                    // CAST_PTRTOADDR: an LLVM cast the IR has no form for.
-                    13 => return Err(s.unsupported(Feature::Instruction { code })),
-                    _ => return Err(bad()),
+                    CAST_PTRTOADDR => return Err(s.unsupported(Feature::Instruction { code })),
+                    op => cast_op(op).ok_or_else(bad)?,
                 };
                 if let Some(raw) = r.opt() {
                     // nneg (zext, uitofp), nuw/nsw (trunc), or fast-math flags (FP casts): all
@@ -918,7 +935,7 @@ impl FnDecoder {
                 }
                 r.end(s)?;
                 let tid = u32::try_from(to_raw).map_err(|_| bad())?;
-                self.push(s, cx, code, (to, tid), InstKind::Cast { op, v }, m)
+                self.push(s, cx, code, (to, tid), InstKind::cast(op, v), m)
             }
             FUNC_UNOP => {
                 let (v, ty, tid) = self.pair_id(s, cx, &mut r, m)?;
@@ -1006,7 +1023,7 @@ impl FnDecoder {
                     if flags.is_some_and(|f| f & !1 != 0) {
                         return Err(bad());
                     }
-                    InstKind::ICmp { pred, a, b }
+                    InstKind::icmp(pred, a, b)
                 };
                 // An `i1` or a vector of them: nothing contained to read back (`TypeIds`).
                 self.push(s, cx, code, (res, NO_TYPE_ID), kind, m)
@@ -1045,7 +1062,7 @@ impl FnDecoder {
             FUNC_EXTRACTVAL => {
                 let (agg, at, agg_tid) = self.pair_id(s, cx, &mut r, m)?;
                 let indices = indices(s, &mut r, m)?;
-                let leaf = aggregate_leaf(cx.types, at, &indices).ok_or_else(bad)?;
+                let leaf = cx.types.aggregate_leaf(at, &indices).ok_or_else(bad)?;
                 let tid = aggregate_leaf_id(cx, at, agg_tid, &indices);
                 let kind = InstKind::ExtractValue { agg, indices };
                 self.push(s, cx, code, (leaf, tid), kind, m)
@@ -1054,7 +1071,7 @@ impl FnDecoder {
                 let (agg, at, tid) = self.pair_id(s, cx, &mut r, m)?;
                 let (val, _) = self.pair(s, cx, &mut r, m)?;
                 let indices = indices(s, &mut r, m)?;
-                aggregate_leaf(cx.types, at, &indices).ok_or_else(bad)?;
+                cx.types.aggregate_leaf(at, &indices).ok_or_else(bad)?;
                 let kind = InstKind::InsertValue { agg, val, indices };
                 self.push(s, cx, code, (at, tid), kind, m)
             }
@@ -1106,7 +1123,7 @@ impl FnDecoder {
                     return Err(bad());
                 }
                 let mut cases = Vec::new();
-                m.reserve(&mut cases, r.left() / 2)?;
+                m.reserve_exact(&mut cases, r.left() / 2)?;
                 while r.left() > 0 {
                     m.tick(1)?;
                     let c = self.absolute(s, cx, r.next(s)?, opty)?;
@@ -1144,45 +1161,29 @@ impl FnDecoder {
                 if rec & (ALLOCA_INALLOCA | ALLOCA_SWIFTERROR) != 0 {
                     return Err(s.unsupported(Feature::Instruction { code }));
                 }
+                // Without the explicit-type bit (pre-3.7 writers) the record names the pointer
+                // type the `alloca` yields, which must be a typed one, as LLVM 3.7's reader
+                // requires.
+                let ty_id = if rec & ALLOCA_EXPLICIT_TYPE != 0 {
+                    table_id(s, cx, ty_raw)?
+                } else {
+                    (cx.bc_types.pointee(ty_raw)).ok_or_else(|| s.err(BitcodeError::BadType))?
+                };
                 let upper = rec >> ALLOCA_ALIGN_UPPER_SHIFT;
                 if upper & !ALLOCA_ALIGN_UPPER != 0 {
                     return Err(bad());
                 }
                 let align = align((rec & ALLOCA_ALIGN_LOWER) | (upper << 5)).ok_or_else(bad)?;
-                let (ty, ty_id, ptr) = if rec & ALLOCA_EXPLICIT_TYPE != 0 {
-                    let ty = bc_ty(s, cx, ty_raw)?;
-                    let raw_space = match r.opt() {
-                        Some(sp) => u32::try_from(sp).map_err(|_| bad())?,
-                        None => cx.alloca_space,
-                    };
-                    let space = AddrSpace::from_raw(raw_space).map_err(|u| s.unsupported(u.feature))?;
-                    let ptr = self.intern(cx, Type::Ptr { space }, m)?;
-                    let ty_id = u32::try_from(ty_raw).map_err(|_| bad())?;
-                    (ty, ty_id, ptr)
-                } else {
-                    // Pre-3.7 typed-pointer spelling (emitted by Apple libGLVMPlugin for OpenGL
-                    // shaders): `ty_raw` is the result pointer type `T*` whose pointee is the
-                    // allocated element type `T`.
-                    let ptr_ty = bc_ty(s, cx, ty_raw)?;
-                    let ptr_space = match cx.types.get(ptr_ty) {
-                        Some(Type::Ptr { space }) => *space,
-                        _ => return Err(bad()),
-                    };
-                    let space = match r.opt() {
-                        Some(sp) => {
-                            let raw_space = u32::try_from(sp).map_err(|_| bad())?;
-                            AddrSpace::from_raw(raw_space).map_err(|u| s.unsupported(u.feature))?
-                        }
-                        None => ptr_space,
-                    };
-                    let elem_id = cx.bc_types.pointee(ty_raw).ok_or_else(bad)?;
-                    let ty = bc_ty(s, cx, u64::from(elem_id))?;
-                    let ptr = self.intern(cx, Type::Ptr { space }, m)?;
-                    (ty, elem_id, ptr)
+                let ty = bc_ty(s, cx, u64::from(ty_id))?;
+                let raw_space = match r.opt() {
+                    Some(sp) => u32::try_from(sp).map_err(|_| bad())?,
+                    None => cx.alloca_space,
                 };
+                let space = AddrSpace::from_raw(raw_space).map_err(|u| s.unsupported(u.feature))?;
+                let ptr = self.intern(cx, Type::Ptr { space }, m)?;
                 // `getVirtualTypeID(AI->getType(), TyID)`.
                 let tid = cx.type_ids.id(cx.bc_types, ptr, &[ty_id], m)?;
-                let kind = InstKind::Alloca { ty, count, align };
+                let kind = InstKind::alloca(ty, count, align);
                 self.push(s, cx, code, (ptr, tid), kind, m)
             }
             FUNC_LOAD | FUNC_LOADATOMIC => {
@@ -1193,11 +1194,8 @@ impl FnDecoder {
                 } else if r.left() == fixed {
                     // The typed-pointer spelling without an explicit type (pre-3.7 writers): the
                     // pointer operand's contained type, as LLVM's reader takes it
-                    // (`BitcodeReader.cpp:6418-6436` at `llvmorg-23.1.2`).
-                    if !matches!(cx.types.get(ptr_ty), Some(Type::Ptr { .. })) {
-                        return Err(bad());
-                    }
-                    Self::contained(cx, ptr_tid, 0)
+                    // (`BitcodeReader.cpp:6418-6436` and `6456-6475` at `llvmorg-23.1.2`).
+                    pointee_id(s, cx, code, (ptr_ty, ptr_tid))?
                 } else {
                     return Err(bad());
                 };
@@ -1222,27 +1220,15 @@ impl FnDecoder {
                 };
                 self.push(s, cx, code, (ty, tid), kind, m)
             }
-            FUNC_STORE | FUNC_STOREATOMIC | FUNC_STORE_OLD | FUNC_STOREATOMIC_OLD => {
-                let (ptr, val) = if code == FUNC_STORE_OLD || code == FUNC_STOREATOMIC_OLD {
-                    let (ptr, ptr_ty, ptr_tid) = self.pair_id(s, cx, &mut r, m)?;
-                    if !matches!(cx.types.get(ptr_ty), Some(Type::Ptr { .. })) {
-                        return Err(bad());
-                    }
-                    let val_tid = Self::contained(cx, ptr_tid, 0);
-                    let val_ty = cx
-                        .type_ids
-                        .ty(cx.bc_types, val_tid)
-                        .ok_or_else(|| s.err(BitcodeError::BadType))?;
-                    let val = self.typed(s, cx, &mut r, val_ty, m)?;
-                    (ptr, val)
+            FUNC_STORE | FUNC_STORE_OLD | FUNC_STOREATOMIC | FUNC_STOREATOMIC_OLD => {
+                let (ptr, ptr_ty, ptr_tid) = self.pair_id(s, cx, &mut r, m)?;
+                let val = if matches!(code, FUNC_STORE_OLD | FUNC_STOREATOMIC_OLD) {
+                    self.pointee(s, cx, &mut r, (ptr_ty, ptr_tid), m)?.0
                 } else {
-                    let (ptr, _) = self.pair(s, cx, &mut r, m)?;
-                    let (val, _) = self.pair(s, cx, &mut r, m)?;
-                    (ptr, val)
+                    self.pair(s, cx, &mut r, m)?.0
                 };
-                let is_atomic = code == FUNC_STOREATOMIC || code == FUNC_STOREATOMIC_OLD;
-                let fixed = if is_atomic { 4 } else { 2 };
-                if r.left() != fixed {
+                let is_atomic = matches!(code, FUNC_STOREATOMIC | FUNC_STOREATOMIC_OLD);
+                if r.left() != if is_atomic { 4 } else { 2 } {
                     return Err(bad());
                 }
                 let align = align(r.next(s)?).ok_or_else(bad)?;
@@ -1266,9 +1252,13 @@ impl FnDecoder {
                 r.end(s)?;
                 self.push(s, cx, code, (void, NO_TYPE_ID), InstKind::Fence(a), m)
             }
-            FUNC_ATOMICRMW => {
-                let (ptr, _) = self.pair(s, cx, &mut r, m)?;
-                let (val, ty, tid) = self.pair_id(s, cx, &mut r, m)?;
+            FUNC_ATOMICRMW | FUNC_ATOMICRMW_OLD => {
+                let (ptr, ptr_ty, ptr_tid) = self.pair_id(s, cx, &mut r, m)?;
+                let (val, ty, tid) = if code == FUNC_ATOMICRMW_OLD {
+                    self.pointee(s, cx, &mut r, (ptr_ty, ptr_tid), m)?
+                } else {
+                    self.pair_id(s, cx, &mut r, m)?
+                };
                 if !(4..=5).contains(&r.left()) {
                     return Err(bad());
                 }
@@ -1290,12 +1280,23 @@ impl FnDecoder {
                 };
                 self.push(s, cx, code, (ty, tid), kind, m)
             }
-            FUNC_CMPXCHG => {
-                let (ptr, _) = self.pair(s, cx, &mut r, m)?;
-                let (cmp, ty, cmp_tid) = self.pair_id(s, cx, &mut r, m)?;
+            FUNC_CMPXCHG | FUNC_CMPXCHG_OLD => {
+                let (ptr, ptr_ty, ptr_tid) = self.pair_id(s, cx, &mut r, m)?;
+                let (cmp, ty, cmp_tid) = if code == FUNC_CMPXCHG_OLD {
+                    self.pointee(s, cx, &mut r, (ptr_ty, ptr_tid), m)?
+                } else {
+                    self.pair_id(s, cx, &mut r, m)?
+                };
                 let new = self.typed(s, cx, &mut r, ty, m)?;
-                if !(3..=6).contains(&r.left()) {
-                    return Err(bad());
+                // `CMPXCHG_OLD: [ptrty, ptr, cmp, new, vol, success, scope, failure, weak]`: LLVM's
+                // reader takes the loaded value alone from one without the last two, or `weak`
+                // (`BitcodeReader.cpp:6578-6645` at `llvmorg-23.1.2`).
+                match (code, r.left()) {
+                    (FUNC_CMPXCHG, 3..=6) | (_, 5) => {}
+                    (FUNC_CMPXCHG_OLD, 3..=4) => {
+                        return Err(s.unsupported(Feature::Instruction { code }))
+                    }
+                    _ => return Err(bad()),
                 }
                 let volatile = flag(s, code, r.next(s)?)?;
                 let success = self.atomic(s, cx, code, &mut r)?;
@@ -1337,10 +1338,10 @@ impl FnDecoder {
                     .id(cx.bc_types, res, &[cmp_tid, NO_TYPE_ID], m)?;
                 self.push(s, cx, code, (res, tid), kind, m)
             }
-            FUNC_GEP | FUNC_INBOUNDS_GEP_OLD | FUNC_GEP_OLD => {
-                // `GEP: [flags, ty, base, indices...]`, and the typed-pointer spellings without
-                // the flags and the type (pre-3.7 writers): `INBOUNDS_GEP_OLD` / `GEP_OLD: [base,
-                // indices...]`, source element type from the base pointer's contained type
+            FUNC_GEP | FUNC_GEP_OLD | FUNC_INBOUNDS_GEP_OLD => {
+                // `GEP: [flags, ty, base, indices...]`, and the typed-pointer spelling without
+                // the flags and the type (pre-3.7 writers): `GEP_OLD` and `INBOUNDS_GEP_OLD: [base,
+                // indices...]`, its source element type the base pointer's contained type
                 // (`BitcodeReader.cpp:5383-5450` at `llvmorg-23.1.2`).
                 let explicit = if code == FUNC_GEP {
                     let flags = r.next(s)?;
@@ -1362,7 +1363,7 @@ impl FnDecoder {
                     ),
                 };
                 let mut idx = Vec::new();
-                m.reserve(&mut idx, r.left())?;
+                m.reserve_exact(&mut idx, r.left())?;
                 while r.left() > 0 {
                     m.tick(1)?;
                     let (v, t) = self.pair(s, cx, &mut r, m)?;
@@ -1450,7 +1451,7 @@ impl FnDecoder {
             FastMath::NONE
         };
         let mut incoming = Vec::new();
-        m.reserve(&mut incoming, n)?;
+        m.reserve_exact(&mut incoming, n)?;
         let mut seen: HashMap<BlockId, Value> = HashMap::new();
         for _ in 0..n {
             m.tick(1)?;
@@ -1538,24 +1539,32 @@ impl FnDecoder {
             }
         };
         let fn_ty = bc_ty(s, cx, fn_bc)?;
-        let (ret, params, vararg) = match cx.types.get(fn_ty) {
+        let target = self.callee(cx, callee, fn_ty);
+        let (ret, arity, vararg, nothing) = match cx.types.get(fn_ty) {
             Some(Type::Function {
                 ret,
                 params,
                 vararg,
-            }) => (*ret, params.clone(), *vararg),
+            }) => {
+                let nothing =
+                    executes_nothing(cx.consts, callee, (*ret, params, *vararg), cx.types);
+                (*ret, params.len(), *vararg, nothing)
+            }
             _ => return Err(s.err(BitcodeError::BadType)),
         };
-        let target = self.callee(cx, callee, fn_ty);
-        let dropped = matches!(target, Target::Intrinsic(_, DeclClass::Drop(_)))
-            || executes_nothing(cx.consts, callee, (ret, &params, vararg), cx.types);
+        let dropped = nothing || matches!(target, Target::Intrinsic(_, DeclClass::Drop(_)));
         let mut args = Vec::new();
-        m.reserve(&mut args, params.len())?;
-        for &p in params.iter() {
+        m.reserve_exact(&mut args, arity)?;
+        for i in 0..arity {
             m.tick(1)?;
+            let p = cx
+                .types
+                .param(fn_ty, i)
+                .ok_or_else(|| s.err(BitcodeError::BadType))?;
             match cx.types.get(p) {
-                // A dropped marker's metadata operand (`noalias.scope.decl`) is checked to name
-                // metadata and not kept.
+                // A dropped marker's metadata operand (`noalias.scope.decl`'s scope, a debug
+                // marker's location, variable and expression) is checked to name metadata and
+                // not kept.
                 Some(Type::Metadata) if dropped => self.metadata_operand(s, cx, r)?,
                 Some(Type::Label | Type::Metadata) => {
                     return Err(s.unsupported(Feature::Instruction { code }))
@@ -1567,7 +1576,7 @@ impl FnDecoder {
             while r.left() > 0 {
                 m.tick(1)?;
                 let (v, _) = self.pair(s, cx, r, m)?;
-                grow(m, &mut args)?;
+                m.grow(&mut args, 1)?;
                 args.push(v);
             }
         }
@@ -1582,14 +1591,6 @@ impl FnDecoder {
             ),
         };
         if dropped {
-            if cx.keep_marker_operands {
-                for a in &args {
-                    if let Value::Const(c) = a {
-                        grow(m, &mut self.marker_consts)?;
-                        self.marker_consts.push(*c);
-                    }
-                }
-            }
             return self.drop_call(s, cx, m);
         }
         let mut enums = SiteEnums::default();
@@ -1679,7 +1680,7 @@ impl FnDecoder {
                 u32::try_from(self.insts.len())
                     .map_err(|_| Error::LimitExceeded(Limit::InstructionCount))?,
             );
-            grow(m, &mut self.call_enums)?;
+            m.grow(&mut self.call_enums, 1)?;
             self.call_enums.push((id, enums));
         }
         // `ResTypeID = getContainedTypeID(FTyID)`: the function type's return.
@@ -1704,10 +1705,6 @@ impl FnDecoder {
         }
     }
 
-    /// Classify a callee: a function whose type matches the call is direct, or an intrinsic
-    /// when it is a declaration named with the stable `air.`/`llvm.` ABI prefix (classified
-    /// once per declaration by `air::intrinsics`). Any other callee is a call through a pointer
-    /// with the call's function type.
     /// The symbol of function `f`, for a diagnostic; `?` where the module has no such function
     /// or its name is not interned.
     fn symbol_name(&self, cx: &FnCx<'_>, f: FuncId) -> DiagName {
@@ -1719,6 +1716,10 @@ impl FnDecoder {
         DiagName::new(String::from_utf8_lossy(bytes))
     }
 
+    /// Classify a callee: a function whose type matches the call is direct, or an intrinsic
+    /// when it is a declaration named with the stable `air.`/`llvm.` ABI prefix (classified
+    /// once per declaration by `air::intrinsics`). Any other callee is a call through a pointer
+    /// with the call's function type.
     fn callee(&self, cx: &FnCx<'_>, callee: Value, fn_ty: TypeId) -> Target {
         let func = match callee {
             Value::Const(c) => match cx.consts.get(c).map(|c| &c.value) {
@@ -1789,6 +1790,17 @@ impl FnDecoder {
         if failed {
             return Err(bad_ref());
         }
+        // A value the metadata named ahead must be an instruction of the type it gave, as LLVM's
+        // reader requires of a forward reference.
+        for &(id, ty) in &self.md_ahead {
+            m.tick(1)?;
+            let defined = id
+                .checked_sub(self.module_count)
+                .and_then(|l| self.local.get(l as usize));
+            if !matches!(defined, Some(&(Value::Inst(_), t)) if t == ty) {
+                return Err(bad_ref());
+            }
+        }
         for &(bb, name) in &self.bb_names {
             if let Some(b) = self.blocks.get_mut(bb as usize) {
                 b.name = Some(name);
@@ -1808,7 +1820,6 @@ impl FnDecoder {
             body: Body { blocks, insts },
             param_names: self.param_names,
             call_enums: self.call_enums,
-            marker_consts: self.marker_consts,
         })
     }
 }
@@ -1895,7 +1906,7 @@ fn lookup(
 ) -> Option<(Value, TypeId)> {
     match id.checked_sub(module_count) {
         None => {
-            let c = values.get(id as usize)?.id?;
+            let c = values.get(id as usize)?.id;
             Some((Value::Const(c), consts.ty(c)?))
         }
         Some(l) => local.get(l as usize).copied(),
@@ -1921,6 +1932,20 @@ fn table_id(s: &Stream<'_>, cx: &FnCx<'_>, idx: u64) -> Result<u32, Error> {
     u32::try_from(idx).map_err(|_| s.err(BitcodeError::BadType))
 }
 
+/// The type id of the pointee of an operand of type `ty` and type id `tid`, which must be a
+/// pointer: none ([`NO_TYPE_ID`]) where the pointer is opaque.
+fn pointee_id(
+    s: &Stream<'_>,
+    cx: &FnCx<'_>,
+    code: u32,
+    (ty, tid): (TypeId, u32),
+) -> Result<u32, Error> {
+    match cx.types.get(ty) {
+        Some(Type::Ptr { .. }) => Ok(cx.type_ids.contained(cx.bc_types, tid, 0)),
+        _ => Err(s.malformed(B, code)),
+    }
+}
+
 /// The erased IR type of bitcode type `idx`.
 fn bc_ty(s: &Stream<'_>, cx: &FnCx<'_>, idx: u64) -> Result<TypeId, Error> {
     cx.bc_types
@@ -1934,29 +1959,16 @@ fn indices(s: &Stream<'_>, r: &mut Ops<'_>, m: &mut Meter) -> Result<Box<[u32]>,
         return Err(s.malformed(B, r.code));
     }
     let mut out = Vec::new();
-    m.reserve(&mut out, r.left())?;
+    m.reserve_exact(&mut out, r.left())?;
     while r.left() > 0 {
         out.push(r.next32(s)?);
     }
     Ok(out.into_boxed_slice())
 }
 
-/// The type an aggregate index path reaches.
-fn aggregate_leaf(types: &TypeTable, agg: TypeId, indices: &[u32]) -> Option<TypeId> {
-    let mut cur = agg;
-    for &i in indices {
-        cur = match types.get(cur)? {
-            Type::Struct { fields, .. } => *fields.get(i as usize)?,
-            Type::Array { elem, len } if u64::from(i) < *len => *elem,
-            _ => return None,
-        };
-    }
-    Some(cur)
-}
-
 /// The type id `extractvalue` reaches from aggregate `agg` (type id `agg_id`) by `indices`: a
 /// struct's field `i`, an array's element, as LLVM's reader walks it (`BitcodeReader.cpp:
-/// 5470-5492` at `llvmorg-23.1.2`). The indices were checked by [`aggregate_leaf`].
+/// 5470-5492` at `llvmorg-23.1.2`). The indices were checked by [`TypeTable::aggregate_leaf`].
 fn aggregate_leaf_id(cx: &FnCx<'_>, agg: TypeId, agg_id: u32, indices: &[u32]) -> u32 {
     let (mut cur, mut id) = (agg, agg_id);
     for &i in indices {
@@ -2024,7 +2036,7 @@ fn shuffle_mask(
         return Ok(None);
     };
     let mut out = Vec::new();
-    m.reserve(&mut out, lanes as usize)?;
+    m.reserve_exact(&mut out, lanes as usize)?;
     match &c.value {
         Const::Null => out.resize(lanes as usize, Some(0)),
         Const::Undef | Const::Poison => out.resize(lanes as usize, None),
@@ -2119,14 +2131,6 @@ fn rmw_op(raw: u64) -> Option<AtomicRmwOp> {
         16 => AtomicRmwOp::UDecWrap,
         _ => return None,
     })
-}
-
-/// A `log2 + 1` alignment field (0 = none). `None` for an out-of-range value.
-fn align(v: u64) -> Option<Option<Align>> {
-    match v.checked_sub(1) {
-        None => Some(None),
-        Some(log2) => Align::from_log2(u8::try_from(log2).ok()?).map(Some),
-    }
 }
 
 /// A 0/1 flag operand.

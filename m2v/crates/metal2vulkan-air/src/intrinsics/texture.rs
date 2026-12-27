@@ -71,7 +71,7 @@
 
 use super::atomic::AtomicOp;
 use super::layout::Layout;
-use super::sig::{HandleKind, ImageDim, ImageShape, ImmKind, Immediates, Operand, Signature};
+use super::sig::{num, HandleKind, ImageDim, ImageShape, ImmKind, Immediates, Operand, Signature};
 use super::ty::{Elem, NumTy, Sign};
 use crate::error::IntrinsicError;
 use crate::ir::AddrSpace;
@@ -399,12 +399,13 @@ pub(super) const OPS: &[(&str, OpName, &[&str], &[&str])] = {
         "cube_grad",
         "cube_array_grad",
     ];
-    const GATHERED_T: &[&str] = &["2d", "2d_array", "cube", "cube_array"];
-    const GATHERED_D: &[&str] = &["2d", "2d_array", "cube", "cube_array"];
+    // The shapes a gather takes, and a depth texture's with levels.
+    const FLAT: &[&str] = &["2d", "2d_array", "cube", "cube_array"];
     // The LOD queries of the textures with levels and implicit derivatives.
     const LOD_T: &[&str] = &["2d", "2d_array", "3d", "cube", "cube_array"];
-    const LOD_D: &[&str] = &["2d", "2d_array", "cube", "cube_array"];
-    // The textures Metal's atomics take (Apple's metal 32023.921 declares no cube one).
+    // The textures Metal's atomics take. MSL 4.0 declares them on a `texturecube` and a
+    // `texturecube_array` too, which the Metal Feature Set Tables list from Apple10, a family the
+    // runtime does not answer.
     const ATOMIC_T: &[&str] = &["1d", "1d_array", "2d", "2d_array", "3d", "buffer_1d"];
     // The images whose format a pipeline of OpenCL mode answers (OpenCL C's image types but the
     // buffer and depth ones, whose queries Metal refuses).
@@ -430,32 +431,9 @@ pub(super) const OPS: &[(&str, OpName, &[&str], &[&str])] = {
             SAMPLED_D,
         ),
         ("sample_compare", SampleCompare, &[], SAMPLED_D),
-        ("gather", Gather, GATHERED_T, GATHERED_D),
-        ("gather_compare", GatherCompare, &[], GATHERED_D),
-        (
-            "read",
-            Read,
-            &[
-                "1d",
-                "1d_array",
-                "2d",
-                "2d_array",
-                "2d_ms",
-                "2d_ms_array",
-                "3d",
-                "cube",
-                "cube_array",
-                "buffer_1d",
-            ],
-            &[
-                "2d",
-                "2d_array",
-                "2d_ms",
-                "2d_ms_array",
-                "cube",
-                "cube_array",
-            ],
-        ),
+        ("gather", Gather, FLAT, FLAT),
+        ("gather_compare", GatherCompare, &[], FLAT),
+        ("read", Read, ALL_T, ALL_D),
         (
             "write",
             Write,
@@ -554,18 +532,7 @@ pub(super) const OPS: &[(&str, OpName, &[&str], &[&str])] = {
         (
             "get_width",
             Query(super::texture::Query::Width),
-            &[
-                "1d",
-                "1d_array",
-                "2d",
-                "2d_array",
-                "2d_ms",
-                "2d_ms_array",
-                "3d",
-                "cube",
-                "cube_array",
-                "buffer_1d",
-            ],
+            ALL_T,
             ALL_D,
         ),
         (
@@ -606,7 +573,7 @@ pub(super) const OPS: &[(&str, OpName, &[&str], &[&str])] = {
                 "cube",
                 "cube_array",
             ],
-            &["2d", "2d_array", "cube", "cube_array"],
+            FLAT,
         ),
         (
             "get_num_samples",
@@ -633,13 +600,13 @@ pub(super) const OPS: &[(&str, OpName, &[&str], &[&str])] = {
             "calculate_clamped_lod",
             CalculateLod { clamped: true },
             LOD_T,
-            LOD_D,
+            FLAT,
         ),
         (
             "calculate_unclamped_lod",
             CalculateLod { clamped: false },
             LOD_T,
-            LOD_D,
+            FLAT,
         ),
         (
             "write_imageblock_slice_to",
@@ -647,7 +614,8 @@ pub(super) const OPS: &[(&str, OpName, &[&str], &[&str])] = {
             &["2d", "2d_array"],
             &[],
         ),
-        // Metal 4.1's (Apple's metal 32023.922 declares no 3D, cube, or depth array one).
+        // Metal 4.1's. Apple's compiler also declares it for 1D, buffer and cube textures and for
+        // depth array and cube ones, which are not implemented (docs/API.md, Block reads).
         ("block_read", BlockRead, &["2d", "2d_array"], &["2d"]),
     ]
 };
@@ -692,10 +660,6 @@ fn coord_lanes(dim: ImageDim) -> (u32, u32) {
         // Sampling uses a direction; reads and writes address a face by (x, y) and a face index.
         ImageDim::Cube => (3, 2),
     }
-}
-
-fn num(elem: Elem, lanes: u32) -> Operand {
-    Operand::Num(NumTy { elem, lanes })
 }
 
 impl Texture {
@@ -853,8 +817,8 @@ impl Texture {
     fn valid(&self) -> bool {
         // Metal's `ulong` textures: unsigned 64-bit texels of 1D, 1D array, 2D, 2D array, 3D, and
         // buffer textures, which Apple's compiler reads, writes, and updates with
-        // `atomic_{min,max}` only (it compiles no cube, multisampled, or depth `ulong` texture, and
-        // no `long` one).
+        // `atomic_{min,max}` only (it compiles no multisampled or depth `ulong` texture, and no
+        // `long` one). MSL 4.0 declares a cube `ulong` texture too, which is not decoded.
         let ulong_shape = !self.image.depth && !self.image.ms && self.image.dim != ImageDim::Cube;
         let ulong_op = matches!(
             self.op,

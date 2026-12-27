@@ -18,15 +18,15 @@
 //!
 //! The owned fixture `tns_mm_left` (built for macOS 27) gives the product a cooperative left input
 //! filled by coordinate, over 16 x 32 x 32 and 32 x 32 x 32 with B transposed or not, in device or
-//! threadgroup memory or a cooperative right input: its float sums are the same reference's.
+//! threadgroup memory or a cooperative right input: its float sums are the same reference's, in
+//! three tests per profile, one per input format.
 //!
 //! The owned fixture `tns_mm_fp8` (built for macOS 27) multiplies 8-bit floats (e4m3 and e5m2)
 //! into float over 32 x 32 x 32 on one simdgroup, B transposed or not, accumulating C or not, A or
 //! B staged in threadgroup memory: each element decodes exactly, subnormals kept (an e4m3 `0x7F`
-//! reads 480, as measured on the M3 Max), and its float sums are the same reference's. On a device
-//! with its own 8-bit floats (`shaderFloat8`: the RTX 50 profile) each element widens through the
-//! device's type (the module declares `Float8EXT`), whose e4m3 `0x7F` and `0xFF` read NaN, and the
-//! artifact records `PrecisionNote::NativeFloat8`; every other code reads Metal's value.
+//! reads 480, as measured on the M3 Max), and its float sums are the same reference's, on every
+//! profile, one that lists `shaderFloat8` (the RTX 50 profile) included: the module declares no
+//! `Float8EXT`.
 //!
 //! The owned fixtures `tns_init` and `tns_init_left` (`tns_mm_left`'s second kernel) construct a
 //! cooperative tensor (a destination, a right input, or a left input) in a loop's body: each
@@ -34,29 +34,24 @@
 //! Metal (and the gather kernels whose destinations Metal starts from zero in every round).
 //!
 //! The extents give whole tiles, partial tiles, and tiles that pass the tensors; the values are
-//! seeded pseudo-random, the floats over a wide exponent range so that a sum in any other order
-//! or with any other rounding differs. `llvm-as` assembles the fixtures; without it the tests skip
-//! visibly.
+//! seeded pseudo-random, the floats over a wide exponent range so that a sum in any other order or
+//! with any other rounding differs.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::budget::SPIRV_WORDS;
-use crate::device::requirements::{SpirvCapability, VkProperty};
-use crate::device::subgroup::Tier;
-use crate::device::DevicePolicy;
+use crate::device::requirements::SpirvCapability;
 use crate::error::{Error, Feature, Needs};
 use crate::library::{FunctionArtifact, FunctionConstantValue, FunctionConstantValues};
 use crate::lower::select::Plan;
 use crate::metal::DataType;
-use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::compile::{compile_bitcode, EntryRef};
-use crate::pipeline::interface::PushLoc;
 use crate::pipeline::lower_inputs::LoweringInputs;
-use crate::pipeline::sym::{Axis, PushField, ResourceKind, ResourceSlot, SpecKey, Stage};
+use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    engine_dir, link_and_validate, llvm_assemble, meter, profile, typed_module_specialized,
-    AssembleError, Scratch,
+    compile_kept_specialized, engine_dir, engine_fixture, le_words, link_and_validate,
+    llvm_assemble_text, meter, profile,
 };
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
 use crate::spirv::ir::TypedModule;
@@ -116,18 +111,48 @@ fn v2_float_products_are_metals_sequential_fused_sums_on_lavapipe() {
 }
 
 #[test]
-fn left_cooperative_float_products_are_metals_sequential_fused_sums_on_moltenvk() {
-    left_cooperative_fused_sums(MOLTENVK);
+fn left_cooperative_float_products_are_metals_sequential_fused_sums_on_moltenvk_part_1_of_3() {
+    left_cooperative_fused_sums(MOLTENVK, 0);
 }
 
 #[test]
-fn left_cooperative_float_products_are_metals_sequential_fused_sums_on_radv() {
-    left_cooperative_fused_sums(RADV);
+fn left_cooperative_float_products_are_metals_sequential_fused_sums_on_moltenvk_part_2_of_3() {
+    left_cooperative_fused_sums(MOLTENVK, 1);
 }
 
 #[test]
-fn left_cooperative_float_products_are_metals_sequential_fused_sums_on_lavapipe() {
-    left_cooperative_fused_sums(LAVAPIPE);
+fn left_cooperative_float_products_are_metals_sequential_fused_sums_on_moltenvk_part_3_of_3() {
+    left_cooperative_fused_sums(MOLTENVK, 2);
+}
+
+#[test]
+fn left_cooperative_float_products_are_metals_sequential_fused_sums_on_radv_part_1_of_3() {
+    left_cooperative_fused_sums(RADV, 0);
+}
+
+#[test]
+fn left_cooperative_float_products_are_metals_sequential_fused_sums_on_radv_part_2_of_3() {
+    left_cooperative_fused_sums(RADV, 1);
+}
+
+#[test]
+fn left_cooperative_float_products_are_metals_sequential_fused_sums_on_radv_part_3_of_3() {
+    left_cooperative_fused_sums(RADV, 2);
+}
+
+#[test]
+fn left_cooperative_float_products_are_metals_sequential_fused_sums_on_lavapipe_part_1_of_3() {
+    left_cooperative_fused_sums(LAVAPIPE, 0);
+}
+
+#[test]
+fn left_cooperative_float_products_are_metals_sequential_fused_sums_on_lavapipe_part_2_of_3() {
+    left_cooperative_fused_sums(LAVAPIPE, 1);
+}
+
+#[test]
+fn left_cooperative_float_products_are_metals_sequential_fused_sums_on_lavapipe_part_3_of_3() {
+    left_cooperative_fused_sums(LAVAPIPE, 2);
 }
 
 #[test]
@@ -191,19 +216,8 @@ fn fp8_products_are_metals_sequential_fused_sums_on_lavapipe() {
 }
 
 #[test]
-fn fp8_products_are_sequential_fused_sums_of_the_devices_own_8_bit_floats_on_rtx50() {
+fn fp8_products_are_metals_sequential_fused_sums_on_rtx50() {
     fp8_fused_sums(RTX50);
-}
-
-fn bitcode(name: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("{name}: {why}"),
-    }
 }
 
 fn variant(v: u32) -> FunctionConstantValues {
@@ -227,37 +241,14 @@ impl Rng {
 }
 
 /// Kernel `entry` of `bc` specialized to variant `v` for profile `stem`, checked through L3: its
-/// plan and typed module.
+/// plan and the typed module whose serialization the artifact L3 validated holds, from one
+/// compile.
 fn kernel(bc: &[u8], entry: &str, v: u32, stem: &str) -> Kernel {
-    let p = profile(stem, DevicePolicy::default()).expect("profile");
-    let consts = variant(v);
+    let p = profile(stem).expect("profile");
     let what = format!("{entry} variant {v} on {stem}");
-    let a = compile_bitcode(
-        bc,
-        EntryRef::Name(entry),
-        &consts,
-        &p,
-        &LoweringInputs::new(),
-        &mut meter(),
-        SPIRV_WORDS,
-    )
-    .unwrap_or_else(|e| panic!("{what}: {e}"));
+    let (a, plan, module) = compile_kept_specialized(bc, entry, &p, &variant(v))
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
     link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
-    let (plan, module) =
-        typed_module_specialized(bc, entry, &p, &consts).unwrap_or_else(|e| panic!("{what}: {e}"));
-    // Only lavapipe's 8-lane subgroups emulate simdgroups, and a 32-lane device whose simdgroups
-    // do not run in lockstep, where a kernel's threadgroup stores need it (`tns_mm_int`'s byte
-    // copies to threadgroup memory on `amd-rdna2-apu-radv`).
-    let lockstep = p
-        .fields()
-        .enabled
-        .properties
-        .contains(&VkProperty::SimdgroupLockstep);
-    assert!(
-        plan.simd.1 != Tier::Emulated || stem == "lavapipe" || !lockstep,
-        "{what}: {:?}",
-        plan.simd
-    );
     Kernel {
         what,
         plan,
@@ -285,7 +276,12 @@ impl Kernel {
                     order,
                     ..Config::default()
                 };
-                let out = run(&self.module, &cfg, resources(&self.plan, threads, init))
+                let res = super::identity_harness::bind(
+                    &self.module,
+                    resources(&self.plan, threads, init),
+                    &BTreeMap::new(),
+                );
+                let out = run(&self.module, &cfg, res)
                     .unwrap_or_else(|e| panic!("{} {w:?}: {e:?}", self.what));
                 outs.push(out.buffers);
             }
@@ -299,23 +295,8 @@ impl Kernel {
 
 fn resources(plan: &Plan, threads: u32, init: &[Vec<u8>]) -> Resources {
     let mut spec = BTreeMap::new();
-    spec.insert(SpecKey::LocalSize(Axis::X), u64::from(threads));
-    spec.insert(SpecKey::LocalSize(Axis::Y), 1);
-    spec.insert(SpecKey::LocalSize(Axis::Z), 1);
-    spec.insert(SpecKey::FlatLocalSize, u64::from(threads));
-    let push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        assert!(
-            matches!(
-                (f.field, f.loc),
-                (
-                    PushField::SlotBindOffset(_) | PushField::DispatchRegion,
-                    PushLoc::Push { .. }
-                )
-            ),
-            "unexpected push field {f:?}"
-        );
-    }
+    spec.extend(crate::pipeline::threadgroup_constants([threads, 1, 1]));
+    let push = super::identity_harness::push_block(plan, super::identity_harness::no_region);
     let buffers = init
         .iter()
         .zip(0u32..)
@@ -338,15 +319,6 @@ fn resources(plan: &Plan, threads: u32, init: &[Vec<u8>]) -> Resources {
 
 fn le_bytes<T: Copy, const N: usize>(xs: &[T], f: impl Fn(T) -> [u8; N]) -> Vec<u8> {
     xs.iter().flat_map(|&x| f(x)).collect()
-}
-
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
 }
 
 /// A descriptor: `(m, n, k, transpose_left, transpose_right, accumulate)`.
@@ -407,9 +379,7 @@ fn int_reference(
 /// `int8_t` products into `int32_t` are Metal's on `profile` for every form the fixture has, over
 /// whole tiles, partial tiles, tiles that pass the tensors, and an inner extent other than `k`.
 fn integer_products_are_metals((stem, widths): (&str, &[SubgroupSize])) {
-    let Some(bc) = bitcode("tns_mm_int") else {
-        return;
-    };
+    let bc = engine_fixture("tns_mm_int");
     let mut rng = Rng(0x7a5_1e5);
     for (v, &(d, simdgroups)) in INT_VARIANTS.iter().enumerate() {
         let kernels = [(kernel(&bc, "tns_mm_int", v as u32, stem), widths)];
@@ -450,7 +420,7 @@ fn integer_products_are_metals((stem, widths): (&str, &[SubgroupSize])) {
             ];
             for (kernel, widths) in &kernels {
                 let out = kernel.run(widths, 32 * simdgroups, &init);
-                let got: Vec<i32> = words(&out[3]).into_iter().map(|w| w as i32).collect();
+                let got: Vec<i32> = le_words(&out[3]).into_iter().map(|w| w as i32).collect();
                 for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                     assert_eq!(
                         g,
@@ -617,12 +587,9 @@ fn fused_sums_of(
     (stem, widths): (&str, &[SubgroupSize]),
 ) {
     let bc = if mode == FloatMode::Plain {
-        bitcode(fixture)
+        engine_fixture(fixture)
     } else {
         respelled(fixture, mode.respellings())
-    };
-    let Some(bc) = bc else {
-        return;
     };
     let mut rng = Rng(0xf1_0a7);
     for (v, &(format, tr)) in variants.iter().enumerate() {
@@ -663,7 +630,7 @@ fn fused_sums_of(
             assert_eq!(init[0].len(), 512 * format.bytes());
             for (kernel, widths) in &kernels {
                 let out = kernel.run(widths, 32, &init);
-                let got = words(&out[3]);
+                let got = le_words(&out[3]);
                 for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                     assert_eq!(
                         g,
@@ -689,15 +656,15 @@ fn left_variant(v: u32) -> (Format, usize, bool) {
 
 /// Float, half, and bfloat products into float with a cooperative left input are Metal's
 /// sequential fused sums on `profile`, B in device or threadgroup memory or a cooperative right
-/// input, transposed or not, for M of 16 and 32 (`tns_mm_left`, one tile).
-fn left_cooperative_fused_sums((stem, widths): (&str, &[SubgroupSize])) {
-    let Some(bc) = bitcode("tns_mm_left") else {
-        return;
-    };
+/// input, transposed or not, for M of 16 and 32 (`tns_mm_left`, one tile). Part `part` runs the
+/// twelve variants of one input format (`left_variant`: float, half, bfloat); every part draws
+/// the inputs of every variant, so each variant's are the same in whichever part runs it.
+fn left_cooperative_fused_sums((stem, widths): (&str, &[SubgroupSize]), part: u32) {
+    let bc = engine_fixture("tns_mm_left");
     let mut rng = Rng(0x1ef7);
     for v in 0..36 {
         let (format, m, tr) = left_variant(v);
-        let kernel = kernel(&bc, "tns_mm_left", v, stem);
+        let kernel = (v / 12 == part).then(|| kernel(&bc, "tns_mm_left", v, stem));
         for spread in [3, 12] {
             // One block each: A m x 32, B 32 x 32 (its rows B's columns when transposed), C m x 32.
             let a: Vec<u32> = (0..m * 32)
@@ -707,6 +674,9 @@ fn left_cooperative_fused_sums((stem, widths): (&str, &[SubgroupSize])) {
             let c: Vec<f32> = (0..m * 32)
                 .map(|_| f32::from_bits(Format::Float.random(&mut rng, spread)))
                 .collect();
+            let Some(kernel) = &kernel else {
+                continue;
+            };
             let mut want = vec![0u32; m * 32];
             for row in 0..m {
                 for col in 0..32 {
@@ -727,7 +697,7 @@ fn left_cooperative_fused_sums((stem, widths): (&str, &[SubgroupSize])) {
                 le_bytes(&[0u32, 0, 0, 0], u32::to_le_bytes),
             ];
             let out = kernel.run(widths, 32, &init);
-            let got = words(&out[3]);
+            let got = le_words(&out[3]);
             for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                 assert_eq!(
                     g,
@@ -763,12 +733,8 @@ impl Fp8 {
     }
 
     /// The value of byte `b` as a float, exactly, subnormals kept: as Metal reads it (measured on
-    /// the M3 Max), or through a device's own 8-bit float (`native`), whose e4m3 is OCP's, reading
-    /// `0x7F` and `0xFF` as NaN.
-    fn widen(self, b: u8, native: bool) -> f32 {
-        if native && matches!(self, Fp8::E4M3) && b & 0x7f == 0x7f {
-            return f32::NAN;
-        }
+    /// the M3 Max).
+    fn widen(self, b: u8) -> f32 {
         let (mantissa, bias) = match self {
             Fp8::E4M3 => (3, 7),
             Fp8::E5M2 => (2, 15),
@@ -799,18 +765,10 @@ fn fp8_variant(v: u32) -> (Fp8, bool, bool) {
 
 /// Products of 8-bit floats into float are Metal's sequential fused sums on `profile`, of the
 /// exact decode of each byte, A and B in device memory or either in threadgroup memory
-/// (`tns_mm_fp8`, one 32 x 32 x 32 tile). On a device with its own 8-bit floats each byte widens
-/// through the device's type (`Float8EXT` declared, `PrecisionNote::NativeFloat8` recorded), whose
-/// e4m3 reads `0x7F` and `0xFF` as NaN: a sum of one is a NaN, whose bits are the device's.
+/// (`tns_mm_fp8`, one 32 x 32 x 32 tile), by the integer decode on every profile: no module
+/// declares `Float8EXT`, and no sum is a NaN.
 fn fp8_fused_sums((stem, widths): (&str, &[SubgroupSize])) {
-    let Some(bc) = bitcode("tns_mm_fp8") else {
-        return;
-    };
-    let native = profile(stem, DevicePolicy::default())
-        .expect("profile")
-        .fields()
-        .leaf
-        .float8;
+    let bc = engine_fixture("tns_mm_fp8");
     let float8 = SpirvCapability::of(crate::spv::Capability::Float8EXT);
     let mut rng = Rng(0xf8e4);
     let mut nans = 0;
@@ -818,19 +776,11 @@ fn fp8_fused_sums((stem, widths): (&str, &[SubgroupSize])) {
         let (format, transposed, accumulates) = fp8_variant(v);
         let kernel = kernel(&bc, "tns_mm_fp8", v, stem);
         let artifact = &kernel.artifact;
-        assert_eq!(
-            artifact.requirements.spirv_capabilities.contains(&float8),
-            native,
+        assert!(
+            !artifact.requirements.spirv_capabilities.contains(&float8),
             "{}: {:?}",
             kernel.what,
             artifact.requirements.spirv_capabilities
-        );
-        assert_eq!(
-            artifact.precision.contains(&PrecisionNote::NativeFloat8),
-            native,
-            "{}: {:?}",
-            kernel.what,
-            artifact.precision
         );
         let a: Vec<u8> = (0..1024).map(|_| format.random(&mut rng)).collect();
         let b: Vec<u8> = (0..1024).map(|_| format.random(&mut rng)).collect();
@@ -842,13 +792,13 @@ fn fp8_fused_sums((stem, widths): (&str, &[SubgroupSize])) {
             for col in 0..32 {
                 let mut acc = if accumulates { c[row * 32 + col] } else { 0.0 };
                 for k in 0..32 {
-                    let x = format.widen(a[row * 32 + k], native);
+                    let x = format.widen(a[row * 32 + k]);
                     let at = if transposed {
                         col * 32 + k
                     } else {
                         k * 32 + col
                     };
-                    acc = x.mul_add(format.widen(b[at], native), acc);
+                    acc = x.mul_add(format.widen(b[at]), acc);
                 }
                 want[row * 32 + col] = acc.to_bits();
             }
@@ -861,7 +811,7 @@ fn fp8_fused_sums((stem, widths): (&str, &[SubgroupSize])) {
             le_bytes(&[0u32, 0, 0, 0], u32::to_le_bytes),
         ];
         let out = kernel.run(widths, 32, &init);
-        let got = words(&out[3]);
+        let got = le_words(&out[3]);
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
             if f32::from_bits(*w).is_nan() {
                 assert!(
@@ -883,38 +833,20 @@ fn fp8_fused_sums((stem, widths): (&str, &[SubgroupSize])) {
             );
         }
     }
-    // The device's e4m3 NaNs reach the sums only where the device has its own 8-bit floats.
-    assert_eq!(nans > 0, native, "{stem}: {nans} NaN sums");
+    // Metal's e4m3 has no NaN, and the finite inputs make none.
+    assert_eq!(nans, 0, "{stem}: {nans} NaN sums");
 }
 
 /// `fixture` with every spelling of a descriptor's fields `from` respelled `to`, for each pair (in
-/// the descriptor constants and in the helpers' by-value arguments alike), assembled; `None`
-/// without `llvm-as`.
-fn respelled(fixture: &str, pairs: &[(&str, &str)]) -> Option<Vec<u8>> {
+/// the descriptor constants and in the helpers' by-value arguments alike), assembled.
+fn respelled(fixture: &str, pairs: &[(&str, &str)]) -> Vec<u8> {
     let mut text =
         std::fs::read_to_string(engine_dir().join(format!("{fixture}.ll"))).expect("fixture");
     for (from, to) in pairs {
         assert!(text.contains(from), "{from}");
         text = text.replace(from, to);
     }
-    let what = pairs
-        .iter()
-        .map(|(_, to)| *to)
-        .collect::<Vec<_>>()
-        .join(" | ");
-    let scratch = Scratch::new(&format!("m2v-matmul2d-{}", what.len()));
-    let dir = scratch.path();
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, text).expect("write");
-    let r = llvm_assemble(&ll);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("{what}: {why}"),
-    }
+    llvm_assemble_text(&text)
 }
 
 /// What no probe measured is refused as `Unsupported{Tensors, NotImplemented}`, naming it: a tile
@@ -926,11 +858,9 @@ fn unmeasured_forms_are_refused_naming_them() {
         "i32 16, i32 64, i32 32",
         "16x64x32",
     )];
-    let p = profile("moltenvk-m3", DevicePolicy::default()).expect("profile");
+    let p = profile("moltenvk-m3").expect("profile");
     for (from, to, why) in cases {
-        let Some(bc) = respelled("tns_mm_float", &[(from, to)]) else {
-            return;
-        };
+        let bc = respelled("tns_mm_float", &[(from, to)]);
         let e = compile_bitcode(
             &bc,
             EntryRef::Name("tns_mm_float"),
@@ -974,18 +904,14 @@ const INIT_VARIANTS: [(u32, u32); 8] = [
 /// body reads zero in every round, the second after the first set each element `i` to `i + 1`, and
 /// reads back what the round set.
 fn construction_zeroes_cooperative_tensors((stem, widths): (&str, &[SubgroupSize])) {
-    let Some(bc) = bitcode("tns_init") else {
-        return;
-    };
+    let bc = engine_fixture("tns_init");
     constructions_zero(&bc, "tns_init", &INIT_VARIANTS, (stem, widths));
 }
 
 /// The same of a cooperative left input, 16 x 32 x 32 and 32 x 32 x 32 in float, half, and bfloat,
 /// as Metal does (`tns_init_left`, the M3 Max).
 fn construction_zeroes_cooperative_left_inputs((stem, widths): (&str, &[SubgroupSize])) {
-    let Some(bc) = bitcode("tns_mm_left") else {
-        return;
-    };
+    let bc = engine_fixture("tns_mm_left");
     let variants: Vec<(u32, u32)> = (0..6).map(|v| (v, 1)).collect();
     constructions_zero(&bc, "tns_init_left", &variants, (stem, widths));
 }
@@ -1010,7 +936,7 @@ fn constructions_zero(
             le_bytes(&vec![FILL; rows * (HELD + 1)], u32::to_le_bytes),
             le_bytes(&[ROUNDS], u32::to_le_bytes),
         ];
-        let out = words(&kernel.run(widths, threads, &init)[0]);
+        let out = le_words(&kernel.run(widths, threads, &init)[0]);
         for r in 0..ROUNDS {
             for t in 0..threads {
                 let at = (r * threads + t) as usize;

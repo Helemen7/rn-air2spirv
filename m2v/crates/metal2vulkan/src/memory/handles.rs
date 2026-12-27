@@ -7,7 +7,8 @@
 //! candidate itself ([`Candidate::handle`]):
 //!
 //! - [`NULL_HANDLE`] (0) is the null handle (`get_null_texture`, a null or undefined pointer
-//!   constant);
+//!   constant, or a handle loaded through a buffer pointer that can only be null, such as a
+//!   member of an argument buffer a function constant removes);
 //! - `1 + n` is `[[texture(n)]]` for a texture, or `[[sampler(n)]]` for a runtime sampler
 //!   (Metal's sampler slots are below 16, so these are `1..=16`);
 //! - [`CONSTEXPR_SAMPLER_BASE`]` + k` is the entry's `k`-th constexpr sampler.
@@ -24,83 +25,51 @@
 //! family's.
 //!
 //! **Heap handles**. A texture handle loaded from an argument buffer is the guest's 8-byte
-//! `gpuResourceID`. Its load calls the module's one search of the **handle table**
-//! ([`define_lookup`], [`lookup`]), a read-only storage buffer (`Synthetic(HandleTable)`) of
-//! 16-byte entries `{resource_id: u64, element: u32, flags: u32}` sorted by id, and yields the
-//! resident resource's **element** in the set-1 heap: one runtime descriptor array per image class
-//! (`ResourceKind::Heap`), indexed `NonUniform`. Element [`NEUTRAL_ELEMENT`] (0) holds each class's
-//! neutral and is the value of a null handle and of every id the table misses, so the heap domain
-//! has the static domain's null handle and needs no switch. The table's first entry is the null
-//! entry `{0, 0, 0}` (Metal's nil resource id), so it is never empty and every entry the search
-//! reads is inside it; it holds at most [`TABLE_CAPACITY`] entries, the reach of the
-//! [`SEARCH_STEPS`]-step branch-free search. A value whose roots are `Dynamic` and possibly null is
-//! a heap handle ([`Domain::Heap`]); mixing static candidates with heap handles is
-//! `Unsupported{ArgumentBufferTextures, NotImplemented}`. [`HeapGroups`] joins the heap handles
-//! that `phi`, `select`, `freeze`, and casts merge, so the texture family declares one heap class
-//! per group from all of its uses, as it declares one image per slot.
+//! `gpuResourceID`, whose index names the texture's **element** in the set-1 identity arrays
+//! (`docs/RESOURCE-ID.md`): its load masks the index below the arrays' length
+//! (`pipeline::link::IDENTITY_TEXTURES`) and yields it (`access::handle::identity_handle`),
+//! and each use indexes its class's array by it, `NonUniform`. Element [`NEUTRAL_ELEMENT`] (0)
+//! holds each class's neutral, the null descriptor, and is the value of a null handle, so the heap
+//! domain has the static domain's null handle and needs no switch. A value with a `Dynamic` root is
+//! a heap handle ([`Domain::Heap`]). A slot's texture is an element of the same arrays, and its
+//! resource ID is pushed for it, so a `phi` or `select` that takes one beside an argument buffer's
+//! texture is a heap handle too, the slot's side made one where the merge takes it
+//! (`access::handle::plan_sides`); any other mix of static candidates with heap handles is
+//! `Unsupported{ArgumentBufferTextures, NotImplemented}`, its cause `StaticAndHeap`, as is a written
+//! slot that holds its texture through its storage alias (`texture::slot::merged_uses`).
+//! [`HeapGroups`] joins the
+//! heap handles that `phi`, `select`, `freeze`, and casts merge, so the texture family declares one
+//! heap class per group from all of its uses, as it declares one image per slot.
 //!
-//! **The out-of-bounds alpha**. A texture entry's flags carry [`FLAG_OUT_OF_BOUNDS_ALPHA_ONE`] when
-//! the resident texture's pixel format has no alpha, whose out-of-bounds read then returns alpha 1,
-//! as Metal's read of such a texture bound to a slot does (no heap texture was measured). A module
-//! whose shader-checked heap read observes the alpha calls the search's flagged form
-//! ([`Lookup::Flagged`]): the handle is the element with that flag in bit 31
-//! ([`HANDLE_ALPHA_ONE`]), which every heap access masks off ([`Lookup::element_mask`]) and the
-//! read selects its out-of-bounds alpha by. An element is below [`TABLE_CAPACITY`], so the bit is
-//! never an element's.
-//!
-//! **YCbCr writes**. A texture entry's flags carry [`FLAG_YCBCR_WRITES`] when the resident
-//! texture's pixel format is a 4:4:4 two-plane YCbCr one whose writes Metal stores into its planes
-//! (`metal::format::ycbcr_writes_stored`), whose element in the heap's float storage array is its
-//! write shadow (`bind::heap`). A module with a `float` or `half` write through a heap handle
-//! calls the search's flagged form with `ycbcr`: the handle carries the flag in bit 29
-//! ([`HANDLE_YCBCR_WRITES`]), by which the write marks the texel it stores there, as a slot of the
-//! texture marks it. The search carries the flag only under the stage's `SpecKey::HeapYCbCrWrites`
-//! ([`ycbcr_writes_spec`]): a pipeline specialized where the command names no such texture carries
-//! and loads nothing for it.
-//!
-//! **Border texels**. A texture entry's flags also hold Metal's border texels of the resident
-//! texture, its pixel format's and swizzle's ([`FLAG_BORDER_TEXELS`]), which a Metal 4.1 read
-//! through a sampler hands back at an index outside the level on a border axis. A module with such
-//! a read of a heap texture calls the search's indexed form ([`Lookup::Indexed`]): the handle is
-//! the element with the found entry's index in its top 16 bits ([`HANDLE_ENTRY`]), by which the
-//! read loads the entry's border texels ([`border_texels`]), and each use that reads another of
-//! the entry's flags loads them there too ([`flagged_handle`]): the handle has no room for the
-//! border texels beside the flags the flagged form carries. An entry's index is below
-//! [`TABLE_CAPACITY`] as an element is, so the two never overlap.
+//! **The out-of-bounds alpha**. A module whose shader-checked heap read observes the alpha takes
+//! flagged handles ([`Lookup::Flagged`]): the handle is the element with the resource ID word's
+//! missing-alpha flag in bit 31 ([`HANDLE_ALPHA_ONE`]), which every heap access masks off
+//! ([`Lookup::element_mask`]) and the read selects its out-of-bounds alpha by: alpha 1 where the
+//! texture's pixel format has none, as Metal's read of such a texture bound to a slot returns (no
+//! heap texture was measured). An element is below the arrays' length, so the bit is never an
+//! element's.
 //!
 //! **Heap samplers** (the sampler half). A sampler handle loaded from an argument buffer is the
-//! guest's resource id of an `MTLSamplerState`, searched in the stage's **sampler table**
-//! (`Synthetic(SamplerTable)`), the handle table's layout over the argument buffers' samplers: a
-//! sampler's resource id is not a texture's, so the two never share a table. The search's entry
-//! form ([`Lookup::Entry`]) yields the index of the entry it finds, or 0, the null entry, for a
-//! miss, and that index is the handle. Each use reads the entry's element
-//! ([`EntryField::Element`]), which indexes the set-1 sampler array of the sampling's use
-//! (`HandleClass::Sampler`, whose element 0 is the neutral sampler), and its flags word
-//! ([`EntryField::Flags`]), the sampler's [`SamplerWord`](crate::metal::sampler::SamplerWord): the
-//! state the shader reads of a sampler it learns at run time (pixel coordinates, and with them the
-//! exact fetch and the centre of a nearest pixel sampler's texel). A null entry's element and word
-//! are 0: the neutral sampler, and the state of `MTLSamplerDescriptor`'s defaults.
+//! guest's resource id of an `MTLSamplerState` (`access::handle::identity_sampler_id`). Each use
+//! reads its element ([`SamplerField::Element`]), the id's guarded index into the set-1 sampler
+//! array of the sampling's use (`HandleClass::Sampler`, whose element 0 is the neutral sampler),
+//! and its word ([`SamplerField::Word`]), the sampler's
+//! [`SamplerWord`](crate::metal::sampler::SamplerWord): the state the shader reads of a sampler it
+//! learns at run time (pixel coordinates, and with them the exact fetch and the centre of a
+//! nearest pixel sampler's texel).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::air::abi::{AbiHandle, AbiInt, Access as AbiAccess, ParamBinding, ParamRole};
 use crate::air::ir::{AddrSpace, Body, GlobalId, InstId, InstKind, Type, Value};
 use crate::air::Entry;
-use crate::error::{Error, Feature, InternalError, InternalKind, LowerFamily, Unsupported};
-use crate::memory::leaf::k32;
-use crate::memory::views::{self, View};
-use crate::pipeline::sym::ImageAccess;
-use crate::pipeline::sym::ResourceSlot;
-use crate::pipeline::sym::{SpecKey, Stage};
-use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
-use crate::spirv::error::BResult;
-use crate::spirv::ids::{ConstId, FuncId, GlobalId as SGlobalId, TypeId, Value as SValue};
-use crate::spirv::ir::{
-    natural_layout, BinOp, ConstBits, Constant, ConvOp, LayoutRule, MemAccess, SpecOp,
-    StorageClass, Type as SType,
+use crate::error::{
+    invariant, AccessCause, ArgumentBufferCause as Abc, Error, Feature, LowerFamily, Unsupported,
 };
+use crate::pipeline::sym::ImageAccess;
 
 use super::abi_index::AbiIndex;
+use super::alloca::Strides;
 use super::plan::MemoryPlan;
 use super::provenance::{
     map_entry_bytes, member_element_size, push_working, HandleClass, OffsetRange, Repr, Root,
@@ -134,9 +103,8 @@ pub enum Candidate {
     /// The entry's `ordinal`-th constexpr sampler (`Entry::static_samplers`), the global `global`.
     Constexpr { ordinal: u32, global: GlobalId },
     /// A texture or sampler a function constant removed (`Entry::absent_handles`): Metal gives a
-    /// read through it no value, so each operation on it is the absent read (the command buffer's
-    /// execution status marked, the result zero), and a write or fence of it is dropped, as Metal
-    /// drops one.
+    /// read through it no value, so each operation on it reads zero, and a write or fence of it is
+    /// dropped, as Metal drops one.
     Absent,
 }
 
@@ -156,8 +124,9 @@ fn not_implemented(f: Feature) -> Error {
     Unsupported::not_implemented(f).into()
 }
 
-fn invariant(detail: &str) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
+/// The argument-buffer handle refusal of the structure `cause` names.
+fn refused(cause: Abc) -> Error {
+    Unsupported::argument_buffer(cause).into()
 }
 
 /// The constant slot range of a texture or sampler parameter `p`: `(class, first, count)`, its
@@ -178,6 +147,13 @@ pub fn binding_slots(b: &ParamBinding) -> Option<(HandleClass, u32, u32)> {
         (AbiInt::Const(first), AbiInt::Const(count)) => Some((class, first, count)),
         _ => None,
     }
+}
+
+/// The byte offset a pointer to the first element of a handle array holds, when the array starts at
+/// slot `first`: its elements are as far apart as the pointers AIR states handles as, and the
+/// offsets count from slot 0, whichever array of its class the pointer is into.
+pub fn array_offset(first: u32) -> u32 {
+    first.saturating_mul(8)
 }
 
 /// The candidate of slot `n` of class `class`.
@@ -249,7 +225,7 @@ pub fn candidates(
         return r;
     }
     let Some(Repr::Handle { class: c, cands }) = mp.repr(v) else {
-        return Err(not_implemented(Feature::Lowering(LowerFamily::Access)));
+        return Err(Unsupported::access(AccessCause::PointerForm).into());
     };
     if c != class {
         return Err(not_implemented(Feature::HandleAsPointer));
@@ -375,9 +351,10 @@ fn walk_roots(
                 Some(c) if class == HandleClass::Sampler => out.place(c, m)?,
                 _ => return Err(not_implemented(Feature::HandleAsPointer)),
             },
-            // A handle loaded from an argument buffer or from memory: the handle table and heap,
-            // not lowered yet.
-            Root::Dynamic => return Err(not_implemented(Feature::ArgumentBufferTextures)),
+            // A handle loaded from an argument buffer or from memory beside static candidates: a
+            // use reaches a pure heap handle through its heap target first, so a dynamic root
+            // walked here is merged with a static one.
+            Root::Dynamic => return Err(refused(Abc::StaticAndHeap)),
             // The read sampler has no value and samples nothing: a sample through it, and a merge
             // or copy of it, are refused here.
             Root::Call(_) => return Err(not_implemented(Feature::Lowering(LowerFamily::Sampler))),
@@ -389,103 +366,17 @@ fn walk_roots(
     Ok(())
 }
 
-/// The heap element of the null handle and of every resource id the handle table misses: each
-/// heap array's element 0 is its class's neutral.
+/// The heap element of the null handle: each heap array's element 0 is its class's neutral.
 pub const NEUTRAL_ELEMENT: u32 = 0;
-/// Bytes of one handle-table entry.
-pub const TABLE_ENTRY_BYTES: u32 = 16;
-/// Words of one handle-table entry: the resource id's low and high words, the element, the flags.
-const ENTRY_WORDS: u32 = 4;
-/// Word of an entry holding the resource id's low 32 bits.
-pub const ENTRY_ID_LO: u32 = 0;
-/// Word of an entry holding the resource id's high 32 bits.
-pub const ENTRY_ID_HI: u32 = 1;
-/// Word of an entry holding the heap element.
-pub const ENTRY_ELEMENT: u32 = 2;
-/// Word of an entry holding the flags: for a sampler, its
-/// [`SamplerWord`](crate::metal::sampler::SamplerWord); for a texture,
-/// [`FLAG_OUT_OF_BOUNDS_ALPHA_ONE`], [`FLAG_RED_BLUE`], its border texels in
-/// [`FLAG_BORDER_TEXELS`], [`FLAG_YCBCR_WRITES`], and the index of its texel class in
-/// [`FLAG_TEXEL_CLASS`], every other bit 0.
-pub const ENTRY_FLAGS: u32 = 3;
-/// The flag of a texture entry whose pixel format has no alpha
-/// (`metal::format::out_of_bounds_alpha_one`): Metal's out-of-bounds read of such a texture
-/// bound to a slot returns alpha 1 (MSL 4.1 section 2.9.1), which a read through the table takes
-/// too; no heap texture was measured.
-pub const FLAG_OUT_OF_BOUNDS_ALPHA_ONE: u32 = 1 << 1;
-/// The flag of a texture entry whose pixel format a storage view may hold through its RGBA-order
-/// twin, red and blue exchanged (`metal::format::red_blue_exchanged`: `BGRA8Unorm`,
-/// `BGRA8Unorm_sRGB`, `BGR10A2Unorm`), which tells such a member from the red-first format of its
-/// texel class (`RGBA8Unorm`, `RGBA8Unorm_sRGB`, `RGB10A2Unorm`): a storage access through a heap
-/// handle exchanges the channels of a member its storage array views so
-/// (`bind::heap::storage_conversions`). A handle carries it beside its class
-/// ([`HANDLE_RED_BLUE`]).
-pub const FLAG_RED_BLUE: u32 = 1 << 2;
-/// The flag of a texture entry whose pixel format is a 4:4:4 two-plane YCbCr one whose writes
-/// Metal stores into both its planes (`metal::format::ycbcr_writes_stored`): the heap's float
-/// storage array holds such a member's write shadow (`bind::heap`), and a `float` or `half` write
-/// through its handle stores the texel's red, green and blue there with alpha 1, the mark the
-/// shadow's encoding reads as written, as a slot of the texture writes its texel
-/// (`StorageImageClass::YCbCrWrite`). A handle carries it in [`HANDLE_YCBCR_WRITES`], in a module
-/// whose search carries it ([`Lookup::Flagged`]'s `ycbcr`).
-pub const FLAG_YCBCR_WRITES: u32 = 1 << 15;
-/// The field of a texture entry's flags holding the index of its texel class in
-/// `metal::texel_format::heap_classes`: the class a slot bound to the texture would state in its
-/// `TexelFormat` specialization, `OTHER` (index 0) for a swizzled texture, by which a function
-/// converts or reads the texture's texels where the module reads it (a `half` conversion on Metal's
-/// own sampler, a fetched gather, a NaN texel's rule, a raw-held form's emulation). A heap handle
-/// carries it in place, in a module whose search carries it ([`Lookup::Flagged`]'s `class`), so
-/// [`HANDLE_TEXEL_CLASS`] is this field.
-pub const FLAG_TEXEL_CLASS: u32 = 0x1fff << 16;
-/// The field of a heap handle that carries its entry's [`FLAG_TEXEL_CLASS`], in place, in a
-/// module whose search carries it ([`Lookup::Flagged`]'s `class`).
-pub const HANDLE_TEXEL_CLASS: u32 = FLAG_TEXEL_CLASS;
-/// The bit of a heap handle that carries its entry's [`FLAG_OUT_OF_BOUNDS_ALPHA_ONE`], in a
-/// module whose search carries it ([`Lookup::Flagged`]'s `alpha`).
+/// The bit of a flagged heap handle ([`Lookup::Flagged`]) that carries its texture's
+/// out-of-bounds-alpha flag, the resource ID word's (`access::handle::identity_handle`): its
+/// pixel format has no alpha, and Metal's out-of-bounds read of such a texture bound to a slot
+/// returns alpha 1 (MSL 4.1 section 2.9.1), which a read through an argument buffer takes too; no
+/// heap texture was measured.
 pub const HANDLE_ALPHA_ONE: u32 = 1 << 31;
-/// The bit of a heap handle that carries its entry's [`FLAG_RED_BLUE`], in a module whose search
-/// carries the texel class ([`Lookup::Flagged`]'s `class`).
-pub const HANDLE_RED_BLUE: u32 = 1 << 30;
-/// The bit of a heap handle that carries its entry's [`FLAG_YCBCR_WRITES`], in a module whose
-/// search carries it ([`Lookup::Flagged`]'s `ycbcr`) where the stage's `SpecKey::HeapYCbCrWrites`
-/// is set ([`ycbcr_writes_spec`]).
-pub const HANDLE_YCBCR_WRITES: u32 = 1 << 29;
-/// The field of a texture entry's flags holding Metal's border texels of its texture
-/// (`metal::sampler::border_texels` of its pixel format and swizzle, the layout of a slot's
-/// `BorderTexels` specialization moved up by the field's first bit): bit `3c + b` of the field is
-/// set where channel `c` (red 0 to alpha 3) of the border texel for border color `b`
-/// (`MTLSamplerBorderColor`'s value) reads 1. A Metal 4.1 read through a sampler of an argument
-/// buffer's texture hands it back at an index outside the level on a border axis, from the entry
-/// its handle names ([`Lookup::Indexed`], [`border_texels`]).
-pub const FLAG_BORDER_TEXELS: u32 = 0xfff << 3;
-/// The field of a heap handle holding the index of the handle-table entry its search found, in a
-/// module whose search yields it beside the element ([`Lookup::Indexed`]).
-pub const HANDLE_ENTRY: u32 = 0xffff << 16;
-// Every element is below the table's capacity, so no carried bit is an element's, and the
-// carried fields do not overlap; an entry's index is below the capacity too, so it fits its field,
-// above every element's bits.
-const _: () = assert!(TABLE_CAPACITY <= 1 << HANDLE_TEXEL_CLASS.trailing_zeros());
-const _: () = assert!(HANDLE_TEXEL_CLASS & HANDLE_ALPHA_ONE == 0);
-const _: () = assert!((HANDLE_TEXEL_CLASS | HANDLE_ALPHA_ONE) & HANDLE_RED_BLUE == 0);
-const _: () = assert!(FLAG_TEXEL_CLASS & FLAG_OUT_OF_BOUNDS_ALPHA_ONE == 0);
-const _: () = assert!((FLAG_TEXEL_CLASS | FLAG_OUT_OF_BOUNDS_ALPHA_ONE) & FLAG_RED_BLUE == 0);
-const _: () = assert!(
-    (FLAG_TEXEL_CLASS | FLAG_OUT_OF_BOUNDS_ALPHA_ONE | FLAG_RED_BLUE) & FLAG_BORDER_TEXELS == 0
-);
+// Every element is below the identity arrays' length, so the carried bit is no element's.
 const _: () =
-    assert!((HANDLE_TEXEL_CLASS | HANDLE_ALPHA_ONE | HANDLE_RED_BLUE) & HANDLE_YCBCR_WRITES == 0);
-const _: () = assert!(
-    (FLAG_TEXEL_CLASS | FLAG_OUT_OF_BOUNDS_ALPHA_ONE | FLAG_RED_BLUE | FLAG_BORDER_TEXELS)
-        & FLAG_YCBCR_WRITES
-        == 0
-);
-const _: () = assert!(TABLE_CAPACITY <= 1 << HANDLE_ENTRY.trailing_zeros());
-const _: () = assert!(TABLE_CAPACITY <= 1 << HANDLE_ENTRY.count_ones());
-
-/// Unrolled steps of the handle-table search.
-pub const SEARCH_STEPS: u32 = 16;
-/// The most entries (the null entry included) the search covers.
-pub const TABLE_CAPACITY: u32 = 1 << SEARCH_STEPS;
+    assert!(crate::pipeline::link::IDENTITY_TEXTURES <= 1 << HANDLE_ALPHA_ONE.trailing_zeros());
 
 /// How a texture or sampler value's handle index is encoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -519,18 +410,30 @@ impl Domain {
     }
 }
 
-/// Whether every root of `roots` is `Dynamic` or null, with at least one `Dynamic`.
+/// Whether `roots` holds a `Dynamic` root, and beside it nothing but null, slots' roots and
+/// constexpr samplers'.
 fn heap_roots(roots: &[Root]) -> bool {
     // Sets are interned sorted.
     roots.binary_search(&Root::Dynamic).is_ok()
-        && roots
-            .iter()
-            .all(|r| matches!(r, Root::Dynamic | Root::Null))
+        && roots.iter().all(|r| {
+            matches!(
+                r,
+                Root::Dynamic | Root::Null | Root::Param(_) | Root::Global(_)
+            )
+        })
+}
+
+/// Whether some root of `roots` is a static candidate's: a slot's, or a constexpr sampler's.
+fn static_roots(roots: &[Root]) -> bool {
+    roots
+        .iter()
+        .any(|r| matches!(r, Root::Param(_) | Root::Global(_)))
 }
 
 /// The domain of texture or sampler handle `v` of class `class`: a heap handle, or the static
 /// candidates of [`candidates`] (whose refusals it keeps). A handle that mixes static candidates
-/// with a heap handle is not implemented.
+/// with a heap handle is a heap handle; one that mixes roots of another kind with one is not
+/// implemented.
 ///
 /// Metered as [`candidates`]: a work unit for the search for a dynamic root (the set is sorted),
 /// then [`candidates`]' walk.
@@ -549,7 +452,7 @@ pub fn domain(
                 return Err(not_implemented(Feature::HandleAsPointer));
             }
             if !matches!(class, HandleClass::Texture | HandleClass::Sampler) || !heap_roots(roots) {
-                return Err(not_implemented(Feature::ArgumentBufferTextures));
+                return Err(refused(Abc::StaticAndHeap));
             }
             return Ok(Domain::Heap);
         }
@@ -557,8 +460,43 @@ pub fn domain(
     candidates(e, mp, v, class, m).map(Domain::Static)
 }
 
+/// The class of `v` when it is a heap handle ([`heap_handle`]) that may hold a static candidate:
+/// a slot's texture or sampler, or a constexpr sampler.
+pub fn mixed_handle(mp: &MemoryPlan, v: Value) -> Option<HandleClass> {
+    let Some(Repr::Handle { cands, .. }) = mp.repr(v) else {
+        return None;
+    };
+    heap_handle(mp, v).filter(|_| static_roots(mp.roots(cands)))
+}
+
+/// Whether `v` is a handle of static candidates alone: a parameter's, or an instruction's of no
+/// `Dynamic` root.
+fn is_static(mp: &MemoryPlan, v: Value) -> bool {
+    match (v, mp.repr(v)) {
+        (Value::Arg(_), _) => true,
+        (Value::Inst(_), Some(Repr::Handle { cands, .. })) => {
+            let roots = mp.roots(cands);
+            static_roots(roots) && roots.binary_search(&Root::Dynamic).is_err()
+        }
+        _ => false,
+    }
+}
+
+/// The access parameter entry `e` declares of texture slot `n`: its heap array access, and whether
+/// it is `write` alone.
+fn slot_access(e: &Entry, n: u32) -> Option<(ImageAccess, bool)> {
+    e.ep.params.iter().find_map(|b| {
+        let ParamRole::Texture(t) = &b.role else {
+            return None;
+        };
+        let (_, first, count) = binding_slots(b)?;
+        let k = n.checked_sub(first)?;
+        (k < count).then_some((image_access(t.access), t.access == AbiAccess::Write))
+    })
+}
+
 /// The class of `v` when it is a heap texture or sampler handle (the value of an instruction
-/// whose every root is `Dynamic` or null, with a `Dynamic` one).
+/// with a `Dynamic` root, beside it nothing but null, slots and constexpr samplers).
 pub fn heap_handle(mp: &MemoryPlan, v: Value) -> Option<HandleClass> {
     match (v, mp.repr(v)?) {
         (Value::Inst(_), Repr::Handle { class, cands })
@@ -571,24 +509,21 @@ pub fn heap_handle(mp: &MemoryPlan, v: Value) -> Option<HandleClass> {
     }
 }
 
-/// Whether `v` is a heap texture handle (the value of an instruction).
-fn is_heap(mp: &MemoryPlan, v: Value) -> bool {
+/// Whether `v` is a constant that is null or undefined (`null`, `undef` or `poison`).
+pub(crate) fn null_or_undef(e: &Entry, v: Value) -> bool {
+    use crate::air::ir::Const;
+    let Value::Const(c) = v else { return false };
     matches!(
-        (v, mp.repr(v)),
-        (Value::Inst(_), Some(Repr::Handle { class: HandleClass::Texture, cands }))
-            if heap_roots(mp.roots(cands))
+        e.module.consts().get(c).map(|k| &k.value),
+        Some(Const::Null | Const::Undef | Const::Poison)
     )
 }
 
 /// Whether `v` is a null handle: a null, `undef`, or `poison` pointer constant, or a handle whose
 /// only root is null (`get_null_texture`).
 fn is_null_handle(e: &Entry, mp: &MemoryPlan, v: Value) -> bool {
-    use crate::air::ir::Const;
     match v {
-        Value::Const(c) => matches!(
-            e.module.consts().get(c).map(|k| &k.value),
-            Some(Const::Null | Const::Undef | Const::Poison)
-        ),
+        Value::Const(_) => null_or_undef(e, v),
         _ => matches!(
             mp.repr(v),
             Some(Repr::Handle { cands, .. }) if mp.roots(cands).iter().all(|r| *r == Root::Null)
@@ -596,17 +531,37 @@ fn is_null_handle(e: &Entry, mp: &MemoryPlan, v: Value) -> bool {
     }
 }
 
-/// The argument-buffer texture member a heap handle load reads: the argument buffer's parameter,
-/// the member's position (`(layout, index)` in `Entry::structs`, so loads of one member, or of
-/// elements of one member array, compare equal), and its heap array access.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a heap handle load reads: each place it may read ([`LoadKey`]: an argument buffer's member
+/// in each argument buffer the load may read, one, or one per parameter of a merge of present
+/// argument buffers' members, each member of a run; or the bytes at each offset of a plain buffer
+/// it may read), and the members' kind and heap array access, which every candidate shares.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct LoadedMember {
-    param: u32,
-    member: (usize, usize),
-    /// The index of the last member the load may read: `member.1` but for a run of adjacent
-    /// members of one access (`member_run`).
-    last: usize,
-    access: MemberHandle,
+    keys: Vec<LoadKey>,
+    /// The members' handle kind and a texture's heap array access; `None` for a plain buffer's
+    /// bytes or thread memory's, whose metadata states neither, so the operations on the handles
+    /// the load reads state the access (`Working::group`).
+    access: Option<MemberHandle>,
+    /// Some member the load may read is declared `write` (`AbiAccess::Write`): Metal needs
+    /// `ShaderWrite` usage of its texture, and the texture need not have `ShaderRead`, where
+    /// `read_write` needs both (Apple's `MTLTextureUsage.shaderWrite` documentation).
+    write_only: bool,
+}
+
+/// A place a handle load reads, which every load of the same place shares, so that loads of one
+/// place join one heap group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LoadKey {
+    /// An argument buffer's member: the argument buffer's parameter and the member's position
+    /// (`(layout, index)` in `Entry::structs`, so loads of one member, or of elements of one member
+    /// array, compare equal).
+    Member(u32, (usize, usize)),
+    /// The 8 bytes at a byte offset of a plain buffer ([`plain_keys`]): its parameter and the
+    /// offset.
+    Bytes(u32, u64),
+    /// A slot group of thread memory that forwards the handles stored there
+    /// (`provenance::CellFacts::groups`).
+    Cell(InstId),
 }
 
 /// What an argument-buffer handle member holds: a texture, by its heap array access, or a
@@ -617,28 +572,40 @@ enum MemberHandle {
     Sampler,
 }
 
-/// The heap array access of a texture handle loaded through buffer pointer `ptr` with alignment
-/// `align` (bytes): that of the argument-buffer member the load reads (`sample` and `read`
-/// members are sampled images, `write` and `read_write` members storage images, as for
-/// `[[texture(n)]]` parameters). The member is known when every offset the load may read lies in
-/// it, when the offset is one dynamic element index over an array the member lies in
-/// (`strided_member`: a member array, or the array of argument buffers the parameter points to), or
-/// when the offsets span a run of adjacent single-handle members of one access that the load's
-/// alignment keeps it at the start of (`member_run`, a `select` of two members' addresses), in the
-/// argument buffer an entry parameter binds or in one nested in it (`within`). A handle loaded from
-/// thread or threadgroup memory (a handle cell) is `Lowering(Access)`; one from a buffer whose
-/// member is not known (a pointer loaded from memory that no nested-argument-buffer member holds,
-/// an address merged by a `phi` or `select`, or offsets spanning other members) is not implemented.
+/// That a handle of class `class` loaded through buffer pointer `ptr` with alignment `align`
+/// (bytes) reads an argument-buffer member that holds one; a texture's heap array access is its
+/// member's (`sample` and `read` members are sampled images, `write` and `read_write` members
+/// storage images, as for `[[texture(n)]]` parameters). The member is known when every offset the
+/// load may read lies in it, when the offset is a dynamic index over each of some arrays the member
+/// lies in (`strided_member`: member arrays, or the array of argument buffers the parameter points
+/// to), or when the offsets span a run of adjacent single-handle members of one access that the
+/// load's alignment keeps it at the start of (`member_run`, a `select` of two members' addresses),
+/// in the argument buffer an entry parameter binds, in each of those a `select` or `phi` of their
+/// members' addresses merges (every member of one handle kind), or in one nested in an argument
+/// buffer (`within`). A handle loaded from a plain buffer (a buffer argument that binds no argument
+/// buffer) at constant offsets is the bytes there ([`plain_keys`]), whose access the operations on
+/// it state (`HeapGroups`). A handle loaded from thread or threadgroup memory (a handle cell) is
+/// `Lowering(Access)`; one from a buffer whose member is not known (a pointer loaded from memory
+/// that no nested-argument-buffer member holds, a nested argument buffer's address merged by a
+/// `phi` or `select`, members of two handle kinds, or offsets spanning other members) is not
+/// implemented.
 pub fn member_access(
     e: &Entry,
     mp: &MemoryPlan,
     body: &Body,
     ptr: Value,
     align: u64,
-) -> Result<ImageAccess, Error> {
-    match loaded_member(e, mp, body, ptr, align)?.access {
-        MemberHandle::Texture(access) => Ok(access),
-        MemberHandle::Sampler => Err(not_implemented(Feature::ArgumentBufferTextures)),
+    class: HandleClass,
+    m: &mut Meter,
+) -> Result<(), Error> {
+    let held = match loaded_member(e, mp, body, ptr, align, m)?.access {
+        Some(MemberHandle::Texture(_)) => HandleClass::Texture,
+        Some(MemberHandle::Sampler) => HandleClass::Sampler,
+        None => class,
+    };
+    match held == class {
+        true => Ok(()),
+        false => Err(refused(Abc::MemberKind)),
     }
 }
 
@@ -678,30 +645,208 @@ fn loaded_member(
     body: &Body,
     ptr: Value,
     align: u64,
+    m: &mut Meter,
 ) -> Result<LoadedMember, Error> {
     let space = e
         .module
         .value_ty(e.func, ptr)
-        .and_then(|t| e.module.types().get(t))
-        .and_then(|t| match t {
-            Type::Ptr { space } => Some(*space),
-            _ => None,
-        });
-    if !matches!(space, Some(AddrSpace::Device | AddrSpace::Constant)) {
-        return Err(not_implemented(Feature::Lowering(LowerFamily::Access)));
+        .and_then(|t| e.module.types().ptr_space(t));
+    match space {
+        Some(AddrSpace::Device | AddrSpace::Constant) => {}
+        // A handle kept in thread memory: no metadata describes its bytes.
+        Some(AddrSpace::Thread) => {
+            return Ok(LoadedMember {
+                keys: Vec::new(),
+                access: None,
+                write_only: false,
+            })
+        }
+        _ => return Err(Unsupported::access(AccessCause::HandleUse).into()),
     }
-    let at = located(e, mp, body, ptr, align, 0)?;
+    if let Some(keys) = plain_keys(e, mp, body, ptr, m)? {
+        return Ok(LoadedMember {
+            keys,
+            access: None,
+            write_only: false,
+        });
+    }
+    let candidates = located(e, mp, body, ptr, align, 0)?;
+    let mut access = None;
+    let mut write_only = false;
+    let mut keys = Vec::with_capacity(candidates.len());
+    for at in &candidates {
+        // Every candidate's member holds the same kind of handle, and a texture the same access.
+        let handle = handle_of(at.mem).ok_or_else(|| refused(Abc::MemberKind))?;
+        if let Some(other) = access.filter(|a| *a != handle) {
+            return Err(refused(match (other, handle) {
+                (MemberHandle::Texture(_), MemberHandle::Texture(_)) => Abc::MixedAccess,
+                _ => Abc::MemberKind,
+            }));
+        }
+        access = Some(handle);
+        // Any member of the run a load may read: a `select` of a `read_write` member's address and
+        // a `write` member's reads either.
+        write_only |= (at.member.1..=at.last).any(|index| {
+            let member = (e.structs.get(at.member.0)).and_then(|s| s.members.get(index));
+            matches!(
+                member.and_then(|m| m.handle()),
+                Some(AbiHandle::Texture(AbiAccess::Write))
+            )
+        });
+        keys.extend(
+            (at.member.1..=at.last).map(|index| LoadKey::Member(at.param, (at.member.0, index))),
+        );
+    }
     Ok(LoadedMember {
-        param: at.param,
-        member: at.member,
-        last: at.last,
-        access: handle_of(at.mem).ok_or_else(unknown_member)?,
+        keys,
+        // `located` answers at least one candidate.
+        access: Some(access.ok_or_else(|| refused(Abc::PointerRoots))?),
+        write_only,
     })
 }
 
-/// The refusal of a load whose argument-buffer member is not known.
-fn unknown_member() -> Error {
-    not_implemented(Feature::ArgumentBufferTextures)
+/// The most byte offsets one handle load may read in a plain buffer ([`plain_offsets`]).
+const PLAIN_OFFSETS: usize = 16;
+
+/// The places a handle load through buffer pointer `ptr` reads in a plain buffer: a buffer
+/// argument that binds no argument buffer (`ParamRole::Buffer`: a `void *` or plain-data buffer the
+/// function reads as a struct of handles), whose layout is the IR's alone. `None` when no root of
+/// `ptr` is such a parameter. Each place is the 8 bytes at one byte offset of the buffer
+/// ([`LoadKey::Bytes`]), so the loads of one offset join one heap group, whose access its
+/// operations state (`Working::group`). The offsets are those `ptr`'s definitions give
+/// ([`plain_offsets`]). A root of another kind beside a plain buffer is `PointerRoots`; an offset
+/// that is not a constant (no Metal record covers a handle read at a run-time offset of such a
+/// buffer), negative, or no multiple of 8, or more than [`PLAIN_OFFSETS`] offsets, is
+/// `MemberOffset`.
+fn plain_keys(
+    e: &Entry,
+    mp: &MemoryPlan,
+    body: &Body,
+    ptr: Value,
+    m: &mut Meter,
+) -> Result<Option<Vec<LoadKey>>, Error> {
+    let Some(Repr::BufPtr { roots, wide }) = mp.repr(ptr) else {
+        return Ok(None);
+    };
+    let plain = |param: u32| {
+        matches!(
+            mp.abi.binding(e, param).map(|b| &b.role),
+            Some(ParamRole::Buffer(_))
+        )
+    };
+    let roots = mp.roots(roots);
+    if !roots
+        .iter()
+        .any(|root| matches!(root, Root::Param(param) if plain(*param)))
+    {
+        return Ok(None);
+    }
+    if wide {
+        return Err(refused(Abc::PointerRoots));
+    }
+    let mut params = Vec::with_capacity(roots.len());
+    for root in roots {
+        match root {
+            Root::Null => {}
+            Root::Param(param) if plain(*param) => params.push(*param),
+            _ => return Err(refused(Abc::PointerRoots)),
+        }
+    }
+    let offsets =
+        plain_offsets(e, &mp.layouts, body, ptr, m)?.ok_or_else(|| refused(Abc::MemberOffset))?;
+    Ok(Some(
+        (params.iter())
+            .flat_map(|param| offsets.iter().map(|offset| LoadKey::Bytes(*param, *offset)))
+            .collect(),
+    ))
+}
+
+/// The byte offsets from its buffer argument that address `ptr` may hold: `ptr` is the argument
+/// displaced by `getelementptr`s of constant indices, through pointer casts, `freeze`, `select`s,
+/// `phi`s and `extractvalue`s (each pointer inserted along the member's path, as provenance
+/// resolves the extraction, `provenance::resolve_member`). `None` for any other definition (a
+/// dynamic index among them, a constant address, a member a null or undefined aggregate, a load
+/// of an aggregate or an intersection may supply), an offset that is negative or no multiple of a
+/// handle's 8 bytes, more than [`PLAIN_OFFSETS`] offsets, or past [`NESTED_ADDRESS_STEPS`]
+/// definitions. Metered: one work unit per definition, and an extraction's walk's own; the
+/// visited definitions end a cycle of `phi`s.
+fn plain_offsets(
+    e: &Entry,
+    layouts: &crate::air::ir::TypeLayouts,
+    body: &Body,
+    ptr: Value,
+    m: &mut Meter,
+) -> Result<Option<BTreeSet<u64>>, Error> {
+    use crate::air::ir::CastOp;
+    let mut offsets = BTreeSet::new();
+    let mut seen: Vec<(Value, i64)> = Vec::new();
+    let mut pending = vec![(ptr, 0i64)];
+    while let Some((at, konst)) = pending.pop() {
+        m.tick(1)?;
+        if seen.contains(&(at, konst)) {
+            continue;
+        }
+        if seen.len() >= NESTED_ADDRESS_STEPS {
+            return Ok(None);
+        }
+        seen.push((at, konst));
+        let inst = match at {
+            Value::Arg(_) => {
+                let Some(offset) = u64::try_from(konst).ok().filter(|o| o.is_multiple_of(8)) else {
+                    return Ok(None);
+                };
+                offsets.insert(offset);
+                if offsets.len() > PLAIN_OFFSETS {
+                    return Ok(None);
+                }
+                continue;
+            }
+            Value::Inst(id) => body.insts.get(id),
+            Value::Const(_) => None,
+        };
+        let Some(inst) = inst else {
+            return Ok(None);
+        };
+        match &inst.kind {
+            InstKind::Gep {
+                src_ty,
+                base,
+                indices,
+                ..
+            } => {
+                let Ok((Some(delta), more)) =
+                    super::provenance::gep_displacement(e, layouts, *src_ty, indices)
+                else {
+                    return Ok(None);
+                };
+                let Some(at) = konst.checked_add(delta).filter(|_| more.is_empty()) else {
+                    return Ok(None);
+                };
+                pending.push((*base, at));
+            }
+            InstKind::Cast {
+                op: CastOp::Bitcast | CastOp::AddrSpaceCast,
+                v,
+            }
+            | InstKind::Freeze(v) => pending.push((*v, konst)),
+            InstKind::Select { t, f, .. } => {
+                pending.push((*t, konst));
+                pending.push((*f, konst));
+            }
+            InstKind::Phi { incoming, .. } => {
+                pending.extend(incoming.iter().map(|(v, _)| (*v, konst)));
+            }
+            InstKind::ExtractValue { agg, indices } => {
+                let x = super::provenance::resolve_member(e, body, *agg, indices, m)?;
+                if x.null || x.dynamic || !x.intersections.is_empty() {
+                    return Ok(None);
+                }
+                pending.extend(x.sources.iter().map(|v| (*v, konst)));
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok((!offsets.is_empty()).then_some(offsets))
 }
 
 /// The argument-buffer member a load through buffer pointer `ptr` with alignment `align` reads:
@@ -729,15 +874,16 @@ struct Within {
 enum Offsets {
     /// Every offset in `lo..=hi`.
     Span { lo: i64, hi: i64 },
-    /// `base + k · stride` for one dynamic element index `k`.
-    Strided { base: i64, stride: u64 },
+    /// `base` plus a dynamic multiple of each stride: one dynamic index a nested array level.
+    Strided { base: i64, strides: Strides },
 }
 
-/// The member a load through `ptr` reads ([`Located`]), `depth` argument buffers inside the
-/// parameter's. The member is known when every offset the load may read lies in it, when the
-/// offset is one dynamic element index over an array the member lies in (`strided_member`), or
-/// when the offsets span a run of adjacent single-handle members of one access that the load's
-/// alignment keeps it at the start of (`member_run`).
+/// The member a load through `ptr` reads ([`Located`]) in each argument buffer it may read
+/// ([`within`]), `depth` argument buffers inside the parameter's. The member is known when every
+/// offset the load may read lies in it, in the one element they reach of an array of argument
+/// buffers, when the offset is a dynamic index over each of some arrays the member lies in
+/// (`strided_member`), or when the offsets span a run of adjacent single-handle members of one
+/// access that the load's alignment keeps it at the start of (`member_run`).
 fn located<'e>(
     e: &'e Entry,
     mp: &MemoryPlan,
@@ -745,27 +891,48 @@ fn located<'e>(
     ptr: Value,
     align: u64,
     depth: u64,
+) -> Result<Vec<Located<'e>>, Error> {
+    within(e, mp, body, ptr, depth)?
+        .into_iter()
+        .map(|w| located_in(e, mp, w, align))
+        .collect()
+}
+
+/// The member a load at `within`'s offsets reads in its one argument buffer, as for [`located`].
+fn located_in<'e>(
+    e: &'e Entry,
+    mp: &MemoryPlan,
+    within: Within,
+    align: u64,
 ) -> Result<Located<'e>, Error> {
     let Within {
         param,
         layout,
         element,
         offsets,
-    } = within(e, mp, body, ptr, depth)?;
+    } = within;
     let member = match offsets {
         Offsets::Span { lo, hi } => {
+            // Offsets in one element of an array of argument buffers name the member at the same
+            // place of the first, as a run-time element index does (`strided_member`).
+            let (lo, hi) = match element.map(i64::from) {
+                Some(size) if size > 0 && lo.div_euclid(size) == hi.div_euclid(size) => {
+                    (lo.rem_euclid(size), hi.rem_euclid(size))
+                }
+                _ => (lo, hi),
+            };
             let (Ok(lo), Ok(hi)) = (u64::try_from(lo), u64::try_from(hi)) else {
-                return Err(unknown_member());
+                return Err(refused(Abc::MemberOffset));
             };
             let first = (mp.abi)
                 .member_place_at(&e.structs, layout, lo)
-                .ok_or_else(unknown_member)?;
+                .ok_or_else(|| refused(Abc::MemberOffset))?;
             let last = (mp.abi)
                 .member_place_at(&e.structs, layout, hi)
-                .ok_or_else(unknown_member)?;
+                .ok_or_else(|| refused(Abc::MemberOffset))?;
             if first.0 != last.0 {
                 let run = member_run(&e.structs, (first, last), (lo, hi), align)
-                    .ok_or_else(unknown_member)?;
+                    .ok_or_else(|| refused(Abc::MemberOffset))?;
                 return Ok(Located {
                     param,
                     member: first.0,
@@ -775,9 +942,9 @@ fn located<'e>(
             }
             first
         }
-        Offsets::Strided { base, stride } => {
-            strided_member((&mp.abi, &e.structs), layout, element, base, stride)
-                .ok_or_else(unknown_member)?
+        Offsets::Strided { base, strides } => {
+            strided_member((&mp.abi, &e.structs), layout, element, base, strides)
+                .ok_or_else(|| refused(Abc::MemberOffset))?
         }
     };
     Ok(Located {
@@ -788,14 +955,20 @@ fn located<'e>(
     })
 }
 
-/// Where buffer pointer `ptr` points ([`Within`]), `depth` argument buffers inside the
-/// parameter's:
-/// - into the argument buffer an entry parameter binds (a static root: the parameter, or an
-///   element of its buffer table), at the offsets the memory plan knows;
+/// Where buffer pointer `ptr` points ([`Within`]), one per argument buffer it may point into,
+/// `depth` argument buffers inside the parameter's:
+/// - into the argument buffers entry parameters bind (static roots: each a parameter, or an
+///   element of its buffer table; a merge of present argument buffers' members has one per
+///   parameter), with or without the null root beside them, at the offsets the memory plan knows.
+///   A load reads the candidate the pointer holds, as every access through static candidate slots
+///   does. A load through the null root beside a single candidate reads that slot at the null
+///   pointer's offset, as every access through one candidate slot and the null root does
+///   (`lower::access::emit`): Metal leaves that dereference undefined, and containment keeps it
+///   inside the slot;
 /// - or into a **nested argument buffer**: `ptr` is the address loaded from an argument-buffer
 ///   member whose role is itself an argument buffer with a layout (`constant Sub *sub [[id(n)]]`,
-///   its struct's `air.struct_type_info`), displaced by `getelementptr`s (constant indices, and at
-///   most one dynamic index) and pointer casts. Its member is found in the nested layout as an
+///   its struct's `air.struct_type_info`), displaced by `getelementptr`s (constant indices and
+///   dynamic ones) and pointer casts. Its member is found in the nested layout as an
 ///   entry parameter's is in its own, and a member of a buffer nested in that one by the same step,
 ///   at most `LAYOUT_NESTING` deep. A pointer the load reaches any other way (a `phi` or `select`
 ///   of addresses, a pointer from memory that no such member holds) has no known member.
@@ -805,55 +978,85 @@ fn within(
     body: &Body,
     ptr: Value,
     depth: u64,
-) -> Result<Within, Error> {
+) -> Result<Vec<Within>, Error> {
     use crate::air::abi::{IndirectArg, MemberKind};
     let Some(Repr::BufPtr { roots, wide }) = mp.repr(ptr) else {
-        return Err(unknown_member());
+        return Err(refused(Abc::PointerRoots));
     };
     match (mp.roots(roots), wide) {
-        ([Root::Param(param)] | [Root::BufferElement { param, .. }], false) => {
-            let binding = mp.abi.binding(e, *param);
-            let Some(ParamRole::ArgumentBuffer(arg)) = binding.map(|b| &b.role) else {
-                return Err(unknown_member());
-            };
-            let layout = arg.layout.ok_or_else(unknown_member)?;
-            let offsets = match (mp.offset(ptr), mp.strided(ptr)) {
-                (Some(OffsetRange::Span { lo, hi }), _) => Offsets::Span { lo, hi },
-                (_, Some((base, stride))) => Offsets::Strided { base, stride },
-                _ => return Err(unknown_member()),
-            };
-            Ok(Within {
-                param: *param,
-                layout,
-                // The size of one argument buffer the parameter points to (`air.arg_type_size`).
-                element: binding.and_then(|b| b.ty.size),
-                offsets,
-            })
-        }
         ([Root::Dynamic], _) if depth < crate::budget::LAYOUT_NESTING => {
-            let (from, from_align, offsets) =
-                nested_address(e, &mp.layouts, body, ptr).ok_or_else(unknown_member)?;
-            let outer = located(e, mp, body, from, from_align, depth + 1)?;
+            let (from, from_align, offsets) = nested_address(e, &mp.layouts, body, ptr)
+                .ok_or_else(|| refused(Abc::NestedAddress))?;
+            let outer = one(located(e, mp, body, from, from_align, depth + 1)?)?;
             let MemberKind::Indirect(IndirectArg {
                 role: ParamRole::ArgumentBuffer(arg),
                 ty,
                 ..
             }) = &outer.mem.kind
             else {
-                return Err(unknown_member());
+                return Err(refused(Abc::NotArgumentBuffer));
             };
-            let layout = arg.layout.ok_or_else(unknown_member)?;
+            let layout = arg.layout.ok_or_else(|| refused(Abc::NoLayout))?;
             if outer.last != outer.member.1 {
-                return Err(unknown_member());
+                return Err(refused(Abc::NestedAddress));
             }
-            Ok(Within {
+            Ok(vec![Within {
                 param: outer.param,
                 layout,
                 element: ty.size,
                 offsets,
-            })
+            }])
         }
-        _ => Err(unknown_member()),
+        // Each parameter's slot, with the null root beside them or not (a select of a gated-off
+        // argument buffer's member's address and a present one's, or of two present ones'): the
+        // members of each slot are the members a load may read there.
+        (roots, false) => {
+            let offsets = match (mp.offset(ptr), mp.strided(ptr)) {
+                (Some(OffsetRange::Span { lo, hi }), _) => Offsets::Span { lo, hi },
+                (_, Some((base, strides))) => Offsets::Strided { base, strides },
+                _ => return Err(refused(Abc::MemberOffset)),
+            };
+            let mut candidates = Vec::with_capacity(roots.len());
+            for root in roots {
+                let param = match root {
+                    Root::Null => continue,
+                    Root::Param(param) | Root::BufferElement { param, .. } => *param,
+                    // A nested argument buffer's address past the bound followed above.
+                    Root::Dynamic if roots.len() == 1 => return Err(refused(Abc::NestedAddress)),
+                    _ => return Err(refused(Abc::PointerRoots)),
+                };
+                let binding = mp.abi.binding(e, param);
+                let Some(ParamRole::ArgumentBuffer(arg)) = binding.map(|b| &b.role) else {
+                    return Err(refused(Abc::NotArgumentBuffer));
+                };
+                candidates.push(Within {
+                    param,
+                    layout: arg.layout.ok_or_else(|| refused(Abc::NoLayout))?,
+                    // The size of one argument buffer the parameter points to
+                    // (`air.arg_type_size`).
+                    element: binding.and_then(|b| b.ty.size),
+                    offsets,
+                });
+            }
+            // Null roots alone: provenance makes such a load the null load first.
+            if candidates.is_empty() {
+                return Err(refused(Abc::PointerRoots));
+            }
+            Ok(candidates)
+        }
+        // A wide pointer.
+        _ => Err(refused(Abc::PointerRoots)),
+    }
+}
+
+/// The one candidate of `candidates`; a nested argument buffer's address is read from one. Several
+/// are a nested address read through a merge of argument buffers' members; none does not occur
+/// (`located` answers at least one).
+fn one<T>(candidates: Vec<T>) -> Result<T, Error> {
+    let mut candidates = candidates.into_iter();
+    match (candidates.next(), candidates.next()) {
+        (Some(only), None) => Ok(only),
+        _ => Err(refused(Abc::NestedAddress)),
     }
 }
 
@@ -862,9 +1065,9 @@ const NESTED_ADDRESS_STEPS: usize = 64;
 
 /// The load that read pointer `ptr`'s base address from memory, as `(the load's address, its
 /// alignment in bytes, ptr's offsets from the base)`: `ptr` is that load's result displaced by
-/// `getelementptr`s whose indices are constant but for at most one dynamic index over one
-/// stride, and by pointer casts. `None` for any other definition, or past
-/// [`NESTED_ADDRESS_STEPS`] steps.
+/// `getelementptr`s, whose dynamic indices walk at most
+/// [`MAX_DYNAMIC`](super::alloca::MAX_DYNAMIC) strides, and by pointer casts. `None` for any
+/// other definition, or past [`NESTED_ADDRESS_STEPS`] steps.
 fn nested_address(
     e: &Entry,
     layouts: &crate::air::ir::TypeLayouts,
@@ -900,16 +1103,15 @@ fn nested_address(
                 atomic: None,
                 ..
             } => {
-                let offsets = match strides.as_slice() {
-                    [] => Offsets::Span {
+                let offsets = match Strides::of(strides)? {
+                    None => Offsets::Span {
                         lo: konst,
                         hi: konst,
                     },
-                    [stride] => Offsets::Strided {
+                    Some(strides) => Offsets::Strided {
                         base: konst,
-                        stride: *stride,
+                        strides,
                     },
-                    _ => return None,
                 };
                 return Some((*from, align.map_or(1, |a| a.bytes()), offsets));
             }
@@ -919,15 +1121,18 @@ fn nested_address(
     None
 }
 
+/// The heap array access of a texture declared `access`.
+fn image_access(access: AbiAccess) -> ImageAccess {
+    match access {
+        AbiAccess::Sample | AbiAccess::Read => ImageAccess::Sampled,
+        AbiAccess::Write | AbiAccess::ReadWrite => ImageAccess::Storage,
+    }
+}
+
 /// What argument-buffer member `m` holds, if it is a texture or a sampler handle.
 fn handle_of(m: &crate::air::abi::Member) -> Option<MemberHandle> {
     match m.handle()? {
-        AbiHandle::Texture(AbiAccess::Sample | AbiAccess::Read) => {
-            Some(MemberHandle::Texture(ImageAccess::Sampled))
-        }
-        AbiHandle::Texture(AbiAccess::Write | AbiAccess::ReadWrite) => {
-            Some(MemberHandle::Texture(ImageAccess::Storage))
-        }
+        AbiHandle::Texture(access) => Some(MemberHandle::Texture(image_access(access))),
         AbiHandle::Sampler => Some(MemberHandle::Sampler),
         _ => None,
     }
@@ -971,61 +1176,45 @@ fn member_run(
     (hi - lo == u64::from(last.1.offset) - u64::from(first.1.offset)).then_some(j)
 }
 
-/// That a sampler handle loaded through buffer pointer `ptr` with alignment `align` reads an
-/// argument buffer's sampler member, known as for [`member_access`]; any other load is refused as
-/// there.
-pub fn sampler_member(
-    e: &Entry,
-    mp: &MemoryPlan,
-    body: &Body,
-    ptr: Value,
-    align: u64,
-) -> Result<(), Error> {
-    match loaded_member(e, mp, body, ptr, align)?.access {
-        MemberHandle::Sampler => Ok(()),
-        MemberHandle::Texture(_) => Err(not_implemented(Feature::ArgumentBufferTextures)),
-    }
-}
-
-/// The argument-buffer member a load at the offsets `base + k · stride` reads, for one dynamic
-/// element index `k`, in layout `layout` of argument buffers `element` bytes apart: the member at
-/// `base` (reduced into the first argument buffer when `stride` is `element`, an array of
-/// argument buffers), provided the index walks an array that holds it, whose element is `stride`
-/// bytes: the array of argument buffers, or a member array on the path to it (a nested struct
-/// array included). Every in-bounds element of that array holds the member at the same place, and
-/// an index outside the array is undefined in Metal (MSL's arrays follow C++'s), so the member is
-/// the one every defined load reads; an undefined one still reads a resource id through the
-/// argument buffer's own contained slot and finds a valid element or the neutral one. `None` when
-/// no such array exists or `base` names no member. The member comes with its place in `structs`
+/// The argument-buffer member a load at `base` plus a dynamic multiple of each of `strides` reads,
+/// in layout `layout` of argument buffers `element` bytes apart: the member at `base` (reduced into
+/// the first argument buffer of an array of them), provided each index walks an array that holds
+/// it, whose element is the index's stride: the array of argument buffers, or a member array on the
+/// path to it (a nested struct array included). Every in-bounds element of those arrays holds the
+/// member at the same place, and an index outside its array is undefined in Metal (MSL's arrays
+/// follow C++'s), so the member is the one every defined load reads; an undefined one still reads a
+/// resource id through the argument buffer's own contained slot and finds a valid element or the
+/// neutral one. `None` when an index walks no such array or `base` names no member, a negative one
+/// among them unless the array of argument buffers is all that is walked: the element before a
+/// member array's first is another member's place. The member comes with its place in `structs`
 /// (`member_place_at`).
 fn strided_member<'s>(
     (abi, structs): (&AbiIndex, &'s [crate::air::abi::StructInfo]),
     layout: crate::air::abi::StructRef,
     element: Option<u32>,
     base: i64,
-    stride: u64,
+    strides: Strides,
 ) -> Option<((usize, usize), &'s crate::air::abi::Member)> {
     use crate::air::abi::MemberKind;
-    if stride == 0 {
+    // The strides no array on the path walked yet.
+    let mut left: Vec<u64> = strides.iter().collect();
+    let element = element.filter(|size| *size > 0);
+    left.retain(|s| Some(*s) != element.map(u64::from));
+    if base < 0 && !left.is_empty() {
         return None;
     }
-    let mut walked = false;
-    let mut off = base;
-    if let Some(size) = element.filter(|s| u64::from(*s) == stride) {
-        walked = true;
-        off = base.rem_euclid(i64::from(size));
-    }
+    let off = element.map_or(base, |size| base.rem_euclid(i64::from(size)));
     let mut off = u64::try_from(off).ok()?;
     let mut s = layout;
     for _ in 0..crate::budget::LAYOUT_NESTING {
         let info = structs.get(s.0 as usize)?;
         let index = abi.member_index(s, off)?;
         let mem = info.members.get(index)?;
-        // A member array, or one `array<T, N>` member of `N` handles, whose element the index
-        // may walk.
+        // A member array, or one `array<T, N>` member of `N` handles, whose elements an index may
+        // walk.
         let element = u64::from(member_element_size(mem));
-        if (mem.array_len >= 1 || element != u64::from(mem.size)) && element == stride {
-            walked = true;
+        if mem.array_len >= 1 || element != u64::from(mem.size) {
+            left.retain(|s| *s != element);
         }
         let within = off - u64::from(mem.offset);
         let within = if mem.size > 0 {
@@ -1039,7 +1228,7 @@ fn strided_member<'s>(
                 off = within;
             }
             _ => {
-                return (element > 0 && within.is_multiple_of(element) && walked)
+                return (element > 0 && within.is_multiple_of(element) && left.is_empty())
                     .then_some(((s.0 as usize, index), mem))
             }
         }
@@ -1054,25 +1243,61 @@ fn strided_member<'s>(
 /// elements of one member array) name textures of its one declared type, so a read or write of the
 /// member anywhere in the function types every handle loaded from it (the declared type itself is
 /// only the MSL type name, which never decides anything). Each group has the access of the
-/// argument-buffer members its loads read.
+/// argument-buffer members its loads read. Loads of the bytes at one offset of a plain buffer (a
+/// buffer argument that binds no argument buffer, [`LoadKey::Bytes`]) join one group as loads of
+/// one member do; such a group's access is the one the texture operations on its handles state
+/// (the access-qualifier immediate of each operation that carries one): a storage image where
+/// one states `write` or `read_write`, a sampled one otherwise, and `write` alone where every
+/// stated access is `write`.
+///
+/// A handle loaded from thread memory that forwards the pointers stored there is joined with every
+/// handle stored at its slot, as a merge of them. One loaded from thread memory that holds its
+/// bytes as data (the frontend copies an argument buffer's member there as an integer, or the
+/// whole argument buffer by `memcpy`) is its own group, whose operations state the access; a
+/// slot's texture stored where such a load may read it is one the group's handles may hold.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeapGroups {
     /// The group of each instruction defining a heap texture handle.
     group: BTreeMap<InstId, u32>,
-    /// Each group's heap array access.
-    access: Vec<ImageAccess>,
+    /// Each group's heap array access, and whether some member of it is declared `write` alone.
+    access: Vec<(ImageAccess, bool)>,
+    /// The texture slots each group's merges take beside its heap handles, as `(group, slot)`.
+    slots: BTreeSet<(u32, u32)>,
+    /// The stores of slots' textures into thread memory held as data, each read by some group.
+    placed: BTreeSet<InstId>,
 }
 
 impl HeapGroups {
+    /// Whether store `at` puts a slot's texture where some group's load of thread memory held as
+    /// data may read it.
+    pub fn placed(&self, at: InstId) -> bool {
+        self.placed.contains(&at)
+    }
+
+    /// The texture slots whose textures handles of `group` may hold.
+    pub fn slots(&self, group: u32) -> impl Iterator<Item = u32> + '_ {
+        (self.slots.range((group, 0)..=(group, u32::MAX))).map(|(_, slot)| *slot)
+    }
+
     /// Group the heap texture handles of `body`. A load (or the integer round trip of one,
-    /// `member_load`) whose member access is not known, a merge
-    /// of a heap handle with anything but heap and null handles, an `extractvalue` that no one
-    /// `insertvalue` supplies, another instruction defining a heap handle, and a group whose
-    /// members disagree on their access are refused.
+    /// `member_load`) from threadgroup memory or whose member access is not known, a merge
+    /// of a heap handle with anything but heap and null handles and, in a `phi` or `select`, slots'
+    /// textures (an `extractvalue` merges the
+    /// values inserted along its member's path, `provenance::resolve_member`), an `extractvalue`
+    /// whose member a load of an aggregate may supply, another instruction defining a heap
+    /// handle, and a group whose
+    /// members disagree on their access are refused; so are a group of a plain buffer's handles
+    /// whose operations state both a sampled access (`sample`, `read`) and a written one
+    /// (`write`, `read_write`), `MixedAccess`, and one an operation reaches whose declaration
+    /// states no access (an emitter before AIR 2.0), `NotArgumentBuffer`.
     ///
     /// Metered: one work unit per instruction of the body, per heap handle, per value a handle
-    /// merges, and per step of every find of the union-find ([`UnionFind`]); the working tables are
-    /// charged to the ledger and returned, and the groups, which the plan keeps, stay charged.
+    /// merges, per step of an `extractvalue`'s walk along its member's path (whose visited set ends
+    /// a cycle of `phi`s), per step of every find of the union-find ([`UnionFind`]), and, where some
+    /// handle is loaded from thread memory held as data, per such load for each store of a slot's
+    /// texture; the working
+    /// tables are charged to the ledger and returned, and the groups, which the plan keeps, stay
+    /// charged.
     pub fn analyze(
         e: &Entry,
         body: &Body,
@@ -1092,7 +1317,13 @@ impl HeapGroups {
 
     /// The heap array access of group `g`.
     pub fn access(&self, g: u32) -> Option<ImageAccess> {
-        self.access.get(g as usize).copied()
+        self.access.get(g as usize).map(|(access, _)| *access)
+    }
+
+    /// Whether some member group `g` loads is declared `write` alone, so the texture it holds
+    /// need not have been made for shader reads.
+    pub fn write_only(&self, g: u32) -> bool {
+        (self.access.get(g as usize)).is_some_and(|(_, write_only)| *write_only)
     }
 
     /// The number of groups.
@@ -1108,12 +1339,18 @@ struct Working {
     /// The union-find index of each heap handle, in instruction order.
     index: BTreeMap<InstId, u32>,
     uf: UnionFind,
-    /// The access each handle's load reads.
-    seed: Vec<Option<ImageAccess>>,
+    /// What the load of each handle and the operations on it say of its texture.
+    seed: Vec<Seed>,
     /// The pairs of handles a merge or a load of one member joins.
     links: Vec<(u32, u32)>,
-    /// The first load of each member, which every later load of it joins.
-    first_load: BTreeMap<(u32, (usize, usize)), u32>,
+    /// The texture slots each merge takes, as `(merge, slot)`.
+    sides: Vec<(u32, u32)>,
+    /// The loads of handles from thread memory held as data, each with its address.
+    thread_loads: Vec<(u32, Value)>,
+    /// The stores of slots' textures one of those loads may read.
+    placed: BTreeSet<InstId>,
+    /// The first load of each place, which every later load of it joins.
+    first_load: BTreeMap<LoadKey, u32>,
     /// Each group's number, by its representative.
     number: BTreeMap<u32, u32>,
     /// The ledger bytes the tables hold, besides the union-find's.
@@ -1127,6 +1364,11 @@ impl Working {
         Ok(())
     }
 
+    /// What is known of handle `me`.
+    fn seed_of(&mut self, me: u32) -> Result<&mut Seed, Error> {
+        (self.seed.get_mut(me as usize)).ok_or_else(|| invariant("a heap handle without a seed"))
+    }
+
     fn group(
         &mut self,
         e: &Entry,
@@ -1136,11 +1378,37 @@ impl Working {
     ) -> Result<HeapGroups, Error> {
         for (id, _) in body.insts.iter() {
             m.tick(1)?;
-            if is_heap(mp, Value::Inst(id)) {
+            if heap_handle(mp, Value::Inst(id)) == Some(HandleClass::Texture) {
                 self.charge(map_entry_bytes::<InstId, u32>(), m)?;
                 let i = self.uf.push(m)?;
-                push_working(&mut self.seed, None, &mut self.charged, m)?;
+                push_working(&mut self.seed, Seed::default(), &mut self.charged, m)?;
                 self.index.insert(id, i);
+            }
+        }
+        if self.index.is_empty() {
+            return Ok(HeapGroups::default());
+        }
+        // What each texture operation on a heap handle states of its access.
+        for (_, inst) in body.insts.iter() {
+            m.tick(1)?;
+            let InstKind::Call(call) = &inst.kind else {
+                continue;
+            };
+            let crate::air::ir::Callee::Air {
+                op: crate::air::intrinsics::AirIntrinsic::Texture(t),
+                ..
+            } = &call.callee
+            else {
+                continue;
+            };
+            let operand = (t.layout())
+                .index(crate::air::intrinsics::TexRole::Texture)
+                .and_then(|i| call.args.get(i));
+            if let Some(Value::Inst(d)) = operand {
+                if let Some(&me) = self.index.get(d) {
+                    let seed = self.seed_of(me)?;
+                    seed.stated = seed.stated.join(Stated::of(t));
+                }
             }
         }
         let mut at = self.index.keys().next().copied();
@@ -1156,24 +1424,38 @@ impl Working {
                 .ok_or_else(|| invariant("a heap handle outside the body"))?;
             // A load of a member, or the integer round trip of one.
             match (member_load(e, mp, body, inst), &inst.kind) {
-                (Some((ptr, align)), _) => {
-                    let member = loaded_member(e, mp, body, ptr, align)?;
-                    let MemberHandle::Texture(access) = member.access else {
-                        return Err(not_implemented(Feature::ArgumentBufferTextures));
+                (Some((ptr, align)), kind) => {
+                    let mut member = loaded_member(e, mp, body, ptr, align, m)?;
+                    let load = match kind {
+                        InstKind::Cast {
+                            v: Value::Inst(l), ..
+                        } => *l,
+                        _ => id,
                     };
-                    if let Some(s) = self.seed.get_mut(me as usize) {
-                        *s = Some(access);
+                    if let Some(group) = mp.cells.group(load) {
+                        member.keys.push(LoadKey::Cell(group));
+                    } else if matches!(mp.repr(ptr), Some(Repr::PrivPtr(_))) {
+                        push_working(&mut self.thread_loads, (me, ptr), &mut self.charged, m)?;
                     }
-                    // Joined with every member it may read (one, or a run of them).
-                    for index in member.member.1..=member.last {
+                    let seed = self.seed_of(me)?;
+                    match member.access {
+                        Some(MemberHandle::Texture(access)) => seed.access = Some(access),
+                        Some(MemberHandle::Sampler) => return Err(refused(Abc::MemberKind)),
+                        // A plain buffer's bytes, or thread memory's: the group's operations
+                        // state the access.
+                        None => seed.plain = true,
+                    }
+                    seed.write_only |= member.write_only;
+                    // Joined with every place it may read (a member, or a run of them, in each
+                    // argument buffer it may read; or each offset of a plain buffer).
+                    for key in member.keys {
                         m.tick(1)?;
-                        let key = (member.param, (member.member.0, index));
                         match self.first_load.get(&key) {
                             Some(&o) => {
                                 push_working(&mut self.links, (me, o), &mut self.charged, m)?
                             }
                             None => {
-                                self.charge(map_entry_bytes::<(u32, (usize, usize)), u32>(), m)?;
+                                self.charge(map_entry_bytes::<LoadKey, u32>(), m)?;
                                 self.first_load.insert(key, me);
                             }
                         }
@@ -1181,24 +1463,31 @@ impl Working {
                 }
                 (None, InstKind::Phi { incoming, .. }) => {
                     for (v, _) in incoming.iter() {
-                        self.link(e, mp, me, *v, m)?;
+                        self.merge(e, mp, me, *v, m)?;
                     }
                 }
                 (None, InstKind::Select { t, f, .. }) => {
-                    self.link(e, mp, me, *t, m)?;
-                    self.link(e, mp, me, *f, m)?;
+                    self.merge(e, mp, me, *t, m)?;
+                    self.merge(e, mp, me, *f, m)?;
                 }
                 (None, InstKind::Freeze(v) | InstKind::Cast { v, .. }) => {
                     self.link(e, mp, me, *v, m)?
                 }
-                // A handle read out of an aggregate is the value inserted there.
+                // A handle read out of an aggregate is each value inserted along the member's
+                // path (through insertions, extractions, `phi`s, `select`s and `freeze`s, as
+                // provenance resolves the extraction): each joins it as a merge's operand does,
+                // and an undefined or null member joins nothing. A member a load of an aggregate
+                // or an intersection may supply is refused.
                 (None, InstKind::ExtractValue { agg, indices }) => {
-                    match crate::lower::arith::aggregate::source(body, *agg, indices) {
-                        Some(v) => self.link(e, mp, me, v, m)?,
-                        None => return Err(not_implemented(Feature::ArgumentBufferTextures)),
+                    let x = super::provenance::resolve_member(e, body, *agg, indices, m)?;
+                    if x.dynamic || !x.intersections.is_empty() {
+                        return Err(refused(Abc::HandleDefinition));
+                    }
+                    for v in x.sources {
+                        self.link(e, mp, me, v, m)?;
                     }
                 }
-                _ => return Err(not_implemented(Feature::ArgumentBufferTextures)),
+                _ => return Err(refused(Abc::HandleDefinition)),
             }
             at = self
                 .index
@@ -1206,6 +1495,7 @@ impl Working {
                 .next()
                 .map(|(k, _)| *k);
         }
+        self.stored(e, body, mp, m)?;
         let mut k = 0;
         while let Some(&(a, b)) = self.links.get(k) {
             m.tick(1)?;
@@ -1213,9 +1503,8 @@ impl Working {
             k += 1;
         }
         // Number the groups densely in the order of their first handle, and join their accesses.
-        let mut access: Vec<Option<ImageAccess>> = Vec::new();
+        let mut joined: Vec<Seed> = Vec::new();
         let mut group = BTreeMap::new();
-        let mut retained = 0usize;
         let mut at = self.index.iter().next().map(|(k, v)| (*k, *v));
         while let Some((id, me)) = at {
             m.tick(1)?;
@@ -1230,19 +1519,14 @@ impl Working {
                     g
                 }
             };
-            if g as usize == access.len() {
-                push_working(&mut access, None, &mut retained, m)?;
+            if g as usize == joined.len() {
+                push_working(&mut joined, Seed::default(), &mut self.charged, m)?;
             }
-            let slot = access
+            let seed = *self.seed_of(me)?;
+            let slot = joined
                 .get_mut(g as usize)
                 .ok_or_else(|| invariant("a heap group out of range"))?;
-            match (*slot, self.seed.get(me as usize).copied().flatten()) {
-                (Some(a), Some(b)) if a != b => {
-                    return Err(not_implemented(Feature::ArgumentBufferTextures))
-                }
-                (None, b) => *slot = b,
-                _ => {}
-            }
+            *slot = slot.join(seed)?;
             m.charge(map_entry_bytes::<InstId, u32>())?;
             group.insert(id, g);
             at = self
@@ -1251,16 +1535,119 @@ impl Working {
                 .next()
                 .map(|(k, v)| (*k, *v));
         }
-        // A group with no load merges only null handles, which the domain calls static.
-        let access = access
-            .into_iter()
-            .map(|a| a.ok_or_else(|| invariant("a heap handle group without a load")))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(HeapGroups { group, access })
+        m.charge(std::mem::size_of::<(ImageAccess, bool)>().saturating_mul(joined.len()))?;
+        let mut access = Vec::with_capacity(joined.len());
+        for seed in joined {
+            m.tick(1)?;
+            access.push(seed.access()?);
+        }
+        let mut slots = BTreeSet::new();
+        let mut k = 0;
+        while let Some(&(me, slot)) = self.sides.get(k) {
+            m.tick(1)?;
+            k += 1;
+            let root = self.uf.find(me, m)?;
+            let g = *(self.number.get(&root)).ok_or_else(|| invariant("a merge in no group"))?;
+            m.charge(crate::budget::tree_bytes(
+                1,
+                std::mem::size_of::<(u32, u32)>(),
+            ))?;
+            slots.insert((g, slot));
+        }
+        Ok(HeapGroups {
+            group,
+            access,
+            slots,
+            placed: self.placed.clone(),
+        })
+    }
+
+    /// Join each handle load of thread memory with what is stored where it reads: every handle
+    /// stored in its slot group, where the memory forwards them, and where it holds data the slots'
+    /// textures stored at an address the load's may be ([`may_meet`]).
+    fn stored(
+        &mut self,
+        e: &Entry,
+        body: &Body,
+        mp: &MemoryPlan,
+        m: &mut Meter,
+    ) -> Result<(), Error> {
+        let cells = (self.first_load.keys()).any(|k| matches!(k, LoadKey::Cell(_)));
+        if !cells && self.thread_loads.is_empty() {
+            return Ok(());
+        }
+        for (at, inst) in body.insts.iter() {
+            m.tick(1)?;
+            let InstKind::Store { val, ptr, .. } = &inst.kind else {
+                continue;
+            };
+            if let Some(group) = mp.cells.group(at) {
+                let val = mp.cells.bits_of(*val).unwrap_or(*val);
+                if let Some(&me) = self.first_load.get(&LoadKey::Cell(group)) {
+                    self.merge(e, mp, me, val, m)?;
+                }
+                continue;
+            }
+            let texture = matches!(
+                mp.repr(*val),
+                Some(Repr::Handle {
+                    class: HandleClass::Texture,
+                    ..
+                })
+            );
+            if !texture || !is_static(mp, *val) {
+                continue;
+            }
+            let mut k = 0;
+            while let Some(&(me, from)) = self.thread_loads.get(k) {
+                m.tick(1)?;
+                k += 1;
+                if may_meet(mp, *ptr, from) {
+                    self.merge(e, mp, me, *val, m)?;
+                    m.charge(crate::budget::tree_bytes(1, std::mem::size_of::<InstId>()))?;
+                    self.placed.insert(at);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Join heap handle `me` with operand `v` of its `phi` or `select`: the textures of slots,
+    /// whose declared access its group must share, or an operand of [`link`](Self::link).
+    fn merge(
+        &mut self,
+        e: &Entry,
+        mp: &MemoryPlan,
+        me: u32,
+        v: Value,
+        m: &mut Meter,
+    ) -> Result<(), Error> {
+        if !is_static(mp, v) {
+            return self.link(e, mp, me, v, m);
+        }
+        for c in candidates(e, mp, v, HandleClass::Texture, m)? {
+            let slot = match c {
+                Candidate::Null => continue,
+                Candidate::Texture(slot) => slot,
+                _ => return Err(refused(Abc::StaticAndHeap)),
+            };
+            let (access, write_only) =
+                slot_access(e, slot).ok_or_else(|| invariant("a texture slot of no parameter"))?;
+            let seed = self.seed_of(me)?;
+            *seed = seed.join(Seed {
+                access: Some(access),
+                write_only,
+                ..Seed::default()
+            })?;
+            push_working(&mut self.sides, (me, slot), &mut self.charged, m)?;
+        }
+        Ok(())
     }
 
     /// Join heap handle `me` with operand `v` of its merge: another heap handle, or a null handle
-    /// (which joins nothing). Any other operand is refused.
+    /// (which joins nothing). Any other operand is refused: a heap handle's roots are those of its
+    /// operands, so such an operand is a value the groups do not follow (an integer made a
+    /// texture).
     fn link(
         &mut self,
         e: &Entry,
@@ -1278,539 +1665,161 @@ impl Working {
         if is_null_handle(e, mp, v) {
             return Ok(());
         }
-        Err(not_implemented(Feature::ArgumentBufferTextures))
+        Err(refused(Abc::HandleDefinition))
     }
 }
 
-/// The handle table as a module declares it: the block's layout is the binder's 16-byte entries
-/// either way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Table {
-    global: SGlobalId,
-    u32_ty: TypeId,
-    /// The `u64` type when the table is an entry array `{ Entry entries[]; }`, `Entry { u64 id;
-    /// u32 element; u32 flags; }` (a profile with `shaderInt64`), whose search compares each id
-    /// in one instruction; `None` for a word view `{ u32 words[]; }`, which compares an id's two
-    /// words.
-    u64_ty: Option<TypeId>,
-    /// The stage whose table it is: its search carries [`FLAG_YCBCR_WRITES`] under the stage's
-    /// `SpecKey::HeapYCbCrWrites` ([`ycbcr_writes_spec`]).
-    stage: Stage,
+/// Whether the 8 bytes at thread pointers `a` and `b` may share a byte: unless both point into one
+/// object each and the objects differ, or they are at constant offsets 8 bytes apart.
+fn may_meet(mp: &MemoryPlan, a: Value, b: Value) -> bool {
+    let (Some([ra @ Root::Alloca(_)]), Some([rb @ Root::Alloca(_)])) =
+        (mp.roots_of(a), mp.roots_of(b))
+    else {
+        return true;
+    };
+    let exact = |v| mp.offset(v).and_then(OffsetRange::exact);
+    ra == rb
+        && match (exact(a), exact(b)) {
+            (Some(a), Some(b)) => a.abs_diff(b) < 8,
+            _ => true,
+        }
 }
 
-/// Declare the handle table at binding symbol `sym`: an entry array when `int64` (the profile
-/// has `shaderInt64`), else a word storage view.
-pub fn declare_table(mb: &mut ModuleBuilder, sym: ResourceSlot, int64: bool) -> BResult<Table> {
-    if !int64 {
-        let v = views::declare_at(mb, sym, views::ViewKind::Storage)?;
-        return Ok(Table {
-            global: v.global,
-            u32_ty: v.u32_ty,
-            u64_ty: None,
-            stage: sym.stage,
-        });
+/// What the loads and operations of a heap handle, or of a group of them, say of its texture.
+#[derive(Clone, Copy, Default)]
+struct Seed {
+    /// The access of the members the loads read.
+    access: Option<ImageAccess>,
+    /// Whether a load reads a member declared `write` alone.
+    write_only: bool,
+    /// Whether a load reads a plain buffer's bytes ([`LoadKey::Bytes`]).
+    plain: bool,
+    /// The accesses the texture operations state.
+    stated: Stated,
+}
+
+impl Seed {
+    /// Both handles': members of two accesses are `MixedAccess`.
+    fn join(self, o: Seed) -> Result<Seed, Error> {
+        if matches!((self.access, o.access), (Some(a), Some(b)) if a != b) {
+            return Err(refused(Abc::MixedAccess));
+        }
+        Ok(Seed {
+            access: self.access.or(o.access),
+            write_only: self.write_only || o.write_only,
+            plain: self.plain || o.plain,
+            stated: self.stated.join(o.stated),
+        })
     }
-    let int = |width| SType::Int {
-        width,
-        signed: false,
-    };
-    let (u32_ty, u64_ty) = (mb.ty(int(32))?, mb.ty(int(64))?);
-    let fields = [u64_ty, u32_ty, u32_ty];
-    let layout = natural_layout(mb.types(), LayoutRule::Std430, false, &fields)?;
-    let entry = mb.ty(SType::Struct {
-        members: fields.into(),
-        layout: Some(layout),
-    })?;
-    let entries = mb.ty(SType::RuntimeArray {
-        elem: entry,
-        stride: Some(TABLE_ENTRY_BYTES),
-    })?;
-    let layout = natural_layout(mb.types(), LayoutRule::Std430, true, &[entries])?;
-    let block = mb.ty(SType::Struct {
-        members: [entries].into(),
-        layout: Some(layout),
-    })?;
-    let global = mb.resource(sym, StorageClass::StorageBuffer, block)?;
-    Ok(Table {
-        global,
-        u32_ty,
-        u64_ty: Some(u64_ty),
-        stage: sym.stage,
-    })
+
+    /// The heap array access of a group, and whether it is declared `write` alone. A group that
+    /// loads a plain buffer's bytes takes the access its operations state, which a member it also
+    /// loads must share.
+    fn access(self) -> Result<(ImageAccess, bool), Error> {
+        if !self.plain {
+            // A group with no load merges only null handles, which the domain calls static.
+            let access =
+                (self.access).ok_or_else(|| invariant("a heap handle group without a load"))?;
+            return Ok((access, self.write_only));
+        }
+        let s = self.stated;
+        let used = s.access()?;
+        if self.access.is_some_and(|a| a != used) {
+            return Err(refused(Abc::MixedAccess));
+        }
+        let write_only = s.write && !s.read_write && !s.sampled;
+        Ok((used, self.write_only || write_only))
+    }
 }
 
-/// `a ≤ b` for two 64-bit values held as `(low, high)` word pairs.
-fn le64(fb: &mut FunctionBuilder<'_>, a: (SValue, SValue), b: (SValue, SValue)) -> BResult<SValue> {
-    let hi_lt = fb.binary(BinOp::ULessThan, a.1, b.1)?;
-    let hi_eq = fb.binary(BinOp::IEqual, a.1, b.1)?;
-    let lo_le = fb.binary(BinOp::ULessThanEqual, a.0, b.0)?;
-    let tie = fb.binary(BinOp::LogicalAnd, hi_eq, lo_le)?;
-    fb.binary(BinOp::LogicalOr, hi_lt, tie)
+/// The accesses the texture operations on a heap handle state: the access-qualifier immediate of
+/// each operation that carries one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Stated {
+    /// `sample` or `read`.
+    sampled: bool,
+    /// `write`.
+    write: bool,
+    /// `read_write`.
+    read_write: bool,
+    /// An operation that carries an access whose declaration states none (an emitter before AIR
+    /// 2.0).
+    unstated: bool,
 }
 
-/// Word `field` of entry `k` (a `u32`) of the word view `table`.
-fn entry_word(fb: &mut FunctionBuilder<'_>, table: View, k: SValue, field: u32) -> BResult<SValue> {
-    let stride = k32(fb, ENTRY_WORDS)?;
-    let at = fb.binary(BinOp::IMul, k, stride)?;
-    let at = if field == 0 {
-        at
-    } else {
-        let f = k32(fb, field)?;
-        fb.binary(BinOp::IAdd, at, f)?
-    };
-    views::read_word(fb, table, at)
+impl Stated {
+    /// What texture operation `t` states.
+    fn of(t: &crate::air::intrinsics::Texture) -> Stated {
+        use crate::air::intrinsics::Access;
+        let mut s = Stated::default();
+        match t.access {
+            Some(Access::Sample | Access::Read) => s.sampled = true,
+            Some(Access::Write) => s.write = true,
+            Some(Access::ReadWrite) => s.read_write = true,
+            None => s.unstated = !t.states_access,
+        }
+        s
+    }
+
+    fn join(self, o: Stated) -> Stated {
+        Stated {
+            sampled: self.sampled || o.sampled,
+            write: self.write || o.write,
+            read_write: self.read_write || o.read_write,
+            unstated: self.unstated || o.unstated,
+        }
+    }
+
+    /// The heap array access of a plain buffer's group whose operations state `self`: a storage
+    /// image where one states `write` or `read_write`, a sampled one otherwise (where an operation
+    /// states `sample` or `read`, or none states an access: a group whose handles are only tested
+    /// for null). Both a sampled and a written access are `MixedAccess`; an access no
+    /// declaration states, `NotArgumentBuffer`.
+    fn access(self) -> Result<ImageAccess, Error> {
+        if self.unstated {
+            return Err(refused(Abc::NotArgumentBuffer));
+        }
+        match (self.sampled, self.write || self.read_write) {
+            (true, true) => Err(refused(Abc::MixedAccess)),
+            (_, true) => Ok(ImageAccess::Storage),
+            (_, false) => Ok(ImageAccess::Sampled),
+        }
+    }
 }
 
-/// Member `member` of entry `k` of the entry array `t` (0 the id, 1 the element, 2 the flags).
-fn entry_member(fb: &mut FunctionBuilder<'_>, t: Table, k: SValue, member: u32) -> BResult<SValue> {
-    let base = fb.module().global_value(t.global)?;
-    let zero = k32(fb, 0)?;
-    let m = k32(fb, member)?;
-    let p = fb.access_chain(base, &[zero, k, m])?;
-    fb.load(p, MemAccess::default())
-}
-
-/// What the handle-table search yields.
+/// What a texture handle loaded from an argument buffer carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lookup {
-    /// The entry's element.
+    /// The heap element.
     Element,
-    /// The entry's element with flags of its entry beside it: where `alpha`, its
-    /// [`FLAG_OUT_OF_BOUNDS_ALPHA_ONE`] in [`HANDLE_ALPHA_ONE`], the handle of a module whose
-    /// shader-checked heap read observes the alpha; where `class`, its [`FLAG_TEXEL_CLASS`] in
-    /// [`HANDLE_TEXEL_CLASS`], the handle of a module that reads a heap texture's texel class;
-    /// where `red_blue`, its [`FLAG_RED_BLUE`] in [`HANDLE_RED_BLUE`], the handle of a module whose
-    /// storage access converts a member by it (`bind::heap::storage_conversions`); where `ycbcr`,
-    /// its [`FLAG_YCBCR_WRITES`] in [`HANDLE_YCBCR_WRITES`] under the stage's
-    /// `SpecKey::HeapYCbCrWrites` ([`ycbcr_writes_spec`]), the handle of a module with a `float`
-    /// or `half` write through a heap handle. Every heap access masks them off
-    /// ([`Lookup::element_mask`]).
-    Flagged {
-        alpha: bool,
-        class: bool,
-        red_blue: bool,
-        ycbcr: bool,
-    },
-    /// The entry's element with the entry's index beside it, in [`HANDLE_ENTRY`] (0 for a miss,
-    /// the null entry's): the handle of a module whose read through a sampler of a heap texture
-    /// may hand back its border texels, which its entry holds ([`FLAG_BORDER_TEXELS`],
-    /// [`border_texels`]). The handle has no room for them beside the flags `Flagged` carries, so
-    /// it carries none: a use reads the ones its module reads (`alpha`, `class`, `red_blue` and
-    /// `ycbcr` as `Flagged`'s) from the entry, in the handle `Flagged` would have yielded
-    /// ([`flagged_handle`]). Every heap access masks the index off ([`Lookup::element_mask`]).
-    Indexed {
-        alpha: bool,
-        class: bool,
-        red_blue: bool,
-        ycbcr: bool,
-    },
-    /// The index of the entry found, 0 (the null entry) for a miss: the handle of an argument
-    /// buffer's sampler, whose uses read the entry's element and word ([`entry_field`]).
-    Entry,
+    /// The element with its out-of-bounds-alpha flag beside it, in [`HANDLE_ALPHA_ONE`]: the
+    /// handle of a module whose shader-checked heap read observes the alpha. Every heap access
+    /// masks it off ([`Lookup::element_mask`]).
+    Flagged,
 }
 
 impl Lookup {
-    /// The entry flags this form's uses read in the handle, each with the left shift that moves it
-    /// there: the ones `Flagged`'s search carries into it, and those `Indexed`'s uses read from
-    /// the entry ([`flagged_handle`]).
-    fn carried(self) -> Vec<(u32, u32)> {
-        let (Lookup::Flagged {
-            alpha,
-            class,
-            red_blue,
-            ycbcr,
-        }
-        | Lookup::Indexed {
-            alpha,
-            class,
-            red_blue,
-            ycbcr,
-        }) = self
-        else {
-            return Vec::new();
-        };
-        let alpha = alpha.then_some((
-            FLAG_OUT_OF_BOUNDS_ALPHA_ONE,
-            HANDLE_ALPHA_ONE.trailing_zeros() - FLAG_OUT_OF_BOUNDS_ALPHA_ONE.trailing_zeros(),
-        ));
-        let class = class.then_some((FLAG_TEXEL_CLASS, 0));
-        let red_blue = red_blue.then_some((
-            FLAG_RED_BLUE,
-            HANDLE_RED_BLUE.trailing_zeros() - FLAG_RED_BLUE.trailing_zeros(),
-        ));
-        let ycbcr = ycbcr.then_some((
-            FLAG_YCBCR_WRITES,
-            HANDLE_YCBCR_WRITES.trailing_zeros() - FLAG_YCBCR_WRITES.trailing_zeros(),
-        ));
-        alpha
-            .into_iter()
-            .chain(class)
-            .chain(red_blue)
-            .chain(ycbcr)
-            .collect()
-    }
-
-    /// Whether the handle this form yields carries [`FLAG_YCBCR_WRITES`] in
-    /// [`HANDLE_YCBCR_WRITES`] (`Flagged`'s `ycbcr`), under the stage's `SpecKey::HeapYCbCrWrites`:
-    /// its element mask clears the bit only there ([`ycbcr_element_mask`]). An `Indexed` handle
-    /// carries the entry's index in that bit's place, which its mask clears whatever the constant.
-    pub fn carries_ycbcr(self) -> bool {
-        matches!(self, Lookup::Flagged { ycbcr: true, .. })
-    }
-
-    /// The bits of a handle this form yields that are its element, where it carries anything
-    /// beside it: every bit but the carried flags (`Flagged`), or but the entry's index
-    /// (`Indexed`). An element is below [`TABLE_CAPACITY`], so no carried bit is ever an
-    /// element's.
+    /// The bits of a handle of this form that are its element, where it carries anything beside
+    /// it: every bit but the flag's (`Flagged`).
     pub fn element_mask(self) -> Option<u32> {
-        if let Lookup::Indexed { .. } = self {
-            return Some(!HANDLE_ENTRY);
+        match self {
+            Lookup::Element => None,
+            Lookup::Flagged => Some(!HANDLE_ALPHA_ONE),
         }
-        let carried = self
-            .carried()
-            .into_iter()
-            .fold(0, |bits, (flags, shift)| bits | flags << shift);
-        (carried != 0).then_some(!carried)
     }
 }
 
-/// `word` with each of `form`'s carried fields of the entry flags `flags` (both `u32`) moved into
-/// its handle bits ([`Lookup::carried`]): [`FLAG_YCBCR_WRITES`] where `stage`'s
-/// `SpecKey::HeapYCbCrWrites` is set ([`ycbcr_flag_mask`]).
-fn carry(
-    fb: &mut FunctionBuilder<'_>,
-    word: SValue,
-    flags: SValue,
-    (form, stage): (Lookup, Stage),
-) -> BResult<SValue> {
-    let mut word = word;
-    for (carried_flags, shift) in form.carried() {
-        let mask = match carried_flags {
-            FLAG_YCBCR_WRITES => ycbcr_flag_mask(fb, stage)?,
-            _ => k32(fb, carried_flags)?,
-        };
-        let carried = fb.binary(BinOp::BitwiseAnd, flags, mask)?;
-        let shift = k32(fb, shift)?;
-        let carried = fb.binary(BinOp::ShiftLeftLogical, carried, shift)?;
-        word = fb.binary(BinOp::BitwiseOr, word, carried)?;
-    }
-    Ok(word)
-}
-
-/// The index of the entry an [`Lookup::Indexed`] handle `h` (a `u32`) names: its
-/// [`HANDLE_ENTRY`], 0 (the null entry) for a null handle or a missed id.
-fn indexed_entry(fb: &mut FunctionBuilder<'_>, h: SValue) -> BResult<SValue> {
-    let shift = k32(fb, HANDLE_ENTRY.trailing_zeros())?;
-    fb.binary(BinOp::ShiftRightLogical, h, shift)
-}
-
-/// The handle a [`Lookup::Flagged`] search of `form`'s fields would have yielded for the
-/// [`Lookup::Indexed`] handle `h` (a `u32`) of the handle table `t`: its element, with the flags
-/// `form`'s uses read of the entry its [`HANDLE_ENTRY`] names moved where `Flagged` carries them
-/// (the null entry's, all clear, for a null handle).
-pub fn flagged_handle(
-    fb: &mut FunctionBuilder<'_>,
-    t: Table,
-    h: SValue,
-    form: Lookup,
-) -> BResult<SValue> {
-    let k = indexed_entry(fb, h)?;
-    let mask = k32(fb, !HANDLE_ENTRY)?;
-    let element = fb.binary(BinOp::BitwiseAnd, h, mask)?;
-    let flags = entry_field(fb, t, k, EntryField::Flags)?;
-    carry(fb, element, flags, (form, t.stage))
-}
-
-/// The stage's `SpecKey::HeapYCbCrWrites`, a `u32` specialization constant: 1 where a texture the
-/// stage's handles can name is one whose writes a heap stores into its write shadow
-/// ([`FLAG_YCBCR_WRITES`]), which a plan gives from the command's heap members
-/// (`bind::plan::slots::heap_ycbcr_writes`), else 0. It defaults to 1, every such write marked,
-/// where nothing specializes it.
-pub fn ycbcr_writes_spec(fb: &mut FunctionBuilder<'_>, stage: Stage) -> BResult<ConstId> {
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    fb.module()
-        .spec(SpecKey::HeapYCbCrWrites(stage), u32_, ConstBits(1))
-}
-
-/// The `u32` constant `v`, as a module constant.
-fn k32_const(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<ConstId> {
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    fb.module().constant(Constant::Scalar {
-        ty: u32_,
-        bits: ConstBits(u64::from(v)),
-    })
-}
-
-/// The mask of the entry flags a search carries [`FLAG_YCBCR_WRITES`] by: the flag where `stage`'s
-/// `SpecKey::HeapYCbCrWrites` is 1, else 0, a constant fixed at pipeline creation, so a pipeline
-/// specialized for a command whose handles name no such texture carries nothing for it.
-fn ycbcr_flag_mask(fb: &mut FunctionBuilder<'_>, stage: Stage) -> BResult<SValue> {
-    let spec = ycbcr_writes_spec(fb, stage)?;
-    let flag = k32_const(fb, FLAG_YCBCR_WRITES)?;
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let mask = fb.module().spec_op(SpecOp::IMul, u32_, &[spec, flag])?;
-    fb.module().const_value(mask)
-}
-
-/// The element mask of a handle whose search may carry [`HANDLE_YCBCR_WRITES`] (`mask`, which
-/// clears it, [`Lookup::element_mask`]): `mask` where `stage`'s `SpecKey::HeapYCbCrWrites` is 1,
-/// else `mask` with the bit set, which no handle then carries, a constant fixed at pipeline
-/// creation (all bits set where the search carries nothing else, an `and` a compiler drops).
-pub fn ycbcr_element_mask(
-    fb: &mut FunctionBuilder<'_>,
-    stage: Stage,
-    mask: u32,
-) -> BResult<SValue> {
-    let spec = ycbcr_writes_spec(fb, stage)?;
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let open = k32_const(fb, mask | HANDLE_YCBCR_WRITES)?;
-    let minus = k32_const(fb, 0u32.wrapping_sub(HANDLE_YCBCR_WRITES))?;
-    let cleared = fb.module().spec_op(SpecOp::IMul, u32_, &[spec, minus])?;
-    let mask = fb.module().spec_op(SpecOp::IAdd, u32_, &[open, cleared])?;
-    fb.module().const_value(mask)
-}
-
-/// Whether `stage`'s `SpecKey::HeapYCbCrWrites` is set, a `bool` constant fixed at pipeline
-/// creation: a write that tests [`HANDLE_YCBCR_WRITES`] under it is dead code where it is not.
-pub fn ycbcr_writes_set(fb: &mut FunctionBuilder<'_>, stage: Stage) -> BResult<SValue> {
-    let spec = ycbcr_writes_spec(fb, stage)?;
-    let bool_ = fb.module().ty(SType::Bool)?;
-    let zero = k32_const(fb, 0)?;
-    let set = fb
-        .module()
-        .spec_op(SpecOp::ULessThan, bool_, &[zero, spec])?;
-    fb.module().const_value(set)
-}
-
-/// The border texels of the texture of the [`Lookup::Indexed`] handle `h` (a `u32`) of the
-/// handle table `t`: its entry's [`FLAG_BORDER_TEXELS`], moved down to bit 0 (the layout of a
-/// slot's `BorderTexels` specialization); 0 for a null handle (the null entry's).
-pub fn border_texels(fb: &mut FunctionBuilder<'_>, t: Table, h: SValue) -> BResult<SValue> {
-    let k = indexed_entry(fb, h)?;
-    let flags = entry_field(fb, t, k, EntryField::Flags)?;
-    let shift = k32(fb, FLAG_BORDER_TEXELS.trailing_zeros())?;
-    let bits = fb.binary(BinOp::ShiftRightLogical, flags, shift)?;
-    let mask = k32(
-        fb,
-        FLAG_BORDER_TEXELS >> FLAG_BORDER_TEXELS.trailing_zeros(),
-    )?;
-    fb.binary(BinOp::BitwiseAnd, bits, mask)
-}
-
-/// An upper estimate of [`flagged_handle`]'s or [`border_texels`]'s words: the entry's index, its
-/// flags word ([`ENTRY_FIELD_WORDS`]), and the fields' moves with their constants.
-pub const INDEXED_FLAGS_WORDS: u32 = ENTRY_FIELD_WORDS + 64;
-
-/// A field of a handle-table entry that a use reads by the entry's index.
+/// A field of an argument buffer's sampler handle, the sampler's resource ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EntryField {
-    /// The heap element.
+pub enum SamplerField {
+    /// The element of the set-1 sampler array: the ID's guarded index.
     Element,
-    /// The flags: a sampler entry's [`SamplerWord`](crate::metal::sampler::SamplerWord).
-    Flags,
+    /// The sampler's [`SamplerWord`](crate::metal::sampler::SamplerWord).
+    Word,
 }
 
-/// An upper estimate of [`entry_field`]'s words: over a word view, the index's scaling and offset,
-/// the access chain, and the load; over an entry array, the access chain and the load; with their
-/// constants.
-pub const ENTRY_FIELD_WORDS: u32 = 32;
-
-/// Field `field` of entry `k` of the handle table `t`, a [`Lookup::Entry`] handle: the null
-/// entry's (element 0, word 0) for a miss. `k` is below the table's length, the search's answer.
-pub fn entry_field(
-    fb: &mut FunctionBuilder<'_>,
-    t: Table,
-    k: SValue,
-    field: EntryField,
-) -> BResult<SValue> {
-    let (member, word) = match field {
-        EntryField::Element => (1, ENTRY_ELEMENT),
-        EntryField::Flags => (2, ENTRY_FLAGS),
-    };
-    match t.u64_ty {
-        Some(_) => entry_member(fb, t, k, member),
-        None => {
-            let words = View {
-                global: t.global,
-                kind: views::ViewKind::Storage,
-                u32_ty: t.u32_ty,
-            };
-            entry_word(fb, words, k, word)
-        }
-    }
-}
-
-/// The index of the last entry of the handle table `t` (its largest id's), from its length
-/// (`OpArrayLength`): the null entry's, 0, where the table holds no other.
-pub fn last_entry(fb: &mut FunctionBuilder<'_>, t: Table) -> BResult<SValue> {
-    let base_ptr = fb.module().global_value(t.global)?;
-    let len = fb.array_length(base_ptr, 0)?;
-    let count = match t.u64_ty {
-        Some(_) => len,
-        None => {
-            let two = k32(fb, 2)?;
-            fb.binary(BinOp::ShiftRightLogical, len, two)?
-        }
-    };
-    let one = k32(fb, 1)?;
-    fb.binary(BinOp::ISub, count, one)
-}
-
-/// The heap element of the resource whose 64-bit id is `(lo, hi)`, through the handle table `t`
-/// (the module docs' layout): a branch-free binary search of [`SEARCH_STEPS`] steps for the last
-/// entry whose id is at most the key, then the entry's element if its id is the key, else
-/// [`NEUTRAL_ELEMENT`]. Entry 0 is the null entry (id 0), so the search always finds an entry,
-/// and every entry it reads is below the table's length (`OpArrayLength`). An entry array
-/// compares each id as one `u64`; a word view compares its two words. [`Lookup::Flagged`] also
-/// moves the found entry's flags it carries into their handle bits, [`Lookup::Indexed`] the found
-/// entry's index into [`HANDLE_ENTRY`] (a miss is [`NEUTRAL_ELEMENT`] without either), and
-/// [`Lookup::Entry`] yields the found entry's index in place of its element, 0 for a miss.
-pub fn lookup(
-    fb: &mut FunctionBuilder<'_>,
-    t: Table,
-    lo: SValue,
-    hi: SValue,
-    form: Lookup,
-) -> BResult<SValue> {
-    let base_ptr = fb.module().global_value(t.global)?;
-    let len = fb.array_length(base_ptr, 0)?;
-    let one = k32(fb, 1)?;
-    let zero = k32(fb, 0)?;
-    let words = View {
-        global: t.global,
-        kind: views::ViewKind::Storage,
-        u32_ty: t.u32_ty,
-    };
-    // The key, and the id of an entry, in the table's form.
-    let (key, count) = match t.u64_ty {
-        Some(u64_ty) => {
-            let l = fb.convert(ConvOp::UConvert, lo, u64_ty)?;
-            let h = fb.convert(ConvOp::UConvert, hi, u64_ty)?;
-            let s = k32(fb, 32)?;
-            let h = fb.binary(BinOp::ShiftLeftLogical, h, s)?;
-            (fb.binary(BinOp::BitwiseOr, h, l)?, len)
-        }
-        None => {
-            let two = k32(fb, 2)?;
-            (lo, fb.binary(BinOp::ShiftRightLogical, len, two)?)
-        }
-    };
-    let at_most_key = |fb: &mut FunctionBuilder<'_>, k: SValue| -> BResult<SValue> {
-        match t.u64_ty {
-            Some(_) => {
-                let id = entry_member(fb, t, k, 0)?;
-                fb.binary(BinOp::ULessThanEqual, id, key)
-            }
-            None => {
-                let id_lo = entry_word(fb, words, k, ENTRY_ID_LO)?;
-                let id_hi = entry_word(fb, words, k, ENTRY_ID_HI)?;
-                le64(fb, (id_lo, id_hi), (lo, hi))
-            }
-        }
-    };
-    let mut base = zero;
-    let mut len = count;
-    for _ in 0..SEARCH_STEPS {
-        let half = fb.binary(BinOp::ShiftRightLogical, len, one)?;
-        let mid = fb.binary(BinOp::IAdd, base, half)?;
-        let take = at_most_key(fb, mid)?;
-        base = fb.select(take, mid, base)?;
-        len = fb.binary(BinOp::ISub, len, half)?;
-    }
-    let hit = match t.u64_ty {
-        Some(_) => {
-            let id = entry_member(fb, t, base, 0)?;
-            fb.binary(BinOp::IEqual, id, key)?
-        }
-        None => {
-            let id_lo = entry_word(fb, words, base, ENTRY_ID_LO)?;
-            let id_hi = entry_word(fb, words, base, ENTRY_ID_HI)?;
-            let eq_lo = fb.binary(BinOp::IEqual, id_lo, lo)?;
-            let eq_hi = fb.binary(BinOp::IEqual, id_hi, hi)?;
-            fb.binary(BinOp::LogicalAnd, eq_lo, eq_hi)?
-        }
-    };
-    if form == Lookup::Entry {
-        // The null entry, index 0, for a miss.
-        return fb.select(hit, base, zero);
-    }
-    let element = entry_field(fb, t, base, EntryField::Element)?;
-    let handle = match form {
-        // The entry's index beside the element.
-        Lookup::Indexed { .. } => {
-            let shift = k32(fb, HANDLE_ENTRY.trailing_zeros())?;
-            let entry = fb.binary(BinOp::ShiftLeftLogical, base, shift)?;
-            fb.binary(BinOp::BitwiseOr, element, entry)?
-        }
-        _ if form.carried().is_empty() => element,
-        _ => {
-            let flags = entry_field(fb, t, base, EntryField::Flags)?;
-            carry(fb, element, flags, (form, t.stage))?
-        }
-    };
-    let neutral = k32(fb, NEUTRAL_ELEMENT)?;
-    fb.select(hit, handle, neutral)
-}
-
-/// An upper estimate of [`define_lookup`]'s words, counted once per module: per search step, over
-/// an entry array, the id's access chain and load, the compare, and the step's arithmetic, or, over
-/// a word view, two word reads (about 20 words each) and a five-instruction compare; then the
-/// entry's id and element, and the function's own instructions and types. The flagged form also
-/// reads the entry's flags (a word read) and moves each carried field (three instructions and two
-/// constants); the indexed form moves the entry's index (two instructions and a constant); the
-/// entry form reads no element.
-pub fn lookup_routine_words(int64: bool, form: Lookup) -> u32 {
-    let step = if int64 { 48 } else { 96 };
-    let carried = match form {
-        Lookup::Indexed { .. } => 16,
-        _ => 48 * form.carried().len() as u32,
-    };
-    SEARCH_STEPS * step + 160 + carried
-}
-
-/// Define the module's handle-table search: a function `fn(lo: u32, hi: u32) -> u32`, the heap
-/// handle of the resource id `(lo, hi)` ([`lookup`] over `t`, in `form`). Every heap handle load
-/// of the module calls it, so the search's words are paid once, not per load (as the shared wide
-/// division).
-pub fn define_lookup(mb: &mut ModuleBuilder, t: Table, form: Lookup) -> BResult<FuncId> {
-    let mut fb = mb.function(t.u32_ty)?;
-    let lo = fb.param(t.u32_ty)?;
-    let hi = fb.param(t.u32_ty)?;
-    let handle = lookup(&mut fb, t, lo, hi, form)?;
-    fb.ret(Some(handle))?;
-    fb.finish()
-}
-
-/// The search [`lookup`] emits, on the host: the element of `id` in `table`, a slice of
-/// `(resource_id, element)` entries sorted by id whose first entry is the null entry. The
-/// emitter's reference model, which every table a binder builds must satisfy.
-pub fn lookup_host(table: &[(u64, u32)], id: u64) -> u32 {
-    let (mut base, mut len) = (0usize, table.len());
-    for _ in 0..SEARCH_STEPS {
-        let half = len >> 1;
-        let mid = base + half;
-        if table.get(mid).is_some_and(|(k, _)| *k <= id) {
-            base = mid;
-        }
-        len -= half;
-    }
-    match table.get(base) {
-        Some((k, e)) if *k == id => *e,
-        _ => NEUTRAL_ELEMENT,
-    }
-}
+/// An upper estimate of the words that read a [`SamplerField`], with their constants.
+pub const SAMPLER_FIELD_WORDS: u32 = 32;
 
 #[cfg(test)]
 mod tests {
@@ -1922,9 +1931,11 @@ mod tests {
         let root = StructRef(0);
         let abi =
             AbiIndex::layouts(&structs, &mut crate::pipeline::testing::meter()).expect("index");
-        let at = |element: Option<u32>, base: i64, stride: u64| {
-            strided_member((&abi, &structs), root, element, base, stride).map(|(_, m)| m.offset)
+        let walk = |element: Option<u32>, base: i64, strides: &[u64]| {
+            let strides = Strides::of(strides.iter().copied())??;
+            strided_member((&abi, &structs), root, element, base, strides).map(|(_, m)| m.offset)
         };
+        let at = |element, base, stride| walk(element, base, &[stride]);
         // An element of the member array `a`, from its first element or a later one.
         assert_eq!(at(None, 0, 8), Some(0));
         assert_eq!(at(None, 16, 8), Some(0));
@@ -1940,7 +1951,20 @@ mod tests {
         assert_eq!(at(None, 4, 8), None);
         assert_eq!(at(None, 64, 8), None);
         assert_eq!(at(Some(104), 8, 208), None);
-        assert_eq!(at(None, 0, 0), None);
+        // A constant argument buffer past the first, its own array walked.
+        assert_eq!(at(Some(104), 104 + 40, 8), Some(32));
+        // An index a level: the argument buffer and an element of a member array of it, or of a
+        // struct array's texture.
+        assert_eq!(walk(Some(104), 0, &[104, 8]), Some(0));
+        assert_eq!(walk(Some(104), 40, &[8, 104]), Some(32));
+        assert_eq!(walk(Some(104), 80, &[104, 16]), Some(8));
+        // One of the indices walks no array that holds the member.
+        assert_eq!(walk(Some(104), 80, &[104, 16, 8]), None);
+        assert_eq!(walk(None, 0, &[104, 8]), None);
+        // Before the first argument buffer: an element of the array of them, or a member array's
+        // element before its first.
+        assert_eq!(at(Some(104), -104 + 40, 104), Some(32));
+        assert_eq!(walk(Some(104), -8, &[104, 8]), None);
     }
 
     #[test]
@@ -1956,476 +1980,10 @@ mod tests {
         assert_eq!(array_elements(span(0, 0), 8, 0), None);
     }
 
-    /// A handle table of `n` entries: the null entry, then ids spread over both words, strictly
-    /// increasing, each with its own element.
-    fn table(n: usize) -> Vec<(u64, u32)> {
-        (0..n as u64)
-            .map(|i| match i {
-                0 => (0, NEUTRAL_ELEMENT),
-                _ => (i * 0x0000_0100_0000_0005 + 7, 1000 + i as u32),
-            })
-            .collect()
-    }
-
-    /// Present ids, the null id, ids between and around entries, and the top of the range.
-    fn keys(t: &[(u64, u32)]) -> Vec<u64> {
-        let mut k = vec![0, 1, u64::MAX];
-        for (id, _) in t {
-            k.extend([*id, id.wrapping_sub(1), id.wrapping_add(1)]);
-        }
-        k
-    }
-
-    /// The element of `id` by the library's search.
-    fn reference(t: &[(u64, u32)], id: u64) -> u32 {
-        t.binary_search_by_key(&id, |(k, _)| *k)
-            .map_or(NEUTRAL_ELEMENT, |i| t[i].1)
-    }
-
-    /// The host model finds every entry of sorted tables up to [`TABLE_CAPACITY`] entries in
-    /// [`SEARCH_STEPS`] steps, and maps every absent id (and the null id) to the neutral element.
+    /// The flagged form's element mask clears exactly the bit it carries.
     #[test]
-    fn the_search_finds_every_entry_up_to_the_capacity() {
-        assert_eq!(1u64 << SEARCH_STEPS, u64::from(TABLE_CAPACITY));
-        for n in [1, 2, 3, 4, 5, 16, 17, 100, 4097, TABLE_CAPACITY as usize] {
-            let t = table(n);
-            for id in keys(&t) {
-                assert_eq!(lookup_host(&t, id), reference(&t, id), "n {n} id {id:#x}");
-            }
-        }
-    }
-
-    const KEYS: u32 = 8;
-
-    /// A kernel that looks up the [`KEYS`] ids (low, high word pairs) at the start of the
-    /// buffer at slot 1 in the handle table at slot 0 by calling [`define_lookup`]'s search in
-    /// `form`, and writes each element after them. The table is an entry array when `int64`, else
-    /// a word view.
-    fn lookup_module(int64: bool, form: Lookup) -> BResult<crate::spirv::ir::TypedModule> {
-        search_module(int64, form, |_, _, h| Ok(vec![h]))
-    }
-
-    /// [`lookup_module`] writing the words `per_key` makes of each key's handle (`per_key` of the
-    /// function, the table and the handle), each key's words after the keys in turn.
-    fn search_module(
-        int64: bool,
-        form: Lookup,
-        per_key: impl Fn(&mut FunctionBuilder<'_>, Table, SValue) -> BResult<Vec<SValue>>,
-    ) -> BResult<crate::spirv::ir::TypedModule> {
-        use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
-        use crate::spirv::builder::ModuleBuilder;
-        use crate::spirv::ir::{ExecMode, ExecModel, MemAccess, Type};
-        let sym = |index| ResourceSlot {
-            stage: Stage::Kernel,
-            kind: ResourceKind::Buffer,
-            index,
-        };
-        let mut b = ModuleBuilder::new();
-        let t = declare_table(&mut b, sym(0), int64)?;
-        let io = views::declare_at(&mut b, sym(1), views::ViewKind::Storage)?;
-        let search = define_lookup(&mut b, t, form)?;
-        let void = b.ty(Type::Void)?;
-        let mut f = b.function(void)?;
-        let mut at = 2 * KEYS;
-        for i in 0..KEYS {
-            let at_lo = k32(&mut f, 2 * i)?;
-            let at_hi = k32(&mut f, 2 * i + 1)?;
-            let lo = views::read_word(&mut f, io, at_lo)?;
-            let hi = views::read_word(&mut f, io, at_hi)?;
-            let e = f
-                .call(search, &[lo, hi])?
-                .expect("the search returns the element");
-            for word in per_key(&mut f, t, e)? {
-                let to = k32(&mut f, at)?;
-                let p = views::word_ptr(&mut f, io, to)?.expect("a storage view is writable");
-                f.store(p, word, MemAccess::default())?;
-                at += 1;
-            }
-        }
-        f.ret(None)?;
-        let id = f.finish()?;
-        b.entry(
-            ExecModel::GLCompute,
-            id,
-            vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
-        )?;
-        b.finalize()
-    }
-
-    /// The emitted search is the host model: over the CPU interpreter, every key of tables of
-    /// several sizes up to [`TABLE_CAPACITY`] entries (the null id, present ids, absent ids between
-    /// and beyond them) gets [`lookup_host`]'s element, through an entry array (`u64` ids) and a
-    /// word view. [`Lookup::Flagged`] also carries a found entry's [`FLAG_OUT_OF_BOUNDS_ALPHA_ONE`]
-    /// in [`HANDLE_ALPHA_ONE`] where it carries the alpha, its texel class where it carries that,
-    /// its [`FLAG_RED_BLUE`] in [`HANDLE_RED_BLUE`] where it carries that, and its
-    /// [`FLAG_YCBCR_WRITES`] in [`HANDLE_YCBCR_WRITES`] where it carries that (the stage's
-    /// `SpecKey::HeapYCbCrWrites` at its default), carrying no other bit of the entry;
-    /// [`Lookup::Indexed`] carries the found entry's index in [`HANDLE_ENTRY`] beside the element,
-    /// whatever flags its uses read; and [`Lookup::Entry`] yields the index of the last entry of
-    /// the key's id, 0 for a miss.
-    #[test]
-    fn the_emitted_search_matches_the_host_model() {
-        for int64 in [true, false] {
-            let flagged = |alpha, class, red_blue, ycbcr| Lookup::Flagged {
-                alpha,
-                class,
-                red_blue,
-                ycbcr,
-            };
-            for form in [
-                Lookup::Element,
-                flagged(true, false, false, false),
-                flagged(false, true, false, false),
-                flagged(false, false, true, false),
-                flagged(false, false, false, true),
-                flagged(true, true, false, false),
-                flagged(true, true, true, false),
-                flagged(true, true, true, true),
-                Lookup::Indexed {
-                    alpha: true,
-                    class: true,
-                    red_blue: false,
-                    ycbcr: true,
-                },
-                Lookup::Entry,
-            ] {
-                emitted_search_matches_the_host_model(int64, form);
-            }
-        }
-    }
-
-    /// A search that carries [`FLAG_YCBCR_WRITES`] carries it only under the stage's
-    /// `SpecKey::HeapYCbCrWrites`: over the CPU interpreter, every key of a table of 17 entries
-    /// gets [`HANDLE_YCBCR_WRITES`] beside its element exactly where its entry has the flag and
-    /// the constant is 1 (given, or at its default), and its element alone where it is 0; the
-    /// constant's element mask clears the bit where it is 1 and leaves every bit where it is 0.
-    #[test]
-    fn a_search_carries_the_ycbcr_flag_only_under_its_constant() {
-        use crate::pipeline::sym::{ResourceKind, ResourceSlot};
-        use crate::spirv::interp::{run, Buffer, Config, Resources};
-        let sym = |index| ResourceSlot {
-            stage: Stage::Kernel,
-            kind: ResourceKind::Buffer,
-            index,
-        };
-        let form = Lookup::Flagged {
-            alpha: false,
-            class: false,
-            red_blue: false,
-            ycbcr: true,
-        };
-        let t = table(17);
-        let bytes = table_bytes(&t);
-        assert!(
-            t.iter().any(|(_, e)| flags(*e) & FLAG_YCBCR_WRITES != 0)
-                && t.iter()
-                    .any(|(_, e)| *e != 0 && flags(*e) & FLAG_YCBCR_WRITES == 0),
-            "the flag occurs set and clear"
-        );
-        for int64 in [true, false] {
-            // The search's handle, then its element through the constant's mask.
-            let m = search_module(int64, form, |fb, _, h| {
-                let mask = ycbcr_element_mask(fb, Stage::Kernel, !HANDLE_YCBCR_WRITES)?;
-                Ok(vec![h, fb.binary(BinOp::BitwiseAnd, h, mask)?])
-            })
-            .expect("module");
-            for spec in [None, Some(0u64), Some(1)] {
-                for chunk in keys(&t).chunks(KEYS as usize) {
-                    let mut io: Vec<u8> = Vec::new();
-                    for i in 0..KEYS as usize {
-                        let id = chunk.get(i).copied().unwrap_or(0);
-                        io.extend((id as u32).to_le_bytes());
-                        io.extend(((id >> 32) as u32).to_le_bytes());
-                    }
-                    io.extend(vec![0xAA; 8 * KEYS as usize]);
-                    let res = Resources {
-                        buffers: vec![
-                            Buffer {
-                                slot: Some(sym(0)),
-                                address: None,
-                                bytes: bytes.clone(),
-                            },
-                            Buffer {
-                                slot: Some(sym(1)),
-                                address: None,
-                                bytes: io,
-                            },
-                        ],
-                        push: Vec::new(),
-                        spec: spec
-                            .map(|v| (SpecKey::HeapYCbCrWrites(Stage::Kernel), v))
-                            .into_iter()
-                            .collect(),
-                    };
-                    let out = run(&m, &Config::default(), res).expect("run");
-                    let io = &out.buffers[1];
-                    let word = |w: usize| {
-                        let at = 4 * (2 * KEYS as usize + w);
-                        u32::from_le_bytes(io[at..at + 4].try_into().expect("word"))
-                    };
-                    for (i, id) in chunk.iter().enumerate() {
-                        let e = lookup_host(&t, *id);
-                        let carried = spec != Some(0) && flags(e) & FLAG_YCBCR_WRITES != 0;
-                        let want = match carried {
-                            true => e | HANDLE_YCBCR_WRITES,
-                            false => e,
-                        };
-                        let what = format!("int64 {int64} spec {spec:?} id {id:#x}");
-                        assert_eq!(word(2 * i), want, "{what}");
-                        assert_eq!(word(2 * i + 1), e, "{what}: the element");
-                    }
-                }
-            }
-        }
-    }
-
-    /// Each flagged form's element mask clears exactly the bits it carries.
-    #[test]
-    fn a_flagged_handle_masks_off_the_bits_it_carries() {
-        let flagged = |alpha, class, red_blue, ycbcr| {
-            Lookup::Flagged {
-                alpha,
-                class,
-                red_blue,
-                ycbcr,
-            }
-            .element_mask()
-        };
+    fn a_flagged_handle_masks_off_the_bit_it_carries() {
         assert_eq!(Lookup::Element.element_mask(), None);
-        assert_eq!(Lookup::Entry.element_mask(), None);
-        assert_eq!(flagged(false, false, false, false), None);
-        assert_eq!(flagged(true, false, false, false), Some(!HANDLE_ALPHA_ONE));
-        assert_eq!(HANDLE_TEXEL_CLASS, 0x1fff << 16);
-        assert_eq!(
-            flagged(false, true, false, false),
-            Some(!HANDLE_TEXEL_CLASS)
-        );
-        assert_eq!(flagged(false, false, true, false), Some(!HANDLE_RED_BLUE));
-        assert_eq!(
-            flagged(false, false, false, true),
-            Some(!HANDLE_YCBCR_WRITES)
-        );
-        assert_eq!(
-            flagged(true, true, true, true),
-            Some(!(HANDLE_ALPHA_ONE | HANDLE_TEXEL_CLASS | HANDLE_RED_BLUE | HANDLE_YCBCR_WRITES)),
-            "every carried field is masked off, and the element's 16 bits stay"
-        );
-        for (alpha, class, red_blue, ycbcr) in
-            [(false, false, false, false), (true, true, true, true)]
-        {
-            let indexed = Lookup::Indexed {
-                alpha,
-                class,
-                red_blue,
-                ycbcr,
-            };
-            assert_eq!(
-                indexed.element_mask(),
-                Some(0xffff),
-                "an indexed handle's entry is masked off, whatever flags its uses read"
-            );
-        }
-    }
-
-    /// The flags of the test tables' entry of `element`: none on the null entry, else its low six
-    /// bits, a class index of it, and [`FLAG_YCBCR_WRITES`] where its bit 4 is set, so each
-    /// carried flag occurs set and clear, beside bits no form carries.
-    fn flags(element: u32) -> u32 {
-        if element == NEUTRAL_ELEMENT {
-            return 0;
-        }
-        (element % 64)
-            | ((element.wrapping_mul(2_654_435_761) >> 7) & FLAG_TEXEL_CLASS)
-            | ((element.wrapping_mul(40_503) << 3) & FLAG_BORDER_TEXELS)
-            | ((element & 16) << 11)
-    }
-
-    /// The bytes of table `t`, each entry's flags [`flags`] of its element.
-    fn table_bytes(t: &[(u64, u32)]) -> Vec<u8> {
-        t.iter()
-            .flat_map(|(id, e)| {
-                [*id as u32, (*id >> 32) as u32, *e, flags(*e)]
-                    .into_iter()
-                    .flat_map(u32::to_le_bytes)
-            })
-            .collect()
-    }
-
-    /// An indexed handle's uses read its entry's flags: over the CPU interpreter, every key of a
-    /// table gets, from [`flagged_handle`], the handle the flagged search of the same fields yields
-    /// (its element and the fields carried, nothing else), and from [`border_texels`] its entry's
-    /// [`FLAG_BORDER_TEXELS`] moved down to bit 0; a missed or null id the null entry's, all 0.
-    #[test]
-    fn an_indexed_handle_reads_its_entry_s_flags() {
-        use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
-        use crate::spirv::interp::{run, Buffer, Config, Resources};
-        let sym = |index| ResourceSlot {
-            stage: Stage::Kernel,
-            kind: ResourceKind::Buffer,
-            index,
-        };
-        for int64 in [true, false] {
-            for (alpha, class, red_blue, ycbcr) in
-                [(true, true, true, true), (false, true, false, false)]
-            {
-                let indexed = Lookup::Indexed {
-                    alpha,
-                    class,
-                    red_blue,
-                    ycbcr,
-                };
-                let flagged = Lookup::Flagged {
-                    alpha,
-                    class,
-                    red_blue,
-                    ycbcr,
-                };
-                let m = search_module(int64, indexed, |fb, t, h| {
-                    Ok(vec![
-                        flagged_handle(fb, t, h, indexed)?,
-                        border_texels(fb, t, h)?,
-                    ])
-                })
-                .expect("module");
-                let t = table(17);
-                let bytes = table_bytes(&t);
-                for chunk in keys(&t).chunks(KEYS as usize) {
-                    let mut io: Vec<u8> = Vec::new();
-                    for i in 0..KEYS as usize {
-                        let id = chunk.get(i).copied().unwrap_or(0);
-                        io.extend((id as u32).to_le_bytes());
-                        io.extend(((id >> 32) as u32).to_le_bytes());
-                    }
-                    io.extend(vec![0xAA; 8 * KEYS as usize]);
-                    let res = Resources {
-                        buffers: vec![
-                            Buffer {
-                                slot: Some(sym(0)),
-                                address: None,
-                                bytes: bytes.clone(),
-                            },
-                            Buffer {
-                                slot: Some(sym(1)),
-                                address: None,
-                                bytes: io,
-                            },
-                        ],
-                        push: Vec::new(),
-                        spec: Default::default(),
-                    };
-                    let out = run(&m, &Config::default(), res).expect("run");
-                    let io = &out.buffers[1];
-                    let word = |w: usize| {
-                        let at = 4 * (2 * KEYS as usize + w);
-                        u32::from_le_bytes(io[at..at + 4].try_into().expect("word"))
-                    };
-                    for (i, id) in chunk.iter().enumerate() {
-                        let e = lookup_host(&t, *id);
-                        let carried = |on: bool, flag: u32, bit: u32| match on {
-                            true if flags(e) & flag != 0 => bit,
-                            _ => 0,
-                        };
-                        let want = e
-                            | carried(alpha, FLAG_OUT_OF_BOUNDS_ALPHA_ONE, HANDLE_ALPHA_ONE)
-                            | carried(red_blue, FLAG_RED_BLUE, HANDLE_RED_BLUE)
-                            | carried(ycbcr, FLAG_YCBCR_WRITES, HANDLE_YCBCR_WRITES)
-                            | match class {
-                                true => flags(e) & FLAG_TEXEL_CLASS,
-                                false => 0,
-                            };
-                        assert_eq!(flagged.element_mask().map(|m| want & m), Some(e));
-                        assert_eq!(word(2 * i), want, "int64 {int64} {indexed:?} id {id:#x}");
-                        let border = (flags(e) & FLAG_BORDER_TEXELS) >> 3;
-                        assert_eq!(word(2 * i + 1), border, "int64 {int64} id {id:#x}");
-                    }
-                }
-            }
-        }
-    }
-
-    fn emitted_search_matches_the_host_model(int64: bool, form: Lookup) {
-        use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
-        use crate::spirv::interp::{run, Buffer, Config, Resources};
-        let m = lookup_module(int64, form).expect("module");
-        let sym = |index| ResourceSlot {
-            stage: Stage::Kernel,
-            kind: ResourceKind::Buffer,
-            index,
-        };
-        for n in [1, 2, 3, 5, 17, 100, TABLE_CAPACITY as usize] {
-            let t = table(n);
-            let bytes = table_bytes(&t);
-            assert_eq!(bytes.len(), n * TABLE_ENTRY_BYTES as usize);
-            let all = keys(&t);
-            // The interesting keys of the large table: its ends, its middle, and absent ones.
-            let all: Vec<u64> = if n > 100 {
-                let mid = t[n / 2].0;
-                let last = t[n - 1].0;
-                vec![0, 1, t[1].0, mid, mid + 1, last, last + 1, u64::MAX]
-            } else {
-                all
-            };
-            for chunk in all.chunks(KEYS as usize) {
-                let mut io: Vec<u8> = Vec::new();
-                for i in 0..KEYS as usize {
-                    let id = chunk.get(i).copied().unwrap_or(0);
-                    io.extend((id as u32).to_le_bytes());
-                    io.extend(((id >> 32) as u32).to_le_bytes());
-                }
-                io.extend(vec![0xAA; 4 * KEYS as usize]);
-                let res = Resources {
-                    buffers: vec![
-                        Buffer {
-                            slot: Some(sym(0)),
-                            address: None,
-                            bytes: bytes.clone(),
-                        },
-                        Buffer {
-                            slot: Some(sym(1)),
-                            address: None,
-                            bytes: io,
-                        },
-                    ],
-                    push: Vec::new(),
-                    spec: Default::default(),
-                };
-                let out = run(&m, &Config::default(), res).expect("run");
-                let io = &out.buffers[1];
-                for (i, id) in chunk.iter().enumerate() {
-                    let at = 4 * (2 * KEYS as usize + i);
-                    let got = u32::from_le_bytes(io[at..at + 4].try_into().expect("word"));
-                    let e = lookup_host(&t, *id);
-                    let carried = |on: bool, flag: u32, bit: u32| match on {
-                        true if flags(e) & flag != 0 => bit,
-                        _ => 0,
-                    };
-                    let want = match form {
-                        Lookup::Element => e,
-                        Lookup::Flagged {
-                            alpha,
-                            class,
-                            red_blue,
-                            ycbcr,
-                        } => {
-                            e | carried(alpha, FLAG_OUT_OF_BOUNDS_ALPHA_ONE, HANDLE_ALPHA_ONE)
-                                | carried(red_blue, FLAG_RED_BLUE, HANDLE_RED_BLUE)
-                                | carried(ycbcr, FLAG_YCBCR_WRITES, HANDLE_YCBCR_WRITES)
-                                | match class {
-                                    true => flags(e) & FLAG_TEXEL_CLASS,
-                                    false => 0,
-                                }
-                        }
-                        Lookup::Indexed { .. } => match t.iter().rposition(|(k, _)| k == id) {
-                            Some(i) => e | (i as u32) << HANDLE_ENTRY.trailing_zeros(),
-                            None => NEUTRAL_ELEMENT,
-                        },
-                        Lookup::Entry => {
-                            t.iter().rposition(|(k, _)| k == id).map_or(0, |i| i as u32)
-                        }
-                    };
-                    assert_eq!(got, want, "int64 {int64} {form:?} n {n} id {id:#x}");
-                }
-            }
-        }
+        assert_eq!(Lookup::Flagged.element_mask(), Some(!HANDLE_ALPHA_ONE));
     }
 }

@@ -1,65 +1,27 @@
 //! Emission of the sampling strategies.
 
 use crate::lower::emit::EmitCx;
-use crate::lower::texture::half::TexelOrigin;
-use crate::lower::texture::{
-    half_class, heap_element, held_texel, live_or_zero, resident_access, sparse_spec, tile_map,
-    tiled_word, with_word, ImageRef,
-};
+use crate::lower::texture::{held_texel, sampled_heap_element, with_word, HeapElement};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, Merged};
 use crate::spirv::builder::ops::image::ArmedOffset;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, OperandRule};
-use crate::spirv::ids::{TypeId, Value as SValue};
+use crate::spirv::ids::{GlobalId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ConvOp, DerivOp, GlslOp, ImageOperands, ImageQuery, MemAccess,
+    BinOp, Constant, Contraction, ConvOp, DerivOp, GlslOp, ImageOperands, ImageQuery, MemAccess,
     Type as SType, UnOp,
 };
 
 use crate::air::ir::ValueId;
 use crate::lower::texture::TexelClass;
-use crate::memory::handles::{entry_field, EntryField};
-use crate::metal::sampler::SamplerWord;
+use crate::memory::handles::SamplerField;
+use crate::metal::sampler::{SamplerUse, SamplerWord};
+use crate::pipeline::sym::{CombinedSampler, SamplerRef};
 
 use super::{
-    BiasReach, Binding, CombinedImage, CubeFootprint, Hoist, Lod, MinLevel, Offset, Pixel,
-    PixelPosition, SampleOp, Sampling, Source, Unmapped,
+    BiasReach, CombinedImage, CubeFootprint, Hoist, Lod, MinLevel, Offset, Pixel, PixelPosition,
+    SampleOp, Sampling, Source,
 };
-
-impl Binding {
-    /// The sampled image of the binding, made in the open block (where it must be consumed): the
-    /// combined image sampler, or `OpSampledImage` of the separate texture and sampler.
-    pub fn sampled_image(self, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
-        match self {
-            Binding::Combined(g) => {
-                let ptr = fb.module().global_value(g)?;
-                fb.load(ptr, MemAccess::default())
-            }
-            Binding::Separate { image, sampler } => {
-                let image = fb.module().global_value(image)?;
-                let image = fb.load(image, MemAccess::default())?;
-                let sampler = fb.module().global_value(sampler)?;
-                let sampler = fb.load(sampler, MemAccess::default())?;
-                fb.sampled_image(image, sampler)
-            }
-        }
-    }
-
-    /// The image of the binding: `OpImage` of the combined image sampler, or the separate
-    /// texture.
-    pub fn image(self, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
-        match self {
-            Binding::Combined(_) => {
-                let si = self.sampled_image(fb)?;
-                fb.image(si)
-            }
-            Binding::Separate { image, .. } => {
-                let image = fb.module().global_value(image)?;
-                fb.load(image, MemAccess::default())
-            }
-        }
-    }
-}
 
 /// The lowest exponent [`bias_gradients`] scales by: `2^-150` rounds to zero (or the smallest
 /// denormal), so every scaled component is at most `2^-149` and the level is below 0.
@@ -69,19 +31,6 @@ const BIAS_EXPONENT_MIN: f32 = -150.0;
 /// in `[2^125, 2^126)`, finite, a level of at least 125, past any texture's top level.
 const BIAS_EXPONENT_MAX: f32 = 126.0;
 
-fn f32_ty(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
-    fb.module().ty(SType::Float { width: 32 })
-}
-
-/// A vector of `n` elements of `elem`, or `elem` itself for `n = 1`.
-fn vec(fb: &mut FunctionBuilder<'_>, elem: TypeId, n: u8) -> BResult<TypeId> {
-    if n == 1 {
-        Ok(elem)
-    } else {
-        fb.module().ty(SType::Vector { elem, len: n })
-    }
-}
-
 /// The signed 32-bit constant offset `k` (a scalar or vector).
 pub(super) fn const_offset(fb: &mut FunctionBuilder<'_>, k: &[i32]) -> BResult<SValue> {
     let i32_ = fb.module().ty(SType::Int {
@@ -90,16 +39,13 @@ pub(super) fn const_offset(fb: &mut FunctionBuilder<'_>, k: &[i32]) -> BResult<S
     })?;
     let mut parts = Vec::with_capacity(k.len());
     for x in k {
-        parts.push(fb.module().constant(Constant::Scalar {
-            ty: i32_,
-            bits: ConstBits(u64::from(*x as u32)),
-        })?);
+        parts.push(fb.module().scalar_const(i32_, u64::from(*x as u32))?);
     }
     let c = match parts.as_slice() {
         [one] => *one,
         _ => {
             let n = u8::try_from(parts.len()).unwrap_or(u8::MAX);
-            let ty = vec(fb, i32_, n)?;
+            let ty = fb.vec_of(i32_, n)?;
             fb.module().constant(Constant::Composite {
                 ty,
                 parts: parts.into(),
@@ -126,8 +72,8 @@ fn scale(
             fb.vector_shuffle(size, size, &idx)?
         }
     };
-    let f = f32_ty(fb)?;
-    let ty = vec(fb, f, lanes)?;
+    let f = fb.f32_ty()?;
+    let ty = fb.vec_of(f, lanes)?;
     let fsize = fb.convert(ConvOp::ConvertUToF, plane, ty)?;
     fb.binary(BinOp::FDiv, x, fsize)
 }
@@ -176,7 +122,7 @@ pub fn bias_gradients(
     bias: SValue,
     lanes: u8,
 ) -> BResult<(SValue, SValue)> {
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     let i32_ = fb.module().ty(SType::Int {
         width: 32,
         signed: true,
@@ -199,21 +145,21 @@ pub fn bias_gradients(
     let down = if lanes == 1 {
         down
     } else {
-        let ty = vec(fb, i32_, lanes)?;
+        let ty = fb.vec_of(i32_, lanes)?;
         fb.composite_construct(ty, &vec![down; usize::from(lanes)])?
     };
     let nx = fb.glsl(GlslOp::Ldexp, &[dx, down])?;
     let ny = fb.glsl(GlslOp::Ldexp, &[dy, down])?;
     let ef = fb.convert(ConvOp::ConvertSToF, e, f)?;
     let t = fb.binary(BinOp::FAdd, bias, ef)?;
-    let lo = f32_const(fb, BIAS_EXPONENT_MIN.to_bits())?;
-    let hi = f32_const(fb, BIAS_EXPONENT_MAX.to_bits())?;
+    let lo = fb.f32_value(f32::from_bits(BIAS_EXPONENT_MIN.to_bits()))?;
+    let hi = fb.f32_value(f32::from_bits(BIAS_EXPONENT_MAX.to_bits()))?;
     let t = fb.glsl(GlslOp::FClamp, &[t, lo, hi])?;
     let scale = fb.glsl(GlslOp::Exp2, &[t])?;
     let scale = if lanes == 1 {
         scale
     } else {
-        let ty = vec(fb, f, lanes)?;
+        let ty = fb.vec_of(f, lanes)?;
         fb.composite_construct(ty, &vec![scale; usize::from(lanes)])?
     };
     Ok((
@@ -273,16 +219,10 @@ fn half_rounded_bits(bits: u32) -> u32 {
 /// `1/64` (a product by a power of two, exact), and the clamp into Metal's range; a NaN bias
 /// selects itself.
 pub(super) fn metal_bias(fb: &mut FunctionBuilder<'_>, b: SValue) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
-    let u = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let fc = |fb: &mut FunctionBuilder<'_>, x: f32| f32_const(fb, x.to_bits());
-    let uc = |fb: &mut FunctionBuilder<'_>, x: u32| -> BResult<SValue> {
-        let c = fb.u32_const(x)?;
-        fb.module().const_value(c)
-    };
+    let f = fb.f32_ty()?;
+    let u = fb.uint_ty(32)?;
+    let fc = |fb: &mut FunctionBuilder<'_>, x: f32| fb.f32_value(f32::from_bits(x.to_bits()));
+    let uc = |fb: &mut FunctionBuilder<'_>, x: u32| -> BResult<SValue> { fb.u32_value(x) };
     let (lo, hi) = (fc(fb, -METAL_BIAS_REACH)?, fc(fb, METAL_BIAS_REACH)?);
     let x = fb.glsl(GlslOp::FClamp, &[b, lo, hi])?;
     // The rounding of the bits ([`half_rounded_bits`]).
@@ -369,8 +309,8 @@ fn scaled_axis_gradients(
     size: SValue,
     size_lanes: u8,
 ) -> BResult<(SValue, SValue)> {
-    let f = f32_ty(fb)?;
-    let v2 = vec(fb, f, 2)?;
+    let f = fb.f32_ty()?;
+    let v2 = fb.vec_of(f, 2)?;
     let plane = match size_lanes {
         2 => size,
         _ => fb.vector_shuffle(size, size, &[0, 1])?,
@@ -384,7 +324,7 @@ fn scaled_axis_gradients(
     let shorter_len = fb.glsl(GlslOp::FMin, &[lx, ly])?;
     let longer_len = fb.glsl(GlslOp::FMax, &[lx, ly])?;
     let bool_ = fb.module().ty(SType::Bool)?;
-    let b2 = vec(fb, bool_, 2)?;
+    let b2 = fb.vec_of(bool_, 2)?;
     let pick = fb.composite_construct(b2, &[x_shorter, x_shorter])?;
     let shorter = fb.select(pick, dx, dy)?;
     let longer = fb.select(pick, dy, dx)?;
@@ -394,10 +334,10 @@ fn scaled_axis_gradients(
     // The floor: a sixteenth of the longer, where the scaled shorter falls below it, as the
     // unscaled shorter brought to that length, or, where it vanishes, the longer's perpendicular
     // in texels, `(-l_y · h / w, l_x · w / h) / 16`, whose texel length is the floor too.
-    let sixteenth = f32_const(fb, (1.0f32 / 16.0).to_bits())?;
+    let sixteenth = fb.f32_value(f32::from_bits((1.0f32 / 16.0).to_bits()))?;
     let floor_len = fb.binary(BinOp::FMul, longer_len, sixteenth)?;
     let below = fb.binary(BinOp::FOrdLessThan, reach, floor_len)?;
-    let tiny = f32_const(fb, 2f32.powi(-100).to_bits())?;
+    let tiny = fb.f32_value(f32::from_bits(2f32.powi(-100).to_bits()))?;
     let least = fb.binary(BinOp::FMul, floor_len, tiny)?;
     let vanishes = fb.binary(BinOp::FOrdLessThanEqual, shorter_len, least)?;
     let lift = fb.binary(BinOp::FDiv, floor_len, shorter_len)?;
@@ -421,9 +361,9 @@ fn scaled_axis_gradients(
     let shorter = fb.select(below, lifted, scaled)?;
     // The longer's raise: `max(1, shorter · 2^B / longer)`, 1 for a zero pair.
     let ratio = fb.binary(BinOp::FDiv, reach, longer_len)?;
-    let one = f32_const(fb, 1f32.to_bits())?;
+    let one = fb.f32_value(f32::from_bits(1f32.to_bits()))?;
     let raise = fb.glsl(GlslOp::FMax, &[ratio, one])?;
-    let zero = f32_const(fb, 0)?;
+    let zero = fb.f32_value(f32::from_bits(0))?;
     let some = fb.binary(BinOp::FOrdGreaterThan, longer_len, zero)?;
     let raise = fb.select(some, raise, one)?;
     let longer = fb.binary(BinOp::VectorTimesScalar, longer, raise)?;
@@ -453,39 +393,22 @@ fn scaled_axis_gradients(
 ///
 /// - [`CubeFootprint::Length`] (an isotropic sampler): each gradient's two tangent components
 ///   combined by Metal's length, `max(M + 3m/16, 49M/64 + 21m/32)` of the larger and smaller
-///   magnitude (the anisotropic emulation's, measured on 2D textures), on the tangent `(a + 2) mod
-///   3` alone. Vulkan's rule ("Cube Map Derivative Transformation") reads a gradient whose normal
+///   magnitude (Metal's gradient length, measured on 2D textures; [`metal_length`]), on the
+///   tangent `(a + 2) mod 3` alone. Vulkan's rule ("Cube Map Derivative Transformation") reads a gradient whose normal
 ///   component is zero as `∂s_c / (2 |m_a|)` and `∂t_c / (2 |m_a|)`, so the device reads Metal's
 ///   length whatever its approximation of a vector's (one component is nonzero); its level is its
 ///   own logarithm of it, where Metal's piecewise-linear one minifies only past a footprint of
-///   `1 + 3/2048` (`PrecisionNote::CubeGradientFootprint`). Every known route reads the one
-///   component alike, so a route not measured takes it too (but for a `y` face through
-///   [`CubeFootprint::Projected`]'s fixup, which reads it on both tangents).
+///   `1 + 3/2048` (`PrecisionNote::CubeGradientFootprint`).
 /// - [`CubeFootprint::Face`] (an anisotropic sampler): each gradient with its normal component
 ///   zeroed and Metal's mirroring applied, `(0, ρ g_y, g_z)` and `(0, g_y, ρ g_z)` on an `x` face,
 ///   `(g_x, 0, ρ g_z)` and `(ρ g_x, 0, g_z)` on a `y` face, `(g_x, ρ g_y, 0)` and `(ρ g_x, g_y, 0)`
 ///   on a `z` face (`dPdx`'s and `dPdy`'s), from which Vulkan's rule reads Metal's face gradients;
 ///   the device filters that ellipse by its own anisotropic rule.
-/// - [`CubeFootprint::Projected`] (MoltenVK's graphics route under macOS 27,
-///   `CubeGradientRoute::AppleProjected`): SPIRV-Cross's `spvGradientCube` (MoltenVK 1.4.1's
-///   `adec7acb`) projects each gradient onto the face and writes the two values where Apple's
-///   earlier reading took them: `(d_y, d_y, d_z)` on an `x` face, `(d_x, d_z, d_x)` on a `y` face
-///   and `(d_x, d_y, d_x)` on a `z` face. Metal under macOS 27 reads the tangents of those, so on
-///   an `x` or `z` face the gradient with its normal component zeroed reaches Metal as its own
-///   (the probe: every lane of every sampler equal), and is handed so. On a `y` face Metal reads
-///   `d_x` on both tangents, the `z` tangent lost: the function hands `(64/91 L, 0, 0)`, `L`
-///   Metal's length of `(g_x, g_z)`, whose length on both tangents is `L` again, so an isotropic
-///   sample keeps Metal's footprint up to that division's rounding (the probe: all 6,144 lanes of
-///   each of three isotropic samplers equal, every face); an anisotropic one's ellipse lies on the
-///   diagonal, 922 to 932 of a `y` face's 1,024 lanes differing
-///   (`PrecisionNote::CubeGradientFootprint`).
-/// - [`CubeFootprint::Metal`]: the gradients as the call states them, for a driver that hands them
-///   to Metal's own `gradientcube` unchanged (`CubeGradientRoute::Metal`): exact, no note.
 ///
-/// The major axis is `z` over `y` over `x` at equal magnitudes, which on a direction whose ties are
-/// broken as Metal breaks them (`face::metal_ties`) is Metal's, there being none left. A footprint
-/// its sampler's word chooses (`CubeFootprint::Word`) is [`word_footprint`]'s; it has no form of
-/// its own here.
+/// The major axis is `z` over `y` over `x` at equal magnitudes, Vulkan's recommended order (Metal
+/// takes `x` over `y` over `z`): at a tie the device's face is its own, and the footprint is taken
+/// on the face Vulkan recommends (`PrecisionNote::DeviceSampling`). A footprint its sampler's word
+/// chooses (`CubeFootprint::Word`) is [`word_footprint`]'s; it has no form of its own here.
 pub(super) fn cube_footprint(
     fb: &mut FunctionBuilder<'_>,
     p: SValue,
@@ -493,14 +416,12 @@ pub(super) fn cube_footprint(
     form: CubeFootprint,
 ) -> BResult<(SValue, SValue)> {
     match form {
-        CubeFootprint::Metal => Ok(grads),
         CubeFootprint::Word => Err(BuildError::Operand {
             op: crate::spv::Op::Select,
             rule: OperandRule::Arity,
         }),
         CubeFootprint::Face => face_gradients(fb, p, grads),
-        CubeFootprint::Length => tangent_length(fb, p, grads, false),
-        CubeFootprint::Projected => tangent_length(fb, p, grads, true),
+        CubeFootprint::Length => tangent_length(fb, p, grads),
     }
 }
 
@@ -543,10 +464,10 @@ fn face_gradients(
     p: SValue,
     (dx, dy): (SValue, SValue),
 ) -> BResult<(SValue, SValue)> {
-    let f = f32_ty(fb)?;
-    let triple = vec(fb, f, 3)?;
+    let f = fb.f32_ty()?;
+    let triple = fb.vec_of(f, 3)?;
     let m = Major::of(fb, p)?;
-    let zero = f32_const(fb, 0)?;
+    let zero = fb.f32_value(f32::from_bits(0))?;
     // `ρ` is -1 where `m_a` is negative on an `x` or `y` face, positive on a `z` face.
     let [px, py, pz] = components(fb, p)?;
     let pa = fb.select(m.y, py, px)?;
@@ -576,35 +497,23 @@ fn face_gradients(
 }
 
 /// [`CubeFootprint::Length`]: each gradient's two tangent components' Metal length on the
-/// tangent `(a + 2) mod 3`; or, `projected` ([`CubeFootprint::Projected`]), an `x` or `z` face's
-/// gradient without its normal component and a `y` face's length times `64/91` on `x`.
+/// tangent `(a + 2) mod 3`.
 fn tangent_length(
     fb: &mut FunctionBuilder<'_>,
     p: SValue,
     (dx, dy): (SValue, SValue),
-    projected: bool,
 ) -> BResult<(SValue, SValue)> {
-    let f = f32_ty(fb)?;
-    let triple = vec(fb, f, 3)?;
+    let f = fb.f32_ty()?;
+    let triple = fb.vec_of(f, 3)?;
     let m = Major::of(fb, p)?;
-    let zero = f32_const(fb, 0)?;
-    // Metal's length of a pair of equal components `c` is `91/64 c`.
-    let diagonal = f32_const(fb, (64.0f32 / 91.0).to_bits())?;
+    let zero = fb.f32_value(f32::from_bits(0))?;
     let one = |fb: &mut FunctionBuilder<'_>, g: SValue| -> BResult<SValue> {
         let [gx, gy, gz] = components(fb, g)?;
         // The face's two tangents: `y` and `z` on an `x` face, `x` and `z` on a `y` face, `x`
         // and `y` on a `z` face.
         let first = fb.select(m.y_or_z, gx, gy)?;
         let second = fb.select(m.z, gy, gz)?;
-        let length = super::anisotropic::metal_length(fb, first, second)?;
-        if projected {
-            let on_y_face = fb.binary(BinOp::FMul, length, diagonal)?;
-            let on_x = fb.select(m.y, on_y_face, gx)?;
-            let on_x = fb.select(m.y_or_z, on_x, zero)?;
-            let on_y = fb.select(m.y, zero, gy)?;
-            let on_z = fb.select(m.y_or_z, zero, gz)?;
-            return fb.composite_construct(triple, &[on_x, on_y, on_z]);
-        }
+        let length = metal_length(fb, first, second)?;
         // The tangent `(a + 2) mod 3`: `z` for an `x` face, `x` for a `y` face, `y` for a `z`
         // face.
         let on_x = fb.select(m.y, length, zero)?;
@@ -640,10 +549,8 @@ pub(super) fn by_anisotropy(
     (ax, ay): (SValue, SValue),
     (ix, iy): (SValue, SValue),
 ) -> BResult<(SValue, SValue)> {
-    let bit = fb.u32_const(SamplerWord::ANISOTROPIC)?;
-    let bit = fb.module().const_value(bit)?;
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
+    let bit = fb.u32_value(SamplerWord::ANISOTROPIC)?;
+    let zero = fb.u32_value(0)?;
     let have = fb.binary(BinOp::BitwiseAnd, word, bit)?;
     let anisotropic = fb.binary(BinOp::INotEqual, have, zero)?;
     Ok((
@@ -652,81 +559,96 @@ pub(super) fn by_anisotropy(
     ))
 }
 
-/// The sampled image of `source`, its image facts, and for a heap element whether its handle is
-/// live (not the null element): a combined binding's, or a heap element's image (`NonUniform`) with
-/// its heap sampler.
+/// The sampled image of `source` and its image facts: a combined binding's, or a heap element's
+/// image (`NonUniform`) with its heap sampler.
 pub(super) fn sampled_image(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     source: Source,
-) -> BResult<(SValue, CombinedImage, Option<SValue>)> {
+) -> BResult<(SValue, CombinedImage)> {
+    let (parts, image) = sampled_parts(cx, fb, source, false)?;
+    Ok((fb.sampled_image(parts.img, parts.sampler)?, image))
+}
+
+/// The image and the sampler a sampling of a source reads ([`sampled_parts`]).
+#[derive(Clone, Copy)]
+pub(super) struct Parts {
+    pub(super) img: SValue,
+    pub(super) sampler: SValue,
+}
+
+/// The parts of a sampling of heap element `element` through `sampler`, and its image facts.
+fn of_element(element: &HeapElement, sampler: SValue) -> (Parts, CombinedImage) {
+    let parts = Parts {
+        img: element.img,
+        sampler,
+    };
+    let image = CombinedImage {
+        plane: super::plane_of(element.decl.dim),
+        arrayed: element.decl.arrayed,
+        texel: element.decl.texel,
+    };
+    (parts, image)
+}
+
+/// [`sampled_image`]'s image and sampler, before `OpSampledImage` joins them, and its image facts.
+/// Where `padded`, a handle that names a padded plane
+/// reads the null element (`texture::sampled_heap_element`).
+pub(super) fn sampled_parts(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    source: Source,
+    padded: bool,
+) -> BResult<(Parts, CombinedImage)> {
     match source {
         Source::Combined(key) => {
-            let Some(&(binding, image)) = cx.decl.families.sampler.combined.get(&key) else {
-                return Err(cx.fail(format!("combined binding {key:?} is not declared")));
-            };
-            Ok((binding.sampled_image(fb)?, image, None))
+            let (img, i) = identity_image(cx, fb, key)?;
+            let sampler = identity_sampler(cx, fb, key.sampler, i.use_)?;
+            Ok((Parts { img, sampler }, i.combined()))
         }
+        // The slot's image, through the element of the sampler handle's table entry.
+        Source::SlotSampler { key, sampler } => {
+            let i = slot_sampling(cx, key.texture, key.compare)?;
+            let g = sampler_array(cx, i.use_)?;
+            let img = slot_image(cx, fb, key.texture, i.class)?;
+            let sampler = heap_sampler(cx, fb, sampler, g)?;
+            Ok((Parts { img, sampler }, i.combined()))
+        }
+        // The heap element through the slot's or constexpr sampler's element of the set-1 sampler
+        // array of the use, as a texture slot's sampling reads it.
         Source::Heap { handle, key } => {
-            let Some(g) = cx.decl.families.sampler.heap.get(&key).copied() else {
-                return Err(cx.fail(format!("heap sampler {key:?} is not declared")));
-            };
-            let element = heap_element(cx, fb, (key.group, !key.compare), handle)?;
-            let ptr = fb.module().global_value(g)?;
-            let sampler = fb.load(ptr, MemAccess::default())?;
-            let si = fb.sampled_image(element.img, sampler)?;
-            let image = CombinedImage {
-                plane: super::plane_of(element.decl.dim),
-                arrayed: element.decl.arrayed,
-                texel: element.decl.texel,
-            };
-            Ok((si, image, Some(element.live)))
+            let use_ = heap_use(cx, key.group, key.compare)?;
+            let element = sampled_heap_element(cx, fb, (key.group, handle), padded)?;
+            let sampler = identity_sampler(cx, fb, key.sampler, use_)?;
+            Ok(of_element(&element, sampler))
         }
         Source::HeapSampler {
             handle,
             sampler,
             key,
         } => {
-            let Some(g) = cx.decl.families.sampler.heap_samplers.get(&key).copied() else {
-                return Err(cx.fail(format!("argument sampler array {key:?} is not declared")));
-            };
-            let element = heap_element(cx, fb, (key.group, !key.compare), handle)?;
-            // The element of the sampler handle's table entry; a missed or null handle is the null
-            // entry's element 0, the neutral sampler.
-            let index = heap_sampler_field(cx, fb, sampler, EntryField::Element)?;
-            let base = fb.module().global_value(g)?;
-            let p = fb.access_chain_non_uniform(base, index)?;
-            let sampler = fb.load(p, MemAccess::default())?;
-            let si = fb.sampled_image(element.img, sampler)?;
-            let image = CombinedImage {
-                plane: super::plane_of(element.decl.dim),
-                arrayed: element.decl.arrayed,
-                texel: element.decl.texel,
-            };
-            Ok((si, image, Some(element.live)))
+            let use_ = heap_use(cx, key.group, key.compare)?;
+            let g = sampler_array(cx, use_)?;
+            let element = sampled_heap_element(cx, fb, (key.group, handle), padded)?;
+            let sampler = heap_sampler(cx, fb, sampler, g)?;
+            Ok(of_element(&element, sampler))
         }
+        // The heap element through the set-1 sampler array's element at the pushed index of the
+        // candidate the handle names.
         Source::HeapArray {
             handle,
             sampler,
             key,
+            ..
         } => {
-            let Some(g) = cx.decl.families.sampler.heap_arrays.get(&key).copied() else {
-                return Err(cx.fail(format!("constexpr sampler array {key:?} is not declared")));
-            };
-            let element = heap_element(cx, fb, (key.group, !key.compare), handle)?;
-            // The element the sampler handle names (element 0 where it names none, whose result
-            // `sampling_value` makes zero), which may differ between invocations.
-            let (index, _) = array_element(cx, fb, sampler, key)?;
+            let use_ = heap_use(cx, key.group, key.compare)?;
+            let g = sampler_array(cx, use_)?;
+            let element = sampled_heap_element(cx, fb, (key.group, handle), padded)?;
+            let index = identity_element(cx, fb, sampler, key, use_)?;
             let base = fb.module().global_value(g)?;
             let p = fb.access_chain_non_uniform(base, index)?;
             let sampler = fb.load(p, MemAccess::default())?;
-            let si = fb.sampled_image(element.img, sampler)?;
-            let image = CombinedImage {
-                plane: super::plane_of(element.decl.dim),
-                arrayed: element.decl.arrayed,
-                texel: element.decl.texel,
-            };
-            Ok((si, image, Some(element.live)))
+            Ok(of_element(&element, sampler))
         }
     }
 }
@@ -749,100 +671,63 @@ pub(super) fn array_element(
     let (first, len) = (array.first, array.samplers.len());
     let len = u32::try_from(len).map_err(|_| cx.fail("a constexpr sampler array past u32"))?;
     let h = cx.operand(fb, sampler)?;
-    let first = fb.u32_const(first)?;
-    let first = fb.module().const_value(first)?;
+    let first = fb.u32_value(first)?;
     let i = fb.binary(BinOp::ISub, h, first)?;
-    let len = fb.u32_const(len)?;
-    let len = fb.module().const_value(len)?;
+    let len = fb.u32_value(len)?;
     let named = fb.binary(BinOp::ULessThan, i, len)?;
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
+    let zero = fb.u32_value(0)?;
     Ok((fb.select(named, i, zero)?, named))
 }
 
-/// The word (`metal::sampler::SamplerWord`) of the constexpr sampler at the element of sampling
-/// `s`'s constexpr sampler array its sampler handle names (`Source::HeapArray`):
-/// `ConstexprArray::words` selected at run time, element 0's where the handle names none (whose
-/// result the sampling makes zero).
-pub(super) fn array_word(
+/// Under the identity domains, the index in the set-1 sampler array of `use_` of the candidate of
+/// constexpr sampler array `key` that sampler handle `sampler` names: that candidate's pushed index
+/// (`PushField::ConstexprSampler`), selected among the candidates' at run time, the first's where
+/// the handle names none (whose result `sampling_value` makes zero).
+fn identity_element(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
-    s: &Sampling,
+    sampler: ValueId,
+    key: super::HeapArrayKey,
+    use_: SamplerUse,
 ) -> BResult<SValue> {
-    let Source::HeapArray { sampler, key, .. } = s.source else {
-        return Err(cx.fail("a sampler array's word outside a sampler array"));
-    };
-    let words = usize::try_from(key.array)
+    let samplers = usize::try_from(key.array)
         .ok()
         .and_then(|a| cx.plan.families.sampler.arrays.get(a))
-        .map(|a| a.words.clone());
-    let Some(words) = words else {
+        .map(|a| a.samplers.clone());
+    let Some(samplers) = samplers else {
         return Err(cx.fail(format!("constexpr sampler array {key:?} is not planned")));
     };
     let (element, _) = array_element(cx, fb, sampler, key)?;
-    let mut word = None;
-    for (k, w) in (0u32..).zip(words) {
-        let w = fb.u32_const(w)?;
-        let w = fb.module().const_value(w)?;
-        word = Some(match word {
-            None => w,
+    let mut index = None;
+    for (k, words) in (0u32..).zip(samplers) {
+        let c = CombinedSampler::new(
+            SamplerRef::Constexpr(words),
+            use_.compare,
+            use_.integer_texture,
+        );
+        let pushed = cx.push_field(fb, crate::pipeline::sym::PushField::ConstexprSampler(c))?;
+        index = Some(match index {
+            None => pushed,
             Some(v) => {
-                let k = fb.u32_const(k)?;
-                let k = fb.module().const_value(k)?;
+                let k = fb.u32_value(k)?;
                 let is = fb.binary(BinOp::IEqual, element, k)?;
-                fb.select(is, w, v)?
+                fb.select(is, pushed, v)?
             }
         });
     }
-    word.ok_or_else(|| cx.fail("a sampler array without samplers"))
-}
-
-/// Where a sampling operation observes its residency on a slot with a sparse arm: the slot's
-/// `SparseTexture` specialization, and the combined binding, whose sampled image each arm makes (a
-/// sampled image is consumed in the block that makes it).
-fn sparse_arm(cx: &mut EmitCx<'_>, s: &Sampling) -> BResult<Option<(SValue, Binding)>> {
-    let Source::Combined(key) = s.source else {
-        return Ok(None);
-    };
-    let Some(spec) = sparse_spec(cx, key.texture, s.residency) else {
-        return Ok(None);
-    };
-    let Some(&(binding, _)) = cx.decl.families.sampler.combined.get(&key) else {
-        return Err(cx.fail(format!("combined binding {key:?} is not declared")));
-    };
-    Ok(Some((spec, binding)))
+    index.ok_or_else(|| cx.fail("a sampler array without samplers"))
 }
 
 /// The value of sampling strategy `s` in the open block; `grads` are the gradients of a rule-2
 /// sample (`Lod::Hoisted`), computed by its switch-at-use. A heap element's sample is zero for the
-/// null element. An operation through an argument buffer's sampler then tests the sampler's word
-/// for a cubic filter where the stage marks it ([`cubic_reach`]).
+/// null element.
 pub fn sampling_value(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     s: &Sampling,
     grads: Option<(SValue, SValue)>,
 ) -> BResult<SValue> {
-    let value = match s.swizzle {
-        true => swizzled_value(cx, fb, s, grads)?,
-        false => sampled_value(cx, fb, s, grads)?,
-    };
-    // A texture the heap holds by its raw texels alone: Metal's sample or gather of it, after
-    // the device's access, which stays where it was.
-    let value = match &s.heap_raw {
-        Some(raw) => super::heap_raw::emit(cx, fb, s, raw, value)?,
-        None => value,
-    };
-    // A texture of another class: its own result's words handed back as declared.
-    let value = match &s.declared {
-        Some(d) => declared_value(cx, fb, s, d, value)?,
-        None => value,
-    };
-    if let Source::HeapSampler { sampler, .. } = s.source {
-        if cx.plan.families.sampler.cubic_reach {
-            cubic_reach(cx, fb, sampler)?;
-        }
-    }
+    let value = sampled_value(cx, fb, s, grads)?;
     // A sampler handle outside a constexpr sampler array: zero, as the switch's null arm.
     if let Source::HeapArray { sampler, key, .. } = s.source {
         let (_, named) = array_element(cx, fb, sampler, key)?;
@@ -854,224 +739,70 @@ pub fn sampling_value(
     Ok(value)
 }
 
-/// [`sampled_value`] of sampling `s` of a packed normalized slot of
-/// `LoweringInputs::swizzled_storage` ([`Sampling::swizzle`]), whose view takes no swizzle: the
-/// unswizzled texture's held texel, which its class converts, swizzled by the slot's
-/// `TextureSwizzle` specialization as plain Metal swizzles a sampled texture's texels; a gather
-/// of a component made of the unswizzled texture's gathers of each component, the one the
-/// swizzle names taken (0 or 1 at every tap for its `Zero` or `One`); then the lanes Metal reads
-/// as constants, which the slot's `ConstantLanes` specialization states through the swizzle
-/// ([`held_constants`], which the unswizzled accesses skip). A gather's status word is its
-/// red gather's: each of the four reads the same texels.
-fn swizzled_value(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    s: &Sampling,
-    grads: Option<(SValue, SValue)>,
-) -> BResult<SValue> {
-    let Source::Combined(key) = s.source else {
-        return Err(cx.fail("a swizzled sampling of a heap element"));
-    };
-    let Some(word) = cx.decl.families.texture.swizzle.get(&key.texture).copied() else {
-        return Err(cx.fail(format!(
-            "texture slot {} has no swizzle constant",
-            key.texture
-        )));
-    };
-    let (texel, status, gathered) = match &s.op {
-        SampleOp::Gather {
-            component,
-            dref,
-            offset,
-        } => {
-            let mut texels = Vec::with_capacity(4);
-            let mut status = None;
-            for c in 0..4u32 {
-                let mut g = s.clone();
-                g.op = SampleOp::Gather {
-                    component: c,
-                    dref: *dref,
-                    offset: offset.clone(),
-                };
-                let value = sampled_value(cx, fb, &g, grads)?;
-                let (x, w) = texel_and_word(cx, fb, &g, value)?;
-                texels.push(x);
-                if c == 0 {
-                    status = w;
-                }
-            }
-            let Ok(taps) = <[SValue; 4]>::try_from(texels) else {
-                return Err(cx.fail("a swizzled gather without four components"));
-            };
-            let x = crate::lower::texture::swizzled_gather(cx, fb, taps, word, *component)?;
-            (x, status, Some(*component))
-        }
-        _ => {
-            let value = sampled_value(cx, fb, s, grads)?;
-            let (x, w) = texel_and_word(cx, fb, s, value)?;
-            (
-                crate::lower::texture::swizzled_held(cx, fb, x, word)?,
-                w,
-                None,
-            )
-        }
-    };
-    let texel = match s.unmapped {
-        Unmapped::Device => texel,
-        Unmapped::Constants | Unmapped::Named => {
-            crate::lower::texture::constant_lanes(cx, fb, key.texture, texel, gathered)?
-        }
-    };
-    with_word(cx, fb, &s.result, texel, status)
-}
-
-/// The held texel of `value`, a sampling's `{T, i8}` or `T` result ([`Sampling::result`]), and
-/// its status word where it has one.
-fn texel_and_word(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    s: &Sampling,
-    value: SValue,
-) -> BResult<(SValue, Option<SValue>)> {
-    let Some(ty) = crate::lower::arith::spirv_type(fb.module(), &s.result)? else {
-        return Err(cx.fail("a sampling result without a lowered type"));
-    };
-    match matches!(fb.module().types().get(ty)?, SType::Struct { .. }) {
-        true => Ok((
-            fb.composite_extract(value, &[0])?,
-            Some(fb.composite_extract(value, &[1])?),
-        )),
-        false => Ok((value, None)),
-    }
-}
-
-/// Sampling `s`'s value `value` of its texture's own class (`Sampling::result`, a `{T, i8}` or
-/// `T` of the native texel `Sampling::texel`) as its declared result `d`: the texel's words
-/// handed back as the declared type (`texture::reinterpret`), the status word kept.
-fn declared_value(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    s: &Sampling,
-    d: &super::DeclaredResult,
-    value: SValue,
-) -> BResult<SValue> {
-    let Some(native) = s.texel else {
-        return Err(cx.fail("a declared sampling result without its texel"));
-    };
-    let Some(ty) = crate::lower::arith::spirv_type(fb.module(), &s.result)? else {
-        return Err(cx.fail("a sampling result without a lowered type"));
-    };
-    let (x, word) = match matches!(fb.module().types().get(ty)?, SType::Struct { .. }) {
-        true => (
-            fb.composite_extract(value, &[0])?,
-            Some(fb.composite_extract(value, &[1])?),
-        ),
-        false => (value, None),
-    };
-    let x = crate::lower::texture::reinterpret(fb, native, d.conv, x)?;
-    with_word(cx, fb, &d.result, x, word)
-}
-
-/// Where the argument buffer's sampler of handle `sampler` is cubic (its table entry's word holds
-/// `SamplerWord::CUBIC`), set `StatusBits::CUBIC_ARGUMENT_SAMPLER` in the command buffer's
-/// `ExecutionStatus` word (`RuntimeFact::CubicArgumentSampler`): the operation sampled through
-/// the Vulkan sampler's nearest placeholder, not Metal's bicubic filter, so its command buffer
-/// fails. The mark is on that path only: the operation itself, implicit derivatives and all, ran
-/// before the test, outside the selection. An operation through the same handle after an earlier
-/// one of its block runs no test of its own: wherever it runs, that test ran on the same sampler
-/// (16 samples of one handle in a block test once).
-fn cubic_reach<'c>(
+/// [`sampling_value`] of a sampling `s`, before a constexpr sampler array's null select.
+pub(super) fn sampled_value<'c>(
     cx: &mut EmitCx<'c>,
     fb: &mut FunctionBuilder<'_>,
-    sampler: ValueId,
-) -> BResult<()> {
-    if cx.cubic_test_dominates(fb, sampler) {
-        return Ok(());
-    }
-    // `CUBIC` is the word's highest bit (`SamplerWord::FIELDS`).
-    let word = heap_sampler_field(cx, fb, sampler, EntryField::Flags)?;
-    let bit = fb.u32_const(SamplerWord::CUBIC)?;
-    let bit = fb.module().const_value(bit)?;
-    let cubic = fb.binary(BinOp::UGreaterThanEqual, word, bit)?;
-    let mark: ArmFn<'_, EmitCx<'c>> = Box::new(|fb, cx| {
-        crate::lower::access::absent::mark_bits(
-            cx,
-            fb,
-            crate::bind::status::StatusBits::CUBIC_ARGUMENT_SAMPLER,
-        )?;
-        Ok(ArmEnd::FallThrough(Vec::new()))
+    s: &Sampling,
+    grads: Option<(SValue, SValue)>,
+) -> BResult<SValue> {
+    let (Some(_), Some((group, handle))) = (s.padded, s.source.heap_element()) else {
+        return sampled_native(cx, fb, s, grads);
+    };
+    let h = cx.operand(fb, handle)?;
+    let slopes = super::extended::padded_slopes(cx, fb, s, grads)?;
+    // The device's sample keeps its place, so an implicit level's derivatives stay in the
+    // fragment's uniform control flow: of the null element where the handle names a plane, whose
+    // value the plane's own replaces.
+    let native = sampled_native(cx, fb, s, grads)?;
+    let test = crate::lower::texture::padded_mark(fb, h)?;
+    let plane: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+        let v = super::extended::padded_sample(cx, fb, s, (group, h), slopes)?;
+        Ok(ArmEnd::FallThrough(vec![v]))
     });
-    fb.if_(cx, cubic, mark, None)?;
-    cx.cubic_tested(fb, sampler, word);
-    Ok(())
+    let other: ArmFn<'_, EmitCx<'c>> = Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![native])));
+    let Merged(merged) = fb.if_(cx, test, plane, Some(other))?;
+    match merged[..] {
+        [v] => Ok(v),
+        _ => Err(cx.fail("a padded plane's sample without its merged value")),
+    }
 }
 
-/// [`sampling_value`] before an argument buffer's sampler's cubic test.
-pub(super) fn sampled_value(
+/// [`sampled_value`] of a sampling `s` as the device samples its image: of the null element where
+/// `s` may reach a padded plane and its handle names one.
+fn sampled_native(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     s: &Sampling,
     grads: Option<(SValue, SValue)>,
 ) -> BResult<SValue> {
-    // Metal's anisotropic filter emulated by the device's samples at explicit levels; a runtime
-    // sampler's where its word states anisotropy, the rest of this path elsewhere.
-    if let Some(a) = s.anisotropic.as_ref() {
-        return super::anisotropic::sample(cx, fb, s, a, grads);
-    }
-    let (si, image, live) = sampled_image(cx, fb, s.source)?;
+    let (parts, image) = sampled_parts(cx, fb, s.source, s.padded.is_some())?;
+    let si = fb.sampled_image(parts.img, parts.sampler)?;
     if let SampleOp::QueryLevel { min } = &s.op {
-        let x = query_level(cx, fb, si, *min)?;
-        return live_or_zero(fb, live, x);
+        return query_level(cx, fb, si, *min);
     }
-    let arm = sparse_arm(cx, s)?;
-    // A tile map answers a pixel sampler's fetch and a sample or gather with Metal's footprint:
-    // selection gives a slot whose observed samples or gathers it does not answer no tile-map arm.
-    let tiled = match s.source {
-        Source::Combined(key) => tile_map(cx, key.texture),
-        Source::Heap { .. } | Source::HeapSampler { .. } | Source::HeapArray { .. } => None,
-    };
-    let fetched = matches!(s.op, SampleOp::PixelFetch { .. });
-    if arm.is_some() && tiled.is_some() && !fetched && s.footprint.is_none() {
-        return Err(cx.fail("a filtered sample's residency on a slot with a tile map"));
-    }
-    // Metal's footprint: the device's plain sample or gather, and the word of exactly the texels
-    // Metal counts, through the slot's sparse arm or tile map.
-    let exact = match (arm, s.footprint, tiled) {
-        (Some((spec, binding)), Some(fp), Some(map)) => Some((spec, binding, fp, map)),
-        (Some(_), Some(_), None) => {
-            return Err(cx.fail("Metal's footprint on a slot without a tile map"))
-        }
-        _ => None,
-    };
-    let arm = if exact.is_some() { None } else { arm };
     if let SampleOp::PixelFetch { offset } = &s.op {
-        let (x, word) = pixel_fetch(cx, fb, s, si, image, offset.as_ref(), arm)?;
-        let x = unmapped_value(cx, fb, s, x, word)?;
-        let x = live_or_zero(fb, live, x)?;
-        return texel_value(cx, fb, s, image, (x, TexelOrigin::Image), word);
+        let (x, at) = pixel_fetch(cx, fb, s, si, image, offset.as_ref())?;
+        // A 4:2:2 texture's decoded texel where the stage decodes one (`super::chroma`).
+        let x = super::chroma::sampled(cx, fb, s, image, x)?;
+        // A texture held as its planes: the texel converted from both (`super::planes`).
+        let x = super::planes::fetched(cx, fb, s, image, at, x)?;
+        return texel_value(cx, fb, s, image, x);
     }
     if let SampleOp::Bicubic(b) = &s.op {
-        // No sparse form: the slot takes no sparse arm, and the word is 0. The routines return the
-        // held texel, a `half` result already rounded.
+        // The routines return the held texel, a `half` result already rounded; the word is 0.
         let x = super::bicubic::emit(cx, fb, s, si, image, b)?;
-        let x = live_or_zero(fb, live, x)?;
-        return with_word(cx, fb, &s.result, x, None);
+        let x = super::chroma::sampled(cx, fb, s, image, x)?;
+        return with_word(cx, fb, &s.result, x);
     }
     let (mut coord, mut grad) = plane_and_gradients(cx, fb, s, grads)?;
-    // Pixel coordinates: the plane coordinate (or its texel's centre) moved by its offset to the
-    // device's unnormalized sampler; or the plane coordinate (or its texel's centre) and any
-    // gradient over the level-0 size, always or behind the runtime sampler's word.
-    if s.position == PixelPosition::UnnormalizedTexel {
-        let centre = placed(fb, coord, s.lanes, Centre::Texel)?;
-        coord = offset_texels(cx, fb, s, centre)?;
-    } else if s.position == PixelPosition::Unnormalized {
-        coord = offset_texels(cx, fb, s, coord)?;
+    // Pixel coordinates: the plane coordinate (or its texel's centre) and any gradient over the
+    // level-0 size, always or behind the runtime sampler's word. A texture slot's through a
+    // runtime sampler slot, times the pair's factor, made once.
+    if let (Pixel::Spec(n), Source::Combined(key)) = (s.pixel, s.source) {
+        (coord, grad) = pair_scaled(cx, fb, s, (key, n), image, (coord, grad))?;
     } else if let Some(spec) = pixel_coordinates(cx, fb, s)? {
-        let img = fb.image(si)?;
-        let zero = fb.u32_const(0)?;
-        let zero = fb.module().const_value(zero)?;
-        let size = fb.query(ImageQuery::SizeLod(zero), img)?;
-        let size_lanes = image.plane + u8::from(image.arrayed);
+        let (size, size_lanes) = base_size(cx, fb, s, si, image)?;
         let position = centre(cx, fb, s, image)?;
         (coord, grad) = scaled(
             fb,
@@ -1083,41 +814,19 @@ pub(super) fn sampled_value(
         )?;
     }
     // The plane coordinate as the sample reads it (pixel coordinates scaled), whose derivatives a
-    // bias past the device's limit scales, and from which Metal's footprint of an observed access
-    // follows.
+    // bias past the device's limit scales.
     let plane = coord;
-    let (coord, layer) = layered(cx, fb, s, coord)?;
-    // The access, from the sampled image `si`; under a sparse arm each arm loads its own.
-    // The access, from the sampled image `si` (loaded in the open block); under a sparse arm each
-    // arm loads its own.
-    let observe = |cx: &mut EmitCx<'_>,
-                   fb: &mut FunctionBuilder<'_>,
-                   si: SValue,
-                   access: &dyn Fn(&mut FunctionBuilder<'_>, SValue, bool) -> BResult<SValue>|
-     -> BResult<(SValue, Option<SValue>)> {
-        match arm {
-            Some((spec, binding)) => {
-                let (x, word) = resident_access(cx, fb, spec, |fb, sparse| {
-                    let si = binding.sampled_image(fb)?;
-                    access(fb, si, sparse)
-                })?;
-                Ok((x, Some(word)))
-            }
-            None => Ok((access(fb, si, false)?, None)),
-        }
-    };
-    let (texel, word) = match &s.op {
+    let (coord, _) = layered(cx, fb, s, coord)?;
+    // A sample's or gather's coordinate and operands, which a texture held as its planes samples
+    // its chroma plane with or gathers its texels at (`super::planes`).
+    let mut sampled = None;
+    let texel = match &s.op {
         SampleOp::Sample {
             lod,
             dref,
             min_lod,
             offset,
         } => {
-            // The device's unnormalized sampler takes no offset operand: the coordinate holds it.
-            let offset = match s.position.unnormalized() {
-                true => &None,
-                false => offset,
-            };
             let (ops, dref, beyond) = sample_operands(
                 cx,
                 fb,
@@ -1125,53 +834,34 @@ pub(super) fn sampled_value(
                 (plane, grad, true),
                 (lod, *min_lod, offset, *dref),
             )?;
-            let (x, word) = observe(cx, fb, si, &sample_access(coord, dref, ops))?;
-            // Past the device's limit the sample with the scaled derivatives replaces the
-            // implicit one; the implicit sample stays where it was, unconditional.
-            let (x, word) = match beyond {
-                None => (x, word),
-                Some((test, grads)) => {
-                    let mut grad_ops = ops;
-                    grad_ops.bias = None;
-                    grad_ops.grad = Some(grads);
-                    let kept: Vec<SValue> = std::iter::once(x).chain(word).collect();
-                    let past: ArmFn<'_, EmitCx<'_>> = Box::new(|fb, cx| {
-                        // A sampled image is consumed in the block that makes it.
-                        let (si, _, _) = sampled_image(cx, fb, s.source)?;
-                        let access = sample_access(coord, dref, grad_ops);
-                        let (x, word) = observe(cx, fb, si, &access)?;
-                        Ok(ArmEnd::FallThrough(
-                            std::iter::once(x).chain(word).collect(),
-                        ))
-                    });
-                    let within: ArmFn<'_, EmitCx<'_>> =
-                        Box::new(move |_, _| Ok(ArmEnd::FallThrough(kept)));
-                    let Merged(merged) = fb.if_(cx, test, past, Some(within))?;
-                    match merged[..] {
-                        [x] => (x, None),
-                        [x, w] => (x, Some(w)),
-                        _ => return Err(cx.fail("a biased sample without its merged texel")),
-                    }
-                }
-            };
+            // A sample whose filter a `BGR10_XR_sRGB` texture takes from its decoded texels
+            // (`super::xr_srgb`): the device samples in the arm that keeps its value alone.
+            if let Some(site) = super::xr_srgb::site(cx, fb, s, image, (plane, &ops))? {
+                let device: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
+                    let (si, _) = sampled_image(cx, fb, s.source)?;
+                    let x = device_sample(cx, fb, s, si, (coord, ops, dref, beyond))?;
+                    let x = super::chroma::sampled(cx, fb, s, image, x)?;
+                    let x = super::planes::sampled(cx, fb, s, (image, parts), (coord, ops), x)?;
+                    Ok(ArmEnd::FallThrough(vec![x]))
+                });
+                let texel = super::xr_srgb::chosen(cx, fb, s, (site, coord), device)?;
+                let held = held_form(cx, fb, s, image, texel)?;
+                return with_word(cx, fb, &s.result, held);
+            }
+            sampled = Some((coord, ops));
+            let x = device_sample(cx, fb, s, si, (coord, ops, dref, beyond))?;
             // A depth sample without comparison reads the first component.
-            let x = if s.depth && dref.is_none() {
+            if s.depth && dref.is_none() {
                 fb.composite_extract(x, &[0])?
             } else {
                 x
-            };
-            (x, word)
+            }
         }
         SampleOp::Gather {
             component,
             dref,
             offset,
         } => {
-            // The device's unnormalized sampler's coordinate holds its offset.
-            let offset = match s.position.unnormalized() {
-                true => &None,
-                false => offset,
-            };
             let mut ops = ImageOperands::default();
             offset_operands(cx, fb, offset, s.lanes, &mut ops)?;
             let component = *component;
@@ -1179,38 +869,68 @@ pub(super) fn sampled_value(
                 Some(r) => Some(reference(cx, fb, s, *r)?),
                 None => None,
             };
-            observe(cx, fb, si, &|fb, si, sparse| match (dref, sparse) {
-                (Some(r), true) => fb.sparse_dref_gather(si, coord, r, &ops),
-                (Some(r), false) => fb.dref_gather(si, coord, r, &ops),
-                (None, true) => fb.sparse_gather(si, coord, component, &ops),
-                (None, false) => fb.gather(si, coord, component, &ops),
-            })?
+            match dref {
+                Some(r) => fb.dref_gather(si, coord, r, &ops)?,
+                None => {
+                    sampled = Some((coord, ops));
+                    fb.gather(si, coord, component, &ops)?
+                }
+            }
         }
         SampleOp::Lod { clamped } => {
             // `x` is the level the sampler would access (clamped), `y` the level relative to the
             // base (unclamped).
             let l = fb.query_lod(si, coord)?;
-            let l = fb.composite_extract(l, &[if *clamped { 0 } else { 1 }])?;
-            return live_or_zero(fb, live, l);
+            return fb.composite_extract(l, &[if *clamped { 0 } else { 1 }]);
         }
         SampleOp::PixelFetch { .. } | SampleOp::Bicubic(_) | SampleOp::QueryLevel { .. } => {
             return Err(cx.fail("a fetching sample or level query past its own path"))
         }
     };
-    let word = match exact {
-        Some((spec, binding, fp, map)) => {
-            let site = super::footprint::Site {
-                binding,
-                coord: plane,
-                lanes: s.lanes,
-                layer,
-            };
-            Some(super::footprint::word(cx, fb, fp, spec, map, site)?)
-        }
-        None => word,
+    // A 4:2:2 texture's sample or gather from its decoded texels, where the stage decodes one
+    // (`super::chroma`).
+    let texel = super::chroma::sampled(cx, fb, s, image, texel)?;
+    // A texture held as its planes: each plane's sample, converted, or Metal's gather
+    // (`super::planes`).
+    let texel = match sampled {
+        Some(sampled) => super::planes::sampled(cx, fb, s, (image, parts), sampled, texel)?,
+        None => texel,
     };
-    let texel = live_or_zero(fb, live, texel)?;
-    texel_value(cx, fb, s, image, (texel, TexelOrigin::Image), word)
+    texel_value(cx, fb, s, image, texel)
+}
+
+/// A sample's coordinate, operands and reference, and where its bias passes the device's limit the
+/// test and the scaled derivatives that take its place.
+type DeviceSample = (SValue, ImageOperands, Option<SValue>, Beyond);
+
+/// The device's sample `s` of the sampled image `si`: past the device's bias limit the sample with
+/// the scaled derivatives replaces the implicit one, which stays unconditional.
+fn device_sample(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    s: &Sampling,
+    si: SValue,
+    (coord, ops, dref, beyond): DeviceSample,
+) -> BResult<SValue> {
+    let x = fb.sample(si, coord, dref, false, &ops)?;
+    let Some((test, grads)) = beyond else {
+        return Ok(x);
+    };
+    let mut grad_ops = ops;
+    grad_ops.bias = None;
+    grad_ops.grad = Some(grads);
+    let past: ArmFn<'_, EmitCx<'_>> = Box::new(|fb, cx| {
+        // A sampled image is consumed in the block that makes it.
+        let (si, _) = sampled_image(cx, fb, s.source)?;
+        let x = fb.sample(si, coord, dref, false, &grad_ops)?;
+        Ok(ArmEnd::FallThrough(vec![x]))
+    });
+    let within: ArmFn<'_, EmitCx<'_>> = Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![x])));
+    let Merged(merged) = fb.if_(cx, test, past, Some(within))?;
+    match merged[..] {
+        [x] => Ok(x),
+        _ => Err(cx.fail("a biased sample without its merged texel")),
+    }
 }
 
 /// The plane coordinate of `s`, read from the AIR operand as given: the device's sampler, and an
@@ -1224,8 +944,8 @@ pub(super) fn plane_coord(
 }
 
 /// The plane coordinate of `s` and its explicit gradients, read from the AIR operands: a cube's
-/// direction with its ties broken as Metal breaks them and its gradients as Metal's footprint on
-/// that face, and a rule-2 sample's the gradients `grads` its switch-at-use hoisted.
+/// direction as given and its gradients as Metal's footprint on the face of its major axis, and a
+/// rule-2 sample's the gradients `grads` its switch-at-use hoisted.
 pub(super) fn plane_and_gradients(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -1233,11 +953,6 @@ pub(super) fn plane_and_gradients(
     grads: Option<(SValue, SValue)>,
 ) -> BResult<(SValue, Option<(SValue, SValue)>)> {
     let coord = plane_coord(cx, fb, s)?;
-    let coord = if s.cube {
-        super::face::metal_ties(fb, coord)?
-    } else {
-        coord
-    };
     let grad = match &s.op {
         SampleOp::Sample {
             lod: Lod::Grad(dx, dy),
@@ -1272,9 +987,188 @@ pub(super) fn plane_and_gradients(
     Ok((coord, grad))
 }
 
+/// The plane coordinate `coord` of `s`, a sampling of texture slot `key.texture` through runtime
+/// sampler slot `n`, and its gradients `grad`, as the device's normalized sampler reads them: each
+/// times the pair's factor `k`, the coordinate placed first at its texel's centre `floor(x) + 0.5`
+/// where `s`'s position takes one and the slot's word states it ([`PixelPosition::TexelBySpec`]: a
+/// nearest pixel sampler of one isotropic level; [`PixelPosition::Texel`], an integer texture:
+/// any pixel sampler).
+///
+/// `k` is `1 / N` of the texture's level-0 size `N` where the slot's word states pixel
+/// coordinates, else 1, and both it and the word's tests are made once per pair, in the function's
+/// first block ([`EmitCx::pixel_pair`]): one size query, one division and two tests for every site
+/// of the pair. A pixel sampler's coordinate is the product with the reciprocal, where it was the
+/// quotient: within `PrecisionNote::PixelSamplerScaling`. At the centre the product reads the same
+/// texel: its relative error, the division's and the product's rounding, is a few units of
+/// `2^-24`, which moves `(i + 0.5) · k · N` by under `2^-8` of a texel on every size up to Metal's
+/// largest, 16,384, against the half texel to either edge.
+///
+/// A normalized sampler's coordinate and gradients are each times 1: the value itself but for two
+/// classes. A subnormal may come back a zero: the translation declares no 32-bit denormal mode, so
+/// Vulkan lets any device's `OpFMul` flush one, as RADV's does on the RX 7900 XTX and 780M. A NaN
+/// or an infinity may come back as anything: without a 32-bit `SignedZeroInfNanPreserve` Vulkan
+/// lets the product assume its operands finite, as it lets an image instruction on every entry, so
+/// the sample at one is the device's either way. Neither departs from documented Metal: its
+/// `numeric_limits<float>` (`metal_limits`) gives `has_denorm` as indeterminate, `denorm_min()` as
+/// `FLT_MIN` and no signalling NaN, and its sampler reads a subnormal normalized coordinate as a
+/// zero before addressing (`PrecisionNote::DeviceSampling`), as a flushed one reads. A flush moves
+/// a footprint by under `2^-111` texels on a texture of 16,384 (Metal's largest), which an `f32`
+/// footprint shows only below `2^-86` texels: a level of detail below -70 with or without it, even
+/// with Metal's largest `lodBias` (15.999), so both clamp to the same level and filter.
+fn pair_scaled(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    s: &Sampling,
+    (key, n): (super::BindingKey, u32),
+    image: CombinedImage,
+    (coord, grad): (SValue, Option<(SValue, SValue)>),
+) -> BResult<(SValue, Option<(SValue, SValue)>)> {
+    let lanes = s.lanes;
+    let pixel = pair_test(
+        cx,
+        fb,
+        (key.texture, n),
+        SamplerWord::PIXEL_COORDINATES,
+        PAIR_PIXEL,
+    )?;
+    let size_lanes = image.plane + u8::from(image.arrayed);
+    let factor = cx.pixel_pair(fb, (key.texture, n, lanes, PAIR_FACTOR), |cx, fb| {
+        let (size, size_lanes) = match pushed_plane(cx, fb, key.texture, lanes)? {
+            Some(size) => (size, lanes),
+            None => {
+                let (img, _) = identity_image(cx, fb, key)?;
+                let zero = fb.u32_value(0)?;
+                (fb.query(ImageQuery::SizeLod(zero), img)?, size_lanes)
+            }
+        };
+        pair_factor(fb, pixel, size, (lanes, size_lanes))
+    })?;
+    let centred = match s.position {
+        PixelPosition::Scaled => None,
+        PixelPosition::Texel => Some(pixel),
+        PixelPosition::TexelBySpec => {
+            let mask = SamplerWord::nearest_pixel(image.texel != TexelClass::Float);
+            Some(pair_test(cx, fb, (key.texture, n), mask, PAIR_NEAREST)?)
+        }
+        PixelPosition::TexelByWord => {
+            return Err(cx.fail("a word's texel centre through a runtime sampler slot"))
+        }
+    };
+    let coord = factored(fb, coord, lanes, centred, factor)?;
+    let grad = match grad {
+        Some((dx, dy)) => Some((
+            factored(fb, dx, lanes, None, factor)?,
+            factored(fb, dy, lanes, None, factor)?,
+        )),
+        None => None,
+    };
+    Ok((coord, grad))
+}
+
+/// The base level's size `s` scales or clamps its plane coordinate by, and its components: the
+/// pushed one of its texture slot ([`pushed_plane`]), else image `image`'s, queried of sampled
+/// image `si`, its layer count with it.
+fn base_size(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    s: &Sampling,
+    si: SValue,
+    image: super::CombinedImage,
+) -> BResult<(SValue, u8)> {
+    let slot = match s.source {
+        Source::Combined(key) => Some(key.texture),
+        Source::SlotSampler { key, .. } => Some(key.texture),
+        _ => None,
+    };
+    if let Some(slot) = slot {
+        if let Some(size) = pushed_plane(cx, fb, slot, s.lanes)? {
+            return Ok((size, s.lanes));
+        }
+    }
+    let img = fb.image(si)?;
+    let zero = fb.u32_value(0)?;
+    let size = fb.query(ImageQuery::SizeLod(zero), img)?;
+    Ok((size, image.plane + u8::from(image.arrayed)))
+}
+
+/// The pushed size of texture slot `texture`'s first level (`texture::pushed_size`) as `lanes`
+/// plane components, where the function pushes it.
+fn pushed_plane(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    texture: u32,
+    lanes: u8,
+) -> BResult<Option<SValue>> {
+    let Some([width, height]) = crate::lower::texture::pushed_size(cx, fb, texture)? else {
+        return Ok(None);
+    };
+    match lanes {
+        1 => Ok(Some(width)),
+        2 => {
+            let u32_ = fb.uint_ty(32)?;
+            let ty = fb.vec_of(u32_, 2)?;
+            fb.composite_construct(ty, &[width, height]).map(Some)
+        }
+        _ => Err(cx.fail("a pushed size of a texture of three plane axes")),
+    }
+}
+
+/// A pair's factor ([`pair_scaled`]) of `lanes` floats: `1 / N` of the level-0 size `size`
+/// (`size_lanes` components, the plane's first) where `bool` `pixel` holds, else 1.
+pub(super) fn pair_factor(
+    fb: &mut FunctionBuilder<'_>,
+    pixel: SValue,
+    size: SValue,
+    (lanes, size_lanes): (u8, u8),
+) -> BResult<SValue> {
+    let one = f32_splat(fb, 1f32.to_bits(), lanes)?;
+    let inverse = scale(fb, one, size, lanes, size_lanes)?;
+    fb.select(pixel, inverse, one)
+}
+
+/// `x` (`lanes` floats), placed at its texel's centre where `bool` `centred` is given and holds,
+/// times `factor` ([`pair_scaled`]).
+pub(super) fn factored(
+    fb: &mut FunctionBuilder<'_>,
+    x: SValue,
+    lanes: u8,
+    centred: Option<SValue>,
+    factor: SValue,
+) -> BResult<SValue> {
+    let at = match centred {
+        Some(c) => placed(fb, x, lanes, Centre::TexelWhere(c))?,
+        None => x,
+    };
+    fb.binary(BinOp::FMul, at, factor)
+}
+
+/// The factor [`pair_scaled`] makes once per pair ([`EmitCx::pixel_pair`]), by the sites' plane
+/// lanes.
+const PAIR_FACTOR: u8 = 0;
+/// The test of the slot's word for pixel coordinates, made once per pair.
+const PAIR_PIXEL: u8 = 1;
+/// The test of the slot's word for a nearest pixel sampler of one isotropic level, made once per
+/// pair.
+const PAIR_NEAREST: u8 = 2;
+
+/// Part `part` of texture slot `texture`'s pair with runtime sampler slot `n`: whether the slot's
+/// word masked by `mask` states a pixel sampler ([`word_states`]), tested once per pair.
+fn pair_test(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    (texture, n): (u32, u32),
+    mask: u32,
+    part: u8,
+) -> BResult<SValue> {
+    cx.pixel_pair(fb, (texture, n, 0, part), |cx, fb| {
+        let word = sampler_word(cx, fb, Pixel::Spec(n))?;
+        word_states(fb, word, mask)
+    })
+}
+
 /// Whether `s`'s plane coordinate is in pixels: `None` when normalized, `Some(None)` always, and
-/// `Some(Some(c))` where `bool` `c` says so (a runtime sampler's word, its slot's `SamplerState`
-/// specialization or its argument buffer table entry's).
+/// `Some(Some(c))` where `bool` `c` says so (a runtime sampler's word, its slot's pushed resource
+/// ID's or its argument buffer sampler's).
 pub(super) fn pixel_coordinates(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -1290,47 +1184,164 @@ pub(super) fn pixel_coordinates(
     })
 }
 
-/// The word of the runtime sampler `pixel` names: a slot's `SamplerState` specialization (masked by
-/// the fields the function reads), or an argument buffer's sampler table entry's.
+/// The word of the runtime sampler `pixel` names: a slot's pushed resource ID's high word, whole;
+/// or an argument buffer's sampler's resource ID's.
 pub(crate) fn sampler_word(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     pixel: Pixel,
 ) -> BResult<SValue> {
     match pixel {
-        Pixel::Spec(n) => match cx.decl.families.sampler.words.get(&n).copied() {
-            Some(w) => Ok(w),
-            None => Err(cx.fail(format!("sampler slot {n} has no state word"))),
-        },
-        Pixel::Heap(handle) => heap_sampler_field(cx, fb, handle, EntryField::Flags),
+        Pixel::Spec(n) => {
+            let id = sampler_id(cx, fb, n)?;
+            fb.composite_extract(id, &[1])
+        }
+        Pixel::Heap(handle) => heap_sampler_field(cx, fb, handle, SamplerField::Word),
         Pixel::None | Pixel::Always => Err(cx.fail("a constexpr sampler's word")),
     }
 }
 
+/// Under the identity domains, runtime sampler slot `n`'s resource ID (`uvec2`, the index in the
+/// low word and the word in the high one), from its push field.
+fn sampler_id(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, n: u32) -> BResult<SValue> {
+    let slot = super::select::sampler_slot(cx.plan.stage, n);
+    cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))
+}
+
+/// What a sampling of texture slot `texture`, with comparison or without, reads.
+pub(super) fn slot_sampling(
+    cx: &mut EmitCx<'_>,
+    texture: u32,
+    compare: bool,
+) -> BResult<super::IdentitySampling> {
+    let samplings = &cx.plan.families.sampler.slot_samplings;
+    (samplings.get(&(texture, compare)).copied())
+        .ok_or_else(|| cx.fail(format!("texture slot {texture} has no planned sampling")))
+}
+
+/// The sampler array's use a sampling of heap group `group`, with comparison or without, reads.
+fn heap_use(cx: &mut EmitCx<'_>, group: u32, compare: bool) -> BResult<SamplerUse> {
+    let uses = &cx.plan.families.sampler.heap_uses;
+    (uses.get(&(group, compare)).copied())
+        .ok_or_else(|| cx.fail(format!("heap group {group} has no planned sampling")))
+}
+
+/// Under the identity domains, the image of combined binding `key`, loaded in the open block: the
+/// texture slot's element of its class's set-1 array at the index its pushed resource ID holds,
+/// with the binding's identity sampling ([`super::IdentitySampling`]).
+pub(super) fn identity_image(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    key: super::BindingKey,
+) -> BResult<(SValue, super::IdentitySampling)> {
+    let i = slot_sampling(cx, key.texture, key.compare)?;
+    Ok((slot_image(cx, fb, key.texture, i.class)?, i))
+}
+
+/// The image texture slot `texture`'s pushed resource ID names in the set-1 array of `class`,
+/// loaded in the open block.
+fn slot_image(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    texture: u32,
+    class: crate::pipeline::sym::ImageHandleClass,
+) -> BResult<SValue> {
+    let slot = (cx.plan.families.texture.slots.get(&texture)).map(|s| s.slot);
+    let images = cx.decl.families.texture.heap.get(&class).copied();
+    let (Some(slot), Some(images)) = (slot, images) else {
+        return Err(cx.fail(format!("sampled texture slot {texture} is not declared")));
+    };
+    let id = cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))?;
+    let element = fb.composite_extract(id, &[0])?;
+    let base = fb.module().global_value(images)?;
+    let p = fb.access_chain(base, &[element])?;
+    fb.load(p, MemAccess::default())
+}
+
+/// The sampler of the sampler table entry an argument buffer's sampler handle `handle` names, in
+/// set-1 sampler array `samplers`; a missed or null handle is the null entry's element 0, the
+/// neutral sampler.
+fn heap_sampler(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    handle: ValueId,
+    samplers: GlobalId,
+) -> BResult<SValue> {
+    let index = heap_sampler_field(cx, fb, handle, SamplerField::Element)?;
+    let base = fb.module().global_value(samplers)?;
+    let p = fb.access_chain_non_uniform(base, index)?;
+    fb.load(p, MemAccess::default())
+}
+
+/// The set-1 sampler array of use `use_`.
+pub(crate) fn sampler_array(cx: &mut EmitCx<'_>, use_: SamplerUse) -> BResult<GlobalId> {
+    match cx.decl.families.sampler.arrays.get(&use_) {
+        Some(&samplers) => Ok(samplers),
+        None => Err(cx.fail(format!("the sampler array of {use_:?} is not declared"))),
+    }
+}
+
+/// Under the identity domains, sampler `sampler` in use `use_`: the element of the set-1 sampler
+/// array of the use at the index a runtime sampler slot's pushed resource ID holds, or at a
+/// constexpr sampler's pushed index (`PushField::ConstexprSampler`), uniform over the call. A
+/// texture slot's sampling and a heap element's read it alike.
+fn identity_sampler(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    sampler: SamplerRef,
+    use_: SamplerUse,
+) -> BResult<SValue> {
+    let samplers = sampler_array(cx, use_)?;
+    let element = identity_sampler_element(cx, fb, sampler, use_)?;
+    let base = fb.module().global_value(samplers)?;
+    let p = fb.access_chain(base, &[element])?;
+    fb.load(p, MemAccess::default())
+}
+
+/// The index of [`identity_sampler`]'s element (a `u32`).
+pub(super) fn identity_sampler_element(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    sampler: SamplerRef,
+    use_: SamplerUse,
+) -> BResult<SValue> {
+    match sampler {
+        SamplerRef::Slot(n) => {
+            let id = sampler_id(cx, fb, n)?;
+            fb.composite_extract(id, &[0])
+        }
+        SamplerRef::Constexpr(_) => {
+            let c = CombinedSampler::new(sampler, use_.compare, use_.integer_texture);
+            cx.push_field(fb, crate::pipeline::sym::PushField::ConstexprSampler(c))
+        }
+    }
+}
+
 /// Field `field` of the sampler table entry an argument buffer's sampler handle `handle` names: the
-/// handle is the entry's index, the null entry's 0 for a missed or null id.
+/// handle is the entry's index, the null entry's 0 for a missed or null id. Under the identity
+/// domains the handle is the sampler's resource ID (`access::handle::identity_sampler_id`): the
+/// element is its guarded index and the flags its word.
 fn heap_sampler_field(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     handle: ValueId,
-    field: EntryField,
+    field: SamplerField,
 ) -> BResult<SValue> {
-    let Some(table) = cx.decl.families.access.sampler_table else {
-        return Err(cx.fail("an argument buffer's sampler without its sampler table"));
+    let id = cx.operand(fb, handle)?;
+    let word = match field {
+        SamplerField::Element => 0,
+        SamplerField::Word => 1,
     };
-    let k = cx.operand(fb, handle)?;
-    entry_field(fb, table.table, k, field)
+    fb.composite_extract(id, &[word])
 }
 
 /// Whether sampler word `word` masked by `mask` is exactly [`SamplerWord::PIXEL_COORDINATES`] (a
 /// `bool`): every predicate a sampling tests of a runtime sampler is a pixel sampler's, with the
 /// other fields of `mask` at their zero values ([`SamplerWord::nearest_pixel`]).
 fn word_states(fb: &mut FunctionBuilder<'_>, word: SValue, mask: u32) -> BResult<SValue> {
-    let m = fb.u32_const(mask)?;
-    let m = fb.module().const_value(m)?;
+    let m = fb.u32_value(mask)?;
     let have = fb.binary(BinOp::BitwiseAnd, word, m)?;
-    let pixel = fb.u32_const(SamplerWord::PIXEL_COORDINATES)?;
-    let pixel = fb.module().const_value(pixel)?;
+    let pixel = fb.u32_value(SamplerWord::PIXEL_COORDINATES)?;
     fb.binary(BinOp::IEqual, have, pixel)
 }
 
@@ -1343,47 +1354,16 @@ pub(super) enum Centre {
     None,
     /// Its texel's centre, `floor(x) + 0.5`.
     Texel,
+    /// The centre of the texel a dynamic offset (as floats, one a plane lane) moves its texel to
+    /// ([`Offset::Centred`]), `floor(x) + offset + 0.5`.
+    Moved(SValue),
     /// Its texel's centre where `bool` `c` holds, else the coordinate as given.
     TexelWhere(SValue),
 }
 
-/// The plane coordinate `x` of sample or gather `s` read in texels by the device's unnormalized
-/// sampler, moved by its texel offset `k` as Metal reads it ([`metal_offset`]): `x + float(k)` in
-/// the device's `float` add, which is `x + k` exactly wherever that is a float (always while it
-/// stays in `x`'s binade; leaving it upward, `x`'s lowest bit may round). The offset is no operand
-/// of such a sampler's instruction (`VUID-vkCmdDraw-None-08611`), and the add takes a dynamic one on
-/// any profile.
-fn offset_texels(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    s: &Sampling,
-    x: SValue,
-) -> BResult<SValue> {
-    let (SampleOp::Sample {
-        offset: Some(offset),
-        ..
-    }
-    | SampleOp::Gather {
-        offset: Some(offset),
-        ..
-    }) = &s.op
-    else {
-        return Ok(x);
-    };
-    let k = match offset {
-        Offset::Const(k) => const_offset(fb, k)?,
-        Offset::Dynamic(v, _) => metal_offset(cx, fb, *v, s.lanes)?,
-    };
-    let f = f32_ty(fb)?;
-    let fvec = vec(fb, f, s.lanes)?;
-    let k = fb.convert(ConvOp::ConvertSToF, k, fvec)?;
-    fb.binary(BinOp::FAdd, x, k)
-}
-
-/// The [`Centre`] of sampling `s` of `image`: through a runtime sampler slot its texel's centre
-/// where the slot's `NearestPixelSampler` specialization holds, through an argument buffer's
-/// sampler where its table entry's word states a nearest pixel sampler of one isotropic level
-/// (`SamplerWord::nearest_pixel`; any filter of an integer texture).
+/// The [`Centre`] of sampling `s` of `image`: through a runtime sampler slot or an argument
+/// buffer's sampler its texel's centre where its word states a nearest pixel sampler of one
+/// isotropic level (`SamplerWord::nearest_pixel`; any filter of an integer texture).
 pub(super) fn centre(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -1391,25 +1371,35 @@ pub(super) fn centre(
     image: CombinedImage,
 ) -> BResult<Centre> {
     Ok(match s.position {
-        PixelPosition::Scaled | PixelPosition::Unnormalized | PixelPosition::UnnormalizedTexel => {
-            Centre::None
-        }
-        PixelPosition::Texel => Centre::Texel,
+        PixelPosition::Scaled => Centre::None,
+        PixelPosition::Texel => match &s.op {
+            SampleOp::Sample {
+                offset: Some(Offset::Centred(v)),
+                ..
+            } => {
+                let o = metal_offset(cx, fb, *v, s.lanes)?;
+                let f = fb.f32_ty()?;
+                let ty = fb.vec_of(f, s.lanes)?;
+                Centre::Moved(fb.convert(ConvOp::ConvertSToF, o, ty)?)
+            }
+            _ => Centre::Texel,
+        },
         PixelPosition::TexelBySpec => {
-            let Pixel::Spec(n) = s.pixel else {
+            let Pixel::Spec(_) = s.pixel else {
                 return Err(cx.fail("a specialized texel centre without a runtime sampler slot"));
             };
-            match cx.decl.families.sampler.nearest.get(&n).copied() {
-                Some(c) => Centre::TexelWhere(c),
-                None => return Err(cx.fail(format!("sampler slot {n} has no nearest constant"))),
-            }
+            // The slot's word says whether it is a nearest pixel sampler, as an argument buffer's
+            // sampler's does.
+            let mask = SamplerWord::nearest_pixel(image.texel != TexelClass::Float);
+            let word = sampler_word(cx, fb, s.pixel)?;
+            Centre::TexelWhere(word_states(fb, word, mask)?)
         }
         PixelPosition::TexelByWord => {
             let Pixel::Heap(handle) = s.pixel else {
                 return Err(cx.fail("a word's texel centre without an argument buffer's sampler"));
             };
             let mask = SamplerWord::nearest_pixel(image.texel != TexelClass::Float);
-            let word = heap_sampler_field(cx, fb, handle, EntryField::Flags)?;
+            let word = heap_sampler_field(cx, fb, handle, SamplerField::Word)?;
             Centre::TexelWhere(word_states(fb, word, mask)?)
         }
     })
@@ -1417,15 +1407,12 @@ pub(super) fn centre(
 
 /// The `lanes`-float splat of the `f32` of bits `bits`.
 fn f32_splat(fb: &mut FunctionBuilder<'_>, bits: u32, lanes: u8) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty: f,
-        bits: ConstBits(u64::from(bits)),
-    })?;
+    let f = fb.f32_ty()?;
+    let c = fb.module().scalar_const(f, u64::from(bits))?;
     let c = match lanes {
         1 => c,
         n => {
-            let ty = vec(fb, f, n)?;
+            let ty = fb.vec_of(f, n)?;
             fb.module().constant(Constant::Composite {
                 ty,
                 parts: vec![c; usize::from(n)].into(),
@@ -1436,7 +1423,7 @@ fn f32_splat(fb: &mut FunctionBuilder<'_>, bits: u32, lanes: u8) -> BResult<SVal
 }
 
 /// The plane coordinate `x` (`lanes` floats) placed at `centre`: `floor(x) + 0.5` is exact wherever
-/// a texel can be, below `2^23`.
+/// a texel can be, below `2^23`, and so is a moved one below `2^22`.
 fn placed(fb: &mut FunctionBuilder<'_>, x: SValue, lanes: u8, centre: Centre) -> BResult<SValue> {
     let half = |fb: &mut FunctionBuilder<'_>| f32_splat(fb, 0.5f32.to_bits(), lanes);
     match centre {
@@ -1445,6 +1432,12 @@ fn placed(fb: &mut FunctionBuilder<'_>, x: SValue, lanes: u8, centre: Centre) ->
             let floor = fb.glsl(GlslOp::Floor, &[x])?;
             let h = half(fb)?;
             fb.binary(BinOp::FAdd, floor, h)
+        }
+        Centre::Moved(offset) => {
+            let floor = fb.glsl(GlslOp::Floor, &[x])?;
+            let texel = fb.binary(BinOp::FAdd, floor, offset)?;
+            let h = half(fb)?;
+            fb.binary(BinOp::FAdd, texel, h)
         }
         Centre::TexelWhere(c) => {
             let at = placed(fb, x, lanes, Centre::Texel)?;
@@ -1494,37 +1487,17 @@ pub(super) fn layered(
     let Some(l) = layer else {
         return Ok((coord, None));
     };
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     let lf = fb.convert(ConvOp::ConvertUToF, l, f)?;
-    let ty = vec(fb, f, s.lanes + 1)?;
+    let ty = fb.vec_of(f, s.lanes + 1)?;
     Ok((fb.composite_construct(ty, &[coord, lf])?, layer))
-}
-
-/// The `SpecKey::OffsetBaseAxes` tests of `s`'s slot (`texture::OffsetBase`), by which its
-/// emulation places a texel offset (`position::offset_dropped`), where `s` reads them
-/// ([`Sampling::offset_base`]); `None` for every other access, a heap element's among them.
-pub(super) fn offset_base(
-    cx: &mut EmitCx<'_>,
-    s: &Sampling,
-) -> BResult<Option<crate::lower::texture::OffsetBase>> {
-    match s.source {
-        Source::Combined(key) if s.offset_base => {
-            match cx.decl.families.texture.offset_base.get(&key.texture) {
-                Some(&base) => Ok(Some(base)),
-                None => Err(cx.fail(format!(
-                    "texture slot {} has no OffsetBaseAxes specialization",
-                    key.texture
-                ))),
-            }
-        }
-        _ => Ok(None),
-    }
 }
 
 /// The texel offset operand of `o` on a `lanes`-component plane: a constant's `ConstOffset`, a
 /// dynamic one's `Offset` as Metal reads it, which an armed offset arms
 /// (`FunctionBuilder::arm_offset`, [`arm_selector`]): every access it is the operand of becomes
-/// the switch over its values.
+/// the switch over its values. An offset that moves the texel's centre is in the coordinate
+/// already ([`Centre::Moved`]) and has none.
 pub(super) fn offset_operands(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -1548,7 +1521,7 @@ pub(super) fn offset_operands(
             }
             ops.offset = Some(value);
         }
-        None => {}
+        Some(Offset::Centred(_)) | None => {}
     }
     Ok(())
 }
@@ -1565,15 +1538,8 @@ fn arm_selector(
         width: 32,
         signed: true,
     })?;
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let eight = fb.module().constant(Constant::Scalar {
-        ty: i32_,
-        bits: ConstBits(8),
-    })?;
-    let eight = fb.module().const_value(eight)?;
+    let u32_ = fb.uint_ty(32)?;
+    let eight = fb.scalar_value(i32_, 8)?;
     let mut selector = None;
     let dynamic =
         (0..u32::from(lanes)).filter(|k| arms.lanes.get(*k as usize).is_some_and(Option::is_none));
@@ -1588,8 +1554,7 @@ fn arm_selector(
         let x = match j {
             0 => x,
             _ => {
-                let shift = fb.u32_const(4 * j as u32)?;
-                let shift = fb.module().const_value(shift)?;
+                let shift = fb.u32_value(4 * j as u32)?;
                 fb.binary(BinOp::ShiftLeftLogical, x, shift)?
             }
         };
@@ -1637,10 +1602,9 @@ pub(super) fn sample_operands(
                 let axes = match reach {
                     BiasReach::Axes if unshared => {
                         // A sampled image is consumed in the block that makes it.
-                        let (si, image, _) = sampled_image(cx, fb, s.source)?;
+                        let (si, image) = sampled_image(cx, fb, s.source)?;
                         let img = fb.image(si)?;
-                        let zero = fb.u32_const(0)?;
-                        let zero = fb.module().const_value(zero)?;
+                        let zero = fb.u32_value(0)?;
                         let size = fb.query(ImageQuery::SizeLod(zero), img)?;
                         Some((size, image.plane + u8::from(image.arrayed)))
                     }
@@ -1672,7 +1636,7 @@ pub(super) fn sample_operands(
             }
         }
         Lod::Level(Some(l)) => ops.lod = Some(cx.operand(fb, *l)?),
-        Lod::Level(None) => ops.lod = Some(f32_const(fb, 0)?),
+        Lod::Level(None) => ops.lod = Some(fb.f32_value(f32::from_bits(0))?),
         Lod::Base { bias, min } => ops.lod = Some(base_level(cx, fb, *bias, *min)?),
         Lod::Grad(..) | Lod::CubeGrad(..) | Lod::Hoisted => ops.grad = grad,
     }
@@ -1729,27 +1693,11 @@ pub(super) fn reference(
     if !s.clamp_reference {
         return Ok(r);
     }
-    let zero = f32_const(fb, 0)?;
-    let one = f32_const(fb, 1.0f32.to_bits())?;
+    let zero = fb.f32_value(f32::from_bits(0))?;
+    let one = fb.f32_value(f32::from_bits(1.0f32.to_bits()))?;
     let is_nan = fb.unary(UnOp::IsNan, r)?;
     let r = fb.select(is_nan, zero, r)?;
     fb.glsl(GlslOp::NClamp, &[r, zero, one])
-}
-
-/// The access of a sample at `coord` with comparison `dref` and operands `ops`, from the sampled
-/// image it is handed, in its sparse form where asked.
-pub(super) fn sample_access(
-    coord: SValue,
-    dref: Option<SValue>,
-    ops: ImageOperands,
-) -> impl Fn(&mut FunctionBuilder<'_>, SValue, bool) -> BResult<SValue> {
-    move |fb, si, sparse| {
-        if sparse {
-            fb.sparse_sample(si, coord, dref, &ops)
-        } else {
-            fb.sample(si, coord, dref, false, &ops)
-        }
-    }
 }
 
 /// The derivatives of 2D plane coordinate `plane` in the open block as the axis gradients of
@@ -1763,20 +1711,6 @@ pub(super) fn plane_axis_gradients(
     let dx = fb.derivative(DerivOp::DPdx, plane)?;
     let dy = fb.derivative(DerivOp::DPdy, plane)?;
     axis_gradients(fb, (dx, dy), bias, size, size_lanes)
-}
-
-/// Whether sampler word `word` (a `u32`) has any bit of `bits`.
-pub(super) fn word_states_any(
-    fb: &mut FunctionBuilder<'_>,
-    word: SValue,
-    bits: u32,
-) -> BResult<SValue> {
-    let m = fb.u32_const(bits)?;
-    let m = fb.module().const_value(m)?;
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
-    let have = fb.binary(BinOp::BitwiseAnd, word, m)?;
-    fb.binary(BinOp::INotEqual, have, zero)
 }
 
 /// The derivatives of plane coordinate `plane` (`lanes` floats) in the open block, scaled by
@@ -1804,11 +1738,11 @@ fn past_limit(
     let sum = if sampler_bias_bits & 0x7fff_ffff == 0 {
         b
     } else {
-        let own = f32_const(fb, sampler_bias_bits)?;
+        let own = fb.f32_value(f32::from_bits(sampler_bias_bits))?;
         fb.binary(BinOp::FAdd, b, own)?
     };
     let magnitude = fb.glsl(GlslOp::FAbs, &[sum])?;
-    let max = f32_const(fb, max_bias_bits)?;
+    let max = fb.f32_value(f32::from_bits(max_bias_bits))?;
     fb.binary(BinOp::FOrdGreaterThan, magnitude, max)
 }
 
@@ -1818,7 +1752,7 @@ fn past_limit(
 /// so as the `Offset` operand it lies in the device's range, which selection checked contains
 /// Metal's (VUID-RuntimeSpirv-OpImageSample-06435/06436, OpImage-06376/06377); a pixel fetch adds
 /// it to the texel coordinate.
-fn metal_offset(
+pub(super) fn metal_offset(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     v: ValueId,
@@ -1828,7 +1762,7 @@ fn metal_offset(
         width: 32,
         signed: true,
     })?;
-    let ivec = vec(fb, i32_, lanes)?;
+    let ivec = fb.vec_of(i32_, lanes)?;
     let v = cx.operand(fb, v)?;
     // The operand is a signed vector; a lowered `i32` lane may be held unsigned.
     let v = if fb.value_ty(v)? == ivec {
@@ -1836,16 +1770,15 @@ fn metal_offset(
     } else {
         fb.convert(ConvOp::Bitcast, v, ivec)?
     };
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
-    let bits = fb.u32_const(super::METAL_TEXEL_OFFSET_BITS)?;
-    let bits = fb.module().const_value(bits)?;
+    let zero = fb.u32_value(0)?;
+    let bits = fb.u32_value(super::METAL_TEXEL_OFFSET_BITS)?;
     fb.bit_field_extract(true, v, zero, bits)
 }
 
 /// Metal's answer to a LOD query outside a fragment function: 0 for the unclamped level (`min`
 /// `None`), and for the clamped one the sampler's minimum level in sixty-fourths bounded by the
-/// last level of `si`'s image.
+/// last level of `si`'s image; a runtime sampler's from its word ([`MinLevel::Slot`],
+/// [`word_min_level`]).
 fn query_level(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -1853,42 +1786,69 @@ fn query_level(
     min: Option<MinLevel>,
 ) -> BResult<SValue> {
     let min = match min {
-        None | Some(MinLevel::Const(0)) => return f32_const(fb, 0),
-        Some(MinLevel::Const(v)) => f32_const(fb, (v as f32 / 64.0).to_bits())?,
+        None | Some(MinLevel::Const(0)) => return fb.f32_value(f32::from_bits(0)),
+        Some(MinLevel::Const(v)) => fb.f32_value(f32::from_bits((v as f32 / 64.0).to_bits()))?,
         Some(MinLevel::Slot(n)) => {
-            let Some(v) = cx.decl.families.sampler.min_levels.get(&n).copied() else {
-                return Err(cx.fail(format!("sampler slot {n} has no minimum level")));
-            };
-            let f = f32_ty(fb)?;
-            let v = fb.convert(ConvOp::ConvertUToF, v, f)?;
-            let scale = f32_const(fb, (1.0f32 / 64.0).to_bits())?;
-            fb.binary(BinOp::FMul, v, scale)?
+            let word = sampler_word(cx, fb, Pixel::Spec(n))?;
+            word_min_level(fb, word)?
         }
     };
     let img = fb.image(si)?;
     let levels = fb.query(ImageQuery::Levels, img)?;
-    let one = fb.u32_const(1)?;
-    let one = fb.module().const_value(one)?;
+    let one = fb.u32_value(1)?;
     let last = fb.binary(BinOp::ISub, levels, one)?;
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     let last = fb.convert(ConvOp::ConvertUToF, last, f)?;
     fb.glsl(GlslOp::FMin, &[min, last])
 }
 
-/// The `f32` constant with bits `bits`.
-fn f32_const(fb: &mut FunctionBuilder<'_>, bits: u32) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty: f,
-        bits: ConstBits(u64::from(bits)),
-    })?;
-    fb.module().const_value(c)
+/// The level (an `f32`) a clamped LOD query outside a fragment function answers through the
+/// runtime sampler of word `word` (a `u32`) before the texture's last level bounds it: 0 where the
+/// word states no mip filter, else the level a nearest mip filter reads at its `lodMinClamp`
+/// (`SamplerWord::LEVEL_MIN`). The word holds no finer level, so under a linear mip filter with a
+/// clamp between whole levels this is not the clamp Metal was measured to answer
+/// (`metal::sampler::query_min_level`); MSL leaves the query undefined outside a fragment function
+/// (MSL 6.13).
+fn word_min_level(fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue> {
+    let u32_const = |fb: &mut FunctionBuilder<'_>, v: u32| -> BResult<SValue> { fb.u32_value(v) };
+    let shift = u32_const(fb, SamplerWord::LEVEL_MIN_SHIFT)?;
+    let level = fb.binary(BinOp::ShiftRightLogical, word, shift)?;
+    let mask = u32_const(fb, SamplerWord::LEVEL_MIN >> SamplerWord::LEVEL_MIN_SHIFT)?;
+    let level = fb.binary(BinOp::BitwiseAnd, level, mask)?;
+    let mip = u32_const(fb, SamplerWord::MIP_FILTER)?;
+    let mip = fb.binary(BinOp::BitwiseAnd, word, mip)?;
+    let zero = u32_const(fb, 0)?;
+    let none = fb.binary(BinOp::IEqual, mip, zero)?;
+    let level = fb.select(none, zero, level)?;
+    let f = fb.f32_ty()?;
+    fb.convert(ConvOp::ConvertUToF, level, f)
+}
+
+/// Metal's length of the gradient of components `x` and `y` (`f32`s): `max(M + 3m/16, 49M/64 +
+/// 21m/32)` of their larger and smaller magnitude `M` and `m`, each product and sum rounded as
+/// written (no contraction). Measured on an Apple M4 under macOS 27.0.1, 2D textures sampled with
+/// gradients through anisotropic samplers.
+fn metal_length(fb: &mut FunctionBuilder<'_>, x: SValue, y: SValue) -> BResult<SValue> {
+    let x = fb.glsl(GlslOp::FAbs, &[x])?;
+    let y = fb.glsl(GlslOp::FAbs, &[y])?;
+    let big = fb.glsl(GlslOp::FMax, &[x, y])?;
+    let small = fb.glsl(GlslOp::FMin, &[x, y])?;
+    let term = |fb: &mut FunctionBuilder<'_>, p: f32, q: f32| -> BResult<SValue> {
+        let pc = fb.f32_value(f32::from_bits(p.to_bits()))?;
+        let qc = fb.f32_value(f32::from_bits(q.to_bits()))?;
+        let a = fb.binary_with(BinOp::FMul, big, pc, Contraction::Forbidden)?;
+        let b = fb.binary_with(BinOp::FMul, small, qc, Contraction::Forbidden)?;
+        fb.binary_with(BinOp::FAdd, a, b, Contraction::Forbidden)
+    };
+    let first = term(fb, 1.0, 0.1875)?;
+    let second = term(fb, 0.765_625, 0.656_25)?;
+    fb.glsl(GlslOp::FMax, &[first, second])
 }
 
 /// The explicit level of a sample outside a fragment function (`Lod::Base`): Metal's default level
 /// 0 shifted by the whole bias (Metal does not clamp it to `maxSamplerLodBias`, and an explicit
 /// level is not clamped there either), then bounded below by the minimum-LOD clamp.
-fn base_level(
+pub(super) fn base_level(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     bias: Option<ValueId>,
@@ -1896,7 +1856,7 @@ fn base_level(
 ) -> BResult<SValue> {
     let mut level = match bias {
         Some(b) => cx.operand(fb, b)?,
-        None => f32_const(fb, 0)?,
+        None => fb.f32_value(f32::from_bits(0))?,
     };
     if let Some(m) = min {
         let m = cx.operand(fb, m)?;
@@ -1913,27 +1873,28 @@ pub(super) fn word_pixel(s: &Sampling) -> Option<Pixel> {
         (
             _,
             Source::Combined(super::BindingKey {
-                sampler: super::SamplerRef::Slot(n),
+                sampler: SamplerRef::Slot(n),
                 ..
             })
             | Source::Heap {
                 key:
                     super::HeapKey {
-                        sampler: super::SamplerRef::Slot(n),
+                        sampler: SamplerRef::Slot(n),
                         ..
                     },
                 ..
             },
         ) => Some(Pixel::Spec(n)),
-        (_, Source::HeapSampler { sampler, .. }) => Some(Pixel::Heap(sampler)),
+        (_, Source::HeapSampler { sampler, .. } | Source::SlotSampler { sampler, .. }) => {
+            Some(Pixel::Heap(sampler))
+        }
         _ => None,
     }
 }
 
 /// The texel a nearest, clamp-to-edge pixel sampler returns, exactly: `OpImageFetch` of the base
 /// level at `clamp(floor(coord) + offset, 0, size - 1)`, the layer clamped into the array as
-/// sampling clamps it. A depth texel is its first component. Under a sparse arm the fetch's status
-/// word too.
+/// sampling clamps it. A depth texel is its first component. With the coordinate it fetched at.
 fn pixel_fetch(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -1941,25 +1902,26 @@ fn pixel_fetch(
     si: SValue,
     image: super::CombinedImage,
     offset: Option<&Offset>,
-    arm: Option<(SValue, Binding)>,
-) -> BResult<(SValue, Option<SValue>)> {
+) -> BResult<(SValue, SValue)> {
     let img = fb.image(si)?;
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
-    let size = fb.query(ImageQuery::SizeLod(zero), img)?;
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let zero = fb.u32_value(0)?;
+    // An array's layer count is asked of the image, and its size with it.
+    let (size, size_lanes) = match s.layer {
+        Some(_) => {
+            let size = fb.query(ImageQuery::SizeLod(zero), img)?;
+            (size, image.plane + u8::from(image.arrayed))
+        }
+        None => base_size(cx, fb, s, si, image)?,
+    };
+    let u32_ = fb.uint_ty(32)?;
     let i32_ = fb.module().ty(SType::Int {
         width: 32,
         signed: true,
     })?;
     let lanes = s.lanes;
-    let ivec = vec(fb, i32_, lanes)?;
-    let uvec = vec(fb, u32_, lanes)?;
+    let ivec = fb.vec_of(i32_, lanes)?;
+    let uvec = fb.vec_of(u32_, lanes)?;
     // The plane components of the size, and of the constant 1.
-    let size_lanes = image.plane + u8::from(image.arrayed);
     let plane = match (lanes, size_lanes) {
         (l, n) if l == n => size,
         (1, _) => fb.composite_extract(size, &[0])?,
@@ -1969,14 +1931,11 @@ fn pixel_fetch(
         }
     };
     let one = |fb: &mut FunctionBuilder<'_>, ty: crate::spirv::ids::TypeId, n: u8| {
-        let c = fb.module().constant(Constant::Scalar {
-            ty,
-            bits: ConstBits(1),
-        })?;
+        let c = fb.module().scalar_const(ty, 1)?;
         let c = if n == 1 {
             c
         } else {
-            let vt = vec(fb, ty, n)?;
+            let vt = fb.vec_of(ty, n)?;
             fb.module().constant(Constant::Composite {
                 ty: vt,
                 parts: vec![c; usize::from(n)].into(),
@@ -1992,7 +1951,7 @@ fn pixel_fetch(
             let k = const_offset(fb, k)?;
             texel = fb.binary(BinOp::IAdd, texel, k)?;
         }
-        Some(Offset::Dynamic(v, _)) => {
+        Some(Offset::Dynamic(v, _) | Offset::Centred(v)) => {
             let v = metal_offset(cx, fb, *v, lanes)?;
             texel = fb.binary(BinOp::IAdd, texel, v)?;
         }
@@ -2019,7 +1978,7 @@ fn pixel_fetch(
     };
     let at = match layer {
         Some(l) => {
-            let ty = vec(fb, u32_, lanes + 1)?;
+            let ty = fb.vec_of(u32_, lanes + 1)?;
             fb.composite_construct(ty, &[texel, l])?
         }
         None => texel,
@@ -2028,216 +1987,94 @@ fn pixel_fetch(
         lod: Some(zero),
         ..ImageOperands::default()
     };
-    let fetch = move |fb: &mut FunctionBuilder<'_>, sparse: bool| -> BResult<SValue> {
-        if sparse {
-            fb.sparse_fetch(img, at, &ops)
-        } else {
-            fb.fetch(img, at, &ops)
-        }
+    let x = fb.fetch(img, at, &ops)?;
+    let x = match s.depth {
+        true => fb.composite_extract(x, &[0])?,
+        false => x,
     };
-    let tiled = match s.source {
-        Source::Combined(key) => tile_map(cx, key.texture),
-        _ => None,
-    };
-    let (x, word) = match (arm, tiled) {
-        // A tile map: the plain fetch, and the residency of the fetched texel's tile at level 0.
-        (Some((spec, _)), Some(map)) => {
-            let x = fetch(fb, false)?;
-            let zero = fb.u32_const(0)?;
-            let zero = fb.module().const_value(zero)?;
-            let tx = if lanes == 1 {
-                texel
-            } else {
-                fb.composite_extract(texel, &[0])?
-            };
-            let ty = if lanes >= 2 {
-                fb.composite_extract(texel, &[1])?
-            } else {
-                zero
-            };
-            let slice = layer.unwrap_or(zero);
-            let word = tiled_word(cx, fb, spec, map, [tx, ty, zero], zero, slice)?;
-            (x, Some(word))
-        }
-        (Some((spec, _)), None) => {
-            let (x, word) = resident_access(cx, fb, spec, fetch)?;
-            (x, Some(word))
-        }
-        (None, _) => (fetch(fb, false)?, None),
-    };
-    let x = if s.depth {
-        fb.composite_extract(x, &[0])?
-    } else {
-        x
-    };
-    Ok((x, word))
+    Ok((x, at))
 }
 
-/// `x`, the device's four-lane value of pixel fetch `s`, zero where its status word `word` (a
-/// `u32`) says its texel is unmapped under [`Unmapped::Named`]: Metal reads zero memory there,
-/// where a block of a sparse image that holds no mapped tile reads the device's value. The lanes
-/// the format lacks take their constants after the held texel's conversion ([`held_constants`]).
-fn unmapped_value(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    s: &Sampling,
-    x: SValue,
-    word: Option<SValue>,
-) -> BResult<SValue> {
-    if s.unmapped != Unmapped::Named {
-        return Ok(x);
-    }
-    let Some(word) = word else {
-        return Err(cx.fail("an access that names its texel without its residency"));
-    };
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
-    let kept = fb.binary(BinOp::IEqual, word, zero)?;
-    let ty = fb.value_ty(x)?;
-    let null = fb.module().constant(Constant::Null { ty })?;
-    let null = fb.module().const_value(null)?;
-    fb.select(kept, x, null)
-}
-
-/// `held`, the held texel of access `s`, with the lanes Metal reads as constants set to them
-/// where the access takes them ([`Unmapped::Constants`] and [`Unmapped::Named`]): the slot's
-/// `ConstantLanes` specialization names them, a gather's by its component; a swizzled slot's
-/// sampling sets them after its swizzle instead ([`swizzled_value`]).
-pub(super) fn held_constants(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    s: &Sampling,
-    held: SValue,
-) -> BResult<SValue> {
-    let Source::Combined(key) = s.source else {
-        return Ok(held);
-    };
-    // A swizzled slot's sampling sets them after its swizzle ([`swizzled_value`]).
-    if s.unmapped == Unmapped::Device || s.swizzle {
-        return Ok(held);
-    }
-    let gathered = match s.op {
-        SampleOp::Gather { component, .. } => Some(component),
-        _ => None,
-    };
-    crate::lower::texture::constant_lanes(cx, fb, key.texture, held, gathered)
-}
-
-/// The sampling result of image texel `texel`: the held texel ([`held_value`]) with the lanes
-/// Metal reads as constants set ([`held_constants`]), as `{T, i8}` where the result is one, with
-/// status word `word` (the sparse arm's; 0 where none is given, Metal's for a resident access).
+/// The sampling result of image texel `texel`: the held texel ([`held_value`]), as `{T, i8}`
+/// where the result is one, with status word 0, Metal's for a resident access.
 pub(super) fn texel_value(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     s: &Sampling,
     image: super::CombinedImage,
-    (texel, origin): (SValue, TexelOrigin),
-    word: Option<SValue>,
+    texel: SValue,
 ) -> BResult<SValue> {
-    let held = held_value(cx, fb, s, image, (texel, origin))?;
-    let held = held_constants(cx, fb, s, held)?;
-    with_word(cx, fb, &s.result, held, word)
+    let held = held_value(cx, fb, s, image, texel)?;
+    with_word(cx, fb, &s.result, held)
 }
 
 /// The held texel of sampling `s`'s image texel `texel`: an 8-bit sRGB texel's raw code decoded
-/// by the device's transfer, a slot's `half` or `float` texel converted by the bound format's class,
-/// else the texel held as the result's type holds it; before the lanes Metal reads as constants
-/// are set ([`held_constants`]).
+/// by the device's transfer, else the texel held as the result's type holds it.
 pub(super) fn held_value(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     s: &Sampling,
     image: super::CombinedImage,
-    (texel, origin): (SValue, TexelOrigin),
+    texel: SValue,
+) -> BResult<SValue> {
+    let texel = extended_value(cx, fb, s, image, texel)?;
+    held_form(cx, fb, s, image, texel)
+}
+
+/// Metal's value `texel` of sampling `s` as the result's type holds it.
+fn held_form(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    s: &Sampling,
+    image: super::CombinedImage,
+    texel: SValue,
 ) -> BResult<SValue> {
     let Some(form) = s.texel else {
         return Err(cx.fail("a sample without a texel form"));
     };
-    // An 8-bit sRGB texel's raw code, or the device's filter of the codes, decoded by the
-    // device's transfer: a gather's lanes are one channel's, all alpha or all color.
-    if s.raw {
-        let color = match s.op {
-            SampleOp::Gather { component, .. } => [component != 3; 4],
-            _ => crate::lower::texture::SRGB_TEXEL,
-        };
-        return crate::lower::texture::srgb_texel(fb, form, texel, color);
-    }
-    // A `half` texel of a slot converts by the bound format's class: a gather's texel as a read's,
-    // a sample's (nearest, linear, or fetched) filtered value as a sample's, each with the access's
-    // lanes. Not where the sample's texel is the device's (`Sampling::half_texel`): it is held.
-    let half = match s.source {
-        Source::Combined(key) if !s.depth && s.half_texel => {
-            half_class(cx, &ImageRef::Slot(key.texture), form)
-        }
-        Source::Heap { handle, .. }
-        | Source::HeapSampler { handle, .. }
-        | Source::HeapArray { handle, .. }
-            if !s.depth && s.half_texel =>
-        {
-            crate::lower::texture::heap_half_class(cx, fb, handle, form)?
-        }
-        _ => None,
-    };
-    Ok(match half {
-        Some(h) => {
-            let lanes = sample_lanes(cx, fb, s)?;
-            h.convert(fb, texel, lanes, origin)?
-        }
-        None => held_texel(fb, image.texel, form, texel)?,
-    })
+    held_texel(fb, image.texel, form, texel)
 }
 
-/// Whether sampler word `word` states a sampler that reads one texel of one level: nearest min and
-/// mag filters, no anisotropy, and no linear mip filter (a `bool`).
-fn word_reads_one(fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue> {
-    let filters =
-        fb.u32_const(SamplerWord::MIN_LINEAR | SamplerWord::MAG_LINEAR | SamplerWord::ANISOTROPIC)?;
-    let filters = fb.module().const_value(filters)?;
-    let filters = fb.binary(BinOp::BitwiseAnd, word, filters)?;
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
-    let nearest = fb.binary(BinOp::IEqual, filters, zero)?;
-    let mip = fb.u32_const(SamplerWord::MIP_FILTER)?;
-    let mip = fb.module().const_value(mip)?;
-    let mip = fb.binary(BinOp::BitwiseAnd, word, mip)?;
-    let linear_mip = fb.u32_const(2 << SamplerWord::MIP_FILTER_SHIFT)?;
-    let linear_mip = fb.module().const_value(linear_mip)?;
-    let one_level = fb.binary(BinOp::INotEqual, mip, linear_mip)?;
-    fb.binary(BinOp::LogicalAnd, nearest, one_level)
-}
-
-/// The lanes of sampling `s`'s texel for the class's conversion (`half::TexelLanes::code`): a 2D
-/// gather's channel, one texel's lanes, or a value that may be filtered, as [`Sampling::one_texel`]
-/// says; where a runtime or argument buffer's sampler's word decides, one texel's where the word
-/// states nearest min and mag filters, no linear mip filter, and no anisotropy, else filtered.
-pub(super) fn sample_lanes(
+/// The device's value `texel` of sampling `s` of a `float` colour texture, as Metal reads it where
+/// the texture's word names an extended-range format held as UNORM codes
+/// (`lower::texture::extended_unorm`): a sample's filter, and a fetch's texel and a gather's
+/// texels by their codes. A depth texture's, a comparison's and another class's are `texel`.
+pub(super) fn extended_value(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     s: &Sampling,
+    image: super::CombinedImage,
+    texel: SValue,
 ) -> BResult<SValue> {
-    use crate::lower::texture::half::TexelLanes;
-    use crate::lower::texture::OneTexel;
-    let word = match s.one_texel {
-        OneTexel::Always => {
-            let lanes = match s.op {
-                SampleOp::Gather { component, .. } => TexelLanes::Gathered(component),
-                _ => TexelLanes::Texel,
-            };
-            return lanes.value(fb);
-        }
-        OneTexel::Never => return TexelLanes::Filtered.value(fb),
-        OneTexel::Word(n) => sampler_word(cx, fb, Pixel::Spec(n))?,
-        OneTexel::Heap(h) => sampler_word(cx, fb, Pixel::Heap(h))?,
-        OneTexel::Table(_) => array_word(cx, fb, s)?,
+    use crate::lower::texture::extended_unorm::{self as xr, Lanes, Word};
+    if image.texel != TexelClass::Float || s.depth {
+        return Ok(texel);
+    }
+    let (lanes, source) = match &s.op {
+        SampleOp::Sample { dref: None, .. } => (Lanes::Texel, xr::Source::Filtered),
+        SampleOp::PixelFetch { .. } => (Lanes::Texel, xr::Source::Texel),
+        SampleOp::Gather {
+            component,
+            dref: None,
+            ..
+        } => (Lanes::Gather(*component), xr::Source::Texel),
+        _ => return Ok(texel),
     };
-    let one = word_reads_one(fb, word)?;
-    let texel = TexelLanes::Texel.value(fb)?;
-    let filtered = TexelLanes::Filtered.value(fb)?;
-    fb.select(one, texel, filtered)
+    let word = match s.source {
+        Source::Combined(key) => Word::Slot(key.texture),
+        Source::SlotSampler { key, .. } => Word::Slot(key.texture),
+        Source::Heap { handle, .. }
+        | Source::HeapSampler { handle, .. }
+        | Source::HeapArray { handle, .. } => Word::Heap(cx.operand(fb, handle)?),
+    };
+    xr::decoded(cx, fb, word, texel, (lanes, source), s.half(), None)
 }
 
 #[cfg(test)]
 mod axis_tests;
+
+#[cfg(test)]
+mod centre_tests;
 
 #[cfg(test)]
 mod tests {

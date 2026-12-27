@@ -24,33 +24,23 @@
 //! Where the declaration states no status, the call's own result is the texel, so
 //! `lower::texture::alpha` follows the lanes from the call rather than through an
 //! `extractvalue 0`. `a21_blit_fs` takes lane 0 of its read and `a21_alpha_fs` the whole texel, so
-//! on a profile whose reads the shader checks the first needs no `OutOfBoundsAlpha`
-//! specialization and the second does; reading the result as the whole `{T, i8}` struct would ask
-//! for it on both.
-//!
-//! `llvm-as` assembles the fixture; without it the tests skip visibly.
+//! on a profile whose reads the shader checks the first observes no out-of-bounds alpha (the
+//! slot's `oob_alpha`, which its resource ID's word gives) and the second does; reading the result
+//! as the whole `{T, i8}` struct would observe it on both.
 
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::sym::{SlotClass, SlotRef, Stage};
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, typed_module, AssembleError,
+    compile, engine_dir, link_and_validate, llvm_assemble, typed_module,
 };
 use crate::spirv::testing::committed_profiles;
 
 /// The entry points the fixture declares.
 const ENTRIES: &[&str] = &["a21_mip", "a21_blit_vs", "a21_blit_fs", "a21_alpha_fs"];
 
-/// The fixture's bitcode, or `None` (skipped visibly) without `llvm-as`.
-fn fixture() -> Option<Vec<u8>> {
+/// The fixture's bitcode.
+fn fixture() -> Vec<u8> {
     let path = engine_dir().join("air_2_1_front_end.ll");
-    match llvm_assemble(&path) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(t)) => {
-            eprintln!("SKIPPED: {t}");
-            None
-        }
-        Err(AssembleError::Rejected(e)) => panic!("llvm-as rejected air_2_1_front_end.ll: {e}"),
-    }
+    llvm_assemble(&path)
 }
 
 /// The texture slot `raw` binds: the fragment functions' second texture.
@@ -66,7 +56,7 @@ const RAW: SlotRef = SlotRef {
 /// the support inventory records for this kernel.
 #[test]
 fn every_entry_of_an_air_2_1_module_compiles() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let profiles = committed_profiles().expect("profiles");
     assert!(!profiles.is_empty());
     for (stem, p) in &profiles {
@@ -83,19 +73,29 @@ fn every_entry_of_an_air_2_1_module_compiles() {
     }
 }
 
-/// A status-less read whose alpha the function never uses needs no `OutOfBoundsAlpha`
-/// specialization; the same read with the whole texel used needs it. At least one profile must
-/// ask for it, or the pair proves nothing.
+/// A status-less read whose alpha the function never uses observes no out-of-bounds alpha (the
+/// slot's `oob_alpha`); the same read with the whole texel used observes it. At least one profile
+/// must observe it, or the pair proves nothing: the runtime's floor without `robustImageAccess2` (a
+/// device below that floor, whose reads the shader checks) does.
 #[test]
 fn a_status_less_reads_alpha_is_observed_only_where_the_function_uses_it() {
-    let Some(bc) = fixture() else { return };
-    let fact = RuntimeFact::OutOfBoundsAlpha { slot: RAW };
+    let bc = fixture();
     let mut asked = 0;
-    for (stem, p) in &committed_profiles().expect("profiles") {
+    let mut profiles = committed_profiles().expect("profiles");
+    let checked = crate::pipeline::testing::profile_without(
+        "runtime-floor",
+        &[crate::device::requirements::VkFeature::RobustImageAccess2],
+    )
+    .expect("profile");
+    profiles.push((
+        "runtime-floor without robustImageAccess2".to_string(),
+        checked,
+    ));
+    for (stem, p) in &profiles {
         for (entry, uses_alpha) in [("a21_blit_fs", false), ("a21_alpha_fs", true)] {
             let (plan, _) =
                 typed_module(&bc, entry, p).unwrap_or_else(|e| panic!("{entry}: {e:?}"));
-            let has = plan.facts.contains(&fact);
+            let has = (plan.families.texture.slots.get(&RAW.index)).is_some_and(|s| s.oob_alpha);
             assert!(
                 !has || uses_alpha,
                 "{stem}: {entry} asks for the out-of-bounds alpha of a texel lane it never uses"
@@ -107,6 +107,6 @@ fn a_status_less_reads_alpha_is_observed_only_where_the_function_uses_it() {
     }
     assert!(
         asked > 0,
-        "no committed profile checks this read in the shader, so the pair proves nothing"
+        "no profile checks this read in the shader, so the pair proves nothing"
     );
 }

@@ -1,312 +1,323 @@
-//! Bindless descriptor heap remapping, push-field reflection, and exact handle-table helpers
-//! bridging `metal2vulkan` 0.2.0's set-1 heap and push placement to RedNaviMTL's canonical
-//! set-2 bindless heap (`RN_VK_HEAP_SET = 2`).
+//! Identity-domain set layout constants, push-field reflection, and resource-ID word helpers
+//! matching `metal2vulkan` (`eee796c78`) natively — zero SPIR-V descriptor-set rewriting.
+//!
+//! Layout:
+//! - Set 0: per-pipeline descriptors (`Buffer`, `AccelerationStructure`)
+//! - Set 1: device-global identity-domain heap (7 fixed `UPDATE_AFTER_BIND` arrays):
+//!     0: `SAMPLED_IMAGE` (`RN_IDENTITY_TEXTURES`)
+//!     1: `STORAGE_IMAGE` (`RN_IDENTITY_TEXTURES`)
+//!     2: `SAMPLER` plain (`RN_IDENTITY_SAMPLERS`)
+//!     3: `SAMPLER` depth-compare (`RN_IDENTITY_SAMPLERS`)
+//!     4: `SAMPLER` integer (`RN_IDENTITY_SAMPLERS`)
+//!     5: `UNIFORM_TEXEL_BUFFER` (`RN_IDENTITY_TEXTURES`)
+//!     6: `STORAGE_TEXEL_BUFFER` (`RN_IDENTITY_TEXTURES`)
+//! - Set 2: optional second-plane `SAMPLED_IMAGE` array (`RN_IDENTITY_TEXTURES`, binding 0)
+//! - Set 3: optional fragment `INPUT_ATTACHMENT`s (binding `c`, input attachment index `c`)
 
-use crate::{rn_air_binding, Decorations};
-use m2v::bind::{handle_entry_flags, SamplerDescriptor, TextureFacts};
+use crate::{rn_air_binding, RN_AIR_SAMPLER_EXT};
+use m2v::bind::SamplerDescriptor;
+use m2v::metal::resource_word::TextureWord;
 use m2v::metal::sampler::SamplerWord;
+use m2v::metal::format::{YCbCrMatrix, YCbCrRange};
 use m2v::metal::{
     CompareFunction, PixelFormat, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter,
-    SamplerMipFilter, SamplerReductionMode, TextureSwizzle, TextureSwizzleChannels, TextureType,
-    TextureUsage,
+    SamplerMipFilter, SamplerReductionMode, TextureSwizzle, TextureSwizzleChannels,
 };
 use m2v::pipeline::{
-    BindingSource, HandleClass, ImageAccess, ImageDim, ImageHandleClass, PipelineLayout,
-    PushField, PushLoc, SampledType, StorageFormatClass,
+    PipelineLayout, PushField, PushLoc, PushPlacement, SampledType, SamplerRef, SlotClass, Stage,
 };
-use std::collections::BTreeMap;
+use std::ffi::c_int;
 
-/// Descriptor set index reserved by RedNaviMTL for the device-global bindless descriptor heap.
-/// Set 0 = compute / vertex / mesh / tessellation, Set 1 = fragment, Set 2 = bindless heap,
-/// Set 3 = fragment input attachments (`[[color(n)]]`).
-pub const RN_VK_HEAP_SET: u32 = 2;
+pub const RN_IDENTITY_SET: u32 = 1;
+pub const RN_SECOND_PLANE_SET: u32 = 2;
+pub const RN_INPUT_ATTACHMENT_SET: u32 = 3;
+pub const RN_IDENTITY_BINDING_COUNT: u32 = 7;
+pub const RN_IDENTITY_TEXTURES: u32 = 65_536;
+pub const RN_IDENTITY_SAMPLERS: u32 = 4_000;
+pub const RN_SEQ_CST_FENCE_WORD: u32 = 256;
 
 /// Extended `rn_air_binding.kind` codes matching `RedNaviMTL/rn_air.h`.
+#[allow(dead_code)]
 pub const RN_AIR_HANDLE_TABLE: u32 = 13;
+#[allow(dead_code)]
 pub const RN_AIR_SAMPLER_TABLE: u32 = 14;
+#[allow(dead_code)]
 pub const RN_AIR_ROOT_TABLE: u32 = 15;
+#[allow(dead_code)]
 pub const RN_AIR_FUNC_TABLE_DIR: u32 = 16;
+#[allow(dead_code)]
 pub const RN_AIR_EXEC_STATUS: u32 = 17;
+#[allow(dead_code)]
 pub const RN_AIR_TESS_FACTORS: u32 = 18;
+#[allow(dead_code)]
 pub const RN_AIR_IMAGEBLOCK: u32 = 19;
+#[allow(dead_code)]
 pub const RN_AIR_SHADOW_STENCIL: u32 = 20;
 pub const RN_AIR_VISIBLE_FUNC_TABLE: u32 = 21;
 pub const RN_AIR_INTERSECTION_FUNC_TABLE: u32 = 22;
 pub const RN_AIR_ACCELERATION_STRUCTURE: u32 = 23;
+#[allow(dead_code)]
 pub const RN_AIR_TILE_ATTACHMENT: u32 = 24;
 pub const RN_AIR_HEAP_MARKER: u32 = 25;
 pub const RN_AIR_PUSH_FIELD: u32 = 26;
+/// Identity-domain constexpr sampler pushed as a `u32` sampler-array index.
+/// `binding` holds the push offset (or arg-table offset when bit 31 is set),
+/// `metal_index` holds the sampler array kind (0 plain, 1 compare, 2 integer),
+/// and the sampler descriptor fields mirror `RN_AIR_STATIC_SAMPLER`.
+pub const RN_AIR_STATIC_PUSH_SAMPLER: u32 = 28;
+/// Reflected fixed-function vertex attribute from `m2v::pipeline::VertexInputState`.
+/// `binding` holds the dense SPIR-V `Location` (or `u32::MAX` sentinel when `vertex_descriptor`
+/// was supplied and zero fixed-function attributes are active), `metal_index` holds the Metal
+/// vertex buffer index, `writable` holds the Vulkan `VkFormat` raw enum, and `dim` holds the
+/// byte offset.
+pub const RN_AIR_VERTEX_ATTR: u32 = 29;
+
+/// Bit set in `rn_air_binding.binding` when a reflected push field lives inside the stage's
+/// `ArgumentTable` parameter block (`PushField::ArgumentTableAddress`) rather than direct push
+/// constants.
+pub const RN_PUSH_LOC_ARG_TABLE_BIT: u32 = 0x8000_0000;
 
 /// `RN_AIR_PUSH_FIELD` sub-kinds carried in `rn_air_binding.metal_index`.
+#[allow(dead_code)]
 pub const RN_PUSH_ROOT_TABLE_ADDR: u32 = 1;
+#[allow(dead_code)]
 pub const RN_PUSH_EXEC_STATUS_ADDR: u32 = 2;
 pub const RN_PUSH_SLOT_BIND_OFFSET: u32 = 3;
 pub const RN_PUSH_SLOT_GUEST_BASE: u32 = 4;
 pub const RN_PUSH_STAGE_IN_REGION: u32 = 5;
 pub const RN_PUSH_TEXTURE_LEVELS: u32 = 6;
 pub const RN_PUSH_INSTANCE_COUNT: u32 = 7;
+#[allow(dead_code)]
 pub const RN_PUSH_TESS_FACTOR_OFFSET: u32 = 8;
+#[allow(dead_code)]
 pub const RN_PUSH_TESS_FACTOR_STRIDE: u32 = 9;
 pub const RN_PUSH_TESS_FACTOR_SCALE: u32 = 10;
 pub const RN_PUSH_VIEWPORT_COUNT: u32 = 11;
 pub const RN_PUSH_RT_ARRAY_LENGTH: u32 = 12;
+#[allow(dead_code)]
 pub const RN_PUSH_BASE_VERTEX_INSTANCE: u32 = 13;
+#[allow(dead_code)]
 pub const RN_PUSH_VERTICES_PER_PRIM: u32 = 14;
+#[allow(dead_code)]
 pub const RN_PUSH_PATCH_INDEX_OFFSET: u32 = 15;
+#[allow(dead_code)]
 pub const RN_PUSH_PATCH_INDEX_BOUND: u32 = 16;
+#[allow(dead_code)]
 pub const RN_PUSH_CTRL_POINT_INDEX_OFFSET: u32 = 17;
+#[allow(dead_code)]
 pub const RN_PUSH_AMPLIFICATION_ID: u32 = 18;
+#[allow(dead_code)]
 pub const RN_PUSH_AMPLIFICATION_LAYER: u32 = 19;
+#[allow(dead_code)]
 pub const RN_PUSH_AMPLIFICATION_VIEWPORT: u32 = 20;
 pub const RN_PUSH_STAGE_IN_STRIDE: u32 = 21;
+#[allow(dead_code)]
 pub const RN_PUSH_SHADOW_STENCIL_STATE: u32 = 22;
+#[allow(dead_code)]
 pub const RN_PUSH_SHADER_TESTS_STATE: u32 = 23;
 pub const RN_PUSH_DISPATCH_REGION: u32 = 24;
+// ABI v4 identity-domain push fields (`metal2vulkan` eee796c78).
+pub const RN_PUSH_ARGUMENT_TABLE_ADDR: u32 = 25;
+pub const RN_PUSH_INDIRECT_RANGE: u32 = 26;
+pub const RN_PUSH_INDIRECT_SEQUENCE: u32 = 27;
+pub const RN_PUSH_INDIRECT_BASE: u32 = 28;
+pub const RN_PUSH_INDIRECT_RECORDS: u32 = 29;
+pub const RN_PUSH_INDIRECT_LAYOUT: u32 = 30;
+pub const RN_PUSH_GROUP_COUNTS_ADDR: u32 = 31;
+pub const RN_PUSH_STENCIL_BIT: u32 = 32;
+pub const RN_PUSH_FETCHED_COLOR: u32 = 33;
+pub const RN_PUSH_FETCHED_PLANE: u32 = 34;
+pub const RN_PUSH_VERTEX_BUFFER_STRIDE: u32 = 35;
+pub const RN_PUSH_TESS_FACTOR_INSTANCE_STRIDE: u32 = 36;
+pub const RN_PUSH_TEXTURE_LEVEL_BASE: u32 = 37;
+pub const RN_PUSH_DEPTH_RANGE_FOLD: u32 = 38;
+pub const RN_PUSH_VIEWPORT_FOLD: u32 = 39;
+pub const RN_PUSH_TEXTURE_INTEGER_CHANNELS: u32 = 40;
+pub const RN_PUSH_BICUBIC_TEXELS: u32 = 41;
+pub const RN_PUSH_TEXTURE_ROWS: u32 = 42;
+pub const RN_PUSH_ALPHA_TEST_REF: u32 = 43;
+pub const RN_PUSH_SAMPLE_POSITIONS: u32 = 44;
+#[allow(dead_code)]
+pub const RN_PUSH_CONSTEXPR_SAMPLER: u32 = 45;
+pub const RN_PUSH_TESS_FACTOR_ADDR: u32 = 46;
+pub const RN_PUSH_PATCH_INDEX_ADDR: u32 = 47;
+pub const RN_PUSH_CTRL_POINT_INDEX_ADDR: u32 = 48;
+pub const RN_PUSH_PRIVATE_ARENA_ADDR: u32 = 49;
+pub const RN_PUSH_CONSTANT_DATA_ADDR: u32 = 50;
+pub const RN_PUSH_TEXTURE_SIZE: u32 = 51;
+pub const RN_PUSH_ZERO_ADDR: u32 = 52;
+pub const RN_PUSH_SLOT_BOUNDS: u32 = 53;
+pub const RN_PUSH_TAIL_WORD: u32 = 54;
 
-/// Number of canonical bindings in RedNaviMTL's Set 2 bindless descriptor heap.
-///
-/// Layout (must match `RedNaviMTL/rn_vk.c` `RN_HEAP_BINDING_*` 1-for-1):
-///   0..26  : Sampled images (9 shapes × 3 numeric types: Float, Uint, Sint)
-///   27..32 : Depth-compare sampled images (2D, 2DArray, 2DMS, 2DMSArray, Cube, CubeArray)
-///   33..59 : Formatless storage images (9 shapes × 3 numeric types: Float, Uint, Sint)
-///   60..62 : Uniform texel buffers (Float, Uint, Sint)
-///   63..65 : Storage texel buffers (Float, Uint, Sint)
-///   66..69 : Samplers (compare ∈ {false, true} × integer ∈ {false, true})
-///   70     : Function table storage buffers (`HandleClass::FunctionTable`)
-pub const RN_HEAP_BINDING_COUNT: u32 = 71;
-
-fn shape_index(dim: ImageDim, arrayed: bool, multisampled: bool) -> Option<u32> {
-    match (dim, arrayed, multisampled) {
-        (ImageDim::D1, false, false) => Some(0),
-        (ImageDim::D1, true, false) => Some(1),
-        (ImageDim::D2, false, false) => Some(2),
-        (ImageDim::D2, true, false) => Some(3),
-        (ImageDim::D2, false, true) => Some(4),
-        (ImageDim::D2, true, true) => Some(5),
-        (ImageDim::D3, false, false) => Some(6),
-        (ImageDim::Cube, false, false) => Some(7),
-        (ImageDim::Cube, true, false) => Some(8),
-        _ => None,
-    }
+/// C ABI descriptor returned by `rn_air_identity_constants_v1`.
+#[repr(C)]
+pub struct rn_air_identity_constants {
+    pub identity_set: u32,
+    pub second_plane_set: u32,
+    pub input_attachment_set: u32,
+    pub identity_binding_count: u32,
+    pub identity_textures: u32,
+    pub identity_samplers: u32,
+    pub seq_cst_fence_word: u32,
+    pub reserved: u32,
 }
 
-fn depth_shape_index(dim: ImageDim, arrayed: bool, multisampled: bool) -> Option<u32> {
-    match (dim, arrayed, multisampled) {
-        (ImageDim::D2, false, false) => Some(0),
-        (ImageDim::D2, true, false) => Some(1),
-        (ImageDim::D2, false, true) => Some(2),
-        (ImageDim::D2, true, true) => Some(3),
-        (ImageDim::Cube, false, false) => Some(4),
-        (ImageDim::Cube, true, false) => Some(5),
-        _ => None,
+#[no_mangle]
+pub unsafe extern "C" fn rn_air_identity_constants_v1(
+    out: *mut rn_air_identity_constants,
+    bytes: usize,
+) -> c_int {
+    if out.is_null() || bytes != std::mem::size_of::<rn_air_identity_constants>() {
+        return 1;
     }
+    out.write(rn_air_identity_constants {
+        identity_set: RN_IDENTITY_SET,
+        second_plane_set: RN_SECOND_PLANE_SET,
+        input_attachment_set: RN_INPUT_ATTACHMENT_SET,
+        identity_binding_count: RN_IDENTITY_BINDING_COUNT,
+        identity_textures: RN_IDENTITY_TEXTURES,
+        identity_samplers: RN_IDENTITY_SAMPLERS,
+        seq_cst_fence_word: RN_SEQ_CST_FENCE_WORD,
+        reserved: 0,
+    });
+    0
 }
 
-fn numeric_index(ty: SampledType) -> Option<u32> {
-    match ty {
-        SampledType::Float => Some(0),
-        SampledType::Uint => Some(1),
-        SampledType::Sint => Some(2),
-        _ => None,
-    }
-}
-
-/// Maps a `metal2vulkan` heap `HandleClass` to its fixed canonical binding number in Set 2.
-pub fn canonical_heap_binding(class: HandleClass) -> Option<u32> {
-    match class {
-        HandleClass::Image(ImageHandleClass {
-            dim: ImageDim::Buffer,
-            arrayed: false,
-            multisampled: false,
-            sampled_type,
-            depth_compare: false,
-            access,
-            format,
-            ..
-        }) => {
-            let ti = numeric_index(sampled_type)?;
-            match (access, format) {
-                (ImageAccess::Sampled, StorageFormatClass::NotStorage) => Some(60 + ti),
-                (ImageAccess::Storage, StorageFormatClass::Unknown)
-                | (ImageAccess::Storage, StorageFormatClass::Format(_)) => Some(63 + ti),
-                _ => None,
-            }
-        }
-        HandleClass::Image(img) => {
-            if img.depth_compare {
-                if img.access != ImageAccess::Sampled || img.sampled_type != SampledType::Float {
-                    return None;
-                }
-                return Some(27 + depth_shape_index(img.dim, img.arrayed, img.multisampled)?);
-            }
-            let si = shape_index(img.dim, img.arrayed, img.multisampled)?;
-            let ti = numeric_index(img.sampled_type)?;
-            match img.access {
-                ImageAccess::Sampled => Some(si * 3 + ti),
-                ImageAccess::Storage => Some(33 + si * 3 + ti),
-                _ => None,
-            }
-        }
-        HandleClass::Sampler { compare, integer } => {
-            Some(66 + (u32::from(compare) << 1) + u32::from(integer))
-        }
-        HandleClass::FunctionTable => Some(70),
-        _ => None,
-    }
-}
-
-const DECORATION_LOCATION: u32 = 30;
-const DECORATION_BINDING: u32 = 33;
-const DECORATION_DESCRIPTOR_SET: u32 = 34;
-const DECORATION_BUILT_IN: u32 = 11;
-const DECORATION_INPUT_ATTACHMENT_INDEX: u32 = 43;
-
-/// Rewrites `DescriptorSet` and heap `Binding` decorations in `words`:
-/// - Set 0 variables keep their bindings and move to `stage_set` (or Set 3 for input attachments).
-/// - Set 1 (`HEAP_SET`) variables move to Set 2 (`RN_VK_HEAP_SET`) and their `Binding` literal is
-///   rewritten to the canonical Set 2 binding for their `HandleClass`.
-/// Returns `(decorations, uses_heap)`.
-pub fn remap_sets_and_heap(
-    words: &mut [u32],
-    stage_set: u32,
-    layout: &PipelineLayout,
-) -> Result<(Decorations, bool), String> {
-    let mut heap_binding_map: BTreeMap<u32, u32> = BTreeMap::new();
+/// Bitmask of descriptor sets present in `layout` (bit `s` set when set `s` exists).
+pub fn layout_set_mask(layout: &PipelineLayout) -> u32 {
+    let mut mask = 0u32;
     for set in &layout.sets {
-        if set.set != 1 {
-            continue;
-        }
-        for b in &set.bindings {
-            let BindingSource::Heap(class) = b.source else {
-                return Err(format!(
-                    "unexpected non-heap binding {} in descriptor set 1",
-                    b.binding
-                ));
-            };
-            let Some(canon) = canonical_heap_binding(class) else {
-                return Err(format!(
-                    "unsupported bindless heap class {class:?} at set 1 binding {}",
-                    b.binding
-                ));
-            };
-            heap_binding_map.insert(b.binding, canon);
+        if set.set < 32 {
+            mask |= 1u32 << set.set;
         }
     }
-
-    let mut d = Decorations {
-        set_literal_at: BTreeMap::new(),
-        input_attachments: Default::default(),
-        locations: BTreeMap::new(),
-        builtins: BTreeMap::new(),
-        storage: BTreeMap::new(),
-    };
-    let mut binding_literal_at: BTreeMap<u32, (usize, u32)> = BTreeMap::new();
-
-    let mut i = 5usize;
-    while i < words.len() {
-        let wc = (words[i] >> 16) as usize;
-        if wc == 0 || i + wc > words.len() {
-            break;
-        }
-        let opcode = words[i] & 0xffff;
-        match opcode {
-            71 if wc >= 3 => {
-                let target = words[i + 1];
-                match words[i + 2] {
-                    DECORATION_DESCRIPTOR_SET if wc >= 4 => {
-                        d.set_literal_at.insert(target, (i + 3, words[i + 3]));
-                    }
-                    DECORATION_BINDING if wc >= 4 => {
-                        binding_literal_at.insert(target, (i + 3, words[i + 3]));
-                    }
-                    DECORATION_INPUT_ATTACHMENT_INDEX => {
-                        d.input_attachments.insert(target);
-                    }
-                    DECORATION_LOCATION if wc >= 4 => {
-                        d.locations.insert(target, words[i + 3]);
-                    }
-                    DECORATION_BUILT_IN if wc >= 4 => {
-                        d.builtins.insert(target, words[i + 3]);
-                    }
-                    _ => {}
-                }
-            }
-            59 if wc >= 4 => {
-                d.storage.insert(words[i + 2], words[i + 3]);
-            }
-            _ => {}
-        }
-        i += wc;
-    }
-
-    let mut uses_heap = !heap_binding_map.is_empty();
-    for (id, (set_at, original_set)) in &d.set_literal_at {
-        if *original_set == 0 {
-            words[*set_at] = if d.input_attachments.contains(id) {
-                3
-            } else {
-                stage_set
-            };
-        } else if *original_set == 1 {
-            uses_heap = true;
-            words[*set_at] = RN_VK_HEAP_SET;
-            if let Some(&(bind_at, orig_binding)) = binding_literal_at.get(id) {
-                let Some(&canon) = heap_binding_map.get(&orig_binding) else {
-                    return Err(format!(
-                        "SPIR-V set 1 binding {orig_binding} has no heap class in pipeline layout"
-                    ));
-                };
-                words[bind_at] = canon;
-            }
-        }
-    }
-    Ok((d, uses_heap))
+    mask
 }
 
-/// Emits non-descriptor `RN_AIR_PUSH_FIELD` entries for push fields the runtime fills before draw
-/// or dispatch. `DispatchRegion` at offset 0 is already implicit in compute's `dispatch_push_bytes`.
-pub fn reflect_push_fields(
-    function: &m2v::library::CompiledFunction,
-    stage_is_kernel: bool,
-    skip_texture_levels: bool,
-    out: &mut Vec<rn_air_binding>,
-) {
-    for placed in &function.push_placement().fields {
-        let PushLoc::Push { offset } = placed.loc else {
-            continue;
+fn stage_tag(stage: Stage) -> u32 {
+    match stage {
+        Stage::Vertex | Stage::Kernel => 0,
+        Stage::Fragment => 1,
+        Stage::Object => 2,
+        Stage::Mesh => 3,
+        _ => 0,
+    }
+}
+
+fn slot_class_code(class: SlotClass) -> u32 {
+    match class {
+        SlotClass::Buffer => 0,
+        SlotClass::Texture => 1,
+        SlotClass::Sampler => 2,
+    }
+}
+
+fn encode_slot_aux(slot: m2v::pipeline::SlotRef) -> u32 {
+    (slot_class_code(slot.class) << 24) | (stage_tag(slot.stage) << 16) | (slot.index & 0xffff)
+}
+
+fn sampled_type_code(ty: SampledType) -> u32 {
+    match ty {
+        SampledType::Float => 0,
+        SampledType::Uint => 1,
+        SampledType::Sint => 2,
+        _ => 0,
+    }
+}
+
+fn constexpr_sampler_binding(
+    offset_word: u32,
+    sampler: m2v::pipeline::CombinedSampler,
+) -> Option<rn_air_binding> {
+    let SamplerRef::Constexpr(words) = sampler.sampler else {
+        return None;
+    };
+    let s = m2v_air::abi::SamplerState::from_words(words)?;
+    let array_kind = if sampler.compare {
+        1u32
+    } else if sampler.integer {
+        2u32
+    } else {
+        0u32
+    };
+    let mut b = rn_air_binding {
+        metal_index: array_kind,
+        binding: offset_word,
+        writable: 0,
+        kind: RN_AIR_STATIC_PUSH_SAMPLER,
+        ..Default::default()
+    };
+    crate::fill_sampler(&mut b, &s, false);
+    // Preserve RN_AIR_SAMPLER_EXT + compare/aniso/reduction already encoded by fill_sampler.
+    let _ = RN_AIR_SAMPLER_EXT;
+    Some(b)
+}
+
+/// Emit `RN_AIR_PUSH_FIELD` (and `RN_AIR_STATIC_PUSH_SAMPLER`) entries for every placed field of
+/// `placement`, preserving exact offsets (with `RN_PUSH_LOC_ARG_TABLE_BIT` for fields placed in
+/// the stage's `ArgumentTable` parameter block).
+pub fn reflect_push_fields(placement: &PushPlacement, out: &mut Vec<rn_air_binding>) {
+    for placed in &placement.fields {
+        let offset_word = match placed.loc {
+            PushLoc::Push { offset } => offset,
+            PushLoc::ArgumentTable { offset } => offset | RN_PUSH_LOC_ARG_TABLE_BIT,
+            _ => continue,
         };
-        let (sub_kind, aux) = match placed.field {
-            PushField::DispatchRegion if stage_is_kernel && offset == 0 => continue,
+        let (kind, aux) = match placed.field {
+            PushField::ArgumentTableAddress => (RN_PUSH_ARGUMENT_TABLE_ADDR, 0),
+            PushField::IndirectRange => (RN_PUSH_INDIRECT_RANGE, 0),
+            PushField::IndirectSequence => (RN_PUSH_INDIRECT_SEQUENCE, 0),
+            PushField::IndirectBase => (RN_PUSH_INDIRECT_BASE, 0),
+            PushField::IndirectRecords => (RN_PUSH_INDIRECT_RECORDS, 0),
+            PushField::IndirectLayout => (RN_PUSH_INDIRECT_LAYOUT, 0),
             PushField::DispatchRegion => (RN_PUSH_DISPATCH_REGION, 0),
-            PushField::TextureLevels(_) if skip_texture_levels => continue,
-            PushField::RootTableAddress => (RN_PUSH_ROOT_TABLE_ADDR, 0),
-            PushField::ExecutionStatusAddress => (RN_PUSH_EXEC_STATUS_ADDR, 0),
-            PushField::SlotBindOffset(slot) => (RN_PUSH_SLOT_BIND_OFFSET, slot.index),
-            PushField::SlotGuestBase(slot) => (RN_PUSH_SLOT_GUEST_BASE, slot.index),
+            PushField::GroupCountsAddress => (RN_PUSH_GROUP_COUNTS_ADDR, 0),
+            PushField::SlotBindOffset(slot) => (RN_PUSH_SLOT_BIND_OFFSET, encode_slot_aux(slot)),
+            PushField::StencilBit => (RN_PUSH_STENCIL_BIT, 0),
+            PushField::FetchedColor { color, texels } => {
+                (RN_PUSH_FETCHED_COLOR, (color & 0xff) | (sampled_type_code(texels) << 8))
+            }
+            PushField::FetchedPlane { color } => (RN_PUSH_FETCHED_PLANE, color),
+            PushField::SlotGuestBase(slot) => (RN_PUSH_SLOT_GUEST_BASE, encode_slot_aux(slot)),
+            PushField::VertexBufferStride(buf) => (RN_PUSH_VERTEX_BUFFER_STRIDE, buf),
             PushField::StageInRegion => (RN_PUSH_STAGE_IN_REGION, 0),
-            PushField::TextureLevels(slot) => (RN_PUSH_TEXTURE_LEVELS, slot.index),
-            PushField::InstanceCount(slot) => (RN_PUSH_INSTANCE_COUNT, slot.index),
-            PushField::TessellationFactorOffset => (RN_PUSH_TESS_FACTOR_OFFSET, 0),
-            PushField::TessellationFactorInstanceStride => (RN_PUSH_TESS_FACTOR_STRIDE, 0),
+            PushField::TessellationFactorInstanceStride => (RN_PUSH_TESS_FACTOR_INSTANCE_STRIDE, 0),
             PushField::TessellationFactorScale => (RN_PUSH_TESS_FACTOR_SCALE, 0),
+            PushField::TextureLevels(slot) => (RN_PUSH_TEXTURE_LEVELS, encode_slot_aux(slot)),
+            PushField::TextureLevelBase(slot) => (RN_PUSH_TEXTURE_LEVEL_BASE, encode_slot_aux(slot)),
+            PushField::InstanceCount(slot) => (RN_PUSH_INSTANCE_COUNT, encode_slot_aux(slot)),
             PushField::ViewportCount => (RN_PUSH_VIEWPORT_COUNT, 0),
             PushField::RenderTargetArrayLength => (RN_PUSH_RT_ARRAY_LENGTH, 0),
-            PushField::BaseVertexInstance => (RN_PUSH_BASE_VERTEX_INSTANCE, 0),
-            PushField::VerticesPerPrimitive => (RN_PUSH_VERTICES_PER_PRIM, 0),
-            PushField::PatchIndexOffset => (RN_PUSH_PATCH_INDEX_OFFSET, 0),
-            PushField::PatchIndexBound => (RN_PUSH_PATCH_INDEX_BOUND, 0),
-            PushField::ControlPointIndexOffset => (RN_PUSH_CTRL_POINT_INDEX_OFFSET, 0),
-            PushField::AmplificationId => (RN_PUSH_AMPLIFICATION_ID, 0),
-            PushField::AmplificationLayerOffset => (RN_PUSH_AMPLIFICATION_LAYER, 0),
-            PushField::AmplificationViewportOffset => (RN_PUSH_AMPLIFICATION_VIEWPORT, 0),
-            PushField::StageInStride(slot) => (RN_PUSH_STAGE_IN_STRIDE, slot),
-            PushField::ShadowStencilState => (RN_PUSH_SHADOW_STENCIL_STATE, 0),
-            PushField::ShaderTestsState => (RN_PUSH_SHADER_TESTS_STATE, 0),
+            PushField::StageInStride(idx) => (RN_PUSH_STAGE_IN_STRIDE, idx),
+            PushField::DepthRangeFold => (RN_PUSH_DEPTH_RANGE_FOLD, 0),
+            PushField::ViewportFold => (RN_PUSH_VIEWPORT_FOLD, 0),
+            PushField::TextureIntegerChannels(slot) => {
+                (RN_PUSH_TEXTURE_INTEGER_CHANNELS, encode_slot_aux(slot))
+            }
+            PushField::BicubicTexels(slot) => (RN_PUSH_BICUBIC_TEXELS, encode_slot_aux(slot)),
+            PushField::TextureRows(slot) => (RN_PUSH_TEXTURE_ROWS, encode_slot_aux(slot)),
+            PushField::AlphaTestReference => (RN_PUSH_ALPHA_TEST_REF, 0),
+            PushField::SamplePositions => (RN_PUSH_SAMPLE_POSITIONS, 0),
+            PushField::ConstexprSampler(sampler) => {
+                if let Some(sb) = constexpr_sampler_binding(offset_word, sampler) {
+                    out.push(sb);
+                }
+                continue;
+            }
+            PushField::TessellationFactorAddress => (RN_PUSH_TESS_FACTOR_ADDR, 0),
+            PushField::PatchIndexAddress => (RN_PUSH_PATCH_INDEX_ADDR, 0),
+            PushField::ControlPointIndexAddress => (RN_PUSH_CTRL_POINT_INDEX_ADDR, 0),
+            PushField::PrivateArenaAddress => (RN_PUSH_PRIVATE_ARENA_ADDR, 0),
+            PushField::ConstantDataAddress => (RN_PUSH_CONSTANT_DATA_ADDR, 0),
+            PushField::TextureSize(slot) => (RN_PUSH_TEXTURE_SIZE, encode_slot_aux(slot)),
+            PushField::ZeroAddress => (RN_PUSH_ZERO_ADDR, 0),
+            PushField::SlotBounds(slot) => (RN_PUSH_SLOT_BOUNDS, encode_slot_aux(slot)),
+            PushField::TailWord => (RN_PUSH_TAIL_WORD, 0),
             _ => continue,
         };
         out.push(rn_air_binding {
-            metal_index: sub_kind,
-            binding: offset,
+            metal_index: kind,
+            binding: offset_word,
             writable: aux,
             kind: RN_AIR_PUSH_FIELD,
             dim: placed.size,
@@ -327,20 +338,8 @@ fn swizzle_of(v: u8) -> TextureSwizzle {
     }
 }
 
-/// Computes the exact `HandleTable` flags word `metal2vulkan`'s shader lookup expects for a
-/// Metal texture of pixel format `mtl_pixel_format`, type `mtl_texture_type`, and packed swizzle
-/// `r | (g << 8) | (b << 16) | (a << 24)` (`MTLTextureSwizzle` enum values; 0 = identity default).
-#[no_mangle]
-pub extern "C" fn rn_air_texture_handle_flags_v1(
-    mtl_pixel_format: u32,
-    mtl_texture_type: u32,
-    swizzle_packed: u32,
-) -> u32 {
-    let Ok(pf) = PixelFormat::try_from(mtl_pixel_format) else {
-        return 0;
-    };
-    let tt = TextureType::try_from(mtl_texture_type).unwrap_or(TextureType::Type2D);
-    let swizzle = if swizzle_packed == 0 {
+fn decode_swizzle(swizzle_packed: u32) -> TextureSwizzleChannels {
+    if swizzle_packed == 0 {
         TextureSwizzleChannels::DEFAULT
     } else {
         TextureSwizzleChannels {
@@ -349,15 +348,54 @@ pub extern "C" fn rn_air_texture_handle_flags_v1(
             blue: swizzle_of(((swizzle_packed >> 16) & 0xff) as u8),
             alpha: swizzle_of(((swizzle_packed >> 24) & 0xff) as u8),
         }
-    };
-    let mut facts = TextureFacts::new(tt, pf);
-    facts.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
-    facts.swizzle = swizzle;
-    handle_entry_flags(&facts)
+    }
 }
 
-/// Computes the exact `SamplerTable` flags word (`SamplerWord`) `metal2vulkan`'s shader lookup
-/// expects for an argument-buffer `MTLSamplerState`.
+/// Computes the exact identity-domain `TextureWord` (upper 32 bits of `gpuResourceID`) for a
+/// Metal texture of pixel format `mtl_pixel_format` and packed swizzle
+/// `r | (g << 8) | (b << 16) | (a << 24)` (`0` = identity default).
+#[no_mangle]
+pub extern "C" fn rn_air_texture_handle_flags_v1(
+    mtl_pixel_format: u32,
+    _mtl_texture_type: u32,
+    swizzle_packed: u32,
+) -> u32 {
+    let Ok(pf) = PixelFormat::try_from(mtl_pixel_format) else {
+        return 0;
+    };
+    TextureWord::of(pf, decode_swizzle(swizzle_packed))
+        .map_or(0, |w| w.0)
+}
+
+/// Computes the identity-domain `TextureWord` for a two-plane YCbCr texture over an IOSurface.
+/// `full_range`: 0 = video range, nonzero = full range.
+/// `matrix`: 0 = BT.601, 1 = BT.709, 2 = BT.2020.
+#[no_mangle]
+pub extern "C" fn rn_air_ycbcr_texture_word_v1(
+    mtl_pixel_format: u32,
+    swizzle_packed: u32,
+    full_range: u32,
+    matrix: u32,
+) -> u32 {
+    let Ok(pf) = PixelFormat::try_from(mtl_pixel_format) else {
+        return 0;
+    };
+    let range = if full_range != 0 {
+        YCbCrRange::Full
+    } else {
+        YCbCrRange::Video
+    };
+    let matrix = match matrix {
+        1 => YCbCrMatrix::Bt709,
+        2 => YCbCrMatrix::Bt2020,
+        _ => YCbCrMatrix::Bt601,
+    };
+    TextureWord::of_ycbcr(pf, decode_swizzle(swizzle_packed), range, matrix)
+        .map_or(0, |w| w.0)
+}
+
+/// Computes the exact identity-domain `SamplerWord` (upper 32 bits of `gpuResourceID`) for an
+/// `MTLSamplerState`.
 #[no_mangle]
 pub extern "C" fn rn_air_sampler_word_v1(
     min_filter: u32,
@@ -374,7 +412,7 @@ pub extern "C" fn rn_air_sampler_word_v1(
     max_anisotropy: u32,
     reduction: u32,
 ) -> u32 {
-    let mut desc = SamplerDescriptor::default();
+    let mut desc = SamplerDescriptor::new();
     desc.min_filter = if min_filter != 0 {
         SamplerMinMagFilter::Linear
     } else {
@@ -427,4 +465,45 @@ pub extern "C" fn rn_air_sampler_word_v1(
         _ => SamplerReductionMode::WeightedAverage,
     };
     SamplerWord::of(&desc).0
+}
+
+/// Append `RN_AIR_VERTEX_ATTR` entries describing the pipeline's fixed-function vertex input
+/// attributes (with dense SPIR-V `Location` assignments and exact Vulkan formats from
+/// `metal2vulkan`). When `has_vertex_descriptor` is true and no fixed-function attributes are
+/// active (e.g. all pulled or unread), emits a single sentinel (`binding = u32::MAX`) so the
+/// caller knows the reflection is authoritative.
+pub fn reflect_vertex_input(
+    vi: &m2v::pipeline::VertexInputState,
+    has_vertex_descriptor: bool,
+    out: &mut Vec<rn_air_binding>,
+) {
+    if vi.attributes.is_empty() {
+        if has_vertex_descriptor {
+            out.push(rn_air_binding {
+                metal_index: 0,
+                binding: u32::MAX,
+                writable: 0,
+                kind: RN_AIR_VERTEX_ATTR,
+                dim: 0,
+                ..Default::default()
+            });
+        }
+        return;
+    }
+    for attr in &vi.attributes {
+        let buffer_index = vi
+            .bindings
+            .iter()
+            .find(|b| b.binding == attr.binding)
+            .map(|b| b.buffer_index)
+            .unwrap_or(attr.binding);
+        out.push(rn_air_binding {
+            metal_index: buffer_index,
+            binding: attr.location,
+            writable: attr.format.as_raw() as u32,
+            kind: RN_AIR_VERTEX_ATTR,
+            dim: attr.offset,
+            ..Default::default()
+        });
+    }
 }

@@ -1,6 +1,6 @@
 //! Metal's texel-space position of a normalized coordinate, which the filters the device has no
-//! form for read their footprints from (`bicubic`, `extended`, `heap_raw`, `in_place`, and the
-//! residency `footprint`), and Metal's placement of a texel offset on a repeating or mirrored axis.
+//! form for read their footprints from (`bicubic` and `extended`), and Metal's
+//! placement of a texel offset on a repeating or mirrored axis.
 //!
 //! **The position** (Apple M3 Max, macOS 26.7, and Apple M4, macOS 27.0.1, byte-identical; the
 //! tie, gather, and bicubic probes). Per axis of size `N` and normalized coordinate `u`, Apple's
@@ -53,8 +53,7 @@
 //! deciding lanes were clamped axes' negative coordinates, and a repeating or mirrored axis, whose
 //! position is never negative, differs only at sizes of at least `2^13` (mirrored) or `2^14`
 //! (repeating). A product past `f32`'s range gives an unspecified `X`, as before (the footprints
-//! read no non-finite position: `bicubic`). The test is 12 integer instructions on every device;
-//! `OpFmaKHR` for the product's error would take 11, and only where `shaderFmaFloat32` is enabled.
+//! read no non-finite position: `bicubic`). The test is 12 integer instructions on every device.
 //!
 //! **A texel offset on a repeating or mirrored axis** ([`offset_dropped`]). Metal adds a constant
 //! texel offset to the tap and then wraps it, as Vulkan places it, but on a repeating or mirrored
@@ -77,10 +76,10 @@
 //! rule reads is a view's parent's, which a shader
 //! cannot query: a view whose first level lies above its parent's base reads the bound view's
 //! own, so on an axis of size 2 or 4 under a parent base that is not a power of two (where the
-//! view's base is) the rule would keep the offset Metal drops. The binder states those axes in the
-//! slot's `SpecKey::OffsetBaseAxes` specialization (0 for every texture that is not such a view),
-//! whose tests (`texture::OffsetBase`) the rule reads; a heap element's access reads none, and
-//! records `PrecisionNote::ViewBaseTexelOffset` (the residue there).
+//! view's base is) the rule would keep the offset Metal drops. A texture slot's access that places
+//! an offset so on an axis that may repeat or mirror is refused (`SlotPlan::offset_base`, state of
+//! the bound texture beyond its resource ID, `IdentityCause::TextureState`); a heap element's
+//! reads the bound view's own base-level size and records `PrecisionNote::ViewBaseTexelOffset`.
 //!
 //! **A runtime sampler's position** ([`position_by_mode`]): an emulation of a runtime or argument
 //! buffer's sampler reads the address mode from the sampler's word in the function. On a
@@ -95,7 +94,7 @@ use crate::metal::SamplerAddressMode;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
-use crate::spirv::ir::{BinOp, ConstBits, Constant, ConvOp, GlslOp, Type as SType};
+use crate::spirv::ir::{BinOp, ConvOp, GlslOp};
 
 use super::bicubic::TapAddress;
 
@@ -104,20 +103,6 @@ use super::bicubic::TapAddress;
 /// product, and the ties' twelve integer instructions, with their constants (186 words on a
 /// mirrored axis). Every estimate that emits a position adds it per axis.
 pub const POSITION_WORDS: u32 = 200;
-
-fn f32_const(fb: &mut FunctionBuilder<'_>, x: f32) -> BResult<SValue> {
-    let ty = fb.module().ty(SType::Float { width: 32 })?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(u64::from(x.to_bits())),
-    })?;
-    fb.module().const_value(c)
-}
-
-fn u32_const(fb: &mut FunctionBuilder<'_>, x: u32) -> BResult<SValue> {
-    let c = fb.u32_const(x)?;
-    fb.module().const_value(c)
-}
 
 /// The census words of [`offset_dropped`] and of a footprint's placement of the offset by it: the
 /// subtractions, the comparisons, the mask and their conjunction, the select, and their constants,
@@ -128,49 +113,31 @@ pub const OFFSET_RULE_WORDS: u32 = 64;
 /// `n` (a `u32`), a `bool` (module docs): `n` lies in `[2, 7]` and the axis's base-level size
 /// `base` (a `u32`; `None`: `n` is the base level's) is not a power of two, `n - 2 <= 5` unsigned
 /// and `base & (base - 1) != 0`. At the base level that is `n` of 3, 5, 6, or 7, `n - 3 <= 4`
-/// unsigned and `n != 4`. Every other size, and every clamping axis, takes the offset. The
-/// base-level size Metal reads is a view's parent's: where `parent` (a `bool`, the axis's
-/// `texture::OffsetBase` test) holds, it is not a power of two though the bound view's is, so the
-/// offset drops at every `n` in `[2, 7]`.
+/// unsigned and `n != 4`. Every other size, and every clamping axis, takes the offset.
 pub fn offset_dropped(
     fb: &mut FunctionBuilder<'_>,
     n: SValue,
     base: Option<SValue>,
-    parent: Option<SValue>,
 ) -> BResult<SValue> {
-    let (base, parent) = match (base, parent) {
-        (None, None) => {
-            let three = u32_const(fb, 3)?;
-            let four = u32_const(fb, 4)?;
-            let t = fb.binary(BinOp::ISub, n, three)?;
-            let small = fb.binary(BinOp::ULessThanEqual, t, four)?;
-            let odd_one = fb.binary(BinOp::INotEqual, n, four)?;
-            return fb.binary(BinOp::LogicalAnd, small, odd_one);
-        }
-        (base, parent) => (base.unwrap_or(n), parent),
+    let Some(base) = base else {
+        let three = fb.u32_value(3)?;
+        let four = fb.u32_value(4)?;
+        let t = fb.binary(BinOp::ISub, n, three)?;
+        let small = fb.binary(BinOp::ULessThanEqual, t, four)?;
+        let odd_one = fb.binary(BinOp::INotEqual, n, four)?;
+        return fb.binary(BinOp::LogicalAnd, small, odd_one);
     };
-    let two = u32_const(fb, 2)?;
-    let five = u32_const(fb, 5)?;
+    let two = fb.u32_value(2)?;
+    let five = fb.u32_value(5)?;
     let t = fb.binary(BinOp::ISub, n, two)?;
     let small = fb.binary(BinOp::ULessThanEqual, t, five)?;
-    let one = u32_const(fb, 1)?;
+    let one = fb.u32_value(1)?;
     let below = fb.binary(BinOp::ISub, base, one)?;
     let mask = fb.binary(BinOp::BitwiseAnd, base, below)?;
-    let zero = u32_const(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let uneven = fb.binary(BinOp::INotEqual, mask, zero)?;
-    let uneven = match parent {
-        Some(p) => fb.binary(BinOp::LogicalOr, uneven, p)?,
-        None => uneven,
-    };
     fb.binary(BinOp::LogicalAnd, small, uneven)
 }
-
-/// The census words a slot's `SpecKey::OffsetBaseAxes` test adds to [`offset_dropped`] on each
-/// plane axis an offset moves, per footprint that places it: the general rule's
-/// words where they replace the base level's shorter ones, the disjunction, and their constants,
-/// and a share of the slot's tests' declaration (a specialization constant and three
-/// `OpSpecConstantOp` tests per axis, `texture::OffsetBase`).
-pub const PARENT_RULE_WORDS: u32 = 64;
 
 /// Metal's position `X` (an `f32`, module docs) of normalized coordinate `u` (an `f32`) on an axis
 /// of size `n` (a `u32`, below `2^22`) addressed by `address`, with the size as an `f32`.
@@ -180,8 +147,8 @@ pub fn position(
     n: SValue,
     address: TapAddress,
 ) -> BResult<(SValue, SValue)> {
-    let one = u32_const(fb, 1)?;
-    let zero = u32_const(fb, 0)?;
+    let one = fb.u32_value(1)?;
+    let zero = fb.u32_value(0)?;
     // The wrap into one period, in `f32`, its subtraction rounded up, or down at a power-of-two
     // size.
     let u = match address {
@@ -205,21 +172,26 @@ pub const MODE_POSITION_WORDS: u32 = 64;
 /// [`position`] on an axis whose address mode is `mode`, a `u32` holding `MTLSamplerAddressMode`'s
 /// value (a runtime sampler's, read from its `SamplerWord` in the function): the period starts at
 /// `floor(u)` under `Repeat` and at `2 floor(u / 2)` under `MirrorRepeat`, and at 0 under every
-/// other mode, where the wrap is `u` itself (`u - 0` and its sum with 0 are `u`, so the rounding's
-/// step is 0) and the product scales `u`, as a clamping axis's does.
+/// other mode, where the wrap is `u` itself and the product scales `u`, as a clamping axis's does:
+/// `u - 0` is `u`, and its sum with 0 compares equal to `u` (`-0 + 0` is `+0`), so the rounding's
+/// step is 0. A subnormal `u` wraps to itself, or to the zero the device flushes it to, where the
+/// device flushes it in the subtraction, the sum and the comparisons alike or in none. Vulkan lets
+/// each instruction choose: one that flushed the difference and not the comparisons' operand would
+/// step a positive one up a unit from zero at a size that is not a power of two, and a negative one
+/// down from a zero to a NaN at a power-of-two size.
 pub fn position_by_mode(
     fb: &mut FunctionBuilder<'_>,
     u: SValue,
     n: SValue,
     mode: SValue,
 ) -> BResult<(SValue, SValue)> {
-    let one = u32_const(fb, 1)?;
-    let zero = u32_const(fb, 0)?;
+    let one = fb.u32_value(1)?;
+    let zero = fb.u32_value(0)?;
     let fl = fb.glsl(GlslOp::Floor, &[u])?;
     let twice = mirror_start(fb, u)?;
-    let none = f32_const(fb, 0.0)?;
-    let repeat = u32_const(fb, SamplerAddressMode::Repeat.as_raw())?;
-    let mirror = u32_const(fb, SamplerAddressMode::MirrorRepeat.as_raw())?;
+    let none = fb.f32_value(0.0)?;
+    let repeat = fb.u32_value(SamplerAddressMode::Repeat.as_raw())?;
+    let mirror = fb.u32_value(SamplerAddressMode::MirrorRepeat.as_raw())?;
     let repeats = fb.binary(BinOp::IEqual, mode, repeat)?;
     let mirrors = fb.binary(BinOp::IEqual, mode, mirror)?;
     let k = fb.select(mirrors, twice, none)?;
@@ -230,7 +202,7 @@ pub fn position_by_mode(
 
 /// The start `2 floor(u / 2)` of a mirrored axis's period of two around `u` (an `f32`).
 fn mirror_start(fb: &mut FunctionBuilder<'_>, u: SValue) -> BResult<SValue> {
-    let half = f32_const(fb, 0.5)?;
+    let half = fb.f32_value(0.5)?;
     let h = fb.binary(BinOp::FMul, u, half)?;
     let fl = fb.glsl(GlslOp::Floor, &[h])?;
     fb.binary(BinOp::FAdd, fl, fl)
@@ -245,11 +217,8 @@ fn scale(
     n: SValue,
     (one, zero): (SValue, SValue),
 ) -> BResult<(SValue, SValue)> {
-    let f = fb.module().ty(SType::Float { width: 32 })?;
-    let w = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let f = fb.f32_ty()?;
+    let w = fb.uint_ty(32)?;
     let nf = fb.convert(ConvOp::ConvertUToF, n, f)?;
     // The product rounded to nearest even, on its own (in the profile's form, never fused into what
     // follows).
@@ -258,14 +227,14 @@ fn scale(
     let bu = fb.convert(ConvOp::Bitcast, u, w)?;
     let bp = fb.convert(ConvOp::Bitcast, p, w)?;
     let lo = fb.binary(BinOp::IMul, bu, n)?;
-    let k23 = u32_const(fb, 23)?;
+    let k23 = fb.u32_value(23)?;
     let eu = fb.binary(BinOp::ShiftRightLogical, bu, k23)?;
     let ep = fb.binary(BinOp::ShiftRightLogical, bp, k23)?;
     let s = fb.binary(BinOp::ISub, ep, eu)?;
-    let k31 = u32_const(fb, 31)?;
+    let k31 = fb.u32_value(31)?;
     let sh = fb.binary(BinOp::ISub, k31, s)?;
     let top = fb.binary(BinOp::ShiftLeftLogical, lo, sh)?;
-    let tie_bits = u32_const(fb, 0x4000_0000)?;
+    let tie_bits = fb.u32_value(0x4000_0000)?;
     let tie = fb.binary(BinOp::IEqual, top, tie_bits)?;
     let up = fb.select(tie, one, zero)?;
     let bx = fb.binary(BinOp::IAdd, bp, up)?;
@@ -289,17 +258,14 @@ fn wrap(
     n: SValue,
     (one, zero): (SValue, SValue),
 ) -> BResult<SValue> {
-    let f = fb.module().ty(SType::Float { width: 32 })?;
-    let w = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let f = fb.f32_ty()?;
+    let w = fb.uint_ty(32)?;
     let s = fb.binary_no_contraction(BinOp::FSub, u, k)?;
     let z = fb.binary_no_contraction(BinOp::FAdd, s, k)?;
     let below = fb.binary(BinOp::FOrdLessThan, z, u)?;
     let above = fb.binary(BinOp::FOrdLessThan, u, z)?;
     let up = fb.select(below, one, zero)?;
-    let minus_one = u32_const(fb, u32::MAX)?;
+    let minus_one = fb.u32_value(u32::MAX)?;
     let down = fb.select(above, minus_one, zero)?;
     // A power of two, `n & (n - 1) == 0`, wraps exactly (module docs).
     let m = fb.binary(BinOp::ISub, n, one)?;

@@ -8,10 +8,10 @@ use crate::air::ir::{BinOp as AirBin, FloatPredicate, IntFlags, IntPredicate};
 use crate::lower::arith::legal::{FloatFmt, Form, Held};
 use crate::lower::arith::narrow;
 use crate::spirv::builder::ops::arith::RemainderSign;
-use crate::spirv::builder::{FunctionBuilder, MaskForm};
+use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, TypeRule};
 use crate::spirv::ids::{TypeId, Value};
-use crate::spirv::ir::{BinOp, ConstBits, Constant, Contraction, ConvOp, GlslOp, Type, UnOp};
+use crate::spirv::ir::{BinOp, Constant, Contraction, ConvOp, GlslOp, Type, UnOp};
 
 /// The all-ones value of `bits` bits.
 pub fn ones(bits: u8) -> u64 {
@@ -22,16 +22,12 @@ pub fn ones(bits: u8) -> u64 {
     }
 }
 
-/// The SPIR-V element type of `h` (a wide integer's: its words').
+/// The SPIR-V element type of `h`.
 pub fn elem_ty(fb: &mut FunctionBuilder<'_>, h: Held) -> BResult<TypeId> {
     fb.module().ty(match h {
         Held::Bool => Type::Bool,
         Held::Int { container, .. } => Type::Int {
             width: container,
-            signed: false,
-        },
-        Held::Wide { .. } => Type::Int {
-            width: 32,
             signed: false,
         },
         Held::Float(f) => Type::Float {
@@ -40,23 +36,8 @@ pub fn elem_ty(fb: &mut FunctionBuilder<'_>, h: Held) -> BResult<TypeId> {
     })
 }
 
-/// The SPIR-V type of `f` (a wide integer's: [`super::legal::wide_demote`]).
+/// The SPIR-V type of `f`.
 pub fn ty(fb: &mut FunctionBuilder<'_>, f: Form) -> BResult<TypeId> {
-    if f.is_wide() {
-        let words = f.with(Held::Int {
-            bits: 32,
-            container: 32,
-        });
-        let w = ty(fb, words)?;
-        return if f.lanes == 1 {
-            fb.module().ty(Type::Vector { elem: w, len: 2 })
-        } else {
-            fb.module().ty(Type::Struct {
-                members: vec![w, w].into(),
-                layout: None,
-            })
-        };
-    }
     let e = elem_ty(fb, f.held)?;
     if f.lanes == 1 {
         Ok(e)
@@ -68,20 +49,29 @@ pub fn ty(fb: &mut FunctionBuilder<'_>, f: Form) -> BResult<TypeId> {
     }
 }
 
+/// The low word of 64-bit integer `x` (a GEP's index word).
+pub fn low_word(fb: &mut FunctionBuilder<'_>, x: Value) -> BResult<Value> {
+    let u = fb.uint_ty(32)?;
+    fb.convert(ConvOp::UConvert, x, u)
+}
+
+/// `u32` value `w` zero-extended to integer form `f` (a 32- or 64-bit container).
+pub fn zext_word(fb: &mut FunctionBuilder<'_>, f: Form, w: Value) -> BResult<Value> {
+    if f.container() == 32 {
+        return Ok(w);
+    }
+    let t = ty(fb, f)?;
+    fb.convert(ConvOp::UConvert, w, t)
+}
+
 /// The constant of form `f` with `bits` (in the container) in every lane.
 pub fn splat(fb: &mut FunctionBuilder<'_>, f: Form, bits: u64) -> BResult<Value> {
-    if f.is_wide() {
-        return super::wide::splat(fb, f, bits);
-    }
     let e = elem_ty(fb, f.held)?;
     let bits = match f.held {
         Held::Bool => bits & 1,
         _ => bits & ones(f.container()),
     };
-    let s = fb.module().constant(Constant::Scalar {
-        ty: e,
-        bits: ConstBits(bits),
-    })?;
+    let s = fb.module().scalar_const(e, bits)?;
     let c = if f.lanes == 1 {
         s
     } else {
@@ -129,23 +119,14 @@ pub fn fsplat(fb: &mut FunctionBuilder<'_>, f: Form, x: f64) -> BResult<Value> {
 }
 
 /// `x` with the bits above its AIR width cleared (a no-op for a full-width integer): `x & (2^N -
-/// 1)`, or in a 32-bit container under [`MaskForm::Extract`] `OpBitFieldUExtract(x, 0, N)`, the
-/// same bits, for a driver whose compiler drops the mask after a signed clamp.
+/// 1)`, on every device. `OpBitFieldUExtract(x, 0, N)` gives the same bits, but Intel's Windows
+/// driver 101.2145 on the UHD 630 loses its device on a desktop's first pipelines in that form, so
+/// the mask is the one form. NVIDIA 615.71.09 on Ampere GA10x dropped this mask after a signed
+/// clamp to exactly the narrow range (it answered sign-extended words); 620.70.06 does not, and no
+/// card we run has that driver on that architecture (the runtime's README, known gaps).
 pub fn mask(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value> {
     if !f.legalized() {
         return Ok(x);
-    }
-    if f.container() == 32 && fb.module().mask_form() == MaskForm::Extract {
-        let u32_ = Form {
-            held: Held::Int {
-                bits: 32,
-                container: 32,
-            },
-            lanes: 1,
-        };
-        let zero = splat(fb, u32_, 0)?;
-        let width = splat(fb, u32_, u64::from(f.bits()))?;
-        return fb.bit_field_extract(false, x, zero, width);
     }
     let m = splat(fb, f, ones(f.bits()))?;
     fb.binary(BinOp::BitwiseAnd, x, m)
@@ -164,39 +145,48 @@ pub fn sext(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value> {
 /// An integer binary operator with the AIR instruction's `flags` on two held integers of form
 /// `f`. An add, sub, mul or shl marked `nuw` is not masked: a result that would carry above the
 /// width is poison, so every other result already fits it. (`nsw` alone says nothing of the
-/// zero-extended bits: `-1 + 1` carries out of them.)
+/// zero-extended bits: `-1 + 1` carries out of them.) Without `wrap` no result is masked: its
+/// bits within the width are the same, and no use reads those above it (`demand`).
 pub fn int_binary(
     fb: &mut FunctionBuilder<'_>,
     op: AirBin,
     flags: IntFlags,
     f: Form,
+    wrap: bool,
     a: Value,
     b: Value,
 ) -> BResult<Value> {
     let bin = |fb: &mut FunctionBuilder<'_>, o, x, y| fb.binary(o, x, y);
-    let wrap = |fb: &mut FunctionBuilder<'_>, r| {
+    let wrapped = |fb: &mut FunctionBuilder<'_>, r| {
+        if wrap {
+            mask(fb, f, r)
+        } else {
+            Ok(r)
+        }
+    };
+    let wrap_unsigned = |fb: &mut FunctionBuilder<'_>, r| {
         if flags.contains(IntFlags::NUW) {
             Ok(r)
         } else {
-            mask(fb, f, r)
+            wrapped(fb, r)
         }
     };
     match op {
         AirBin::Add => {
             let r = bin(fb, BinOp::IAdd, a, b)?;
-            wrap(fb, r)
+            wrap_unsigned(fb, r)
         }
         AirBin::Sub => {
             let r = bin(fb, BinOp::ISub, a, b)?;
-            wrap(fb, r)
+            wrap_unsigned(fb, r)
         }
         AirBin::Mul => {
             let r = bin(fb, BinOp::IMul, a, b)?;
-            wrap(fb, r)
+            wrap_unsigned(fb, r)
         }
         AirBin::Shl => {
             let r = bin(fb, BinOp::ShiftLeftLogical, a, b)?;
-            wrap(fb, r)
+            wrap_unsigned(fb, r)
         }
         AirBin::UDiv => bin(fb, BinOp::UDiv, a, b),
         AirBin::URem => bin(fb, BinOp::UMod, a, b),
@@ -211,12 +201,12 @@ pub fn int_binary(
             } else {
                 fb.signed_remainder(x, y, RemainderSign::Dividend)?
             };
-            mask(fb, f, r)
+            wrapped(fb, r)
         }
         AirBin::AShr => {
             let x = sext(fb, f, a)?;
             let r = bin(fb, BinOp::ShiftRightArithmetic, x, b)?;
-            mask(fb, f, r)
+            wrapped(fb, r)
         }
         AirBin::FAdd | AirBin::FSub | AirBin::FMul | AirBin::FDiv | AirBin::FRem => {
             float_binary(fb, op, f, Contraction::Forbidden, a, b)
@@ -285,9 +275,9 @@ pub fn f16_binary_words(f: Form) -> u32 {
 /// ([`narrow::round`]), so no conversion barrier and no conversion pair, which a device's compiler
 /// spends most on (ANV's register allocation grows with the values the pairs add).
 ///
-/// The instruction is Metal's where the profile takes `DriverDeviation::MetalHalfArithmetic`, and,
-/// by the Vulkan spec, in an entry declaring the 16-bit float controls the module's roundings take
-/// ([`narrow::controlled_modes`]): the precision table "for IEEE754 half- (16 bit) and single- (32
+/// The instruction is Metal's, by the Vulkan spec, in an entry declaring the three 16-bit float
+/// controls ([`narrow::controlled_modes`]), and within the notes the module records for one the
+/// entry cannot declare: the precision table "for IEEE754 half- (16 bit) and single- (32
 /// bit) precision instructions" lists `OpFAdd`, `OpFSub` and `OpFMul` as "Correctly rounded",
 /// "according to IEEE 754 roundTiesToEven" under `RoundingModeRTE`, `DenormPreserve` keeps
 /// denormal operands and results, and `SignedZeroInfNanPreserve` the zero signs IEEE 754 gives. That
@@ -300,11 +290,7 @@ pub fn f16_binary_words(f: Form) -> u32 {
 /// The instruction takes the AIR's own contraction, as `float` arithmetic does
 /// ([`float_binary`]): one whose flags carry both `contract` and `reassoc`
 /// (`Contraction::Allowed`) is undecorated, a product a plain `OpFMul`, and the device's compiler
-/// groups and fuses it with its neighbours as it chooses. On MoltenVK, Metal's fast and relaxed
-/// compiles fold such an operation's narrowings and widening away and answer the `float` sum,
-/// difference or product of the widened operands, unrounded (measured with
-/// `DriverDeviation::MetalHalfArithmetic`), which selection records as
-/// `PrecisionNote::FastMathRewrites`. Any other (`Contraction::Forbidden`) is kept apart: a sum or
+/// groups and fuses it with its neighbours as it chooses. Any other (`Contraction::Forbidden`) is kept apart: a sum or
 /// difference decorated `NoContraction` (SPIRV-Cross writes its `[[clang::optnone]]` `spvFAdd` or
 /// `spvFSub`), a product as `Fma(a, b, -0.0)` decorated `NoContraction`, the product's value
 /// whether the device fuses it or not; a `NoContraction` `OpFMul`, which SPIRV-Cross writes as
@@ -345,10 +331,7 @@ pub fn float_ty(fb: &mut FunctionBuilder<'_>, lanes: u8, width: u8) -> BResult<T
 /// The 16-bit float of bits `bits` on each of `lanes` lanes, a constant.
 pub fn f16_splat(fb: &mut FunctionBuilder<'_>, lanes: u8, bits: u16) -> BResult<Value> {
     let e = fb.module().ty(Type::Float { width: 16 })?;
-    let s = fb.module().constant(Constant::Scalar {
-        ty: e,
-        bits: ConstBits(u64::from(bits)),
-    })?;
+    let s = fb.module().scalar_const(e, u64::from(bits))?;
     let k = match lanes {
         1 => s,
         n => {
@@ -630,12 +613,23 @@ pub fn int_to_float(
         };
         return narrow::round(fb, to, r);
     }
-    let op = if signed {
+    // An unsigned integer narrower than its container converts as the container's signed value,
+    // which is equal: a held integer that is not poison has no bit above its AIR width (`legal`'s
+    // module docs), so the container's sign bit is clear. Its producers keep that: a load masks
+    // each lane (`memory::leaf::value_of`), a truncation, a conversion from float and a bitcast's
+    // unpacked lane are masked (`cast`, `unpack`, `unpack_words`), and an operation that can set
+    // those bits masks its result (`int_binary`, `math::int_fn`). An unmasked `nuw` result sets
+    // them only where it is poison, and `demand::drop_unread_wraps` drops a mask only where no use
+    // reads them, which a conversion to float does (`demand`'s module docs).
+    let op = if signed || from.bits() < from.container() {
         ConvOp::ConvertSToF
     } else {
         ConvOp::ConvertUToF
     };
     let r = fb.convert(op, x, t)?;
+    if narrow::holds_integers(from, signed, to) {
+        return Ok(r);
+    }
     narrow::round_integer(fb, to, r)
 }
 
@@ -777,7 +771,7 @@ fn of_lanes_bits(fb: &mut FunctionBuilder<'_>, to: Form, bits: &[Value]) -> BRes
 }
 
 /// Lane `i` of `x` (form `f`).
-fn lane(fb: &mut FunctionBuilder<'_>, f: Form, x: Value, i: u8) -> BResult<Value> {
+pub(super) fn lane(fb: &mut FunctionBuilder<'_>, f: Form, x: Value, i: u8) -> BResult<Value> {
     if f.lanes == 1 {
         Ok(x)
     } else {

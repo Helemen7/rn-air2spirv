@@ -1,7 +1,7 @@
-//! CPU SPIR-V interpreter for L2 tests; never on a product path.
+//! CPU SPIR-V interpreter for the crate's tests; never on a product path.
 //!
 //! [`run`] executes the compute entry point of a finished [`TypedModule`] (before serialization)
-//! over a dispatch grid, with byte-array memory for every storage class the new core uses in
+//! over a dispatch grid, with byte-array memory for every storage class the translator uses in
 //! compute: `Function`, `Private`, `Input` (the compute builtins), `Workgroup`, `StorageBuffer`,
 //! `Uniform`, `PushConstant`, and `PhysicalStorageBuffer`. It is a test oracle, so it is strict
 //! where GPUs are silent: every behavior Vulkan leaves undefined that a test could depend on is a
@@ -21,8 +21,15 @@
 //! uninitialized `Workgroup` bytes (the arena is poison-tracked per bit), non-uniform barriers,
 //! out-of-range composite and access-chain indices, integer division by zero and signed overflow,
 //! over-wide shifts and bit fields, out-of-range float-to-integer conversions, subgroup reads of
-//! inactive lanes, `OpUnreachable`, and exhausting the step bound (so non-terminating output is a
-//! failed test, not a hang).
+//! inactive lanes, `OpUnreachable`, a read of a poison value, and exhausting the step bound (so
+//! non-terminating output is a failed test, not a hang).
+//!
+//! **Poison** is a value (`value::Val::Poison`, one per scalar component) where an instruction's
+//! text makes its result poison and the result is not otherwise a trap here: a floating-point
+//! minimum or maximum reduction whose values the invocation uses are all NaN (`group`). It moves
+//! where a value moves, through phis, composite operations, calls and returns, and an `OpSelect`,
+//! which keeps it out of its result when it does not select it, as SPIR-V's text says; any other
+//! use of it traps ([`TrapKind::Poison`]).
 //!
 //! **Arithmetic** is exact: integer, bit, and composite operations bit for bit, and IEEE-754 float
 //! operations with round-to-nearest-even per operation (via `f64`, where double rounding is
@@ -209,6 +216,12 @@ pub enum TrapKind {
     /// An operation whose result Vulkan leaves undefined (named), e.g. `FindLSB` of an empty
     /// ballot.
     Undefined(&'static str),
+    /// A poison value was read: an instruction used it other than by moving it (a phi, a
+    /// composite operation, a call's argument or return, an `OpSelect`'s object), such as
+    /// arithmetic, a comparison, a conversion, a store, a branch or an index. SPIR-V propagates
+    /// poison through most of these and makes the rest undefined; a test reads either as a
+    /// failure, so the model stops at the first.
+    Poison,
     /// An operation whose result Vulkan lets the implementation choose among several values, and
     /// the choices differ here (named), e.g. a coarse derivative over a group whose rows differ.
     ImplementationChoice(&'static str),
@@ -368,32 +381,57 @@ pub struct Resources {
     pub spec: BTreeMap<SpecKey, u64>,
 }
 
-/// The push bytes `push`, with each push member that carries a specialization key's value as
-/// data (`PushField::Specialized`) holding the value `spec` gives the key, else the default the
-/// lowering declares for the key's constant, as a binder writes the value it would have
-/// specialized the constant to: a test that specializes a key in [`Resources::spec`] reads the same
-/// value in either form. A field placed in the stage's `ArgumentTable` is the test's to bind.
-fn specialized_push(m: &TypedModule, spec: &BTreeMap<SpecKey, u64>, mut push: Vec<u8>) -> Vec<u8> {
-    use crate::pipeline::sym::PushField;
+/// The push bytes `push` with the size word of each texture slot `m` reads one of
+/// (`PushField::TextureSize`), where the caller left it 0: that of the image at the element of
+/// `images` the slot's pushed resource ID names, as a runtime pushes the texture's; 0 where none is
+/// there and for nil. Images of two sizes at that element, each of an array of its own, are the
+/// caller's to tell apart: it pushes the word.
+fn size_push(m: &TypedModule, images: &[Image], mut push: Vec<u8>) -> Vec<u8> {
+    use crate::pipeline::sym::{HandleClass, PushField, ResourceKind};
+    let at = |field| {
+        let member = m.push_members().iter().find(|member| member.field == field);
+        member.map(|member| member.offset as usize)
+    };
     for member in m.push_members() {
-        let PushField::Specialized(key) = member.field else {
+        let PushField::TextureSize(slot) = member.field else {
             continue;
         };
-        let value = spec.get(&key).copied().unwrap_or(match key {
-            SpecKey::Presence(_) => 1,
-            SpecKey::TexelFormat(_) => u64::from(crate::metal::texel_format::TexelFormat::OTHER.0),
-            SpecKey::TextureSwizzle(_) => {
-                u64::from(crate::metal::TextureSwizzleChannels::DEFAULT_WORD)
-            }
-            SpecKey::BicubicTexels(_) => u64::from(crate::metal::bicubic::BicubicTexels::NEUTRAL.0),
-            SpecKey::BorderTexels(_) => u64::from(crate::metal::sampler::NEUTRAL_BORDER_TEXELS),
-            _ => 0,
-        });
+        let id = at(PushField::SlotGuestBase(slot))
+            .and_then(|at| push.get(at..at + 8))
+            .map_or(0, |id| {
+                id.iter().rev().fold(0, |id, b| id << 8 | u64::from(*b))
+            });
         let at = member.offset as usize;
         if push.len() < at + 4 {
             push.resize(at + 4, 0);
         }
-        push[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
+        if id == 0 || push[at..at + 4] != [0; 4] {
+            continue;
+        }
+        let mut sizes = (images.iter())
+            .filter(|image| {
+                let held = matches!(image.slot.kind, ResourceKind::Heap(HandleClass::Image(_)));
+                held && image.element == id as u32
+            })
+            .map(|image| image.extent[0] | image.extent[1] << 16);
+        let size = sizes.next().unwrap_or(0);
+        assert!(sizes.all(|s| s == size), "{slot:?}: a size word to push");
+        push[at..at + 4].copy_from_slice(&size.to_le_bytes());
+    }
+    push
+}
+
+/// The push bytes `push` with the floor's tail word, which a runtime pushes zero, zeroed.
+fn tail_push(m: &TypedModule, mut push: Vec<u8>) -> Vec<u8> {
+    use crate::pipeline::sym::PushField;
+    for member in m.push_members() {
+        if member.field == PushField::TailWord {
+            let end = member.offset as usize + 4;
+            if push.len() < end {
+                push.resize(end, 0);
+            }
+            push[end - 4..end].fill(0);
+        }
     }
     push
 }

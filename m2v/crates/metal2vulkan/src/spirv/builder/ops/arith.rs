@@ -1,13 +1,11 @@
 //! Arithmetic, bitwise, logical, comparison, linear-algebra, select, and bit-field constructors.
 
 use crate::spirv::builder::function::FunctionBuilder;
-use crate::spirv::builder::module::ProductForm;
 use crate::spirv::builder::ops::{err, Num};
 use crate::spirv::error::{BResult, OperandRule};
 use crate::spirv::ids::{TypeId, Value};
 use crate::spirv::ir::{
-    BinOp, ConstBits, ConstKind, Constant, Contraction, ConvOp, GlslOp, Inst, Shape, Type, UnOp,
-    ValueOrigin,
+    BinOp, ConstBits, ConstKind, Constant, Contraction, ConvOp, Inst, Type, UnOp, ValueOrigin,
 };
 
 /// Whose sign a signed remainder takes ([`FunctionBuilder::signed_remainder`]): the dividend's, as
@@ -17,6 +15,10 @@ pub enum RemainderSign {
     Dividend,
     Divisor,
 }
+
+/// The 64-bit constants a 32-bit immediate holds and a driver may read as negative there
+/// ([`FunctionBuilder::sum_by_words`]).
+const MISREAD: std::ops::Range<u64> = 1 << 31..1 << 32;
 
 impl FunctionBuilder<'_> {
     /// A unary operation. Result types: `IsNan`/`IsInf` give `bool` of the operand's component
@@ -53,9 +55,7 @@ impl FunctionBuilder<'_> {
             UnOp::CopyObject => {
                 let ty = self.value_ty(a)?;
                 let f = *self.mb().types().facts(ty)?;
-                if !matches!(f.shape, Shape::Plain | Shape::Implicit | Shape::Explicit)
-                    || f.runtime_sized
-                {
+                if !f.whole_data() {
                     return Err(err(o, OperandRule::Category(0)));
                 }
                 ty
@@ -78,19 +78,7 @@ impl FunctionBuilder<'_> {
     /// the operation on its own and never fuses it with another. `op` must allow the decoration
     /// ([`BinOp::allows_no_contraction`]).
     ///
-    /// A multiply (`FMul`) takes the module's [`ProductForm`]: an `OpFMul` decorated
-    /// `NoContraction` where the device's driver compiles the SPIR-V itself, or `GLSL.std.450
-    /// Fma(a, b, -0.0)` decorated `NoContraction` where it reaches Metal through SPIRV-Cross. `a *
-    /// b + (-0.0)` is `a * b` exactly whether the device fuses it or rounds the product and then
-    /// the sum (`x + (-0.0)` is `x` for every `x`, either zero included). SPIRV-Cross, which
-    /// MoltenVK uses, renders a `NoContraction` `OpFMul` as `fma(l, r, 0)`, which answers `+0` for
-    /// a `-0` product; it renders the `Fma` as `fma(a, b, -0.0)`. Elsewhere the `-0.0` addend is a
-    /// value the device may answer: Mesa folds `Fma(0, b, -0.0)` to it under `nsz`, where Metal's
-    /// multiply answers `+0`, and no per-instruction decoration keeps it from doing so on Mesa
-    /// 26.2. The `Fma`'s decoration is still needed: Mesa splits a contractable `Fma` into a
-    /// multiply and an add and folds the `-0.0` away, leaving a multiply that may be fused with a
-    /// following add allowing contraction (NIR's `fuse` option on older Mesa, or a backend such as
-    /// ACO). Mesa's SPIR-V reader marks a `NoContraction` result exact, so it is not split.
+    /// A multiply (`FMul`) is an `OpFMul` decorated `NoContraction`, which the device rounds once.
     pub fn binary_no_contraction(&mut self, op: BinOp, a: Value, b: Value) -> BResult<Value> {
         self.binary_with(op, a, b, Contraction::Forbidden)
     }
@@ -185,7 +173,7 @@ impl FunctionBuilder<'_> {
                 }
                 self.bool_ty(x.n)?
             }
-            BinOp::IAddCarry | BinOp::ISubBorrow | BinOp::UMulExtended | BinOp::SMulExtended => {
+            BinOp::IAddCarry | BinOp::UMulExtended | BinOp::SMulExtended => {
                 // The struct members, and so both operands, share one type; all but
                 // `SMulExtended` require it unsigned.
                 let unsigned = op != BinOp::SMulExtended;
@@ -221,21 +209,98 @@ impl FunctionBuilder<'_> {
         {
             return self.mul_extended_from_halves(op, a, b, ty);
         }
-        if matches!(op, BinOp::FMul | BinOp::VectorTimesScalar)
-            && self.mb().product_form == ProductForm::PositiveZeroFactors
-        {
-            if let Some(r) = self.product_by_positive_zeros(op, a, b, contract, ty)? {
+        if matches!(op, BinOp::IAdd | BinOp::ISub) {
+            if let Some(r) = self.sum_by_words(op, a, b)? {
                 return Ok(r);
             }
         }
-        if op == BinOp::FMul
-            && contract == Contraction::Forbidden
-            && self.mb().product_form == ProductForm::NegativeZeroFma
-        {
-            let z = self.negative_zero(a)?;
-            return self.glsl_with(GlslOp::Fma, &[a, b, z], Contraction::Forbidden);
+        if matches!(op, BinOp::FMul | BinOp::VectorTimesScalar) {
+            if let Some(r) = self.product_by_positive_zeros(op, a, b, contract)? {
+                return Ok(r);
+            }
         }
         self.emit(Inst::Binary { op, a, b, contract }, ty)
+    }
+
+    /// The sum or difference `op` of 64-bit integers `a` and `b` where a lane adds a constant in
+    /// `[2^31, 2^32)`, or subtracts one or its negative: each lane by its words
+    /// ([`add_words`](Self::add_words)), on every device. `None` for any other operands.
+    ///
+    /// Such a constant fits in 32 bits, and AMD's driver for Windows reads the 32-bit immediate of a
+    /// 64-bit add as signed, so an address it added 2^31 to was 4 GiB low.
+    fn sum_by_words(&mut self, op: BinOp, a: Value, b: Value) -> BResult<Option<Value>> {
+        let x = self.want(op.to_spirv(), 0, a, Num::is_int)?;
+        if x.width != 64 {
+            return Ok(None);
+        }
+        let (v, mut lanes) = match (self.const_lanes(b)?, self.const_lanes(a)?) {
+            (Some(lanes), _) => (a, lanes),
+            (None, Some(lanes)) if op == BinOp::IAdd => (b, lanes),
+            _ => return Ok(None),
+        };
+        let mut misread = lanes.iter().any(|k| MISREAD.contains(k));
+        if op == BinOp::ISub {
+            lanes.iter_mut().for_each(|k| *k = k.wrapping_neg());
+            misread |= lanes.iter().any(|k| MISREAD.contains(k));
+        }
+        if !misread {
+            return Ok(None);
+        }
+        let u32_ = self.uint_ty(32)?;
+        let uvec2 = self.vec_of(u32_, 2)?;
+        let mut sums = Vec::with_capacity(lanes.len());
+        for (i, k) in (0u32..).zip(&lanes) {
+            let lane = match x.is_vector() {
+                true => self.composite_extract(v, &[i])?,
+                false => v,
+            };
+            let words = self.convert(ConvOp::Bitcast, lane, uvec2)?;
+            let lo = self.composite_extract(words, &[0])?;
+            let hi = self.composite_extract(words, &[1])?;
+            let hi = match (k >> 32) as u32 {
+                0 => hi,
+                high => {
+                    let high = self.u32_value(high)?;
+                    self.binary(BinOp::IAdd, hi, high)?
+                }
+            };
+            let low = self.u32_value(*k as u32)?;
+            let sum = self.add_words([lo, hi], low)?;
+            sums.push(self.convert(ConvOp::Bitcast, sum, x.elem)?);
+        }
+        match x.is_vector() {
+            true => self.composite_construct(x.ty, &sums).map(Some),
+            false => Ok(sums.pop()),
+        }
+    }
+
+    /// The words (a `uvec2`, low word first) of the 64-bit integer whose words are the `u32`s `lo`
+    /// and `hi` plus the `u32` `offset` read as unsigned: the offset added to the low word and the
+    /// carry to the high word, so no 64-bit add takes a constant. One `OpIAddCarry`, its two
+    /// words, one add of the carry, and the words joined.
+    pub(crate) fn add_words(&mut self, [lo, hi]: [Value; 2], offset: Value) -> BResult<Value> {
+        let sum = self.binary(BinOp::IAddCarry, lo, offset)?;
+        let lo = self.composite_extract(sum, &[0])?;
+        let carry = self.composite_extract(sum, &[1])?;
+        let hi = self.binary(BinOp::IAdd, hi, carry)?;
+        let u32_ = self.uint_ty(32)?;
+        let uvec2 = self.vec_of(u32_, 2)?;
+        self.composite_construct(uvec2, &[lo, hi])
+    }
+
+    /// The bits of each lane of `v`, when it is a plain integer scalar or vector constant.
+    fn const_lanes(&self, v: Value) -> BResult<Option<Vec<u64>>> {
+        let ValueOrigin::Const(c) = self.origin(v)? else {
+            return Ok(None);
+        };
+        let consts = self.mb().consts();
+        Ok(match &consts.get(c)?.kind {
+            ConstKind::Plain(Constant::Scalar { bits, .. }) => Some(vec![bits.0]),
+            ConstKind::Plain(Constant::Composite { parts, .. }) => (parts.iter())
+                .map(|p| consts.scalar_bits(*p).map(|b| b.0))
+                .collect(),
+            _ => None,
+        })
     }
 
     /// `OpUMulExtended` or `OpSMulExtended` (`op`) of the 64-bit lanes `a` and `b`, of the struct
@@ -244,6 +309,11 @@ impl FunctionBuilder<'_> {
     /// the instruction's struct. Signed, the high word is then corrected by subtracting each
     /// operand where the other is negative (the product of the two's complement patterns read
     /// unsigned exceeds the signed product's by `2^64` times each such operand).
+    ///
+    /// No 64-bit `MulExtended` is emitted: Intel's Windows driver
+    /// (`VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS` 101.2145 on the UHD Graphics 630) answers garbage
+    /// high words for both, different from run to run, while its 32-bit forms and its 64-bit
+    /// divisions are exact there.
     fn mul_extended_from_halves(
         &mut self,
         op: BinOp,
@@ -330,18 +400,21 @@ impl FunctionBuilder<'_> {
         self.composite_construct(ty, &[low, high])
     }
 
-    /// Under [`ProductForm::PositiveZeroFactors`], the product `op` of `a` and `b` where one of them
-    /// is an `f32` constant with a `-0.0` component: the product by that constant with each such
-    /// component `+0.0`, negated in those components of the result (`OpFNegate`, and an
-    /// `OpVectorShuffle` of the product and its negation where only some components are). `-(x ·
-    /// +0)` is `x · (−0)` for every `x`. `None` where neither factor is such a constant.
+    /// The product `op` of `a` and `b` where one of them is an `f32` constant with a `-0.0`
+    /// component, on every device: the product by that constant with each such component `+0.0`
+    /// (an `OpFMul`), negated in those components of the result
+    /// (`OpFNegate`, and an `OpVectorShuffle` of the product and its negation where only some
+    /// components are). `-(x · +0)` is `x · (−0)` for every `x`; a NaN's sign is the device's
+    /// either way. So no product the module emits has a `-0.0` factor beside a `+0.0` one, which a
+    /// driver may compile as one multiply (ANV's `brw` backend, Mesa 26.2.6, kept the first of two
+    /// products of one value by `+0.0` and `-0.0` and stored its result for both). `None` where
+    /// neither factor is such a constant.
     fn product_by_positive_zeros(
         &mut self,
         op: BinOp,
         a: Value,
         b: Value,
         contract: Contraction,
-        ty: TypeId,
     ) -> BResult<Option<Value>> {
         for (index, factor) in [(1, b), (0, a)] {
             let Some(negative) = self.negative_zero_components(factor)? else {
@@ -353,15 +426,8 @@ impl FunctionBuilder<'_> {
             } else {
                 (positive, b)
             };
-            let product = self.emit(
-                Inst::Binary {
-                    op,
-                    a: x,
-                    b: y,
-                    contract,
-                },
-                ty,
-            )?;
+            // The positive factor has no `-0.0` component, so this takes the module's form.
+            let product = self.binary_with(op, x, y, contract)?;
             let negated = self.unary(UnOp::FNegate, product)?;
             // A scalar factor of `OpVectorTimesScalar` scales every component.
             if negative.iter().all(|n| *n) {
@@ -432,24 +498,6 @@ impl FunctionBuilder<'_> {
         };
         let id = self.module().constant(positive)?;
         self.module().const_value(id)
-    }
-
-    /// The `-0.0` of `v`'s float scalar or vector type: the sign bit alone in each component.
-    fn negative_zero(&mut self, v: Value) -> BResult<Value> {
-        let x = self.want(crate::spv::Op::FMul, 0, v, Num::is_float)?;
-        let s = self.module().constant(Constant::Scalar {
-            ty: x.elem,
-            bits: ConstBits(1u64 << (x.width - 1)),
-        })?;
-        let c = if x.n == 1 {
-            s
-        } else {
-            self.module().constant(Constant::Composite {
-                ty: x.ty,
-                parts: vec![s; usize::from(x.n)].into(),
-            })?
-        };
-        self.module().const_value(c)
     }
 
     /// The value of `v` when it is a plain `bool` constant.
@@ -536,7 +584,10 @@ impl FunctionBuilder<'_> {
     /// device: the unsigned remainder (`OpUMod`) of the operands' magnitudes, negated where the
     /// dividend is negative, and for [`RemainderSign::Divisor`] then moved by the divisor where it
     /// is not zero and the operands' signs differ. Vulkan makes `OpSRem` and `OpSMod` poison for a
-    /// negative operand unless the device enables `maintenance8`, so the builder emits neither.
+    /// negative operand unless the device enables `maintenance8`, so the builder emits neither. A
+    /// magnitude is the operand negated where it is negative, read unsigned, so the most negative
+    /// value's is `2^(w-1)` and its remainder by -1 is 0; a scalar constant's is computed here. A
+    /// zero divisor gives the device's `OpUMod` by zero; Metal leaves that undefined too.
     pub fn signed_remainder(&mut self, a: Value, b: Value, sign: RemainderSign) -> BResult<Value> {
         const OP: crate::spv::Op = crate::spv::Op::UMod;
         let x = self.want(OP, 0, a, Num::is_int)?;
@@ -616,11 +667,7 @@ impl FunctionBuilder<'_> {
         let c = self.want(OP, 0, cond, Num::is_bool)?;
         let ty = self.value_ty(t)?;
         let facts = *self.mb().types().facts(ty)?;
-        if !matches!(
-            facts.shape,
-            Shape::Plain | Shape::Implicit | Shape::Explicit
-        ) || facts.runtime_sized
-        {
+        if !facts.whole_data() {
             return Err(err(OP, OperandRule::Category(1)));
         }
         if self.value_ty(f)? != ty {
@@ -637,25 +684,6 @@ impl FunctionBuilder<'_> {
             return Ok(if b != 0 { t } else { f });
         }
         self.emit(Inst::Select { cond, t, f }, ty)
-    }
-
-    /// `OpFmaKHR` (`SPV_KHR_fma`): `a * b + c` with one rounding, which Vulkan's precision table
-    /// makes correctly rounded. The three operands share one 16- or 32-bit float scalar or vector
-    /// type, the widths the core emits it at (its feature is `shaderFmaFloat16` or
-    /// `shaderFmaFloat32`). Result: that type.
-    pub fn fma(&mut self, a: Value, b: Value, c: Value) -> BResult<Value> {
-        const OP: crate::spv::Op = crate::spv::Op::FmaKHR;
-        let x = self.want(OP, 0, a, Num::is_float)?;
-        if x.width != 32 && x.width != 16 {
-            return Err(err(OP, OperandRule::Width(0)));
-        }
-        if self.value_ty(b)? != x.ty {
-            return Err(err(OP, OperandRule::Mismatch(1)));
-        }
-        if self.value_ty(c)? != x.ty {
-            return Err(err(OP, OperandRule::Mismatch(2)));
-        }
-        self.emit(Inst::Fma { a, b, c }, x.ty)
     }
 
     /// `OpBitFieldInsert`: `base` and `insert` share one 32-bit integer type (Vulkan), `offset`

@@ -10,16 +10,15 @@
 //!
 //! [`footprint`] is the first question for the formats whose answer the format's own structure
 //! decides — its block's bytes and texel extent, and how many planes Metal lays its bytes in —
-//! and `None` for every format whose footprint the image this crate maps it to decides, which
-//! `metal2vulkan-runtime`'s `texture/heap_tiled.rs` reads from that image instead. The two never
+//! and `None` for every format whose footprint the image this crate maps it to decides, which the
+//! runtime reads from that image instead. The two never
 //! answer for one format (`tests::footprint_answers_where_no_image_does`), and every byte count
 //! here is held to the bytes of a format the crate **does** hold whose element is the same size
 //! (`tests::footprint_bytes_match_a_held_twin`), so no number here is one nobody checked.
 //!
 //! Measured on an Apple M3 Max under macOS 27.0.1 (26A434), plain Metal with no API validation
 //! layer: the `format-footprints-*` conformance recordings, 1581 (format, descriptor) answers
-//! over all 33 formats, and the probe sweep these rules were fitted against, which the runtime's
-//! `tests::heap_footprint_formats` replays.
+//! over all 33 formats, and the probe sweep these rules were fitted against.
 
 use super::packed_codes;
 use crate::metal::PixelFormat;
@@ -34,8 +33,8 @@ use crate::metal::PixelFormat;
 #[non_exhaustive]
 pub enum Footprint {
     /// Elements of `bytes` bytes, each covering `block` texels, in Metal's tiles: the layout of
-    /// every plain and block-compressed format, which the runtime's tiled model counts
-    /// (`texture/heap_tiled.rs`). `block` is `[1, 1]` where an element is one texel.
+    /// every plain and block-compressed format, which the runtime's tiled model counts. `block` is
+    /// `[1, 1]` where an element is one texel.
     Tiled {
         /// The bytes of one element: a texel, or a compressed format's block.
         bytes: u32,

@@ -1,13 +1,15 @@
 //! The control stage's factor rules run in the interpreter against a model of Metal's stated rules:
 //! the half decode over every `half`, the triangle and quad layouts, the cull, the scale, each
-//! partition's clamp, `pow2`'s rounding, the step functions' addresses, the pushed residual, and
-//! containment; and its patch index and control-point elements against Metal's (Metal probes on an
-//! M4).
+//! partition's clamp, `pow2`'s rounding, and the step functions' addresses from the pushed
+//! address; and its patch index and control-point elements against Metal's (Metal probes on an M4
+//! and an M3 Max).
 
 use super::*;
 use crate::float16::{f16_bits_to_f32, f32_to_f16_bits};
-use crate::pipeline::sym::ResourceKind;
+use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::testing::{le_bytes, le_words};
 use crate::spirv::interp::{run, Buffer, Config, Resources};
+use crate::spirv::ir::{natural_layout, LayoutRule, StorageClass};
 
 fn out_slot() -> ResourceSlot {
     ResourceSlot {
@@ -15,6 +17,23 @@ fn out_slot() -> ResourceSlot {
         kind: ResourceKind::Buffer,
         index: 0,
     }
+}
+
+/// The test's input buffer (a `Block { uint[] }` storage buffer).
+fn in_slot() -> ResourceSlot {
+    ResourceSlot {
+        stage: Stage::Kernel,
+        kind: ResourceKind::Buffer,
+        index: 1,
+    }
+}
+
+/// Word `index` of `buffer`, a `Block { uint[] }` storage buffer.
+fn word(fb: &mut FunctionBuilder<'_>, buffer: GlobalId, index: Value) -> BResult<Value> {
+    let base = fb.module().global_value(buffer)?;
+    let zero = fb.u32_value(0)?;
+    let ptr = fb.access_chain(base, &[zero, index])?;
+    fb.load(ptr, MemAccess::default())
 }
 
 /// A `Block { uint[] }` storage buffer at the output slot.
@@ -40,7 +59,7 @@ fn store(fb: &mut FunctionBuilder<'_>, out: GlobalId, index: Value, v: Value) ->
     let u32_ = uint(fb)?;
     let bits = fb.convert(ConvOp::Bitcast, v, u32_)?;
     let base = fb.module().global_value(out)?;
-    let zero = ku(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let ptr = fb.access_chain(base, &[zero, index])?;
     fb.store(ptr, bits, MemAccess::default())
 }
@@ -80,19 +99,6 @@ fn kernel(
     mb.finalize().expect("finalize")
 }
 
-fn le_words(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
-}
-
-fn words_of(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
 /// Every finite non-negative `half` decodes to its exact `float` (subnormals included), and the
 /// bits of an infinity or a NaN, which the control stage never decodes, still decode to a finite
 /// `float`.
@@ -113,21 +119,21 @@ fn every_finite_positive_half_decodes_exactly() {
                 members: [words].into(),
                 layout: Some(layout),
             })?;
-            mb.resource(FACTOR_SLOT, StorageClass::StorageBuffer, block)?
+            mb.resource(in_slot(), StorageClass::StorageBuffer, block)?
         };
         let out = out_buffer(mb)?;
         Ok(Box::new(move |fb: &mut FunctionBuilder<'_>| {
             let i = global_id(fb, 0)?;
             let w = word(fb, input, i)?;
-            let mask = ku(fb, 0xffff)?;
+            let mask = fb.u32_value(0xffff)?;
             let lo = fb.binary(BinOp::BitwiseAnd, w, mask)?;
-            let sixteen = ku(fb, 16)?;
+            let sixteen = fb.u32_value(16)?;
             let hi = fb.binary(BinOp::ShiftRightLogical, w, sixteen)?;
-            let two = ku(fb, 2)?;
+            let two = fb.u32_value(2)?;
             let at = fb.binary(BinOp::IMul, i, two)?;
             let lo = half_value(fb, lo)?;
             store(fb, out, at, lo)?;
-            let one = ku(fb, 1)?;
+            let one = fb.u32_value(1)?;
             let at = fb.binary(BinOp::IAdd, at, one)?;
             let hi = half_value(fb, hi)?;
             store(fb, out, at, hi)
@@ -139,9 +145,9 @@ fn every_finite_positive_half_decodes_exactly() {
     let res = Resources {
         buffers: vec![
             Buffer {
-                slot: Some(FACTOR_SLOT),
+                slot: Some(in_slot()),
                 address: None,
-                bytes: le_words(&input),
+                bytes: le_bytes(&input),
             },
             Buffer {
                 slot: Some(out_slot()),
@@ -157,7 +163,7 @@ fn every_finite_positive_half_decodes_exactly() {
         ..Config::default()
     };
     let o = run(&m, &cfg, res).expect("run");
-    for (h, got) in words_of(&o.buffers[1]).into_iter().enumerate() {
+    for (h, got) in le_words(&o.buffers[1]).into_iter().enumerate() {
         let want = f16_bits_to_f32(h as u16);
         if want.is_finite() {
             assert_eq!(got, want.to_bits(), "half {h:#06x}");
@@ -206,8 +212,14 @@ fn control(domain: PatchDomain, partition: Partition, max_factor: u32) -> Contro
         push_offset: 0,
         control_points: 0,
         index_type: IndexType::None,
+        base_instance: false,
+        records: false,
     }
 }
+
+/// The device address of the factors in the runs: past 2^32, so a read that dropped the high word
+/// would miss them.
+const FACTORS: u64 = 0x0000_0012_3450_0000;
 
 /// The factor buffer's words for `patches` patches of `halves` each, packed from `offset`
 /// bytes, each patch `Control::factor_bytes` apart.
@@ -221,12 +233,13 @@ fn pack(domain: PatchDomain, offset: u32, patches: &[Vec<u16>]) -> Vec<u32> {
         }
     }
     bytes.resize(bytes.len().next_multiple_of(4), 0);
-    words_of(&bytes)
+    le_words(&bytes)
 }
 
 /// The levels [`levels`] computes for patches `0..patches` of instances `0..instances` with
 /// `factors` bound and `push` (residual offset, instance stride, scale) pushed: per invocation,
-/// the outer levels then the inner ones, as `float`s.
+/// the outer levels then the inner ones, as `float`s. The factors are at [`FACTORS`], and the
+/// pushed address is it plus the offset.
 fn run_levels(
     c: &Control,
     factors: &[u32],
@@ -244,13 +257,13 @@ fn run_levels(
             let patch = global_id(fb, 0)?;
             let instance = global_id(fb, 1)?;
             let (outer, inner) = levels(fb, &cc, &src, patch, instance)?;
-            let count = ku(fb, patches)?;
+            let count = fb.u32_value(patches)?;
             let row = fb.binary(BinOp::IMul, instance, count)?;
             let row = fb.binary(BinOp::IAdd, row, patch)?;
-            let width = ku(fb, per)?;
+            let width = fb.u32_value(per)?;
             let first = fb.binary(BinOp::IMul, row, width)?;
             for (k, v) in outer.into_iter().chain(inner).enumerate() {
-                let offset = ku(fb, k as u32)?;
+                let offset = fb.u32_value(k as u32)?;
                 let at = fb.binary(BinOp::IAdd, first, offset)?;
                 store(fb, out, at, v)?;
             }
@@ -258,26 +271,22 @@ fn run_levels(
         }))
     });
     let mut push_bytes = vec![0u8; c.push_offset as usize];
-    push_bytes.extend(push.0.to_le_bytes());
+    push_bytes.extend((FACTORS + u64::from(push.0)).to_le_bytes());
     push_bytes.extend(push.1.to_le_bytes());
     push_bytes.extend(push.2.to_bits().to_le_bytes());
-    push_bytes.extend([0; 12]);
+    // No patch index buffer.
+    push_bytes.extend(0u64.to_le_bytes());
     let res = Resources {
         buffers: vec![
             Buffer {
-                slot: Some(FACTOR_SLOT),
-                address: None,
-                bytes: le_words(factors),
+                slot: None,
+                address: Some(FACTORS),
+                bytes: le_bytes(factors),
             },
             Buffer {
                 slot: Some(out_slot()),
                 address: None,
                 bytes: vec![0; (patches * instances * per * 4) as usize],
-            },
-            Buffer {
-                slot: Some(PATCH_INDEX_SLOT),
-                address: None,
-                bytes: vec![0; 16],
             },
         ],
         push: push_bytes,
@@ -289,7 +298,7 @@ fn run_levels(
         ..Config::default()
     };
     let o = run(&m, &cfg, res).expect("run");
-    words_of(&o.buffers[1])
+    le_words(&o.buffers[1])
         .chunks(per as usize)
         .map(|w| w.iter().map(|b| f32::from_bits(*b)).collect())
         .collect()
@@ -501,8 +510,8 @@ fn a_scaled_integer_level_is_rounded_up_to_a_half() {
     }
 }
 
-/// Each step function's address: the pushed residual, `+ patch · size` per patch,
-/// `+ instance · stride` per instance; and a factor past the bound range reads 0, which culls.
+/// Each step function's address: the pushed address, `+ patch · size` per patch, `+ instance ·
+/// stride` per instance.
 #[test]
 fn each_step_function_addresses_its_factors() {
     let domain = PatchDomain::Quad;
@@ -520,7 +529,7 @@ fn each_step_function_addresses_its_factors() {
         }
     }
     bytes.resize(bytes.len().next_multiple_of(4), 0);
-    let factors = words_of(&bytes);
+    let factors = le_words(&bytes);
     for step in [
         Step::Constant,
         Step::PerPatch,
@@ -529,7 +538,9 @@ fn each_step_function_addresses_its_factors() {
     ] {
         let mut c = control(domain, Partition::FractionalEven, 64);
         c.step = step;
-        c.push_offset = 20;
+        // A multiple of 8, as link places the stage's fields (`Control::push_bytes`): the
+        // factors' address is a `u64`.
+        c.push_offset = 24;
         let got = run_levels(&c, &factors, (offset, stride, 1.0), patches, instances);
         for i in 0..instances {
             for p in 0..patches {
@@ -544,12 +555,6 @@ fn each_step_function_addresses_its_factors() {
             }
         }
     }
-    // Only the first patch's factors bound: the second reads 0 and culls.
-    let c = control(domain, Partition::Integer, 64);
-    let factors = pack(domain, 0, &[vec![h(3.0); 6]]);
-    let got = run_levels(&c, &factors, (0, 0, 1.0), 2, 1);
-    assert_eq!(got[0], [3.0; 6]);
-    assert_eq!(got[1], [0.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
 }
 
 /// Factors at any even byte are read from that byte, each `half` its own: an offset or an instance
@@ -563,7 +568,7 @@ fn factors_at_an_even_byte_are_read_from_it() {
     let bytes: Vec<u8> = (0..48u16)
         .flat_map(|j| h(1.0 + f32::from(j)).to_le_bytes())
         .collect();
-    let factors = words_of(&bytes);
+    let factors = le_words(&bytes);
     for domain in [PatchDomain::Triangle, PatchDomain::Quad] {
         let size = Control::factor_bytes(domain);
         let (edges, insides) = control(domain, Partition::Integer, 64).counts();
@@ -604,9 +609,88 @@ fn factors_at_an_even_byte_are_read_from_it() {
     }
 }
 
-/// The patch index of each position `0..positions` with `indices` bound as the patch index
-/// buffer and `push` (its residual offset, whether the draw binds one) pushed.
-fn run_patch_index(indices: &[u32], push: (u32, u32), positions: u32) -> Vec<u32> {
+/// The address form's push fields: the factors' address at the stage's offset, a `u64`; the
+/// stride and the scale where the stage reads them, or the control-point indices' address under
+/// a control-point index type; and the patch indices' address. Its push range is
+/// [`PUSH_BYTES`], and a control-point index type goes with neither a per-instance step nor a
+/// scale there.
+#[test]
+fn the_address_form_pushes_the_addresses_and_what_it_reads() {
+    use crate::pipeline::sym::PushField as F;
+    let (factors, patches) = (
+        (F::TessellationFactorAddress, 0),
+        (F::PatchIndexAddress, 16),
+    );
+    let of = |step, scale_enabled, index_type, records| Control {
+        step,
+        scale_enabled,
+        index_type,
+        records,
+        ..control(PatchDomain::Triangle, Partition::Integer, 16)
+    };
+    for (step, scale, index_type, fields) in [
+        (
+            Step::PerPatch,
+            false,
+            IndexType::None,
+            vec![factors, patches],
+        ),
+        (
+            Step::Constant,
+            true,
+            IndexType::None,
+            vec![factors, (F::TessellationFactorScale, 12), patches],
+        ),
+        (
+            Step::PerInstance,
+            false,
+            IndexType::None,
+            vec![factors, (F::TessellationFactorInstanceStride, 8), patches],
+        ),
+        (
+            Step::PerPatch,
+            false,
+            IndexType::UInt16,
+            vec![factors, (F::ControlPointIndexAddress, 8), patches],
+        ),
+        (
+            Step::Constant,
+            false,
+            IndexType::UInt32,
+            vec![factors, (F::ControlPointIndexAddress, 8), patches],
+        ),
+    ] {
+        let what = format!("{step:?} {scale} {index_type:?}");
+        assert!(address_fits(step, scale, index_type), "{what}");
+        let c = of(step, scale, index_type, false);
+        assert_eq!(c.fields(), fields, "{what}");
+        assert_eq!(c.push_bytes(), (PUSH_BYTES, 8), "{what}");
+    }
+    // Reading its command's record, the stage pushes where the records lie and the multi-draw's
+    // first command in the addresses' place, whatever its index type.
+    let records = [(F::IndirectRecords, 0), (F::IndirectLayout, 8)];
+    for index_type in [IndexType::None, IndexType::UInt16, IndexType::UInt32] {
+        let c = of(Step::PerPatch, false, index_type, true);
+        let fields = [records[0], records[1], (F::IndirectBase, 20)];
+        assert_eq!(c.fields(), fields, "{index_type:?}");
+        assert_eq!(c.push_bytes(), (PUSH_BYTES, 8), "{index_type:?}");
+    }
+    for (step, scale) in [
+        (Step::PerInstance, false),
+        (Step::PerPatchAndPerInstance, false),
+        (Step::PerPatch, true),
+    ] {
+        assert!(!address_fits(step, scale, IndexType::UInt16));
+        assert!(address_fits(step, scale, IndexType::None));
+    }
+}
+
+/// Where the address form's patch index buffer lies: past 2^32.
+const PATCH_INDICES: u64 = 0x0000_0023_4560_0000;
+
+/// The address form's patch index of each position `0..positions`, `indices` at
+/// [`PATCH_INDICES`] and `address` pushed as the patch indices' address (0: no buffer).
+fn run_addressed_patch_index(indices: &[u32], address: u64, positions: u32) -> Vec<u32> {
     let c = control(PatchDomain::Triangle, Partition::Integer, 64);
     let m = kernel(move |mb| {
         let src = declare_sources(mb, &c)?;
@@ -614,35 +698,27 @@ fn run_patch_index(indices: &[u32], push: (u32, u32), positions: u32) -> Vec<u32
         Ok(Box::new(move |fb: &mut FunctionBuilder<'_>| {
             let position = global_id(fb, 0)?;
             let patch = patch_index(fb, &src, position)?;
-            let base = fb.module().global_value(out)?;
-            let zero = ku(fb, 0)?;
-            let ptr = fb.access_chain(base, &[zero, position])?;
-            fb.store(ptr, patch, MemAccess::default())
+            let f32_ = float(fb)?;
+            let as_float = fb.convert(ConvOp::Bitcast, patch, f32_)?;
+            store(fb, out, position, as_float)
         }))
     });
-    let mut push_bytes = vec![0u8; c.push_offset as usize + 12];
-    push_bytes.extend(push.0.to_le_bytes());
-    push_bytes.extend(push.1.to_le_bytes());
-    push_bytes.extend([0; 4]);
+    let mut push = vec![0u8; 16];
+    push.extend(address.to_le_bytes());
     let res = Resources {
         buffers: vec![
-            Buffer {
-                slot: Some(FACTOR_SLOT),
-                address: None,
-                bytes: vec![0; 16],
-            },
             Buffer {
                 slot: Some(out_slot()),
                 address: None,
                 bytes: vec![0; (positions * 4) as usize],
             },
             Buffer {
-                slot: Some(PATCH_INDEX_SLOT),
-                address: None,
-                bytes: le_words(indices),
+                slot: None,
+                address: Some(PATCH_INDICES),
+                bytes: le_bytes(indices),
             },
         ],
-        push: push_bytes,
+        push,
         ..Resources::default()
     };
     let cfg = Config {
@@ -651,32 +727,38 @@ fn run_patch_index(indices: &[u32], push: (u32, u32), positions: u32) -> Vec<u32
         ..Config::default()
     };
     let o = run(&m, &cfg, res).expect("run");
-    words_of(&o.buffers[1])
+    le_words(&o.buffers[0])
 }
 
-/// Metal's patch index (a Metal probe on an M4): the position without a patch index buffer, and
-/// with one the word at the position from the buffer's residual offset, 0 outside the bound range.
-/// A residual below the range's start (a direct draw's from its patch start) wraps.
+/// The patch index is the patch's position where the pushed address is 0 (no patch index buffer),
+/// and the word at the address plus `4 · position` where it is not, as Metal reads it (an Apple M3
+/// Max).
 #[test]
-fn the_patch_index_is_the_bound_word_at_the_position() {
+fn the_address_form_s_patch_index_is_the_word_at_the_position() {
     let indices = [7, 7, 1, 3, 0, 2];
-    assert_eq!(run_patch_index(&indices, (8, 0), 5), [0, 1, 2, 3, 4]);
-    assert_eq!(run_patch_index(&indices, (8, 1), 5), [1, 3, 0, 2, 0]);
-    assert_eq!(run_patch_index(&indices, (0, 1), 6), indices);
+    assert_eq!(run_addressed_patch_index(&indices, 0, 4), [0, 1, 2, 3]);
     assert_eq!(
-        run_patch_index(&indices, (8u32.wrapping_neg(), 1), 5),
-        [0, 0, 7, 7, 1]
+        run_addressed_patch_index(&indices, PATCH_INDICES + 8, 4),
+        [1, 3, 0, 2]
+    );
+    assert_eq!(
+        run_addressed_patch_index(&indices, PATCH_INDICES, 6),
+        indices
     );
 }
 
-/// The elements [`elements`] computes for patch indices `0..patches` of `n` control points under
-/// `index_type`, with `indices` (bytes) bound as the control-point index buffer and `residual`
-/// pushed: per patch, its `n` elements.
-fn run_elements(
+/// Where the address form's control-point index buffer lies: past 2^32.
+const CONTROL_POINT_INDICES: u64 = 0x0000_0034_5670_0000;
+
+/// The elements the address form's [`elements`] computes for patch indices `0..patches` of `n`
+/// control points under `index_type`, `indices` (bytes) at [`CONTROL_POINT_INDICES`] and that
+/// address plus `offset` pushed as the control-point indices' address: per patch, its `n`
+/// elements.
+fn run_addressed_elements(
     index_type: IndexType,
     n: u32,
     indices: &[u8],
-    residual: u32,
+    offset: u64,
     patches: u32,
 ) -> Vec<Vec<u32>> {
     let mut c = control(PatchDomain::Triangle, Partition::Integer, 64);
@@ -687,12 +769,12 @@ fn run_elements(
         let out = out_buffer(mb)?;
         Ok(Box::new(move |fb: &mut FunctionBuilder<'_>| {
             let patch = global_id(fb, 0)?;
-            let count = ku(fb, n)?;
+            let count = fb.u32_value(n)?;
             let first = fb.binary(BinOp::IMul, patch, count)?;
             let base = fb.module().global_value(out)?;
-            let zero = ku(fb, 0)?;
+            let zero = fb.u32_value(0)?;
             for (k, v) in elements(fb, &c, &src, patch)?.into_iter().enumerate() {
-                let k = ku(fb, k as u32)?;
+                let k = fb.u32_value(k as u32)?;
                 let at = fb.binary(BinOp::IAdd, first, k)?;
                 let ptr = fb.access_chain(base, &[zero, at])?;
                 fb.store(ptr, v, MemAccess::default())?;
@@ -700,35 +782,23 @@ fn run_elements(
             Ok(())
         }))
     });
-    let mut push_bytes = vec![0u8; c.push_offset as usize + 20];
-    push_bytes.extend(residual.to_le_bytes());
-    let mut buffers = vec![
-        Buffer {
-            slot: Some(FACTOR_SLOT),
-            address: None,
-            bytes: vec![0; 16],
-        },
-        Buffer {
-            slot: Some(out_slot()),
-            address: None,
-            bytes: vec![0; (patches * n * 4) as usize],
-        },
-        Buffer {
-            slot: Some(PATCH_INDEX_SLOT),
-            address: None,
-            bytes: vec![0; 16],
-        },
-    ];
-    if index_type != IndexType::None {
-        buffers.push(Buffer {
-            slot: Some(CONTROL_POINT_INDEX_SLOT),
-            address: None,
-            bytes: indices.to_vec(),
-        });
-    }
+    let mut push = vec![0u8; 8];
+    push.extend((CONTROL_POINT_INDICES + offset).to_le_bytes());
+    push.extend([0; 8]);
     let res = Resources {
-        buffers,
-        push: push_bytes,
+        buffers: vec![
+            Buffer {
+                slot: Some(out_slot()),
+                address: None,
+                bytes: vec![0; (patches * n * 4) as usize],
+            },
+            Buffer {
+                slot: None,
+                address: Some(CONTROL_POINT_INDICES),
+                bytes: indices.to_vec(),
+            },
+        ],
+        push,
         ..Resources::default()
     };
     let cfg = Config {
@@ -737,35 +807,26 @@ fn run_elements(
         ..Config::default()
     };
     let o = run(&m, &cfg, res).expect("run");
-    words_of(&o.buffers[1])
+    le_words(&o.buffers[0])
         .chunks(n as usize)
         .map(<[u32]>::to_vec)
         .collect()
 }
 
-/// Metal's control points (Metal probes on an M4): control point `k` of patch `p` is element `p ·
-/// N + k` without a control-point index type, and with one the `uint` or `ushort` at that position
-/// from the buffer's residual offset (a `ushort` in either half of a word), 0 outside the bound
-/// range. A residual below the range's start (a direct draw's from its patch start) wraps.
+/// Control point `k` of patch `p` is element `p · N + k` without a control-point index type, and
+/// with one the index through the pushed address plus the element times the index size: a `uint`,
+/// or a `ushort` in either half of the word that holds it (Metal's, an Apple M3 Max).
 #[test]
-fn control_points_are_the_indices_at_the_patch_positions() {
+fn the_address_form_s_control_points_are_the_indices_at_the_address() {
     assert_eq!(
-        run_elements(IndexType::None, 3, &[], 0, 3),
+        run_addressed_elements(IndexType::None, 3, &[], 0, 3),
         [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
     );
     let words: Vec<u32> = (0..8).rev().collect();
-    let bytes = le_words(&words);
+    let bytes = le_bytes(&words);
     assert_eq!(
-        run_elements(IndexType::UInt32, 3, &bytes, 0, 3),
-        [[7, 6, 5], [4, 3, 2], [1, 0, 0]]
-    );
-    assert_eq!(
-        run_elements(IndexType::UInt32, 3, &bytes, 4, 2),
+        run_addressed_elements(IndexType::UInt32, 3, &bytes, 4, 2),
         [[6, 5, 4], [3, 2, 1]]
-    );
-    assert_eq!(
-        run_elements(IndexType::UInt32, 3, &bytes, 12u32.wrapping_neg(), 3),
-        [[0, 0, 0], [7, 6, 5], [4, 3, 2]]
     );
     let halves: Vec<u8> = (0..8u16)
         .rev()
@@ -773,20 +834,12 @@ fn control_points_are_the_indices_at_the_patch_positions() {
         .flat_map(u16::to_le_bytes)
         .collect();
     assert_eq!(
-        run_elements(IndexType::UInt16, 3, &halves, 0, 3),
-        [
-            [0x710, 0x610, 0x510],
-            [0x410, 0x310, 0x210],
-            [0x110, 0x10, 0]
-        ]
+        run_addressed_elements(IndexType::UInt16, 3, &halves, 0, 2),
+        [[0x710, 0x610, 0x510], [0x410, 0x310, 0x210]]
     );
     assert_eq!(
-        run_elements(IndexType::UInt16, 3, &halves, 2, 2),
+        run_addressed_elements(IndexType::UInt16, 3, &halves, 2, 2),
         [[0x610, 0x510, 0x410], [0x310, 0x210, 0x110]]
-    );
-    assert_eq!(
-        run_elements(IndexType::UInt16, 3, &halves, 6u32.wrapping_neg(), 2),
-        [[0, 0, 0], [0x710, 0x610, 0x510]]
     );
 }
 
@@ -829,7 +882,7 @@ fn every_factor_class_follows_metals_rules() {
 /// Vulkan's default float controls, under which a device may assume neither, cannot change a
 /// level: every `float` it computes is a constant, an integer converted (`ConvertUToF`), an
 /// `Ldexp` or a `Ceil` of one, a product, a select, or the pushed scale (a positive normal
-/// `half`, which the binder checks). None is a bitcast of a factor's bits or loaded from the
+/// `half`, which the consumer checks). None is a bitcast of a factor's bits or loaded from the
 /// factor buffer, and no float comparison is unordered.
 #[test]
 fn no_float_instruction_of_the_control_stage_can_see_a_nan_or_an_infinity() {
@@ -932,8 +985,14 @@ fn the_synthesized_stages_pass_l3() {
         .iter()
         .filter(|(_, p)| p.fields().fragment.tessellation_shader)
     {
-        crate::spirv::testing::check_valid(vertex_module().expect("vertex"), p)
-            .unwrap_or_else(|e| panic!("{stem} vertex: {e}"));
+        for base_instance in [false, p.fields().draw_parameters] {
+            let c = Control {
+                base_instance,
+                ..control(PatchDomain::Triangle, Partition::Integer, 16)
+            };
+            crate::spirv::testing::check_valid(vertex_module(&c).expect("vertex"), p)
+                .unwrap_or_else(|e| panic!("{stem} vertex {base_instance}: {e}"));
+        }
         for domain in [PatchDomain::Triangle, PatchDomain::Quad] {
             for (partition, step, winding) in [
                 (Partition::Pow2, Step::Constant, Winding::Clockwise),
@@ -959,19 +1018,35 @@ fn the_synthesized_stages_pass_l3() {
                     (16, IndexType::None),
                     (32, IndexType::UInt32),
                 ] {
+                    let scale_enabled = step == Step::PerInstance;
+                    // Where the fields fit in the push range (elsewhere not implemented).
+                    if !address_fits(step, scale_enabled, index_type) {
+                        continue;
+                    }
                     let c = Control {
                         domain,
                         partition,
                         winding,
                         max_factor: 16,
                         step,
-                        scale_enabled: step == Step::PerInstance,
+                        scale_enabled,
                         push_offset: 64,
                         control_points,
                         index_type,
+                        base_instance: p.fields().draw_parameters,
+                        records: false,
                     };
                     crate::spirv::testing::check_valid(control_module(&c).expect("control"), p)
                         .unwrap_or_else(|e| panic!("{stem} {c:?}: {e}"));
+                    if !p.fields().draw_parameters {
+                        continue;
+                    }
+                    // Reading its command's record, which the vertex stage names by the draw.
+                    let c = Control { records: true, ..c };
+                    for module in [vertex_module(&c), control_module(&c)] {
+                        crate::spirv::testing::check_valid(module.expect("a stage"), p)
+                            .unwrap_or_else(|e| panic!("{stem} {c:?}: {e}"));
+                    }
                 }
             }
         }

@@ -22,31 +22,41 @@
 //! - `init_diag(v)`: cell `(r, c)` is `v` when `r == c`, else 0; `init_filled(v)`: every cell
 //!   is `v`.
 //! - `load(p, extent, stride, origin)` / `store(m, p, extent, stride, origin)`: cell `(r, c)` is
-//!   the element at `p[(r + origin.y) · stride.y + (c + origin.x) · stride.x]` (the old engine's
-//!   device-measured address model; `transpose_matrix` swaps both components of `stride` and
-//!   `origin`, and no address depends on `extent`). Each lane reads or writes its own two cells,
-//!   one leaf each, through the access family's endpoints (`lower::access::copy`), at the
-//!   element's ABI alignment (an access LLVM states no alignment for has its type's ABI
-//!   alignment). Constant descriptors are displacements fixed at selection (the farthest cell
-//!   within `u32`); a runtime descriptor (a leading dimension the kernel computes) is read lane by
-//!   lane as its low word and the displacement computed in wrapping `u32` arithmetic, which is
-//!   exact for every Metal-defined cell because pointer offsets are `u32`. [`block_touch`] states
-//!   what a block reads or writes for memory provenance.
+//!   the element at `p[(r + origin.y) · stride.y + (c + origin.x) · stride.x]` (measured on Metal;
+//!   `transpose_matrix` swaps both components of `stride` and `origin`, and no address depends on
+//!   `extent`). Each lane reads or writes its own two cells, one leaf each, through the access
+//!   family's endpoints (`lower::access::copy`), at the element's ABI alignment (an access LLVM
+//!   states no alignment for has its type's ABI alignment). Constant descriptors are displacements
+//!   fixed at selection (the farthest cell within `u32`); a runtime descriptor (a leading dimension
+//!   the kernel computes) is read lane by lane as its low word and the displacement computed in
+//!   wrapping `u32` arithmetic, which is exact for every Metal-defined cell because pointer offsets
+//!   are `u32`; from a wide pointer, which holds an address, whole and in `u64` arithmetic.
+//!   [`block_touch`] states what a block reads or writes for memory provenance.
 //! - `multiply_accumulate(a, b, c)` = `c + a·b`: per step `k`, a lane reads its `a` cell from the
 //!   lane owning `(row, k)` and its `b` cells from the lane owning `(k, col)` with absolute
-//!   shuffles inside its own simdgroup (a lane that does not take part gives `+0` cells:
-//!   `tile_mad`), and accumulates with `Fma` in increasing `k` (the `agx2` schedule, shared with
-//!   [`super::agx`]). Every operand format is converted exactly to `f32` first (`half` and `bfloat`
-//!   are held widened; 8-bit floats decode exactly). When every format is `half` each step rounds
-//!   to `half` (the `f16matmad` form); otherwise the sum accumulates in `f32` and rounds once to
-//!   the result format.
+//!   shuffles inside its own simdgroup (in a simdgroup only partly taking part, which MSL leaves
+//!   undefined, no read leaves the lanes that take part: `tile_mad`), and accumulates with `Fma`
+//!   in increasing `k` (the `agx2` schedule, shared with [`super::agx`]). On a subgroup the reads
+//!   are paired and the steps are a loop: one shuffle of a `vec2` carries a step's two `b` cells,
+//!   one carries the `a` cells of steps `2m` and `2m + 1` (one lane owns both), and the `dim / 2`
+//!   step pairs are the trips of a loop with no unrolling hint, which each driver unrolls or not
+//!   as it compiles (its compile's memory grows with every subgroup instruction it compiles; with
+//!   `DontUnroll` RADV ran one real kernel's loop 12% slower). Every operand format is
+//!   converted exactly to `f32` first (`half` and `bfloat` are held widened; 8-bit floats decode
+//!   exactly). When every format is `half` each step rounds to `half` (the `f16matmad` form);
+//!   otherwise the sum accumulates in `f32` and rounds once to the result format.
 //!
 //! **Classes.** The multiply-add is `CrossLane(SHUFFLE)` and tangled in both tiers; the other
 //! operations read only the lane (`CrossLane(BASIC)`), so the fragment layout is the one the
 //! shuffles and the dispatch builtins agree on. Only kernels are lowered (a fragment or vertex
-//! simdgroup may be partially occupied, which the 32-lane layout cannot express); the 16x16x16
-//! products, whose fragment layout was never measured, are refused. Both refusals are
+//! simdgroup may be partially occupied, which the 32-lane layout cannot express), else
 //! `Unsupported{SimdgroupMatrix, NotImplemented}`.
+//!
+//! **16x16x16 products** (`MultiplyAccumulate16`, `<8 x R>` fragments) are refused in every stage
+//! as `Unsupported{SimdgroupMatrix16x16x16, NotImplemented}`: Metal makes them only on an Apple10
+//! GPU and later (an M3 Max refuses each at pipeline creation,
+//! `crates/metal2vulkan-conformance/probes/simd_matrix16.m`), so their fragment layout cannot be
+//! measured on the Apple9 GPUs at hand.
 
 use std::borrow::Cow;
 
@@ -55,16 +65,15 @@ use crate::air::ir::{Call, InstId, Value, ValueId};
 use crate::air::Entry;
 use crate::budget::Meter;
 use crate::device::subgroup::OpBits;
-use crate::device::DeviceProfile;
 use crate::error::{Error, Feature, Unsupported};
 use crate::lower::access::copy::{self, Delta, Endpoint};
 use crate::lower::access::AccessPlan;
 use crate::lower::arith::legal::{self, FloatFmt, Form, Held, LoweredConst};
 use crate::lower::arith::narrow::{self, Fp8Layout};
-use crate::lower::arith::{self, ops, wide};
+use crate::lower::arith::{self, ops};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
-use crate::memory::leaf::{k32, Leaf, Path};
+use crate::memory::leaf::{Leaf, Path};
 use crate::memory::provenance::Reach;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::sym::Stage;
@@ -72,10 +81,10 @@ use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopFn, LoopSpec};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
-use crate::spirv::ir::{BinOp, GlslOp, MemAccess};
+use crate::spirv::ir::{BinOp, ConvOp, GlslOp, MemAccess};
 
-use super::check_operands;
 use super::group::{bin_k, lane, shuffle, Lane, Live};
+use super::{arg, check_operands, value_id};
 
 /// The lanes of an 8x8 matrix value.
 const LANES: u32 = 64;
@@ -91,20 +100,19 @@ pub enum Cell {
     /// A float held in an `f32` container (`half` and `bfloat` widened).
     Float(FloatFmt),
     /// An 8-bit float carried in an `i8` lane (its bits zero-extended in a `u32`), of its
-    /// layout on the profile (the device's own 8-bit float where it has the format's,
-    /// `Fp8Layout::on`).
+    /// layout, decoded with integers on every device.
     Fp8(Fp8Layout),
 }
 
 impl Cell {
-    fn of(e: MatElem, p: &DeviceProfile) -> Option<Cell> {
+    fn of(e: MatElem) -> Option<Cell> {
         Some(match e {
             MatElem::F32 => Cell::Float(FloatFmt::F32),
             MatElem::F16 => Cell::Float(FloatFmt::Half),
             MatElem::BF16 => Cell::Float(FloatFmt::BFloat),
-            MatElem::F8E4M3 => Cell::Fp8(Fp8Layout::on(Fp8::E4M3, p)),
-            MatElem::F8E4M3Fn => Cell::Fp8(Fp8Layout::on(Fp8::E4M3Fn, p)),
-            MatElem::F8E5M2 => Cell::Fp8(Fp8Layout::on(Fp8::E5M2, p)),
+            MatElem::F8E4M3 => Cell::Fp8(Fp8Layout::of(Fp8::E4M3)),
+            MatElem::F8E4M3Fn => Cell::Fp8(Fp8Layout::of(Fp8::E4M3Fn)),
+            MatElem::F8E5M2 => Cell::Fp8(Fp8Layout::of(Fp8::E5M2)),
             MatElem::I8(_) | MatElem::I32 => return None,
         })
     }
@@ -157,11 +165,11 @@ pub struct Mac {
 }
 
 /// A block descriptor (`stride` or `origin`): a constant `(x, y)`, or a runtime `<2 x i64>`
-/// held as a `u64` vector or, without `shaderInt64`, as two words per lane (`wide`).
+/// held as a `u64` vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Desc {
     Const([u64; 2]),
-    Value { id: ValueId, wide: bool },
+    Value { id: ValueId },
 }
 
 /// How a block addresses its cells.
@@ -171,8 +179,9 @@ pub enum Addressing {
     /// and to cell `(0, 0)`, the farthest cell within `u32` ([`block_steps`]).
     Const { step: [u32; 2], origin: u32 },
     /// Some descriptor is a runtime value: cell `(r, c)` is at byte
-    /// `((r + origin.y) · stride.y + (c + origin.x) · stride.x) · size` in wrapping `u32`
-    /// arithmetic, each component its low word.
+    /// `((r + origin.y) · stride.y + (c + origin.x) · stride.x) · size` in wrapping arithmetic
+    /// as wide as the endpoint's offsets: `u64` from a wide pointer, else `u32`, each component
+    /// its low word.
     Runtime { stride: Desc, origin: Desc },
 }
 
@@ -259,19 +268,6 @@ fn fmt_form(f: FloatFmt) -> Form {
     }
 }
 
-fn value_id(cx: &SelectCx<'_>, v: Value) -> Result<ValueId, Error> {
-    cx.values
-        .id(v)
-        .ok_or_else(|| cx.invariant("a matrix operand out of the value range"))
-}
-
-fn arg(cx: &SelectCx<'_>, call: &Call, i: usize) -> Result<Value, Error> {
-    call.args
-        .get(i)
-        .copied()
-        .ok_or_else(|| cx.invariant("a matrix call without its operands"))
-}
-
 /// `v` is an 8x8 matrix value held as chunks of `cell`.
 fn check_matrix(cx: &SelectCx<'_>, v: Value, cell: Cell) -> Result<(), Error> {
     let ty = cx
@@ -285,7 +281,7 @@ fn check_matrix(cx: &SelectCx<'_>, v: Value, cell: Cell) -> Result<(), Error> {
 
 /// The float format of a load, store, fill, or result element.
 fn float_cell(cx: &SelectCx<'_>, e: MatElem) -> Result<FloatFmt, Error> {
-    match Cell::of(e, cx.profile) {
+    match Cell::of(e) {
         Some(Cell::Float(f)) => Ok(f),
         _ => Err(cx.invariant("a matrix element outside its signature")),
     }
@@ -299,11 +295,12 @@ pub(super) fn select(
     op: &SimdMatrix,
     meter: &mut Meter,
 ) -> Result<MatrixStrategy, Error> {
-    if cx.stage != Stage::Kernel {
-        return Err(not_implemented());
-    }
     let (s, ops) = match *op {
-        SimdMatrix::MultiplyAccumulate16 { .. } => return Err(not_implemented()),
+        // Refused in every stage, ahead of the kernel-only check (the module docs).
+        SimdMatrix::MultiplyAccumulate16 { .. } => {
+            return Err(Unsupported::not_implemented(Feature::SimdgroupMatrix16x16x16).into())
+        }
+        _ if cx.stage != Stage::Kernel => return Err(not_implemented()),
         // Canonicalization rewrote every AIR 2.7 block operation whose transpose flag is a
         // constant into the AIR 2.8 form; one whose flag is not is not lowered.
         SimdMatrix::Load8x8Legacy { .. } | SimdMatrix::Store8x8Legacy { .. } => {
@@ -328,7 +325,7 @@ pub(super) fn select(
             acc,
         } => {
             let result = float_cell(cx, result)?;
-            let cells = [lhs, rhs, acc].map(|e| Cell::of(e, cx.profile));
+            let cells = [lhs, rhs, acc].map(Cell::of);
             let [Some(a), Some(b), Some(c)] = cells else {
                 return Err(cx.invariant("a matrix element outside its signature"));
             };
@@ -346,19 +343,7 @@ pub(super) fn select(
                 .map_err(|_| cx.invariant("a matrix product without three operands"))?;
             let half_steps =
                 result == FloatFmt::Half && cells.iter().all(|c| *c == Cell::Float(FloatFmt::Half));
-            cx.precision.insert(PrecisionNote::ReductionOrder);
-            cx.precision.insert(PrecisionNote::DeviceArithmetic);
-            // Every step is an `f32` `Fma` (each format is held widened): without all of `nnan`,
-            // `ninf`, and `nsz` on the call, the entry keeps their signed zeros.
-            arith::fp_env(cx, call.fmf, fmt_form(FloatFmt::F32));
-            if half_steps {
-                cx.precision.insert(PrecisionNote::F16FmaDoubleRounding);
-            }
-            let id = cx
-                .values
-                .inst(at)
-                .ok_or_else(|| cx.invariant("an instruction out of the value range"))?;
-            cx.tangled.insert(id);
+            product(cx, at, call, half_steps)?;
             let mac = Mac {
                 result,
                 cells,
@@ -411,26 +396,21 @@ fn descriptor(cx: &SelectCx<'_>, v: Value) -> Result<Desc, Error> {
     let ty = cx
         .value_ty(v)
         .ok_or_else(|| cx.invariant("a matrix descriptor without a type"))?;
-    let wide = match legal::wide_form_on(cx.entry, cx.profile, ty)? {
-        Form {
-            held: Held::Int {
-                bits: 64,
-                container: 64,
-            },
-            lanes: 2,
-        } => false,
-        Form {
-            held: Held::Wide { bits: 64 },
-            lanes: 2,
-        } => true,
-        _ => return Err(cx.invariant("a matrix descriptor outside its signature")),
+    let descriptor = Form {
+        held: Held::Int {
+            bits: 64,
+            container: 64,
+        },
+        lanes: 2,
     };
+    if legal::form_on(cx.entry, cx.profile, ty)? != descriptor {
+        return Err(cx.invariant("a matrix descriptor outside its signature"));
+    }
     if matches!(v, Value::Const(_)) {
         return Err(cx.invariant("a matrix descriptor constant without lanes"));
     }
     Ok(Desc::Value {
         id: value_id(cx, v)?,
-        wide,
     })
 }
 
@@ -526,6 +506,8 @@ fn select_block(
         },
     };
     let end = copy::endpoint(cx, ptr, stored.is_some(), meter)?;
+    // Each lane reaches cells of its own.
+    copy::note_displaced(cx, &end, &leaf, (false, stored.is_some()))?;
     Ok(Block {
         end,
         value: stored.map(|v| value_id(cx, v)).transpose()?,
@@ -577,6 +559,30 @@ pub(super) fn kept_bits(dim: u32) -> (u32, u32) {
     }
 }
 
+/// Record what multiply-add `call` (instruction `at`) needs where [`tile_mad`] computes it, its
+/// steps rounded to `half` where `half`.
+pub(super) fn product(
+    cx: &mut SelectCx<'_>,
+    at: InstId,
+    call: &Call,
+    half: bool,
+) -> Result<(), Error> {
+    cx.precision.insert(PrecisionNote::ReductionOrder);
+    cx.precision.insert(PrecisionNote::DeviceArithmetic);
+    // Every step is an `f32` `Fma` (each format is held widened): without all of `nnan`, `ninf`,
+    // and `nsz` on the call, the entry keeps their signed zeros.
+    arith::fp_env(cx, call.fmf, fmt_form(FloatFmt::F32));
+    if half {
+        cx.precision.insert(PrecisionNote::F16FmaDoubleRounding);
+    }
+    let id = cx
+        .values
+        .inst(at)
+        .ok_or_else(|| cx.invariant("an instruction out of the value range"))?;
+    cx.tangled.insert(id);
+    Ok(())
+}
+
 /// How [`tile_mad`] multiplies.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TileMad {
@@ -593,9 +599,12 @@ pub(super) struct TileMad {
 /// calling lane's two cells, each accumulating `a[row][k] · b[k][col_j]` read from their owner
 /// lanes with `Fma` in increasing `k`. The cells are `f32` values; `step` rounds each step's
 /// result (a narrow cell form, or an `f32` one, which is exact). A lane that does not take part
-/// contributes zero cells ([`Lane::read_cell`]): in the emulated tier's exchange, and on a
-/// subgroup, where the multiply-add is [`TileMad::divergent`], through the ballot of the lanes
-/// executing it.
+/// is read through the calling lane ([`Lane::cell_source`]): in the emulated tier's exchange, and
+/// on a subgroup, where the multiply-add is [`TileMad::divergent`], through the ballot of the
+/// lanes executing it. MSL makes a multiply-add outside uniform control flow within the
+/// simdgroup undefined (section 2.4), so the product is promised only where the whole simdgroup
+/// takes part. On a subgroup the steps are [`paired_steps`]; the emulated tier's exchange reads
+/// each cell alone, the steps written out.
 pub(super) fn tile_mad(
     fb: &mut FunctionBuilder<'_>,
     ln: &Lane,
@@ -721,9 +730,9 @@ fn owner_bits_of(fb: &mut FunctionBuilder<'_>, dim: u32, k: SValue) -> BResult<(
 }
 
 /// The steps of a multiply-add on a subgroup: a loop of `dim / 2` trips with no unrolling hint
-/// (the driver's own choice), trip `m` taking steps `2m` and `2m + 1`, the sums carried in
-/// `Function` variables. Each step reads the cells the written-out steps read and accumulates them
-/// in the same order.
+/// (the driver's own choice, the module docs), trip `m` taking steps `2m` and `2m + 1`, the sums
+/// carried in `Function` variables. Each step reads the cells the written-out steps read and
+/// accumulates them in the same order.
 fn paired_steps(
     fb: &mut FunctionBuilder<'_>,
     ln: &Lane,
@@ -742,7 +751,7 @@ fn paired_steps(
     }
     let iv = fb.local_var(u, None)?;
     let ip = fb.var_ptr(iv)?;
-    let zero = super::group::k(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     fb.store(ip, zero, MemAccess::default())?;
     let trips = how.dim / 2;
     let body: LoopFn<'_, ()> = Box::new(move |fb, cx, lc| {
@@ -898,23 +907,29 @@ fn nth2(cx: &mut EmitCx<'_>, xs: &[[SValue; 2]], i: usize) -> BResult<[SValue; 2
     }
 }
 
-/// The low word of lane `j` of runtime descriptor `d`, or a constant component modulo 2³².
+/// Component `j` of block descriptor `d`: the `u64` when `wide`, else its low word.
 fn component(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     d: Desc,
     j: u32,
+    wide: bool,
 ) -> BResult<SValue> {
     match d {
-        Desc::Const([x, y]) => k32(fb, if j == 0 { x } else { y } as u32),
-        Desc::Value { id, wide: true } => {
-            let x = cx.operand(fb, id)?;
-            fb.composite_extract(x, &[0, j])
+        Desc::Const([x, y]) => {
+            let k = if j == 0 { x } else { y };
+            match wide {
+                true => fb.u64_value(k),
+                false => fb.u32_value(k as u32),
+            }
         }
-        Desc::Value { id, wide: false } => {
+        Desc::Value { id } => {
             let x = cx.operand(fb, id)?;
             let l = fb.composite_extract(x, &[j])?;
-            wide::low_word(fb, l)
+            match wide {
+                true => Ok(l),
+                false => ops::low_word(fb, l),
+            }
         }
     }
 }
@@ -925,7 +940,7 @@ fn displacements(
     fb: &mut FunctionBuilder<'_>,
     ln: &Lane,
     b: &Block,
-) -> BResult<[SValue; 2]> {
+) -> BResult<[Delta; 2]> {
     let own = ln.metal(fb)?;
     let r = row(fb, own)?;
     let c = col(fb, own)?;
@@ -936,24 +951,36 @@ fn displacements(
             let d = fb.binary(BinOp::IAdd, dr, dc)?;
             let d0 = bin_k(fb, BinOp::IAdd, d, origin)?;
             let d1 = bin_k(fb, BinOp::IAdd, d0, step[0])?;
-            Ok([d0, d1])
+            Ok([Delta::Value(d0), Delta::Value(d1)])
         }
         Addressing::Runtime { stride, origin } => {
-            // Everything modulo 2³²: the fat pointer's and the arena's offsets are `u32`, so each
-            // 64-bit component contributes its low word.
-            let sx = component(cx, fb, stride, 0)?;
-            let sy = component(cx, fb, stride, 1)?;
-            let ox = component(cx, fb, origin, 0)?;
-            let oy = component(cx, fb, origin, 1)?;
-            let sx = bin_k(fb, BinOp::IMul, sx, b.leaf.bytes)?;
-            let sy = bin_k(fb, BinOp::IMul, sy, b.leaf.bytes)?;
+            // Everything modulo the width of the endpoint's offsets: a fat pointer's and an arena's
+            // are `u32`, so each 64-bit component contributes its low word; a wide pointer's `u64`.
+            let wide = matches!(b.end, Endpoint::Wide(_));
+            let sx = component(cx, fb, stride, 0, wide)?;
+            let sy = component(cx, fb, stride, 1, wide)?;
+            let ox = component(cx, fb, origin, 0, wide)?;
+            let oy = component(cx, fb, origin, 1, wide)?;
+            let (r, c, size) = match wide {
+                true => {
+                    let u64_ = fb.uint_ty(64)?;
+                    (
+                        fb.convert(ConvOp::UConvert, r, u64_)?,
+                        fb.convert(ConvOp::UConvert, c, u64_)?,
+                        fb.u64_value(u64::from(b.leaf.bytes))?,
+                    )
+                }
+                false => (r, c, fb.u32_value(b.leaf.bytes)?),
+            };
+            let sx = fb.binary(BinOp::IMul, sx, size)?;
+            let sy = fb.binary(BinOp::IMul, sy, size)?;
             let rr = fb.binary(BinOp::IAdd, r, oy)?;
             let cc = fb.binary(BinOp::IAdd, c, ox)?;
             let dr = fb.binary(BinOp::IMul, rr, sy)?;
             let dc = fb.binary(BinOp::IMul, cc, sx)?;
             let d0 = fb.binary(BinOp::IAdd, dr, dc)?;
             let d1 = fb.binary(BinOp::IAdd, d0, sx)?;
-            Ok([d0, d1])
+            Ok([d0, d1].map(if wide { Delta::Wide } else { Delta::Value }))
         }
     }
 }
@@ -966,8 +993,8 @@ fn load(
 ) -> BResult<SValue> {
     let base = copy::base(cx, fb, &b.end)?;
     let [d0, d1] = displacements(cx, fb, ln, b)?;
-    let x0 = copy::read(cx, fb, base, Delta::Value(d0), b.leaf)?;
-    let x1 = copy::read(cx, fb, base, Delta::Value(d1), b.leaf)?;
+    let x0 = copy::read(cx, fb, base, d0, b.leaf)?;
+    let x1 = copy::read(cx, fb, base, d1, b.leaf)?;
     fragment(cx, fb, Held::Float(b.cell), [x0, x1])
 }
 
@@ -980,14 +1007,16 @@ fn store(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, ln: &Lane, b: &Block
     let base = copy::base(cx, fb, &b.end)?;
     let ds = displacements(cx, fb, ln, b)?;
     for (x, d) in xs.into_iter().zip(ds) {
-        copy::write(cx, fb, base, Delta::Value(d), b.leaf, x)?;
+        copy::write(cx, fb, base, d, b.leaf, x)?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{block_steps, kept_bits, owner_bits};
+    use super::{block_steps, kept_bits, owner_bits, owner_bits_of};
+    use crate::spirv::builder::ModuleBuilder;
+    use crate::spirv::ir::Type;
 
     /// The storage mapping of the distributed 8x8 tile (device-measured): lane `L` owns row
     /// `r(L)` and the columns `c(L)`, `c(L) + 1`.
@@ -1020,6 +1049,27 @@ mod tests {
                     assert_eq!(br, quad_row + k, "b row, lane {l} step {k}");
                     assert_eq!(bc, col(l), "b column, lane {l} step {k}");
                 }
+            }
+        }
+    }
+
+    /// The owner bits a loop's trip computes are the written-out step's.
+    #[test]
+    fn a_trip_computes_the_owner_bits_of_its_step() {
+        let mut module = ModuleBuilder::new();
+        let void = module.ty(Type::Void).unwrap();
+        let mut fb = module.function(void).unwrap();
+        for dim in [4u32, 8] {
+            for k in 0..dim {
+                let step = fb.u32_value(k).unwrap();
+                let (a, b) = owner_bits_of(&mut fb, dim, step).unwrap();
+                let bits = [a, b].map(|v| fb.const_scalar(v).unwrap());
+                let (va, vb) = owner_bits(dim, k);
+                assert_eq!(
+                    bits,
+                    [va, vb].map(|v| Some(u64::from(v))),
+                    "{dim}, step {k}"
+                );
             }
         }
     }

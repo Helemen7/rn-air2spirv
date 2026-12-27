@@ -14,30 +14,21 @@
 //!   measured at each) is answered as the MSL computes it: a lone function's stack holds `k`
 //!   activations, so the deepest correct depth is `k - 1`, Metal's, and a pair's holds at least
 //!   Metal's. Past the stack a call is not made and yields zero, which the expected values model.
-//!
-//! `llvm-as` assembles the fixture; a missing tool skips visibly.
 
-use super::engine_recursion::{buffer, compile_linked, depth, slot};
+use super::engine_recursion::{buffer, compile_linked, depth};
 use crate::device::VkLimit;
 use crate::error::{Capability, Error, Feature, Limit, Unsupported};
 use crate::library::FunctionConstantValues;
 use crate::pipeline::compile::LinkedSource;
 use crate::pipeline::testing::{
-    engine_dir, llvm_assemble, profile, typed_module_linked_with, AssembleError,
+    buffer_slot, engine_dir, llvm_assemble, profile, typed_module_linked_with,
 };
 use crate::spirv::interp::{run, Config, Resources};
 use crate::spirv::ir::TypedModule;
 
 /// The fixture assembled.
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("fpc_frames.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected fpc_frames: {why}"),
-    }
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("fpc_frames.ll"))
 }
 
 const PAIR: &[&str] = &["fr_pa", "fr_pb"];
@@ -81,10 +72,8 @@ const BOUNDS: [(&str, &[&str], u32, u32); 14] = [
 /// its own; eight of the bounds are Metal's ([`BOUNDS`]).
 #[test]
 fn fpc_frames_compile_to_their_bounds_and_are_refused_past_them() {
-    let Some(bitcode) = fixture() else {
-        return;
-    };
-    let p = profile("moltenvk-m3", Default::default()).expect("profile");
+    let bitcode = fixture();
+    let p = profile("moltenvk-m3").expect("profile");
     let refused = Err(Error::LimitExceeded(Limit::CallStackBytes));
     for (entry, linked, ours, metal) in BOUNDS {
         let r = compile_linked(&bitcode, entry, linked, ours, &p).map(|_| ());
@@ -96,25 +85,23 @@ fn fpc_frames_compile_to_their_bounds_and_are_refused_past_them() {
 
 /// A pair's stack holds its frames uniformly, each sized for either member, as many as `k L` bytes
 /// hold of the smaller: `frames_t`'s two stacks (one for each function the kernel may call) at `k`
-/// 4, 72 frames of 268 bytes each, pass the RTX 5080's 32 KiB a thread and are refused
-/// `Unsupported{Recursion}`, where Metal runs them; at `k` 3 they fit.
+/// 4, 72 frames of 268 bytes each, pass the 16 KiB a thread every device holds and are refused
+/// `Unsupported{Recursion}`, where Metal runs them; at `k` 1 they fit.
 #[test]
-fn a_pair_s_uniform_frames_pass_32_kib_at_depth_4() {
-    let Some(bitcode) = fixture() else {
-        return;
-    };
-    let p = profile("nvidia-rtx5080-laptop", Default::default()).expect("profile");
+fn a_pair_s_uniform_frames_pass_16_kib_at_depth_4() {
+    let bitcode = fixture();
+    let p = profile("nvidia-rtx5080-laptop").expect("profile");
     let refused = Err(Error::Unsupported(Unsupported::needs_any_of(
         Feature::Recursion,
         vec![vec![Capability::Limit {
             limit: VkLimit::FunctionStorageBytesPerThread,
             required: 2 * 72 * 268,
-            available: 32 * 1024,
+            available: 16 * 1024,
         }]],
     )));
     let r = compile_linked(&bitcode, "frames_t", T, 4, &p).map(|_| ());
     assert_eq!(r, refused);
-    let r = compile_linked(&bitcode, "frames_t", T, 3, &p).map(|_| ());
+    let r = compile_linked(&bitcode, "frames_t", T, 1, &p).map(|_| ());
     assert_eq!(r, Ok(()));
 }
 
@@ -284,9 +271,12 @@ fn activations(k: u32, (l, s): (u64, u64)) -> u32 {
     u32::try_from(a).expect("activations")
 }
 
-/// The typed module of `entry` at depth `k` with `linked` linked.
+/// The typed module of `entry` at depth `k` with `linked` linked, on `moltenvk-m3` with a thread's
+/// 192 KiB of Function storage, as the M3 Max holds: past the 16 KiB every device holds, so the
+/// deep stacks compile for the interpreter.
 fn typed(bitcode: &[u8], entry: &str, linked: &[&str], k: u32) -> TypedModule {
-    let p = profile("moltenvk-m3", Default::default()).expect("profile");
+    let mut p = profile("moltenvk-m3").expect("profile");
+    p.edit(|f| f.function_storage = 192 * 1024);
     let none = FunctionConstantValues::defaults();
     let sources: Vec<LinkedSource<'_>> = linked
         .iter()
@@ -303,16 +293,17 @@ fn dispatch(m: &TypedModule, depths: &[u32], mode: u32) -> Vec<u32> {
     let n = depths.len();
     let res = Resources {
         buffers: vec![
-            buffer(slot(0), vec![0; n * 4]),
+            buffer(buffer_slot(0), vec![0; n * 4]),
             buffer(
-                slot(2),
+                buffer_slot(2),
                 depths.iter().flat_map(|d| d.to_le_bytes()).collect(),
             ),
-            buffer(slot(3), mode.to_le_bytes().to_vec()),
+            buffer(buffer_slot(3), mode.to_le_bytes().to_vec()),
         ],
         push: vec![0; 128],
         spec: Default::default(),
     };
+    let res = super::identity_harness::bind(m, res, &Default::default());
     let cfg = Config {
         workgroups: [n as u32, 1, 1],
         ..Config::default()
@@ -331,9 +322,7 @@ fn dispatch(m: &TypedModule, depths: &[u32], mode: u32) -> Vec<u32> {
 /// lowering's own stack each answer is the modelled one, a call past it yielding zero.
 #[test]
 fn fpc_frames_reach_every_depth_metal_answers() {
-    let Some(bitcode) = fixture() else {
-        return;
-    };
+    let bitcode = fixture();
     for (entry, linked, mode, root, metal, frames) in reaches() {
         for k in [1, 2, 3, 4, 8] {
             let held = activations(k, frames);

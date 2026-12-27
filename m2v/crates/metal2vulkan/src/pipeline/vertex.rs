@@ -3,8 +3,6 @@
 //! Every format substitution is chosen with the shader's real read width in hand, so the consumer
 //! never guards against `(x, y, z, 1)` versus `(x, y, z, garbage)` reads.
 
-use std::collections::BTreeSet;
-
 use crate::metal;
 use crate::vk;
 
@@ -17,20 +15,16 @@ pub struct VertexInputState {
     pub bindings: Vec<VertexBinding>,
     /// Fixed-function attributes, in location order.
     pub attributes: Vec<VertexAttribute>,
-    /// Attributes fetched in the shader; the plan binds their source buffers.
+    /// Attributes fetched in the shader; the consumer binds their source buffers.
     pub pulled: Vec<PulledAttribute>,
-    /// The Metal vertex-buffer indices whose layouts fixed-function vertex input fetches in the
-    /// descriptor's own projection but this pipeline pulls, because it was compiled under a
-    /// `VariantKey` naming them (`pulled_vertex_buffers`). Its plans keep listing them.
-    pub variant_pulled: BTreeSet<u32>,
 }
 
 impl VertexInputState {
     /// Whether a fixed-function attribute can end past its binding's stride, which the
     /// portability subset gates on `vertexAttributeAccessBeyondStride`: a static stride below the
     /// attribute's end, or a per-bind one, which the bind sets. Where the subset withholds the
-    /// feature, link pulls the first and the binder a bound stride below the end, so a pipeline
-    /// names the feature only where the device has it.
+    /// feature, link pulls the first, and a bound stride below the end is the consumer's to refuse
+    /// or pull, so a pipeline names the feature only where the device has it.
     pub(crate) fn may_access_beyond_stride(&self) -> bool {
         self.attributes.iter().any(|a| {
             let end = a
@@ -58,7 +52,8 @@ pub struct VertexBinding {
     pub buffer_index: u32,
     pub input_rate: vk::VertexInputRate,
     /// Instance divisor (`VK_EXT_vertex_attribute_divisor`); 1 when not divided, 0 for a constant
-    /// step with zero-divisor support.
+    /// step at instance rate with zero-divisor support. Under the identity domains a constant step
+    /// is a vertex-rate binding of divisor 1 and stride 0.
     pub divisor: u32,
     pub stride: VertexStride,
 }
@@ -99,7 +94,7 @@ pub struct PulledAttribute {
     pub offset: u32,
     pub step_function: metal::VertexStepFunction,
     pub step_rate: u32,
-    /// The layout's stride: the binder writes a static one, or the bind's `attributeStride` for
-    /// a per-bind one, into `PushField::VertexBufferStride`. A constant step reads none.
+    /// The layout's stride: the consumer writes a static one, or the bind's `attributeStride` for a
+    /// per-bind one, into `PushField::VertexBufferStride`. A constant step reads none.
     pub stride: VertexStride,
 }

@@ -13,59 +13,25 @@
 //!   authored case `a3_multi_level_break_tail` AGX runs the tail of a two-level break once per
 //!   outer iteration, which the structurizer's natural loops give on the
 //!   interpreter's 32-lane subgroup.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::device::profile::DeviceProfile;
-use crate::device::DevicePolicy;
 use crate::lower::select::Plan;
-use crate::pipeline::interface::PushLoc;
-use crate::pipeline::layout::BindingSource;
-use crate::pipeline::link::{link, LinkInputs};
-use crate::pipeline::sym::{Axis, PushField, ResourceKind, ResourceSlot, SpecKey, Stage};
+use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, Stage};
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, profile, typed_module, AssembleError,
+    compile, engine_dir, le_words, link_and_validate, llvm_assemble, llvm_assemble_text, moltenvk,
+    spirv_insts, typed_module, HEADER,
 };
 use crate::spirv::interp::{
     run as interp_run, run_with_images, Buffer, Config, Image, Order, Resources,
 };
-use crate::spirv::ir::{GlobalKind, TypedModule};
+use crate::spirv::ir::TypedModule;
+use crate::tests::identity_harness;
 use crate::vk;
 
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
-
-fn skip_missing<T>(r: Result<T, AssembleError>, what: &str) -> Option<T> {
-    match r {
-        Ok(x) => Some(x),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("{what}: {why}"),
-    }
-}
-
-/// Bitcode of the module `body` (after the AIR header), or `None` without `llvm-as`.
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-metal-readings-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, format!("{HEADER}{body}")).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    skip_missing(r, name)
-}
-
-fn m3() -> DeviceProfile {
-    profile("moltenvk-m3", DevicePolicy::default()).expect("profile")
+/// Bitcode of the module `body` (after the AIR header).
+fn assemble(body: &str) -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{body}"))
 }
 
 /// The offset Metal applies for component `x`: its low four bits as a two's-complement value.
@@ -96,24 +62,18 @@ const OFFSETS: [(i32, i32); 16] = [
 /// The instructions of a SPIR-V module: (opcode, words).
 fn insts(words: &[u32]) -> Vec<(u16, &[u32])> {
     let mut out = Vec::new();
-    let mut at = 5;
-    while let Some(w) = words.get(at) {
-        let n = ((w >> 16) as usize).max(1);
-        let Some(inst) = words.get(at..at + n) else {
-            break;
-        };
-        out.push(((w & 0xffff) as u16, inst));
-        at += n;
+    for inst in spirv_insts(words) {
+        out.push(((inst[0] & 0xffff) as u16, inst));
     }
     out
 }
 
-const OP_CONSTANT: u16 = 43;
-const OP_EXT_INST: u16 = 12;
-const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
-const OP_IMAGE_FETCH: u16 = 95;
-const OP_IMAGE_GATHER: u16 = 96;
-const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
+const OP_CONSTANT: u16 = crate::spv::Op::Constant as u16;
+const OP_EXT_INST: u16 = crate::spv::Op::ExtInst as u16;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = crate::spv::Op::ImageSampleExplicitLod as u16;
+const OP_IMAGE_FETCH: u16 = crate::spv::Op::ImageFetch as u16;
+const OP_IMAGE_GATHER: u16 = crate::spv::Op::ImageGather as u16;
+const OP_BIT_FIELD_S_EXTRACT: u16 = crate::spv::Op::BitFieldSExtract as u16;
 const GLSL_SCLAMP: u32 = 45;
 
 /// The `Offset` operand of every instruction `op` whose image-operand mask is word `mask_at`: the
@@ -154,10 +114,8 @@ fn constant(words: &[u32], id: u32) -> Option<u32> {
 #[test]
 fn dynamic_offsets_are_read_as_their_low_four_bits() {
     let path = engine_dir().join("a2_dynamic_texel_offset.ll");
-    let Some(bc) = skip_missing(llvm_assemble(&path), "a2_dynamic_texel_offset") else {
-        return;
-    };
-    let p = m3();
+    let bc = llvm_assemble(&path);
+    let p = moltenvk();
     let a = compile(&bc, "a2_dynamic_texel_offset", &p).expect("compile");
     let (_, words) = link_and_validate(&a, &p).expect("L3");
     let all = insts(&words);
@@ -185,38 +143,13 @@ fn dynamic_offsets_are_read_as_their_low_four_bits() {
         .any(|(o, i)| *o == OP_EXT_INST && i.get(4) == Some(&GLSL_SCLAMP)));
 }
 
-/// The combined image-sampler binding a module declares for texture slot 0.
-fn combined_slot(m: &TypedModule) -> ResourceSlot {
-    m.globals()
-        .iter()
-        .find_map(|g| match g.kind {
-            GlobalKind::Resource(
-                s @ ResourceSlot {
-                    kind: ResourceKind::CombinedTextureSampler(_),
-                    ..
-                },
-            ) => Some(s),
-            _ => None,
-        })
-        .expect("a combined binding")
-}
-
-/// Resources of a dispatch of one-thread threadgroups: `[[buffer(i)]]` holding `init[i]`, and the
-/// execution status.
+/// Resources of a dispatch of one-thread threadgroups: `[[buffer(i)]]` holding `init[i]`, and
+/// texture slot 0's resource ID naming element 0 with a four-channel format's word (the reads
+/// here stay inside the texture, so no lane takes the word's alpha).
 fn resources(plan: &Plan, init: &[Vec<u8>]) -> Resources {
     let mut spec = BTreeMap::new();
-    for axis in [Axis::X, Axis::Y, Axis::Z] {
-        spec.insert(SpecKey::LocalSize(axis), 1);
-    }
-    spec.insert(SpecKey::FlatLocalSize, 1);
-    let push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        match (f.field, f.loc) {
-            (PushField::SlotBindOffset(_) | PushField::DispatchRegion, PushLoc::Push { .. }) => {}
-            other => panic!("unexpected push field {other:?}"),
-        }
-    }
-    let buffers: Vec<Buffer> = init
+    spec.extend(crate::pipeline::threadgroup_constants([1, 1, 1]));
+    let mut buffers: Vec<Buffer> = init
         .iter()
         .enumerate()
         .map(|(i, b)| Buffer {
@@ -229,6 +162,23 @@ fn resources(plan: &Plan, init: &[Vec<u8>]) -> Resources {
             bytes: b.clone(),
         })
         .collect();
+    identity_harness::address(&mut buffers);
+    let texture = SlotRef {
+        stage: Stage::Kernel,
+        class: SlotClass::Texture,
+        index: 0,
+    };
+    let word = identity_harness::word(crate::metal::PixelFormat::RGBA32Float);
+    let ids = BTreeMap::from([(texture, identity_harness::resource_id(0, word))]);
+    let push = super::identity_harness::push_block(plan, |field| match field {
+        field if identity_harness::fills(field) => Some(
+            identity_harness::field(field, &buffers, &ids)
+                .expect("filled")
+                .to_vec(),
+        ),
+        PushField::DispatchRegion => Some(vec![0; 32]),
+        _ => None,
+    });
     Resources {
         buffers,
         push,
@@ -252,15 +202,6 @@ fn run(m: &TypedModule, res: &Resources, image: &Image, groups: u32) -> Vec<Vec<
     }
     assert_eq!(outs[0], outs[1], "the scheduling orders disagree");
     outs.swap_remove(0)
-}
-
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
 }
 
 /// The words of a nearest, clamp-to-edge, pixel-coordinate constexpr sampler (`coord::pixel`,
@@ -308,10 +249,8 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
 /// 32 + applied(oy))`, on the interpreter, in both scheduling orders.
 #[test]
 fn a_pixel_fetch_adds_the_offset_metal_applies() {
-    let Some(bc) = assemble("offset", &offset_kernel()) else {
-        return;
-    };
-    let p = m3();
+    let bc = assemble(&offset_kernel());
+    let p = moltenvk();
     let a = compile(&bc, "k", &p).expect("compile");
     link_and_validate(&a, &p).expect("L3");
     assert_eq!(
@@ -322,7 +261,13 @@ fn a_pixel_fetch_adds_the_offset_metal_applies() {
         Some(1)
     );
     let (plan, m) = typed_module(&bc, "k", &p).expect("typed module");
-    let mut image = Image::new(combined_slot(&m), [64, 64, 1], 1, 1, 1);
+    let mut image = Image::new(
+        identity_harness::texture_slot(&plan, 0),
+        [64, 64, 1],
+        1,
+        1,
+        1,
+    );
     for y in 0..64 {
         for x in 0..64 {
             let at = image.index(0, 0, 0, [x, y, 0]).expect("texel");
@@ -335,7 +280,7 @@ fn a_pixel_fetch_adds_the_offset_metal_applies() {
         .flatten()
         .collect();
     let res = resources(&plan, &[offs, vec![0xab; 4 * OFFSETS.len()]]);
-    let out = words(&run(&m, &res, &image, OFFSETS.len() as u32)[1]);
+    let out = le_words(&run(&m, &res, &image, OFFSETS.len() as u32)[1]);
     for (lane, (ox, oy)) in OFFSETS.iter().enumerate() {
         let (x, y) = (32 + applied(*ox), 32 + applied(*oy));
         assert_eq!(
@@ -388,20 +333,19 @@ declare {{ <4 x i16>, i8 }} @air.sample_texture_2d.u.v4i16(ptr addrspace(1), ptr
 
 /// An integer texture is never filtered. Through a linear pixel sampler (the authored case
 /// `subsample_quarter_luma`'s, whose Metal words are the nearest texels) an integer texture is
-/// fetched exactly like through a nearest one, with no scaling note, and the layout's immutable
-/// sampler is `NEAREST`, so no Vulkan sampler asks the integer view for linear filtering. On the
+/// fetched exactly like through a nearest one, with no scaling note, and the device sampler of its
+/// `PushField::ConstexprSampler` is `NEAREST`, so no Vulkan sampler asks the integer view for
+/// linear filtering. On the
 /// interpreter every thread reads texel `(2x, 2y)` of a 4x4 image of distinct texels, the
 /// corner a linear filter would blend with three neighbours.
 #[test]
 fn an_integer_texture_samples_nearest_through_a_linear_sampler() {
-    let p = m3();
+    let p = moltenvk();
     for (name, words) in [
         ("nearest", PIXEL_NEAREST),
         ("linear", PIXEL_NEAREST | LINEAR),
     ] {
-        let Some(bc) = assemble(name, &integer_kernel(words)) else {
-            return;
-        };
+        let bc = assemble(&integer_kernel(words));
         let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{name}: {e}"));
         let (_, spirv) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{name}: L3: {e}"));
         assert_eq!(
@@ -416,13 +360,15 @@ fn an_integer_texture_samples_nearest_through_a_linear_sampler() {
         assert!(ops.contains(&OP_IMAGE_FETCH), "{name}");
         assert!(!ops.contains(&OP_IMAGE_SAMPLE_EXPLICIT_LOD), "{name}");
         assert!(a.precision.is_empty(), "{name}: {:?}", a.precision);
-        let l = link(&[&a], &LinkInputs::compute(), &p).expect("link");
-        let b = l.layout.sets[0]
-            .bindings
-            .iter()
-            .find(|b| matches!(b.source, BindingSource::CombinedTextureSampler { .. }))
-            .expect("combined binding");
-        let baked = b.immutable_sampler.expect("immutable sampler");
+        let baked = (a.interface.push.fields.iter())
+            .find_map(|f| match f.field {
+                PushField::ConstexprSampler(c) => Some(c),
+                _ => None,
+            })
+            .expect("a constexpr sampler")
+            .constexpr_sampler(&p)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .expect("a device sampler");
         assert_eq!(
             (baked.min_filter, baked.mag_filter, baked.mipmap_mode),
             (
@@ -434,7 +380,7 @@ fn an_integer_texture_samples_nearest_through_a_linear_sampler() {
         );
 
         let (plan, m) = typed_module(&bc, "k", &p).expect("typed module");
-        let mut image = Image::new(combined_slot(&m), [4, 4, 1], 1, 1, 1);
+        let mut image = Image::new(identity_harness::texture_slot(&plan, 0), [4, 4, 1], 1, 1, 1);
         let texel = |x: u32, y: u32| [10 * x + y, 100 + x, 200 + y, 300 + x + y];
         for y in 0..4 {
             for x in 0..4 {
@@ -443,9 +389,8 @@ fn an_integer_texture_samples_nearest_through_a_linear_sampler() {
             }
         }
         let mut res = resources(&plan, &[vec![0xab; 8 * 4]]);
-        res.spec.insert(SpecKey::LocalSize(Axis::X), 2);
-        res.spec.insert(SpecKey::LocalSize(Axis::Y), 2);
-        res.spec.insert(SpecKey::FlatLocalSize, 4);
+        res.spec
+            .extend(crate::pipeline::threadgroup_constants([2, 2, 1]));
         let out = run(&m, &res, &image, 1);
         for y in 0..2u32 {
             for x in 0..2u32 {
@@ -487,10 +432,8 @@ fn a_multi_level_break_tail_runs_once_per_outer_iteration() {
     const LANES: u32 = 32;
     const TRIPS: [u32; 2] = [3, 4];
     let path = engine_dir().join("a3_multi_level_break_tail.ll");
-    let Some(bc) = skip_missing(llvm_assemble(&path), "a3_multi_level_break_tail") else {
-        return;
-    };
-    let p = m3();
+    let bc = llvm_assemble(&path);
+    let p = moltenvk();
     let (plan, m) = typed_module(&bc, "a3_multi_level_break_tail", &p).expect("typed module");
     let stop: Vec<u32> = (0..LANES).map(|t| 7 * t % 17).collect();
     let bytes = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
@@ -498,12 +441,12 @@ fn a_multi_level_break_tail_runs_once_per_outer_iteration() {
         &plan,
         &[bytes(&stop), bytes(&TRIPS), vec![0xab; 8 * LANES as usize]],
     );
-    res.spec.insert(SpecKey::LocalSize(Axis::X), LANES.into());
-    res.spec.insert(SpecKey::FlatLocalSize, LANES.into());
+    res.spec
+        .extend(crate::pipeline::threadgroup_constants([LANES, 1, 1]));
     let out = interp_run(&m, &Config::default(), res)
         .unwrap_or_else(|e| panic!("interpreter: {e:?}"))
         .buffers;
-    assert_eq!(words(&out[2]), MULTI_LEVEL_BREAK_METAL);
+    assert_eq!(le_words(&out[2]), MULTI_LEVEL_BREAK_METAL);
 
     // The reading: lanes share a mask exactly when they stop in the same outer iteration.
     let inner = TRIPS[1];

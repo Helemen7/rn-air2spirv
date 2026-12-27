@@ -13,16 +13,14 @@
 //!
 //! The kernels run whole simdgroups: a segment of 8 to 32 lanes reads past the quad. No GPU is
 //! used.
-//!
-//! `llvm-as` assembles the fixture; a missing tool skips visibly.
 
 use std::collections::BTreeMap;
 
 use crate::device::subgroup::Tier;
-use crate::device::{DevicePolicy, DeviceProfile};
+use crate::device::DeviceProfile;
 use crate::lower::select::Plan;
-use crate::pipeline::sym::{Axis, ResourceKind, ResourceSlot, SpecKey, Stage};
-use crate::pipeline::testing::{engine_dir, llvm_assemble, profile, typed_module, AssembleError};
+use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::testing::{engine_dir, llvm_assemble, profile, typed_module, wave64};
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
 use crate::spirv::ir::TypedModule;
 
@@ -142,10 +140,7 @@ fn run_entry(
     dm: &[u32; 8],
 ) -> Vec<u8> {
     let mut spec = BTreeMap::new();
-    for (a, v) in [Axis::X, Axis::Y, Axis::Z].into_iter().zip([local, 1, 1]) {
-        spec.insert(SpecKey::LocalSize(a), u64::from(v));
-    }
-    spec.insert(SpecKey::FlatLocalSize, u64::from(local));
+    spec.extend(crate::pipeline::threadgroup_constants([local, 1, 1]));
     let bytes = [
         f32s(&(0..local).map(xf).collect::<Vec<_>>()),
         vec![0xAB; expected(entry, local, dm).len()],
@@ -168,6 +163,7 @@ fn run_entry(
         push: vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)],
         spec,
     };
+    let res = super::identity_harness::bind(m, res, &Default::default());
     let mut outs = Vec::new();
     for order in [Order::Forward, Order::Reverse] {
         let cfg = Config {
@@ -184,14 +180,7 @@ fn run_entry(
 
 /// Both kernels under `p`, planned in `tier`, at each of `widths`, over 64 and 96 threads.
 fn run_kernels(p: &DeviceProfile, tier: Tier, widths: &[SubgroupSize]) {
-    let bc = match llvm_assemble(&engine_dir().join("gsm2_fill_moduli.ll")) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the fixture: {why}"),
-    };
+    let bc = llvm_assemble(&engine_dir().join("gsm2_fill_moduli.ll"));
     let kernels: [(&str, &[[u32; 8]]); 2] = [
         ("fill_constant_moduli", &[DM_A]),
         ("fill_runtime_moduli", &[DM_A, DM_B]),
@@ -216,22 +205,18 @@ fn run_kernels(p: &DeviceProfile, tier: Tier, widths: &[SubgroupSize]) {
 
 #[test]
 fn fill_moduli_run_direct_at_32_lanes() {
-    let p = profile("moltenvk-m3", DevicePolicy::default()).expect("profile");
+    let p = profile("moltenvk-m3").expect("profile");
     run_kernels(&p, Tier::Direct, &[SubgroupSize::W32]);
 }
 
 #[test]
 fn fill_moduli_run_cluster32_at_64_lanes() {
-    run_kernels(
-        &super::engine_simd::wave64(),
-        Tier::Cluster32,
-        &[SubgroupSize::W64],
-    );
+    run_kernels(&wave64(), Tier::Cluster32, &[SubgroupSize::W64]);
 }
 
 #[test]
 fn fill_moduli_run_emulated_at_every_width() {
-    let p = profile("lavapipe", DevicePolicy::default()).expect("profile");
+    let p = profile("lavapipe").expect("profile");
     run_kernels(
         &p,
         Tier::Emulated,

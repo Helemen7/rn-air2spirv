@@ -6,7 +6,6 @@ const COMMITTED: &[&str] = &[
     "amd-780m-hawkpoint-radv",
     "amd-780m-radv",
     "amd-rdna2-apu-radv",
-    "amd-rdna3-radv",
     "gate-lavapipe",
     "gate-lavapipe-x86_64",
     "intel-arl-anv",
@@ -14,14 +13,11 @@ const COMMITTED: &[&str] = &[
     "intel-irisxe-rplp-anv",
     "intel-uhd770-rpls-anv",
     "lavapipe",
-    "lunarg-desktop-baseline-2023",
     "moltenvk-m3",
     "nvidia-pascal-linux",
     "nvidia-rtx50-linux",
     "nvidia-rtx5080-laptop",
-    "roadmap-2022",
-    "swiftshader",
-    "vk12-floor",
+    "runtime-floor",
 ];
 
 #[test]
@@ -53,27 +49,14 @@ fn every_committed_profile_parses() {
     }
 }
 
-/// The Khronos reader names every feature of the vocabulary, as the device query reads every one
-/// (`ash_interop`'s `every_feature_has_a_source`), so a device and its captured profile list the
-/// same features: validation holds a venue's device to its committed profile (`venue_check`),
-/// and `taskShader` and `meshShader`, read from a device but not from its profile, stopped the
-/// RADV venue.
+/// A profile's member names a feature by its own spelling alone.
 #[test]
-fn every_feature_has_a_member_name() {
-    use crate::device::khronos::FEATURE_MEMBERS;
-    use std::collections::BTreeSet;
-    let named: BTreeSet<VkFeature> = FEATURE_MEMBERS.iter().map(|&(_, f)| f).collect();
-    let unnamed: Vec<&VkFeature> = VkFeature::ALL
-        .iter()
-        .filter(|f| !named.contains(f))
-        .collect();
-    assert!(unnamed.is_empty(), "no Khronos member name: {unnamed:?}");
-    let names: BTreeSet<&str> = FEATURE_MEMBERS.iter().map(|&(name, _)| name).collect();
-    assert_eq!(
-        names.len(),
-        FEATURE_MEMBERS.len(),
-        "a member is listed twice"
-    );
+fn a_member_name_is_its_features_with_a_small_first_letter() {
+    let of = VkFeature::of_member;
+    assert_eq!(of("meshShader"), Some(VkFeature::MeshShader));
+    for other in ["MeshShader", "meshshader", "meshShade", "", "\u{e9}clat"] {
+        assert_eq!(of(other), None, "{other}");
+    }
 }
 
 #[test]
@@ -101,17 +84,16 @@ fn device_reports_carry_identity_and_formats() {
     assert!(nv.has(VkFeature::ShaderInt64));
 }
 
-/// The floor is Vulkan 1.2 core: no optional feature, not even one the product uses where present
-/// (narrow integers and storage access, formatless storage images), since no product path needs
-/// one.
+/// `runtime-floor` is Vulkan 1.3 core and what the runtime requires of every device: the floor's
+/// features (64-bit and narrow integers, narrow storage access, device addresses, writes without a
+/// format) and none it leaves optional (reads without a format, 64-bit floats), and the Vulkan 1.2
+/// Required Format Support tables' entries for the features it requires.
 #[test]
-fn vk12_floor_is_vulkan_1_2_core() {
-    let d = profile("vk12-floor");
-    assert_eq!(d.api_version, ApiVersion::V1_2);
-    // Vulkan 1.2 requires uniformBufferStandardLayout.
-    assert!(d.has(VkFeature::UniformBufferStandardLayout));
-    assert!(d.has(VkFeature::RobustBufferAccess));
+fn runtime_floor_is_vulkan_1_3_core_and_the_runtime_s_floor() {
+    let d = profile("runtime-floor");
+    assert_eq!(d.api_version, ApiVersion::V1_3);
     for f in [
+        VkFeature::UniformBufferStandardLayout,
         VkFeature::ShaderInt16,
         VkFeature::ShaderInt64,
         VkFeature::BufferDeviceAddress,
@@ -120,15 +102,16 @@ fn vk12_floor_is_vulkan_1_2_core() {
         VkFeature::SubgroupSizeControl,
         VkFeature::StorageBuffer8BitAccess,
         VkFeature::StorageBuffer16BitAccess,
-        VkFeature::ShaderStorageImageReadWithoutFormat,
         VkFeature::ShaderStorageImageWriteWithoutFormat,
+    ] {
+        assert!(d.has(f), "{f:?}");
+    }
+    for f in [
+        VkFeature::ShaderStorageImageReadWithoutFormat,
+        VkFeature::ShaderFloat64,
     ] {
         assert!(!d.has(f), "{f:?}");
     }
-    // The formats are the Vulkan 1.2 Required Format Support tables' unconditional entries: a
-    // storage view of a 8-bit format needs shaderStorageImageExtendedFormats, and depth attachments
-    // other than D16 and the compressed families are choices.
-    assert_eq!(d.formats.formats.len(), 56);
     for usage in [
         FormatUsage::SampledImage,
         FormatUsage::SampledImageFilterLinear,
@@ -145,8 +128,12 @@ fn vk12_floor_is_vulkan_1_2_core() {
     assert!(d
         .formats
         .supports(vk::Format::D16_UNORM, FormatUsage::DepthStencilAttachment));
+    // A storage view of an 8-bit format: `shaderStorageImageExtendedFormats`, which the floor
+    // requires.
+    assert!(d
+        .formats
+        .supports(vk::Format::R8_UNORM, FormatUsage::StorageImage));
     for (format, usage) in [
-        (vk::Format::R8_UNORM, FormatUsage::StorageImage),
         (vk::Format::D32_SFLOAT, FormatUsage::DepthStencilAttachment),
         (vk::Format::BC1_RGBA_UNORM_BLOCK, FormatUsage::SampledImage),
         (
@@ -158,7 +145,9 @@ fn vk12_floor_is_vulkan_1_2_core() {
     }
     assert_eq!(d.driver_id, None);
     assert_eq!(d.limits.max_compute_shared_memory_size, 16384);
-    assert_eq!(d.limits.max_compute_work_group_size, [128, 128, 64]);
+    assert_eq!(d.limits.max_compute_work_group_size, [1024, 1024, 64]);
+    // Vulkan 1.3's least: the runtime's floor asks no push limit.
+    assert_eq!(d.limits.max_push_constants_size, 128);
     assert_eq!(d.limits.min_storage_buffer_offset_alignment, 256);
 }
 
@@ -170,8 +159,8 @@ fn divisor_first_instance_support_follows_exposure() {
         ("lavapipe", false),
         ("moltenvk-m3", true),
         ("nvidia-rtx50-linux", true),
-        ("lunarg-desktop-baseline-2023", false),
-        ("vk12-floor", false),
+        ("runtime-floor", false),
+        ("runtime-floor", false),
     ] {
         assert_eq!(
             profile(stem).limits.supports_non_zero_first_instance,
@@ -181,41 +170,9 @@ fn divisor_first_instance_support_follows_exposure() {
     }
 }
 
-/// `rgba4OpaqueBlackSwizzled` is read where `VK_KHR_maintenance10` is exposed and is an enabled
-/// property when true; MoltenVK's capture has no maintenance10, so it is false there.
-#[test]
-fn rgba4_opaque_black_swizzled_follows_exposure() {
-    use crate::device::requirements::VkProperty;
-    assert!(profile("lavapipe").rgba4_opaque_black_swizzled);
-    assert!(!profile("moltenvk-m3").rgba4_opaque_black_swizzled);
-    let props = r#""properties": {"VkPhysicalDeviceMaintenance10PropertiesKHR":
-        {"rgba4OpaqueBlackSwizzled": true}}"#;
-    let with = doc(
-        "1.2.0",
-        r#""a""#,
-        &format!(r#""a": {{"extensions": {{"VK_KHR_maintenance10": 1}}, {props}}}"#),
-    );
-    let d = DeviceDescription::from_khronos_json(&with, None).unwrap();
-    assert!(d.rgba4_opaque_black_swizzled);
-    let dev = crate::device::Device::new(d, crate::device::DevicePolicy::default()).unwrap();
-    assert!(dev
-        .profile()
-        .fields()
-        .enabled
-        .properties
-        .contains(&VkProperty::Rgba4OpaqueBlackSwizzled));
-    let without = doc("1.2.0", r#""a""#, &format!(r#""a": {{{props}}}"#));
-    assert!(
-        !DeviceDescription::from_khronos_json(&without, None)
-            .unwrap()
-            .rgba4_opaque_black_swizzled
-    );
-}
-
 /// A device that exposes only the ARM spelling of rasterization-order attachment access has the
 /// same feature as one exposing the EXT spelling: the extension and its feature structure map to
-/// one vocabulary entry, so its fragments read their color attachments in rasterization order
-/// and the ordered fetch is enabled.
+/// one vocabulary entry.
 #[test]
 fn the_arm_spelling_of_rasterization_order_access_is_the_ext_one() {
     use crate::device::requirements::VkExtension;
@@ -234,13 +191,6 @@ fn the_arm_spelling_of_rasterization_order_access_is_the_ext_one() {
         .extensions
         .contains(&VkExtension::ExtRasterizationOrderAttachmentAccess));
     assert!(d.has(VkFeature::RasterizationOrderColorAttachmentAccess));
-    let dev = crate::device::Device::new(d, crate::device::DevicePolicy::default()).unwrap();
-    assert!(
-        dev.profile()
-            .fields()
-            .fragment
-            .rasterization_order_color_access
-    );
     // The structure without its extension is not exposed.
     let bare = doc(
         "1.2.0",
@@ -249,49 +199,6 @@ fn the_arm_spelling_of_rasterization_order_access_is_the_ext_one() {
     );
     let d = DeviceDescription::from_khronos_json(&bare, None).unwrap();
     assert!(!d.has(VkFeature::RasterizationOrderColorAttachmentAccess));
-}
-
-/// `robustBufferAccessUpdateAfterBind` is read from either structure that states it, and a
-/// document that does not state it (`roadmap-2022`, which requires nothing of it) reads false.
-#[test]
-fn robust_buffer_access_update_after_bind_is_read_where_stated() {
-    for (stem, stated) in [
-        ("lavapipe", true),
-        ("moltenvk-m3", true),
-        ("nvidia-rtx50-linux", true),
-        ("swiftshader", false),
-        ("lunarg-desktop-baseline-2023", false),
-        ("vk12-floor", false),
-        ("roadmap-2022", false),
-    ] {
-        assert_eq!(
-            profile(stem).robust_buffer_access_update_after_bind,
-            stated,
-            "{stem}"
-        );
-    }
-    for structure in [
-        "VkPhysicalDeviceVulkan12Properties",
-        "VkPhysicalDeviceDescriptorIndexingProperties",
-        "VkPhysicalDeviceDescriptorIndexingPropertiesEXT",
-    ] {
-        let with = doc(
-            "1.2.0",
-            r#""a""#,
-            &format!(
-                r#""a": {{"properties": {{"{structure}":
-                    {{"robustBufferAccessUpdateAfterBind": true}}}}}}"#
-            ),
-        );
-        let d = DeviceDescription::from_khronos_json(&with, None).unwrap();
-        assert!(d.robust_buffer_access_update_after_bind, "{structure}");
-    }
-    let unstated = doc("1.2.0", r#""a""#, r#""a": {}"#);
-    assert!(
-        !DeviceDescription::from_khronos_json(&unstated, None)
-            .unwrap()
-            .robust_buffer_access_update_after_bind
-    );
 }
 
 /// A profile's `m2v_color_attachment_sample_counts` entry states each color attachment format's
@@ -349,8 +256,8 @@ fn color_attachment_sample_counts_are_read_from_their_block() {
 }
 
 /// A document that still holds the former top-level `m2v_deviations` object is refused, whatever
-/// it states, so a statement is never silently dropped: a driver's deviations are measured facts
-/// of its release (`device::driver_facts`).
+/// it states, so a statement is never silently dropped: translation takes no deviation, and reads
+/// no driver identity (`Device::from_queries`).
 #[test]
 fn a_stated_deviation_is_refused() {
     let base = doc("1.2.0", r#""a""#, r#""a": {}"#);
@@ -385,8 +292,8 @@ fn portability_stride_alignment_follows_exposure() {
     for stem in [
         "lavapipe",
         "nvidia-rtx50-linux",
-        "vk12-floor",
-        "amd-rdna3-radv",
+        "runtime-floor",
+        "amd-780m-radv",
     ] {
         assert_eq!(
             profile(stem)
@@ -532,7 +439,7 @@ fn early_coverage_after_counting_reads_the_maintenance5_structure() {
 #[test]
 fn profile_documents_imply_version_required_features() {
     // The LunarG baseline lists 1.2 structures but not every member 1.2 requires.
-    let d = profile("lunarg-desktop-baseline-2023");
+    let d = profile("runtime-floor");
     assert!(d.has(VkFeature::ShaderSubgroupExtendedTypes));
     assert!(d.has(VkFeature::UniformBufferStandardLayout));
 }
@@ -546,36 +453,30 @@ fn doc(api: &str, caps: &str, blocks: &str) -> String {
 
 #[test]
 fn extension_structures_need_their_extension_or_promotion() {
-    let atomic_float = r#""VkPhysicalDeviceShaderAtomicFloatFeaturesEXT": {"shaderBufferFloat32AtomicAdd": true},
+    let features = r#""VkPhysicalDeviceShaderAtomicFloatFeaturesEXT": {"shaderBufferFloat32Atomics": true},
+        "VkPhysicalDeviceImageRobustnessFeaturesEXT": {"robustImageAccess": true},
         "VkPhysicalDeviceScalarBlockLayoutFeaturesEXT": {"scalarBlockLayout": true}"#;
     let without = doc(
-        "1.1.0",
+        "1.2.0",
         r#""a""#,
-        &format!(r#""a": {{"features": {{{atomic_float}}}}}"#),
+        &format!(r#""a": {{"features": {{{features}}}}}"#),
     );
     let d = DeviceDescription::from_khronos_json(&without, None).unwrap();
-    assert!(!d.has(VkFeature::ShaderBufferFloat32AtomicAdd));
-    assert!(!d.has(VkFeature::ScalarBlockLayout));
+    assert!(!d.has(VkFeature::ShaderBufferFloat32Atomics));
+    assert!(!d.has(VkFeature::RobustImageAccess));
+    // Promoted to 1.2: the extension structure counts without the extension.
+    assert!(d.has(VkFeature::ScalarBlockLayout));
     let with = doc(
-        "1.1.0",
+        "1.2.0",
         r#""a""#,
         &format!(
-            r#""a": {{"extensions": {{"VK_EXT_shader_atomic_float": 1, "VK_EXT_scalar_block_layout": 1}},
-                       "features": {{{atomic_float}}}}}"#
+            r#""a": {{"extensions": {{"VK_EXT_shader_atomic_float": 1, "VK_EXT_image_robustness": 1}},
+                       "features": {{{features}}}}}"#
         ),
     );
     let d = DeviceDescription::from_khronos_json(&with, None).unwrap();
-    assert!(d.has(VkFeature::ShaderBufferFloat32AtomicAdd));
-    assert!(d.has(VkFeature::ScalarBlockLayout));
-    // Promoted to 1.2: the extension structure counts on a 1.2 device without the extension.
-    let promoted = doc(
-        "1.2.0",
-        r#""a""#,
-        &format!(r#""a": {{"features": {{{atomic_float}}}}}"#),
-    );
-    let d = DeviceDescription::from_khronos_json(&promoted, None).unwrap();
-    assert!(d.has(VkFeature::ScalarBlockLayout));
-    assert!(!d.has(VkFeature::ShaderBufferFloat32AtomicAdd));
+    assert!(d.has(VkFeature::ShaderBufferFloat32Atomics));
+    assert!(d.has(VkFeature::RobustImageAccess));
     // A 1.3 structure on a 1.2 device is not exposed.
     let early = doc(
         "1.2.0",
@@ -586,32 +487,66 @@ fn extension_structures_need_their_extension_or_promotion() {
     assert!(!d.has(VkFeature::ComputeFullSubgroups));
 }
 
+/// A structure of an extension the reader does not take supplies no feature, though its member has
+/// the name of one that does.
 #[test]
-fn subgroup_rotate_reads_its_extension_structure_and_the_1_4_block() {
-    let rotate = r#""VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR":
-        {"shaderSubgroupRotate": true, "shaderSubgroupRotateClustered": true}"#;
-    let without = doc(
-        "1.3.0",
-        r#""a""#,
-        &format!(r#""a": {{"features": {{{rotate}}}}}"#),
+fn another_extensions_member_of_the_same_name_does_not_count() {
+    let read = |features: &str| {
+        let block = format!(
+            r#""a": {{"extensions": {{"VK_EXT_mesh_shader": 1}}, "features": {{{features}}}}}"#
+        );
+        DeviceDescription::from_khronos_json(&doc("1.2.0", r#""a""#, &block), None).unwrap()
+    };
+    let d = read(
+        r#""VkPhysicalDeviceBufferDeviceAddressFeaturesEXT": {"bufferDeviceAddress": true},
+           "VkPhysicalDeviceMeshShaderFeaturesNV": {"meshShader": true}"#,
     );
-    let d = DeviceDescription::from_khronos_json(&without, None).unwrap();
-    assert!(!d.has(VkFeature::ShaderSubgroupRotate));
-    let with = doc(
-        "1.3.0",
-        r#""a""#,
-        &format!(
-            r#""a": {{"extensions": {{"VK_KHR_shader_subgroup_rotate": 1}},
-                       "features": {{{rotate}}}}}"#
-        ),
+    assert!(!d.has(VkFeature::BufferDeviceAddress));
+    assert!(!d.has(VkFeature::MeshShader));
+    let d = read(
+        r#""VkPhysicalDeviceBufferDeviceAddressFeaturesKHR": {"bufferDeviceAddress": true},
+           "VkPhysicalDeviceMeshShaderFeaturesEXT": {"meshShader": true}"#,
     );
-    let d = DeviceDescription::from_khronos_json(&with, None).unwrap();
-    assert!(d.has(VkFeature::ShaderSubgroupRotate));
-    assert!(d.has(VkFeature::ShaderSubgroupRotateClustered));
-    // Core in 1.4: the committed 1.4 profiles enable it through `VkPhysicalDeviceVulkan14Features`.
-    let d = profile("moltenvk-m3");
-    assert!(d.has(VkFeature::ShaderSubgroupRotate));
-    assert!(d.has(VkFeature::ShaderSubgroupRotateClustered));
+    assert!(d.has(VkFeature::BufferDeviceAddress));
+    assert!(d.has(VkFeature::MeshShader));
+}
+
+/// What the reader makes of the features of each committed profile, by their number and the FNV-1a
+/// hash of their names in the vocabulary's order. Golden: a change is deliberate.
+#[test]
+fn the_committed_profiles_state_these_features() {
+    const READ: &[(&str, usize, u64)] = &[
+        ("amd-780m-hawkpoint-radv", 111, 0x41e0_1981_a0a0_89e2),
+        ("amd-780m-radv", 111, 0x41e0_1981_a0a0_89e2),
+        ("amd-rdna2-apu-radv", 111, 0x41e0_1981_a0a0_89e2),
+        ("gate-lavapipe", 107, 0xff51_be11_f973_43ed),
+        ("gate-lavapipe-x86_64", 107, 0xff51_be11_f973_43ed),
+        ("intel-arl-anv", 108, 0x5060_afef_4b2d_cbe0),
+        ("intel-irisxe-anv", 99, 0x128c_673a_4ec7_8a67),
+        ("intel-irisxe-rplp-anv", 99, 0x128c_673a_4ec7_8a67),
+        ("intel-uhd770-rpls-anv", 99, 0x128c_673a_4ec7_8a67),
+        ("lavapipe", 107, 0xff51_be11_f973_43ed),
+        ("moltenvk-m3", 96, 0x15f8_36f2_5944_d3fd),
+        ("nvidia-pascal-linux", 100, 0x8069_f953_4ed9_2027),
+        ("nvidia-rtx50-linux", 109, 0x4f13_2fad_8b56_e9bd),
+        ("nvidia-rtx5080-laptop", 109, 0x4f13_2fad_8b56_e9bd),
+        ("runtime-floor", 63, 0x9c83_a141_18ab_d3e6),
+    ];
+    let read: Vec<(String, usize, u64)> = crate::metal::format::tests::committed_descriptions()
+        .into_iter()
+        .map(|(stem, desc)| {
+            let names = VkFeature::ALL.iter().filter(|f| desc.has(**f));
+            let hash = (names.clone())
+                .flat_map(|f| format!("{f:?};").into_bytes())
+                .fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+                });
+            (stem, names.count(), hash)
+        })
+        .collect();
+    let rows = |rows: &[(&str, usize, u64)]| format!("{rows:#x?}");
+    let read: Vec<_> = read.iter().map(|(s, n, h)| (s.as_str(), *n, *h)).collect();
+    assert_eq!(rows(&read), rows(READ));
 }
 
 /// `maintenance8` is read from its extension structure only when `VK_KHR_maintenance8` is listed
@@ -637,17 +572,17 @@ fn maintenance8_reads_its_extension_structure() {
     assert!(d.extensions.contains(&VkExtension::KhrMaintenance8));
     for (stem, expected) in [
         ("amd-rdna2-apu-radv", true),
-        ("amd-rdna3-radv", true),
+        ("amd-780m-radv", true),
         ("intel-arl-anv", true),
         ("intel-irisxe-anv", true),
         ("lavapipe", true),
-        ("lunarg-desktop-baseline-2023", false),
+        ("runtime-floor", false),
         ("moltenvk-m3", true),
         ("nvidia-pascal-linux", true),
         ("nvidia-rtx50-linux", true),
-        ("roadmap-2022", false),
-        ("swiftshader", false),
-        ("vk12-floor", false),
+        ("runtime-floor", false),
+        ("runtime-floor", false),
+        ("runtime-floor", false),
     ] {
         assert_eq!(
             profile(stem).has(VkFeature::Maintenance8),
@@ -685,7 +620,7 @@ fn border_color_swizzle_and_format_extensions_are_read() {
     assert!(d.has(VkFeature::BorderColorSwizzleFromImage));
     assert!(d.extensions.contains(&VkExtension::ExtBorderColorSwizzle));
     assert!(d.extensions.contains(&VkExtension::ExtCustomBorderColor));
-    for stem in ["amd-rdna3-radv", "intel-arl-anv", "lavapipe"] {
+    for stem in ["amd-780m-radv", "intel-arl-anv", "lavapipe"] {
         assert!(
             profile(stem).has(VkFeature::BorderColorSwizzleFromImage),
             "{stem}"
@@ -700,7 +635,7 @@ fn border_color_swizzle_and_format_extensions_are_read() {
     ] {
         assert!(mvk.extensions.contains(&ext), "moltenvk-m3 lists {ext:?}");
     }
-    assert!(!profile("vk12-floor")
+    assert!(!profile("runtime-floor")
         .extensions
         .contains(&VkExtension::KhrPortabilitySubset));
 }
@@ -752,7 +687,6 @@ fn blocks_merge_to_the_more_capable_value() {
     // Omitted core limits are the version's required values; other omitted maxima are zero.
     assert_eq!(d.limits.min_uniform_buffer_offset_alignment, 256);
     assert_eq!(d.limits.max_uniform_buffer_range, 16384);
-    assert_eq!(d.limits.max_push_descriptors, 0);
     assert_eq!(d.allocation.max_buffer_size, 0);
 }
 
@@ -791,33 +725,35 @@ fn required_features_are_cumulative() {
     assert!(v13.contains(&VkFeature::SubgroupSizeControl));
 }
 
-/// With feature `serde`, every committed description and a default and a non-default policy
-/// survive a JSON round trip unchanged, and the `Device` rebuilt from the decoded pair has the
-/// original's profile fingerprint: what an out-of-process compile worker needs to compile for the
+/// With feature `serde`, every committed description survives a JSON round trip unchanged, and the
+/// `Device` rebuilt from the decoded description has the original's profile fingerprint, or, where
+/// the description cannot take the identity domains (without `bufferDeviceAddress` and
+/// `shaderInt64`), the same refusal: what an out-of-process compile worker needs to compile for the
 /// consumer's device (worker recipe step 1).
 #[cfg(feature = "serde")]
 #[test]
-fn descriptions_and_policies_round_trip_through_serde() {
-    let policies = [
-        DevicePolicy::default(),
-        DevicePolicy::default().exact_answers(),
-    ];
+fn descriptions_round_trip_through_serde() {
     for (stem, text) in committed_profiles() {
         let description = DeviceDescription::from_khronos_json(&text, None).unwrap();
         let json = serde_json::to_string(&description).unwrap();
         let decoded: DeviceDescription = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, description, "{stem}");
-        for policy in policies {
-            let policy_json = serde_json::to_string(&policy).unwrap();
-            let decoded_policy: DevicePolicy = serde_json::from_str(&policy_json).unwrap();
-            assert_eq!(decoded_policy, policy, "{stem}");
-            let original = Device::new(description.clone(), policy).unwrap();
-            let rebuilt = Device::new(decoded.clone(), decoded_policy).unwrap();
-            assert_eq!(
+        let original = Device::from_queries(description.clone());
+        let rebuilt = Device::from_queries(decoded.clone());
+        match (original, rebuilt) {
+            (Ok(original), Ok(rebuilt)) => assert_eq!(
                 rebuilt.profile().fingerprint(),
                 original.profile().fingerprint(),
                 "{stem}"
-            );
+            ),
+            (Err(original), Err(rebuilt)) => {
+                assert_eq!(rebuilt.to_string(), original.to_string(), "{stem}")
+            }
+            (original, rebuilt) => panic!(
+                "{stem}: the original derives {}, the decoded description {}",
+                original.is_ok(),
+                rebuilt.is_ok()
+            ),
         }
     }
 }

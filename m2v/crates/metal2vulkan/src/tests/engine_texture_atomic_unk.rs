@@ -1,8 +1,7 @@
 //! The texture atomics the decoder refused previously end to end: family C, over the owned fixture
 //! `unk_atomic_ops` and small kernels, on every committed profile that compiles them (and
-//! `moltenvk-m3` and `lavapipe` without robustness). Every module links and passes L3 (`G-val`).
-//! The CPU interpreter does not model image texel pointers, so the tests check the emitted
-//! instructions:
+//! `moltenvk-m3` and `lavapipe` without robustness). Every module links and passes L3 . The CPU
+//! interpreter does not model image texel pointers, so the tests check the emitted instructions:
 //!
 //! - every operation (`fetch_{add,sub,and,or,xor,min,max}`, `exchange`, `load`, `store`,
 //!   `compare_exchange_weak`) on 1D, 1D array, 2D array, 3D, buffer, and 2D (16-bit coordinate)
@@ -14,108 +13,51 @@
 //!   leaves `expected`), and writes lane 0 back;
 //! - a result is Metal's `(old, 0, 0, 1)` and a compare-exchange writes lane 0 of `expected`
 //!   only (measured), so results and `expected` read past lane 0 lower;
-//! - a 2D, 2D array or 3D atomic in the legacy form, without the offset position (the AIR
+//! - a 2D, 2D array or 3D atomic in the alternate form, without the offset position (the AIR
 //!   macOS 26.6's Metal on x86-64 hands its device), compiles as the same atomic with a zero
 //!   offset.
 //!
 //! Previously every kernel but the 2D `fetch_max` was refused `UnknownIntrinsic`, so these tests
 //! fail without it. A profile without a format's atomic feature refuses with the typed device gap,
 //! which the tests accept and count.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
-
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::device::profile::DeviceProfile;
-use crate::device::requirements::VkFeature;
-use crate::device::{Device, DeviceDescription, DevicePolicy};
-use crate::error::{Error, Needs};
+use crate::error::{Error, Feature, Needs};
 use crate::library::FunctionArtifact;
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, AssembleError,
+    compile, engine_dir, engine_fixture, link_and_validate, llvm_assemble_text, spirv_insts,
+    unrobust, uses, DATALAYOUT,
 };
 use crate::spirv::testing::committed_profiles;
 
-const OP_TYPE_INT: u16 = 21;
-const OP_TYPE_IMAGE: u16 = 25;
-const OP_CONSTANT: u16 = 43;
-const OP_COMPOSITE_CONSTRUCT: u16 = 80;
-const OP_IMAGE_TEXEL_POINTER: u16 = 60;
-const OP_IMAGE_QUERY_SIZE: u16 = 104;
-const OP_I_EQUAL: u16 = 170;
-const OP_ATOMIC_LOAD: u16 = 227;
-const OP_ATOMIC_STORE: u16 = 228;
-const OP_ATOMIC_EXCHANGE: u16 = 229;
-const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
-const OP_ATOMIC_I_ADD: u16 = 234;
-const OP_ATOMIC_I_SUB: u16 = 235;
-const OP_ATOMIC_S_MIN: u16 = 236;
-const OP_ATOMIC_U_MIN: u16 = 237;
-const OP_ATOMIC_S_MAX: u16 = 238;
-const OP_ATOMIC_U_MAX: u16 = 239;
-const OP_ATOMIC_AND: u16 = 240;
-const OP_ATOMIC_OR: u16 = 241;
-const OP_ATOMIC_XOR: u16 = 242;
+const OP_TYPE_INT: u16 = crate::spv::Op::TypeInt as u16;
+const OP_TYPE_IMAGE: u16 = crate::spv::Op::TypeImage as u16;
+const OP_CONSTANT: u16 = crate::spv::Op::Constant as u16;
+const OP_COMPOSITE_CONSTRUCT: u16 = crate::spv::Op::CompositeConstruct as u16;
+const OP_IMAGE_TEXEL_POINTER: u16 = crate::spv::Op::ImageTexelPointer as u16;
+const OP_IMAGE_QUERY_SIZE: u16 = crate::spv::Op::ImageQuerySize as u16;
+const OP_I_EQUAL: u16 = crate::spv::Op::IEqual as u16;
+const OP_ATOMIC_LOAD: u16 = crate::spv::Op::AtomicLoad as u16;
+const OP_ATOMIC_STORE: u16 = crate::spv::Op::AtomicStore as u16;
+const OP_ATOMIC_EXCHANGE: u16 = crate::spv::Op::AtomicExchange as u16;
+const OP_ATOMIC_COMPARE_EXCHANGE: u16 = crate::spv::Op::AtomicCompareExchange as u16;
+const OP_ATOMIC_I_ADD: u16 = crate::spv::Op::AtomicIAdd as u16;
+const OP_ATOMIC_I_SUB: u16 = crate::spv::Op::AtomicISub as u16;
+const OP_ATOMIC_S_MIN: u16 = crate::spv::Op::AtomicSMin as u16;
+const OP_ATOMIC_U_MIN: u16 = crate::spv::Op::AtomicUMin as u16;
+const OP_ATOMIC_S_MAX: u16 = crate::spv::Op::AtomicSMax as u16;
+const OP_ATOMIC_U_MAX: u16 = crate::spv::Op::AtomicUMax as u16;
+const OP_ATOMIC_AND: u16 = crate::spv::Op::AtomicAnd as u16;
+const OP_ATOMIC_OR: u16 = crate::spv::Op::AtomicOr as u16;
+const OP_ATOMIC_XOR: u16 = crate::spv::Op::AtomicXor as u16;
 const FORMAT_R32I: u32 = 24;
 const FORMAT_R32UI: u32 = 33;
 
-const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
-
-fn fixture(name: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
-}
-
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+fn assemble(body: &str) -> Vec<u8> {
     let text = format!(
         "target datalayout = \"{DATALAYOUT}\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n{body}"
     );
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-texture-atomic-unk-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, &text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
-}
-
-/// `stem` with the robustness features removed.
-fn unrobust(stem: &str) -> DeviceProfile {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    for f in [
-        VkFeature::RobustImageAccess,
-        VkFeature::RobustImageAccess2,
-        VkFeature::RobustBufferAccess,
-        VkFeature::RobustBufferAccess2,
-    ] {
-        desc.features.remove(&f);
-    }
-    Device::new(desc, DevicePolicy::default())
-        .expect("device")
-        .profile()
-        .clone()
+    llvm_assemble_text(&text)
 }
 
 /// Every committed profile, and `moltenvk-m3` and `lavapipe` without robustness.
@@ -128,7 +70,8 @@ fn profiles() -> Vec<(String, DeviceProfile)> {
 }
 
 /// The artifact of `entry` on `p`, linked and past L3; `None` when `p` lacks a capability it
-/// needs (a typed device gap). Any other refusal fails the test.
+/// needs (a typed device gap), and for a `ulong` texture's atomics, which every device refuses.
+/// Any other refusal fails the test.
 fn artifact(
     bc: &[u8],
     entry: &str,
@@ -141,6 +84,12 @@ fn artifact(
             Some(a)
         }
         Err(Error::Unsupported(u)) if matches!(u.needs, Needs::AnyOf(_)) => None,
+        // A `ulong` texture's atomics, on every device.
+        Err(Error::Unsupported(u))
+            if u.feature == Feature::ImageAtomics && matches!(u.needs, Needs::NotImplemented) =>
+        {
+            None
+        }
         Err(e) => panic!("{stem}: {entry}: {e}"),
     }
 }
@@ -148,14 +97,8 @@ fn artifact(
 /// The instructions of a SPIR-V module: opcode and its words.
 fn insts(words: &[u32]) -> Vec<(u16, &[u32])> {
     let mut out = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let n = ((words[i] >> 16) as usize).max(1);
-        out.push((
-            (words[i] & 0xFFFF) as u16,
-            &words[i..(i + n).min(words.len())],
-        ));
-        i += n;
+    for inst in spirv_insts(words) {
+        out.push(((inst[0] & 0xFFFF) as u16, inst));
     }
     out
 }
@@ -178,10 +121,6 @@ fn image_formats(a: &FunctionArtifact) -> Vec<u32> {
     out
 }
 
-fn uses(a: &FunctionArtifact, name: &str) -> u32 {
-    a.strategies.entries.get(name).map_or(0, |u| u.uses)
-}
-
 /// The uses of `texture.atomic_<op>`, guarded or not.
 fn op_uses(a: &FunctionArtifact, op: &str) -> u32 {
     uses(a, &format!("texture.atomic_{op}")) + uses(a, &format!("texture.atomic_{op}_guarded"))
@@ -189,9 +128,7 @@ fn op_uses(a: &FunctionArtifact, op: &str) -> u32 {
 
 #[test]
 fn every_texture_atomic_operation_is_one_image_atomic() {
-    let Some(bc) = fixture("unk_atomic_ops") else {
-        return;
-    };
+    let bc = engine_fixture("unk_atomic_ops");
     let (mut compiled, mut gaps) = (0, 0);
     for (stem, p) in profiles() {
         let Some(a) = artifact(&bc, "unk_atomic_ops", &stem, &p) else {
@@ -298,9 +235,7 @@ fn compare_exchange_reads_and_writes_lane_zero_of_expected() {
         ("vector", vector),
         ("unread", String::new()),
     ] {
-        let Some(bc) = assemble(what, &exchange_kernel(&tail)) else {
-            return;
-        };
+        let bc = assemble(&exchange_kernel(&tail));
         for (stem, p) in profiles() {
             let Some(a) = artifact(&bc, "k", &stem, &p) else {
                 continue;
@@ -368,9 +303,7 @@ fn every_lane_of_results_and_expected_lowers() {
     );
     let mut compiled = 0;
     for (what, tail) in [("lane 1", lane1), ("lane 2 through a pointer", gep)] {
-        let Some(bc) = assemble(what, &exchange_kernel(&tail)) else {
-            return;
-        };
+        let bc = assemble(&exchange_kernel(&tail));
         for (stem, p) in profiles() {
             let Some(a) = artifact(&bc, "k", &stem, &p) else {
                 continue;
@@ -379,9 +312,7 @@ fn every_lane_of_results_and_expected_lowers() {
             assert_eq!(count(&a, OP_ATOMIC_COMPARE_EXCHANGE), 1, "{stem} {what}");
         }
     }
-    let Some(bc) = fixture("unk_atomic_lanes") else {
-        return;
-    };
+    let bc = engine_fixture("unk_atomic_lanes");
     for (stem, p) in profiles() {
         let Some(a) = artifact(&bc, "unk_atomic_lanes", &stem, &p) else {
             continue;
@@ -412,10 +343,10 @@ fn split_args(list: &str) -> Vec<&str> {
     out
 }
 
-/// `line` in the legacy atomic form when it declares or calls a 2D, 2D array or 3D texture
+/// `line` in the alternate atomic form when it declares or calls a 2D, 2D array or 3D texture
 /// atomic: the offset position dropped, with whether the line is the declaration. The dropped
 /// argument is checked to be the zero offset vector.
-fn legacy_atomic_line(line: &str) -> Option<(String, bool)> {
+fn alternate_atomic_line(line: &str) -> Option<(String, bool)> {
     let at = line.find("@air.atomic_")?;
     let name_len = line[at..].find('(')?;
     let name = &line[at + "@air.atomic_".len()..at + name_len];
@@ -456,13 +387,13 @@ fn legacy_atomic_line(line: &str) -> Option<(String, bool)> {
     Some((rewritten, declaration))
 }
 
-/// `text` with every 2D, 2D array and 3D texture atomic in the legacy form
-/// ([`legacy_atomic_line`]), and the number of declarations and calls rewritten.
-fn legacy_atomics(text: &str) -> (String, usize, usize) {
+/// `text` with every 2D, 2D array and 3D texture atomic in the alternate form
+/// ([`alternate_atomic_line`]), and the number of declarations and calls rewritten.
+fn alternate_atomics(text: &str) -> (String, usize, usize) {
     let (mut decls, mut calls) = (0, 0);
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
-        match legacy_atomic_line(line) {
+        match alternate_atomic_line(line) {
             Some((rewritten, declaration)) => {
                 if declaration {
                     decls += 1;
@@ -478,14 +409,15 @@ fn legacy_atomics(text: &str) -> (String, usize, usize) {
     (out, decls, calls)
 }
 
-/// A 2D, 2D array or 3D texture atomic in the legacy form, without the offset position (the AIR
+/// A 2D, 2D array or 3D texture atomic in the alternate form, without the offset position (the AIR
 /// macOS 26.6's Metal on x86-64 hands its device), compiles as the same atomic with a zero
 /// offset: the owned atomic fixtures (every operation, `uint` and `int`, 16-bit coordinates,
-/// compare-exchange, store, `ulong` `min` and `max`) with every offset dropped compile on the same
-/// profiles, with the same strategies and the same image atomics. Without the legacy form such a
+/// compare-exchange, store, and `ulong` `min` and `max`, which every profile refuses) with every
+/// offset dropped compile on the same profiles, with the same strategies and the same image
+/// atomics. Without the alternate form such a
 /// declaration matches no layout of its name and is refused `UnknownIntrinsic`.
 #[test]
-fn legacy_texture_atomics_without_the_offset_compile_alike() {
+fn alternate_texture_atomics_without_the_offset_compile_alike() {
     use metal2vulkan_devtools::llvm_assemble_text;
     let mut compiled = 0;
     for (stem, entry) in [
@@ -494,27 +426,18 @@ fn legacy_texture_atomics_without_the_offset_compile_alike() {
         ("unk_ulong_atomics", "unk_ulong_atomics"),
         ("trh_texture_atomic", "trh_texture_atomic"),
     ] {
-        let Some(current) = fixture(stem) else {
-            return;
-        };
+        let current = engine_fixture(stem);
         let text = std::fs::read_to_string(engine_dir().join(format!("{stem}.ll"))).expect("read");
-        let (legacy_text, decls, calls) = legacy_atomics(&text);
+        let (alternate_text, decls, calls) = alternate_atomics(&text);
         assert!(
             decls > 0 && calls >= decls,
             "{stem}: {decls} declarations, {calls} calls"
         );
-        let legacy = match llvm_assemble_text(&legacy_text) {
-            Ok(b) => b,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected legacy {stem}: {why}"),
-        };
+        let alternate = llvm_assemble_text(&alternate_text);
         for (profile, p) in profiles() {
-            let what = format!("{profile}: legacy {stem}");
+            let what = format!("{profile}: alternate {stem}");
             let a = artifact(&current, entry, &profile, &p);
-            let b = artifact(&legacy, entry, &profile, &p);
+            let b = artifact(&alternate, entry, &profile, &p);
             let (Some(a), Some(b)) = (a.as_ref(), b.as_ref()) else {
                 assert_eq!(a.is_some(), b.is_some(), "{what}");
                 continue;

@@ -2,11 +2,14 @@
 //!
 //! A device may hold a format's image, and sample it, but not render into it: the RTX 5080 has
 //! `R5G5B5A1_UNORM_PACK16` and `R4G4B4A4_UNORM_PACK16` images without `COLOR_ATTACHMENT`, and
-//! `R8_SRGB` and `E5B9G9R9_UFLOAT_PACK32` without it (`R8G8_SRGB` it holds no image of: the runtime
-//! holds such a texture in its UNORM twin). Such a texture's image is made mutable, with extended
-//! usage, and its attachment is a view of the same bits as the unsigned integer format of its word
-//! ([`WordAttachment::word_format`]), which every Vulkan device renders. The fragment function
-//! writes its output's word (`LoweringInputs::word_colors`): the word Metal stores, but an 8-bit
+//! `R8_SRGB` and `E5B9G9R9_UFLOAT_PACK32` without it (`R8G8_SRGB` it holds no image of, so the
+//! runtime makes no texture of `RG8Unorm_sRGB` there and no word serves its attachment,
+//! [`WordAttachment::of`]). A single-sample render target of such a format
+//! is held in an image of its own format, made mutable, with extended usage, listing the word's
+//! format, and its attachment is a view of the same bits as the unsigned integer format of its word
+//! ([`WordAttachment::word_format`], of the format's compatibility class), which every Vulkan
+//! device renders (the runtime's image plan). The fragment function
+//! writes its output's word (`ColorForm::Word`): the word Metal stores, but an 8-bit
 //! sRGB format's codes, which are the device's encode (below); and a clear writes the word of
 //! Metal's clear (the runtime's clear values). The texture's other views read the same bits.
 //!
@@ -19,50 +22,37 @@
 //! it too, measured the same way on the same device, its red at bit 8, green 4, blue 0 and alpha
 //! 12, read back off Metal's own words.
 //!
-//! Metal's store into an 8-bit sRGB format (`R8Unorm_sRGB`, `RG8Unorm_sRGB`; the lane's rule,
-//! `runtime_lane::color_writes`, and its in-guest probe's clears and draws on the M3 Max): each
+//! Metal's store into an 8-bit sRGB format (`R8Unorm_sRGB`, `RG8Unorm_sRGB`; an in-guest probe's
+//! clears and draws on the M3 Max): each
 //! channel's value clamped to `[0, 1]` (a NaN 0), times 4095 exactly, rounded to nearest, encoded
 //! by Metal's twelve-bit table, as `pack_float_to_srgb_unorm4x8` encodes a color channel. The
 //! fragment function encodes the channel by the MSL transfer through the device's `Pow`, as its
 //! `pack_float_to_srgb_unorm4x8` does (`lower::arith::pack`, `PrecisionNote::DevicePackConversion`). A write
-//! of some of its channels merges the word into the texel's: in the pixel interlock
-//! (`color_writes::stored_word`), or over the attachment's input attachment on a device that orders
-//! fetch through rasterization-order input attachments (`color_writes::merged_word`). A blend of
-//! such an attachment, other than one and zero, is not built.
+//! of some of its channels takes the format's own attachment, refused as the device lacking the
+//! format: its merge into the texel over an ordered read of the attachment is not built. A blend
+//! of such an attachment, other than one and zero, is not built.
 //!
 //! Metal's store of a `float` output into `RGB9E5Float` (measured on the M3 Max: 65,536 draws and
 //! clears, and the format scout's draws): each of red, green and blue clamped to `[0, 65408]` (a
 //! NaN 0), the shared exponent from the largest, and every mantissa truncated (the rule of its
 //! kernel writes). Its store of a `half` output rounds the mantissas half up, raising the exponent
 //! where the largest reaches 512, from the `float` the `half` was converted from (Metal's compiler
-//! folds the conversion into the store): that store is not built.
+//! folds the conversion into the store), and from the `half` itself where the function loads it,
+//! with fast math and without it alike (the conformance cases `shared-exponent-draw-converted`,
+//! `-loaded` and their `-safe` twins on an Apple M3 Max under macOS 27.0.1: every word of 65,536
+//! draws each; the rounding of the converted `half` instead differs at 29,601 of them, and
+//! `shared-exponent-draw-float`'s `float` outputs truncate at every one). The fragment function's
+//! encode stores that word (`lower::stage_io::word_color`).
 //!
 //! A blend of factors one and zero, added, stores the same (Metal's draws through it matched too).
-//! A write mask of some of the format's channels keeps the other fields: where the device orders
-//! fetch through the pixel interlock, the fragment function stores the word in the interlocked
-//! storage form, merging the kept fields of the word it reads first (`lower::fragment::fetch`),
-//! which hold their codes as Metal's tile holds them. The device blends no such view otherwise,
-//! resolves none, and reads none as the format's input attachment: a pipeline that blends a word
-//! attachment, covers by its alpha, or writes some of its channels on a device without that
-//! interlock is refused as the device lacking the format's attachment, as without the view.
+//! The device blends no such view, resolves none, and reads none as the format's input attachment:
+//! a pipeline that blends a word attachment, covers by its alpha, or writes some of a word's
+//! channels is refused as the device lacking the format's attachment, as without the view. A fragment function's color input of a word attachment is
+//! `NotImplemented(Format)`.
 //!
-//! A fragment function's color input of a packed 16-bit word attachment reads the word and
-//! decodes it, in the interlocked storage form (`lower::fragment::fetch`): each channel's code
-//! over its maximum code rounded to `half`, nearest even, which is the value Metal's programmable
-//! blending hands the function (measured on an Apple M3 Max under macOS 27.0.1: a `float4` and a
-//! `half4` color input of `BGRA4Unorm`, `ABGR4Unorm` and `B5G6R5Unorm`, every code of each 4-bit
-//! channel and a sweep of the 5- and 6-bit ones, stored raw into an `RGBA32Float` attachment; an
-//! `RGBA8Unorm` control reads the `f32` quotient through a `float4` input, so the two rules are
-//! told apart). Metal's tile holds a pass's clear and an earlier draw's write finer than the
-//! codes, as it holds them for a blend (`PrecisionNote::DeviceColorConversion`), so a read after
-//! one in the same pass reads the code the attachment holds. A color input of an 8-bit sRGB word
-//! and of an `RGB9E5Float` one is `NotImplemented(Format)`.
-//!
-//! A multisampled texture of such a format is held in the word's format where the device renders
-//! that at the texture's count (the runtime's image plan), so every sample holds Metal's word. A
-//! pass's resolve of it reads the stored words (`bind::ColorResolveFormat::word`): Metal's rule
-//! for `RGB9E5Float` and an 8-bit sRGB word, a near-equivalent from the codes for a packed 16-bit
-//! one.
+//! A multisampled texture of such a format is not made: an image of a format without the colour
+//! attachment feature takes one sample alone (Vulkan's image format query), and the runtime does
+//! not hold one in the word's format, so it is refused as the device lacking the format.
 
 use crate::device::requirements::FormatUsage;
 use crate::device::DeviceProfile;
@@ -133,19 +123,16 @@ impl WordAttachment {
     }
 
     /// How profile `p`'s device renders an attachment of `pf` through a word view: `Some` where
-    /// `pf` has a word layout ([`layout`](Self::layout)), the device holds the texture (it samples
-    /// `pf`'s own Vulkan format, or an 8-bit sRGB format's UNORM twin, in which the runtime holds
-    /// it, `srgb_raw_twin`) but does not render `pf`'s format, and renders the word's format.
-    /// `None` where it renders `pf` itself, or does not hold it.
+    /// `pf` has a word layout ([`layout`](Self::layout)), the device samples `pf`'s own Vulkan
+    /// format, the one format a texture rendered through its word is held in (the word's view
+    /// reads its texels directly), but does not render it, and renders the word's format. `None`
+    /// where it renders `pf` itself, or does not sample its own format: an 8-bit sRGB format whose
+    /// own format the device does not sample is held in no other, its UNORM twin
+    /// ([`srgb_raw_twin`](super::srgb_raw_twin)) being only a storage view's format.
     pub fn of(pf: PixelFormat, p: &DeviceProfile) -> Option<WordAttachment> {
         let word = WordAttachment::layout(pf)?;
         let direct = super::direct_format(pf)?;
-        let twin = super::srgb_raw_twin(pf).and_then(super::direct_format);
-        let held = [Some(direct), twin]
-            .into_iter()
-            .flatten()
-            .any(|f| p.supports_format(f, FormatUsage::SampledImage));
-        (held
+        (p.supports_format(direct, FormatUsage::SampledImage)
             && !p.supports_format(direct, FormatUsage::ColorAttachment)
             && p.supports_format(word.word_format(), FormatUsage::ColorAttachment))
         .then_some(word)
@@ -376,15 +363,28 @@ mod tests {
         assert_eq!(unlike_the_quotient, 14);
     }
 
+    /// A word's format is of the class of the format's own (`VUID-VkImageCreateInfo-pNext-06722`),
+    /// so the texture's image lists it and its attachment views the image as it.
+    #[test]
+    fn each_word_shares_its_formats_class() {
+        let class = |f: vk::Format| f.block().expect("a format of one block").class;
+        let mut words = 0;
+        for &pf in PixelFormat::ALL {
+            let Some(word) = WordAttachment::layout(pf) else {
+                continue;
+            };
+            let own = super::super::direct_format(pf).expect("a word format's own Vulkan format");
+            assert_eq!(class(own), class(word.word_format()), "{pf:?}");
+            words += 1;
+        }
+        assert_eq!(words, 8);
+    }
+
     #[test]
     fn a_word_view_serves_where_the_device_holds_but_cannot_render_the_format() {
         use crate::pipeline::testing::profile;
-        let nvidia = profile(
-            "nvidia-rtx5080-laptop",
-            crate::device::DevicePolicy::default(),
-        )
-        .unwrap();
-        let lavapipe = profile("lavapipe", crate::device::DevicePolicy::default()).unwrap();
+        let nvidia = profile("nvidia-rtx5080-laptop").unwrap();
+        let lavapipe = profile("lavapipe").unwrap();
         for pf in [
             PixelFormat::A1BGR5Unorm,
             PixelFormat::ABGR4Unorm,
@@ -397,20 +397,23 @@ mod tests {
             );
             assert_eq!(WordAttachment::of(pf, &lavapipe), None, "{pf:?}");
         }
-        // The 5080 renders neither `R8_SRGB` nor `R8G8_SRGB` (it holds the latter in its twin).
+        // The 5080 samples `R8_SRGB` and does not render it. It samples no `R8G8_SRGB`, and
+        // lavapipe neither format, so neither holds the texture to render through its word: the
+        // UNORM twins they sample hold no texture of the sRGB format.
+        assert_eq!(
+            WordAttachment::of(PixelFormat::R8UnormSRGB, &nvidia),
+            WordAttachment::layout(PixelFormat::R8UnormSRGB)
+        );
+        assert_eq!(WordAttachment::of(PixelFormat::RG8UnormSRGB, &nvidia), None);
         for pf in [PixelFormat::R8UnormSRGB, PixelFormat::RG8UnormSRGB] {
-            assert_eq!(
-                WordAttachment::of(pf, &nvidia),
-                WordAttachment::layout(pf),
-                "{pf:?}"
-            );
+            assert_eq!(WordAttachment::of(pf, &lavapipe), None, "{pf:?}");
         }
         // The 5080 samples `E5B9G9R9_UFLOAT_PACK32` and does not render it; RADV renders it.
         assert_eq!(
             WordAttachment::of(PixelFormat::RGB9E5Float, &nvidia),
             Some(WordAttachment::Rgb9e5)
         );
-        let radv = profile("amd-rdna3-radv", crate::device::DevicePolicy::default()).unwrap();
+        let radv = profile("amd-780m-radv").unwrap();
         assert_eq!(WordAttachment::of(PixelFormat::RGB9E5Float, &radv), None);
         // Vulkan makes `R5G6B5` and `A1R5G5B5` attachments mandatory.
         for pf in [PixelFormat::B5G6R5Unorm, PixelFormat::BGR5A1Unorm] {

@@ -28,11 +28,8 @@
 //! **`ulong`**. Metal's `atomic_{min,max}` of a `ulong` texture compare the texel's unsigned 64-bit
 //! value, the low word in R and the high word in G of the `RG32Uint` texture Metal binds, with lane
 //! 0 of the operand, and return nothing (measured on Apple M3 Max, 4096 contending threads exact).
-//! Each is `OpAtomicUMin` / `OpAtomicUMax` on the texel pointer of the slot declared `R64ui`
-//! (`slot::atomic_format`), which the binder views as `R64_UINT` (`RuntimeFact::UlongAtomicView`):
-//! the two words are one little-endian 64-bit integer. It needs `shaderImageInt64Atomics`,
-//! `shaderInt64`, and the `R64_UINT` format's storage-atomic feature; a profile without them
-//! refuses the slot (`Unsupported{ImageAtomics}`). No exact form exists there: a 64-bit
+//! Each is refused on every device (`Unsupported{ImageAtomics}`, not implemented): its one exact
+//! form is a 64-bit image atomic (`shaderImageInt64Atomics`), which no runtime enables. A 64-bit
 //! compare-and-update of an image texel is one atomic, which neither two 32-bit word atomics nor a
 //! lock (Vulkan promises no forward progress to a spinning invocation) can make, and an optimally
 //! tiled image has no memory a buffer atomic could reach.
@@ -57,13 +54,13 @@ use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, Value as SValue};
 use crate::spirv::ir::{
-    AtomicOp, BinOp, ConstBits, Constant, ConvOp, ImageQuery, MemAccess, MemoryOrder, Scope,
-    Semantics, Type as SType, UnOp,
+    AtomicOp, BinOp, Constant, ConvOp, ImageQuery, MemAccess, MemoryOrder, Scope, Semantics,
+    Type as SType, UnOp,
 };
 
 use super::{
-    const_int, coord, id, image_access, is_zero, mark, refuse, slot, Coord, ImageRef, Operands,
-    TexelClass, TexelConv, TexelForm,
+    coord, id, image_access, is_zero, mark, refuse, slot, Coord, ImageRef, Operands, TexelClass,
+    TexelConv, TexelForm,
 };
 
 /// A texture atomic.
@@ -79,13 +76,10 @@ pub struct TexAtomic {
     pub expected: Option<LocalAccess>,
     /// The texel is signed (`OpAtomicS{Min,Max}` on an `R32i` image).
     pub signed: bool,
-    /// Metal's `ulong` `atomic_{min,max}`: a 64-bit atomic on the slot's `R64ui` image, with no
-    /// result.
-    pub ulong: bool,
     /// Leave a texel outside the image alone (no robustness discards the access).
     pub guard: bool,
     /// The result's lowered type: a texel, of which only lane 0 is observed, or a
-    /// compare-exchange's `bool`; `None` for a store and a `ulong` atomic.
+    /// compare-exchange's `bool`; `None` for a store.
     pub result: Option<DemoteTy>,
     /// A load an exit of a loop holding it depends on (`access::atomic::spin`): it acquires image
     /// memory.
@@ -93,7 +87,7 @@ pub struct TexAtomic {
 }
 
 impl TexAtomic {
-    /// The census name: `texture.atomic_<op>[_ulong][_guarded]`, the operation as MSL spells it.
+    /// The census name: `texture.atomic_<op>[_guarded]`, the operation as MSL spells it.
     pub fn name(&self) -> String {
         let op = match self.op {
             AirOp::Add => "add",
@@ -109,9 +103,8 @@ impl TexAtomic {
             AirOp::Store => "store",
             AirOp::CmpXchgWeak => "compare_exchange",
         };
-        let wide = if self.ulong { "_ulong" } else { "" };
         let guarded = if self.guard { "_guarded" } else { "" };
-        format!("texture.atomic_{op}{wide}{guarded}")
+        format!("texture.atomic_{op}{guarded}")
     }
 
     /// The estimated words: the texel pointer, the atomic, the operand and result conversions, and
@@ -135,20 +128,23 @@ pub(super) fn select(
     (image, shape): (ImageRef, ImageShape),
     texel: (TexelForm, TexelClass),
 ) -> Result<super::TextureStrategy, Error> {
-    let ImageRef::Slot(_) = image else {
-        // A heap storage class is formatless; an atomic needs an `R32` one.
-        return Err(Unsupported::not_implemented(Feature::ArgumentBufferTextures).into());
-    };
-    // Metal's texture atomics take 32-bit integer texels, and a `ulong` texel's `min` and `max`.
-    let ulong = match texel.0.conv {
-        TexelConv::I32 => false,
-        TexelConv::U64Words { .. } if matches!(op, AirOp::Min | AirOp::Max) => true,
+    // A heap group's texture atomic goes through the group's R32 class (`slot::declare_heap`).
+    // Metal's texture atomics take 32-bit integer texels, and a `ulong` texel's `min` and `max`,
+    // which no form is built for (the module's docs).
+    match texel.0.conv {
+        TexelConv::I32 => {}
+        TexelConv::U64Words if matches!(op, AirOp::Min | AirOp::Max) => {
+            return Err(Unsupported::not_implemented(Feature::ImageAtomics).into());
+        }
         _ => return Err(refuse()),
-    };
+    }
     let signed = texel.1 == TexelClass::Sint;
     // The positions whose only established value is zero.
     let zero_offset = ops.get(TexRole::Offset).is_none_or(|v| is_zero(cx, v));
-    let relaxed = |role| ops.get(role).is_none_or(|v| const_int(cx, v) == Some(0));
+    let relaxed = |role| {
+        ops.get(role)
+            .is_none_or(|v| cx.entry.module.int(v) == Some(0))
+    };
     let ordered = ops.get(TexRole::Order).is_some() && relaxed(TexRole::Order);
     if !(zero_offset && ordered && relaxed(TexRole::FailureOrder)) || !image_access(cx, image)?.0 {
         return Err(refuse());
@@ -174,7 +170,7 @@ pub(super) fn select(
     };
     let at_ = coord(cx, ops, shape)?;
     let guard = slot::write_guard(cx, shape.dim == ImageDim::Buffer);
-    let result = if op == AirOp::Store || ulong {
+    let result = if op == AirOp::Store {
         None
     } else {
         Some(cx.lowered_repr(Value::Inst(at), inst.ty)?)
@@ -192,28 +188,10 @@ pub(super) fn select(
         value,
         expected,
         signed,
-        ulong,
         guard,
         result,
         spin,
     }))
-}
-
-/// The SPIR-V operation of read-modify-write `op` on a texel of `signed`ness.
-fn rmw(op: AirOp, signed: bool) -> Option<AtomicOp> {
-    Some(match op {
-        AirOp::Add => AtomicOp::IAdd,
-        AirOp::Sub => AtomicOp::ISub,
-        AirOp::And => AtomicOp::And,
-        AirOp::Or => AtomicOp::Or,
-        AirOp::Xor => AtomicOp::Xor,
-        AirOp::Min if signed => AtomicOp::SMin,
-        AirOp::Min => AtomicOp::UMin,
-        AirOp::Max if signed => AtomicOp::SMax,
-        AirOp::Max => AtomicOp::UMax,
-        AirOp::Xchg => AtomicOp::Exchange,
-        AirOp::Load | AirOp::Store | AirOp::CmpXchgWeak => return None,
-    })
 }
 
 /// Emit texture atomic `a`: its result value (`None` for a store).
@@ -222,26 +200,31 @@ pub(super) fn emit(
     fb: &mut FunctionBuilder<'_>,
     a: &TexAtomic,
 ) -> BResult<Option<SValue>> {
-    let ImageRef::Slot(index) = a.image else {
-        return Err(cx.fail("a texture atomic on a heap image"));
+    let (decl, ptr) = match a.image {
+        ImageRef::Slot(index) => {
+            let decl = cx
+                .plan
+                .families
+                .texture
+                .slots
+                .get(&index)
+                .and_then(|s| s.decl);
+            let global = cx.decl.families.texture.images.get(&index).copied();
+            let (Some(decl), Some((g, _))) = (decl, global) else {
+                return Err(cx.fail(format!("texture slot {index} is not declared")));
+            };
+            let base = fb.module().global_value(g)?;
+            // The slot's image is the element of its class's set-1 array at the index its
+            // resource ID holds (`emit::identity_id`).
+            let (element, _) = super::emit::identity_id(cx, fb, index)?;
+            (decl, fb.access_chain(base, &[element])?)
+        }
+        ImageRef::Heap { group, handle } => {
+            super::emit::heap_element_pointer(cx, fb, group, handle)?
+        }
     };
-    let decl = cx
-        .plan
-        .families
-        .texture
-        .slots
-        .get(&index)
-        .and_then(|s| s.decl);
-    let global = cx.decl.families.texture.images.get(&index).copied();
-    let (Some(decl), Some((g, _))) = (decl, global) else {
-        return Err(cx.fail(format!("texture slot {index} is not declared")));
-    };
-    let ptr = fb.module().global_value(g)?;
     let coord = super::emit::coordinate(cx, fb, &decl, &a.at)?;
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = fb.uint_ty(32)?;
     let sampled = fb.module().ty(SType::Int {
         width: 32,
         signed: a.signed,
@@ -275,7 +258,7 @@ pub(super) fn emit(
     };
     let op = a.op;
     let signed = a.signed;
-    // Whether the operation has a result: a `ulong` one, like a store, has none.
+    // Whether the operation has a result: a store has none.
     let returns = a.result.is_some();
     // A volatile image's atomic under the Vulkan model is `Volatile`. A spin read acquires image
     // memory.
@@ -296,8 +279,7 @@ pub(super) fn emit(
         ..order
     };
     let access = move |fb: &mut FunctionBuilder<'_>| -> BResult<Vec<SValue>> {
-        let zero = fb.u32_const(0)?;
-        let sample = fb.module().const_value(zero)?;
+        let sample = fb.u32_value(0)?;
         let p = fb.image_texel_pointer(ptr, coord, sample)?;
         Ok(match (op, x, comparator) {
             (AirOp::Load, _, _) => vec![fb.atomic_load(p, Scope::Device, sem)?],
@@ -311,7 +293,7 @@ pub(super) fn emit(
                 let equal = fb.binary(BinOp::IEqual, old, c)?;
                 vec![old, equal]
             }
-            (op, Some(x), _) => match rmw(op, signed) {
+            (op, Some(x), _) => match crate::lower::access::atomic::int_op(op, signed) {
                 Some(o) => {
                     let old = fb.atomic(o, p, Scope::Device, sem, x)?;
                     if returns {
@@ -344,10 +326,7 @@ pub(super) fn emit(
                 _ if !returns && comparator.is_none() => Vec::new(),
                 (AirOp::CmpXchgWeak, Some(c)) => {
                     let b = fb.module().ty(SType::Bool)?;
-                    let f = fb.module().constant(Constant::Scalar {
-                        ty: b,
-                        bits: ConstBits(0),
-                    })?;
+                    let f = fb.module().scalar_const(b, 0)?;
                     vec![c, fb.module().const_value(f)?]
                 }
                 _ => {
@@ -389,10 +368,8 @@ pub(super) fn emit(
     if !matches!(fb.module().types().get(ty)?, SType::Vector { len: 4, .. }) {
         return Err(cx.fail("a texture atomic result that is no four-lane vector"));
     }
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
-    let one = fb.u32_const(1)?;
-    let one = fb.module().const_value(one)?;
+    let zero = fb.u32_value(0)?;
+    let one = fb.u32_value(1)?;
     fb.composite_construct(ty, &[old, zero, zero, one])
         .map(Some)
 }

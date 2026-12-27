@@ -6,11 +6,12 @@ use crate::device::requirements::{Requirements, VkFeature};
 use crate::device::subgroup::SubgroupRequirement;
 use crate::graph::{Graph, Sccs};
 use crate::pipeline::sym::Stage;
-use crate::spirv::builder::{geometry_per_vertex, mesh_arrayed};
+use crate::spirv::builder::{mesh_array, MeshArray};
 use crate::spirv::error::Dangling;
-use crate::spirv::ids::{BlockId, FuncId, GlobalId};
+use crate::spirv::ids::{BlockId, FuncId, GlobalId, Value};
 use crate::spirv::ir::{
-    ExecModel, GlobalKind, Inst, IoDir, StorageClass, Terminator, Type, TypedModule, ValueOrigin,
+    ConstKind, Constant, ExecModel, GlobalKind, Inst, IoDir, StorageClass, Terminator, Type,
+    TypedModule, ValueOrigin,
 };
 use crate::spirv::requirements::{derive, interface, metal_stage, ModuleView};
 
@@ -152,16 +153,41 @@ pub(super) fn check_places(
                 .ok_or(Violation::Dangling(Dangling::Value(ptr)))?;
             let place = match origin {
                 ValueOrigin::Global(_) | ValueOrigin::Var(_) => true,
-                ValueOrigin::Inst(_) => defs
-                    .block(ptr)
-                    .zip(defs.index(ptr))
-                    .and_then(|(d, i)| m.blocks.get(d.index())?.insts.get(i))
+                ValueOrigin::Inst(d) => defs
+                    .index(ptr)
+                    .and_then(|i| m.blocks.get(d.index())?.insts.get(i))
                     .is_some_and(|n| n.inst.is_place()),
                 _ => false,
             };
             if !place {
                 return Err(Violation::AtomicNotPlace {
                     ptr,
+                    block: BlockId::new(bi as u32),
+                }
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every result that carries a non-uniform descriptor element
+/// ([`Inst::carries_non_uniform`]) is in the set the serializer decorates `NonUniform` from. One
+/// pass over the instructions, metered per block.
+pub(super) fn check_marks(m: &TypedModule, meter: &mut Meter) -> Result<(), VerifyError> {
+    for (bi, b) in m.blocks.iter().enumerate() {
+        meter.tick(1)?;
+        for n in &b.insts {
+            let Some(value) = n.result else { continue };
+            let opaque = matches!(n.inst, Inst::Load { .. })
+                && matches!(
+                    m.types.get(m.value(value)?.ty)?,
+                    Type::Image(_) | Type::Sampler | Type::SampledImage { .. }
+                );
+            let marked = |v: Value| m.non_uniform.contains(&v);
+            if n.inst.carries_non_uniform(marked, opaque) && !marked(value) {
+                return Err(Violation::NonUniformUnmarked {
+                    value,
                     block: BlockId::new(bi as u32),
                 }
                 .into());
@@ -201,12 +227,10 @@ pub(super) fn check_stage(m: &TypedModule) -> Result<(), VerifyError> {
             let per_element = m.entry.model == ExecModel::MeshEXT && dir == IoDir::Output;
             let arrays_vertices = matches!(
                 (m.entry.model, dir),
-                (
-                    ExecModel::Geometry | ExecModel::TessellationEvaluation,
-                    IoDir::Input
-                ) | (ExecModel::TessellationControl, _)
+                (ExecModel::TessellationEvaluation, IoDir::Input)
+                    | (ExecModel::TessellationControl, _)
             );
-            let per_vertex = arrays_vertices && geometry_per_vertex(builtin);
+            let per_vertex = arrays_vertices && mesh_array(builtin) == Some(MeshArray::Vertex);
             let vertex_form = arrays_vertices && element_array(m, builtin, g.pointee)?;
             // A control entry's arrayed outputs are its per-vertex form, checked above.
             let mesh_form = m.entry.model != ExecModel::TessellationControl
@@ -230,7 +254,7 @@ fn mesh_array_form(
     dir: IoDir,
     ty: crate::spirv::ids::TypeId,
 ) -> Result<bool, VerifyError> {
-    if dir != IoDir::Output || !mesh_arrayed(b) {
+    if dir != IoDir::Output || mesh_array(b).is_none() {
         return Ok(false);
     }
     element_array(m, b, ty)
@@ -372,40 +396,7 @@ fn builtin_in_model(b: crate::spv::BuiltIn, dir: IoDir, model: ExecModel) -> boo
                 | B::ViewIndex
         ),
         (ExecModel::TaskEXT, IoDir::Output) => false,
-        (ExecModel::Geometry, IoDir::Input) => matches!(
-            b,
-            B::Position
-                | B::PointSize
-                | B::ClipDistance
-                | B::CullDistance
-                | B::PrimitiveId
-                | B::InvocationId
-                | B::ViewIndex
-        ),
-        (ExecModel::Geometry, IoDir::Output) => matches!(
-            b,
-            B::Position
-                | B::PointSize
-                | B::ClipDistance
-                | B::CullDistance
-                | B::PrimitiveId
-                | B::Layer
-                | B::ViewportIndex
-        ),
-        (ExecModel::MeshEXT, IoDir::Output) => matches!(
-            b,
-            B::Position
-                | B::PointSize
-                | B::ClipDistance
-                | B::CullDistance
-                | B::PrimitiveId
-                | B::Layer
-                | B::ViewportIndex
-                | B::CullPrimitiveEXT
-                | B::PrimitivePointIndicesEXT
-                | B::PrimitiveLineIndicesEXT
-                | B::PrimitiveTriangleIndicesEXT
-        ),
+        (ExecModel::MeshEXT, IoDir::Output) => mesh_array(b).is_some(),
     }
 }
 
@@ -423,7 +414,6 @@ pub(super) fn check_derived(m: &TypedModule) -> Result<(), VerifyError> {
         entry: &m.entry,
         enabling: &m.enabling,
         per_primitive: &m.per_primitive,
-        offsets_from_seven_sixteenths: m.offsets_from_seven_sixteenths,
     };
     if interface(&view)? != m.interface {
         return Err(Violation::InterfaceStale.into());
@@ -451,20 +441,24 @@ fn requirements_cover(
     expected == *recorded
 }
 
-/// The profile rules: no `Workgroup` initializer without `shaderZeroInitializeWorkgroupMemory`, and
-/// requirements ⊆ profile.
+/// The profile rules: a `Workgroup` initializer only where the profile enables
+/// `shaderZeroInitializeWorkgroupMemory`, and only `OpConstantNull`
+/// (`VUID-StandaloneSpirv-OpVariable-04734`); requirements ⊆ profile.
 pub(super) fn profile_rules(m: &TypedModule, p: &DeviceProfile) -> Result<(), VerifyError> {
     let zero_init = p
         .fields()
         .enabled
         .features
         .contains(&VkFeature::ShaderZeroInitializeWorkgroupMemory);
-    if !zero_init {
-        if let Some(gi) = m
-            .globals
-            .iter()
-            .position(|g| g.class == StorageClass::Workgroup && g.init.is_some())
-        {
+    for (gi, g) in m.globals.iter().enumerate() {
+        let Some(init) = g.init.filter(|_| g.class == StorageClass::Workgroup) else {
+            continue;
+        };
+        let null = matches!(
+            m.consts.get(init)?.kind,
+            ConstKind::Plain(Constant::Null { .. })
+        );
+        if !(zero_init && null) {
             return Err(Violation::WorkgroupInitializer(GlobalId::new(gi as u32)).into());
         }
     }

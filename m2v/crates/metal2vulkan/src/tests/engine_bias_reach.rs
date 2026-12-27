@@ -21,70 +21,39 @@
 //! `[-150, 126]`, so a huge positive bias saturates at a finite level past every texture's top
 //! level and a huge negative one at zero gradients (magnified), never `0 · ∞`. The interpreter
 //! does not model `Exp2` (the device's precision), so these are shape tests on the emitted
-//! SPIR-V, every module validated by `spirv-val` under its profile (`G-val`).
-//!
-//! `llvm-as` assembles the fixtures; without it the tests skip visibly.
+//! SPIR-V, every module validated by `spirv-val` under its profile .
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::device::profile::DeviceProfile;
-use crate::device::DevicePolicy;
 use crate::library::FunctionArtifact;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, profile, AssembleError,
+    compiled, engine_dir, llvm_assemble, llvm_assemble_text, profile, HEADER,
 };
-
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
 
 /// `a2_fragment_bias_clamp`'s constexpr sampler: magnify nearest, minify linear, repeat.
 const SAMPLER_WORDS: u64 = 34901797601020050;
 
-const OP_CONSTANT: u16 = 43;
-const OP_EXT_INST: u16 = 12;
-const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
-const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
-const OP_F_ORD_GREATER_THAN: u16 = 186;
-const OP_DPDX: u16 = 207;
-const OP_DPDY: u16 = 208;
+const OP_CONSTANT: u16 = crate::spv::Op::Constant as u16;
+const OP_EXT_INST: u16 = crate::spv::Op::ExtInst as u16;
+const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = crate::spv::Op::ImageSampleImplicitLod as u16;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = crate::spv::Op::ImageSampleExplicitLod as u16;
+const OP_F_ORD_GREATER_THAN: u16 = crate::spv::Op::FOrdGreaterThan as u16;
+const OP_DPDX: u16 = crate::spv::Op::DPdx as u16;
+const OP_DPDY: u16 = crate::spv::Op::DPdy as u16;
 const GLSL_EXP2: u32 = 29;
 const GLSL_FCLAMP: u32 = 43;
 const GLSL_FREXP_STRUCT: u32 = 52;
 const GLSL_LDEXP: u32 = 53;
 const GLSL_LENGTH: u32 = 66;
 
-fn assemble_file(name: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(name)) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
+fn assemble_file(name: &str) -> Vec<u8> {
+    llvm_assemble(&engine_dir().join(name))
 }
 
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-bias-reach-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, format!("{HEADER}{body}")).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{body}"),
-    }
+fn assemble(body: &str) -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{body}"))
 }
 
 /// A fragment function sampling `texture2d<float>` slot 0 at its position over 16 through a
@@ -122,45 +91,8 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
     )
 }
 
-fn p(stem: &str) -> DeviceProfile {
-    profile(stem, DevicePolicy::default()).expect(stem)
-}
-
 fn max_bias(p: &DeviceProfile) -> f32 {
     f32::from_bits(p.fields().limits.max_sampler_lod_bias_bits)
-}
-
-fn ok(bc: &[u8], entry: &str, p: &DeviceProfile) -> std::sync::Arc<FunctionArtifact> {
-    let a = compile(bc, entry, p).unwrap_or_else(|e| panic!("{entry}: compile: {e}"));
-    link_and_validate(&a, p).unwrap_or_else(|e| panic!("{entry}: L3: {e}"));
-    a
-}
-
-/// [`ok`] under lowering inputs `inputs`.
-fn ok_with(
-    bc: &[u8],
-    entry: &str,
-    p: &DeviceProfile,
-    inputs: &crate::pipeline::LoweringInputs,
-) -> std::sync::Arc<FunctionArtifact> {
-    let a = crate::pipeline::testing::compile_with(bc, entry, p, inputs)
-        .unwrap_or_else(|e| panic!("{entry}: compile: {e}"));
-    link_and_validate(&a, p).unwrap_or_else(|e| panic!("{entry}: L3: {e}"));
-    a
-}
-
-/// The variant whose fragment function takes Metal's anisotropic filter, emulated, through
-/// runtime sampler slot 0 (`LoweringInputs::anisotropic_samplers`): a draw binding an
-/// anisotropic sampler there runs on it.
-fn anisotropic_slot_0() -> crate::pipeline::LoweringInputs {
-    use crate::pipeline::sym::{SlotClass, SlotRef, Stage};
-    let mut inputs = crate::pipeline::LoweringInputs::new();
-    inputs.anisotropic_samplers.insert(SlotRef {
-        stage: Stage::Fragment,
-        class: SlotClass::Sampler,
-        index: 0,
-    });
-    inputs
 }
 
 /// One instruction: its opcode and its words after the first.
@@ -246,20 +178,9 @@ impl Shape {
     /// (A runtime sampler's gather clamps its block index between bounds the texture's size
     /// gives, which are not constants.)
     fn scales_finitely(&self, n: usize, exp2: usize, what: &str) {
-        self.scales_finitely_beside(n, exp2, 0, what);
-    }
-
-    /// [`Shape::scales_finitely`] beside `emulations` of Metal's anisotropic filter, each of whose
-    /// spacings takes two `Exp2`s of its own (the log ratio's power and the level's scale,
-    /// `anisotropic::footprint`) and no `Ldexp`.
-    fn scales_finitely_beside(&self, n: usize, exp2: usize, emulations: usize, what: &str) {
         assert_eq!(self.glsl_count(GLSL_FREXP_STRUCT), n, "{what}: Frexp");
         assert_eq!(self.glsl_count(GLSL_LDEXP), 2 * n, "{what}: Ldexp");
-        assert_eq!(
-            self.glsl_count(GLSL_EXP2),
-            n + exp2 + 2 * emulations,
-            "{what}: Exp2"
-        );
+        assert_eq!(self.glsl_count(GLSL_EXP2), n + exp2, "{what}: Exp2");
         let clamps = self.constant_clamps();
         let exponent: Vec<u32> = clamps
             .iter()
@@ -276,16 +197,13 @@ impl Shape {
             );
         }
         for (_, bounds) in clamps {
-            // An emulation's level is held in `[0, last level]`, its upper bound queried.
-            let level = emulations > 0 && bounds == (Some(0.0), None);
             assert!(
-                level
-                    || [
-                        (Some(-150.0), Some(126.0)),
-                        (Some(-64.0), Some(64.0)),
-                        (Some(-32.0), Some(31.984375)),
-                    ]
-                    .contains(&bounds),
+                [
+                    (Some(-150.0), Some(126.0)),
+                    (Some(-64.0), Some(64.0)),
+                    (Some(-32.0), Some(31.984375)),
+                ]
+                .contains(&bounds),
                 "{what}: FClamp bounds {bounds:?}"
             );
         }
@@ -311,40 +229,28 @@ impl Shape {
 }
 
 /// Through a sampler without a bias of its own every fragment bias is the `Bias` operand alone, the
-/// device's sampler's: on MoltenVK (`VkProperty::MetalSampler`) the device hands it to Metal whole,
-/// so Metal applies its own rule (the bias rounded to `half`, floored onto `1/64` and clamped into
-/// `[-32, 31.984375]`); elsewhere the device clamps it into `±maxSamplerLodBias`
-/// (`VkProperty::DeviceSampling`). A dynamic bias and a constant past the limit alike take no
-/// derivatives and no branch, record no `PrecisionNote::GradFromBias`, and require the property.
+/// device's sampler's, which clamps it into `±maxSamplerLodBias` (`VkProperty::DeviceSampling`). A
+/// dynamic bias and a constant past the limit alike take no derivatives and no branch, record no
+/// `PrecisionNote::GradFromBias`, and require the property.
 #[test]
 fn a_bias_without_the_samplers_own_is_the_bias_operand() {
     use crate::device::requirements::VkProperty;
     let mut fixtures = Vec::new();
-    if let Some(bc) = assemble_file("a2_fragment_bias_clamp.ll") {
-        fixtures.push(("dynamic", bc, "a2_fragment_bias_clamp"));
-    }
+    let bc = assemble_file("a2_fragment_bias_clamp.ll");
+    fixtures.push(("dynamic", bc, "a2_fragment_bias_clamp"));
     for (what, bias) in [
         ("constant past", "-2.000000e+01"),
         ("constant, huge", "1.000000e+03"),
     ] {
-        if let Some(bc) = assemble(what, &biased_fragment(bias, 0)) {
-            fixtures.push((what, bc, "k"));
-        }
+        let bc = assemble(&biased_fragment(bias, 0));
+        fixtures.push((what, bc, "k"));
     }
-    for stem in ["moltenvk-m3", "amd-rdna3-radv", "lavapipe", "vk12-floor"] {
-        let prof = p(stem);
-        let property = match prof
-            .fields()
-            .enabled
-            .properties
-            .contains(&VkProperty::MetalSampler)
-        {
-            true => VkProperty::MetalSampler,
-            false => VkProperty::DeviceSampling,
-        };
+    for stem in ["moltenvk-m3", "amd-780m-radv", "lavapipe", "runtime-floor"] {
+        let prof = profile(stem).expect("profile");
+        let property = VkProperty::DeviceSampling;
         for (what, bc, entry) in &fixtures {
             let what = format!("{stem}, {what}");
-            let a = ok(bc, entry, &prof);
+            let a = compiled(bc, entry, &prof);
             let s = shape(&a);
             let uses = |name: &str| a.strategies.entries.get(name).map_or(0, |u| u.uses);
             assert_eq!(
@@ -371,12 +277,12 @@ fn a_bias_without_the_samplers_own_is_the_bias_operand() {
 
 /// Through a constexpr sampler with a bias of its own, a constant bias whose sum with the
 /// sampler's is within the limit is the `Bias` operand alone (no derivatives, no note); past it,
-/// the scaled derivatives alone. The sampler's own bias counts: on amd-rdna3-radv (limit 16) a
+/// the scaled derivatives alone. The sampler's own bias counts: on amd-780m-radv (limit 16) a
 /// constexpr sampler bias of 10 with a shader bias of 4 is within, with 8 or -30 past. (MoltenVK's portability subset withholds a sampler bias, so it refuses such
 /// a sampler.)
 #[test]
 fn a_constant_bias_is_decided_at_compile_time_with_the_samplers_own() {
-    let radv = p("amd-rdna3-radv");
+    let radv = profile("amd-780m-radv").expect("profile");
     assert_eq!(max_bias(&radv), 16.0);
     // Half 10.0 is 0x4900.
     for (what, bias, half_bias, past) in [
@@ -394,10 +300,8 @@ fn a_constant_bias_is_decided_at_compile_time_with_the_samplers_own() {
             true,
         ),
     ] {
-        let Some(bc) = assemble(what, &biased_fragment(bias, half_bias)) else {
-            return;
-        };
-        let a = ok(&bc, "k", &radv);
+        let bc = assemble(&biased_fragment(bias, half_bias));
+        let a = compiled(&bc, "k", &radv);
         let s = shape(&a);
         let uses = |name: &str| a.strategies.entries.get(name).map_or(0, |u| u.uses);
         if past {
@@ -425,53 +329,41 @@ fn a_constant_bias_is_decided_at_compile_time_with_the_samplers_own() {
 
 /// The hoisted derivatives (`fragment_mixed_samplers`, a sampler selected per fragment,
 /// `bias(0.5)`) are scaled by the whole bias through the same finite scaling: no clamp of the bias
-/// to `maxSamplerLodBias` (formerly `FClamp(bias, ±max)` before `Exp2`). Off Metal's own sampler,
-/// the runtime slot among the candidates takes them into Metal's anisotropic filter, emulated where
-/// its word states anisotropy.
+/// to `maxSamplerLodBias` (formerly `FClamp(bias, ±max)` before `Exp2`). The runtime slot among the
+/// candidates takes them into the device's own filter, anisotropic where its sampler is.
 #[test]
 fn hoisted_derivatives_take_the_whole_bias() {
-    let Some(bc) = assemble_file("sampling_completion.ll") else {
-        return;
-    };
-    for (stem, emulations) in [("moltenvk-m3", 0), ("vk12-floor", 1)] {
-        let a = ok_with(
-            &bc,
-            "fragment_mixed_samplers",
-            &p(stem),
-            &anisotropic_slot_0(),
-        );
-        let s = shape(&a);
-        assert_eq!(
-            a.strategies
-                .entries
-                .get("sampler.sample_hoisted_grad.switch")
-                .map(|u| u.uses),
-            Some(1)
-        );
-        assert_eq!((s.count(OP_DPDX), s.count(OP_DPDY)), (1, 1), "{stem}");
-        s.scales_finitely_beside(1, 0, emulations, stem);
-        s.reads_metals_bias(1, stem);
-        assert_eq!(
-            a.specialized
-                .iter()
-                .any(|n| n.note == PrecisionNote::AnisotropicFilter),
-            emulations > 0,
-            "{stem}"
-        );
-    }
+    let bc = assemble_file("sampling_completion.ll");
+    let stem = "moltenvk-m3";
+    let a = compiled(
+        &bc,
+        "fragment_mixed_samplers",
+        &profile(stem).expect("profile"),
+    );
+    let s = shape(&a);
+    assert_eq!(
+        a.strategies
+            .entries
+            .get("sampler.sample_hoisted_grad.switch")
+            .map(|u| u.uses),
+        Some(1)
+    );
+    assert_eq!((s.count(OP_DPDX), s.count(OP_DPDY)), (1, 1), "{stem}");
+    s.scales_finitely(1, 0, stem);
+    s.reads_metals_bias(1, stem);
 }
 
-/// Outside a fragment function the bias is the explicit level unclamped: no `FClamp` at all in
+/// Outside a fragment function the bias is the explicit level unclamped: no `FClamp` of a bias in
 /// `sample_bias_kernel` (two biases and two minimum-LOD clamps, formerly two `FClamp(bias, ±max)`).
+/// Its one `FClamp` a sample is the extended-range decode's clamp of its code space
+/// (`lower::texture::extended_unorm`).
 #[test]
 fn a_base_level_takes_the_whole_bias() {
-    let Some(bc) = assemble_file("sampling_completion.ll") else {
-        return;
-    };
-    for stem in ["moltenvk-m3", "vk12-floor"] {
-        let a = ok(&bc, "sample_bias_kernel", &p(stem));
+    let bc = assemble_file("sampling_completion.ll");
+    for stem in ["moltenvk-m3", "runtime-floor"] {
+        let a = compiled(&bc, "sample_bias_kernel", &profile(stem).expect("profile"));
         let s = shape(&a);
-        assert_eq!(s.glsl_count(GLSL_FCLAMP), 0, "{stem}");
+        assert_eq!(s.glsl_count(GLSL_FCLAMP), 3, "{stem}");
         assert_eq!(s.count(OP_IMAGE_SAMPLE_EXPLICIT_LOD), 3, "{stem}");
     }
 }
@@ -480,62 +372,30 @@ fn a_base_level_takes_the_whole_bias() {
 /// anisotropy less one).
 const ANISOTROPIC_WORDS: u64 = (SAMPLER_WORDS & !(0xf << 20)) | (15 << 20);
 
-/// The taps Metal's anisotropic filter, emulated, holds in its code, whatever its degree: tap 0
-/// and its loop's one (one explicit-level sample each, the device blending the levels).
-const WRITTEN_TAPS: u32 = 2;
-
 /// Through an anisotropic constexpr sampler of a 2D texture with a bias of its own, Metal's bias
 /// shifts the footprint's minor axis alone, which neither the `Bias` operand nor `2^B` derivatives
 /// give: a fragment bias, within the device's limit or past it, samples with the axis gradients
 /// alone (the coordinate's derivatives, their lengths in texels of the level-0 size, and `Exp2` of
-/// Metal's reading of the bias), with `PrecisionNote::GradFromBias`. With `samplerAnisotropy` the
-/// device's anisotropic filter samples at them; without it they are the footprint of Metal's
-/// anisotropic filter, emulated: its taps' samples at explicit levels, one a tap (the device
-/// blending the sampler's linear mip filter's two levels), `AnisotropicFilter` recorded.
+/// Metal's reading of the bias), with `PrecisionNote::GradFromBias`; the device's anisotropic
+/// filter samples at them.
 #[test]
 fn an_anisotropic_sampler_takes_the_axis_gradients() {
-    for stem in ["amd-rdna3-radv", "lavapipe"] {
-        for withheld in [false, true] {
-            let prof = {
-                let mut desc = crate::pipeline::testing::description(stem).expect(stem);
-                if withheld {
-                    assert!(desc
-                        .features
-                        .remove(&crate::device::requirements::VkFeature::SamplerAnisotropy));
-                }
-                crate::device::Device::new(desc, DevicePolicy::default())
-                    .expect(stem)
-                    .profile()
-                    .clone()
-            };
-            // Half 10.0 is 0x4900: the sampler's own bias.
-            for (what, bias) in [("within", "2.000000e+00"), ("past", "-3.000000e+01")] {
-                let what = format!("{stem}, samplerAnisotropy withheld {withheld}, {what}");
-                let Some(bc) =
-                    assemble(&what, &biased_fragment_of(ANISOTROPIC_WORDS, bias, 0x4900))
-                else {
-                    return;
-                };
-                let a = ok(&bc, "k", &prof);
-                let s = shape(&a);
-                let uses = |name: &str| a.strategies.entries.get(name).map_or(0, |u| u.uses);
-                assert_eq!(uses("sampler.sample_bias_gradients"), 1, "{what}");
-                assert_eq!(s.count(OP_IMAGE_SAMPLE_IMPLICIT_LOD), 0, "{what}");
-                let explicit = match withheld {
-                    true => WRITTEN_TAPS as usize,
-                    false => 1,
-                };
-                assert_eq!(s.count(OP_IMAGE_SAMPLE_EXPLICIT_LOD), explicit, "{what}");
-                assert_eq!((s.count(OP_DPDX), s.count(OP_DPDY)), (1, 1), "{what}");
-                assert_eq!(s.glsl_count(GLSL_LENGTH), 2, "{what}");
-                s.reads_metals_bias(1, &what);
-                assert!(a.precision.contains(&PrecisionNote::GradFromBias), "{what}");
-                assert_eq!(
-                    a.precision.contains(&PrecisionNote::AnisotropicFilter),
-                    withheld,
-                    "{what}"
-                );
-            }
+    for stem in ["amd-780m-radv", "lavapipe"] {
+        let prof = profile(stem).expect("profile");
+        // Half 10.0 is 0x4900: the sampler's own bias.
+        for (what, bias) in [("within", "2.000000e+00"), ("past", "-3.000000e+01")] {
+            let what = format!("{stem}, {what}");
+            let bc = assemble(&biased_fragment_of(ANISOTROPIC_WORDS, bias, 0x4900));
+            let a = compiled(&bc, "k", &prof);
+            let s = shape(&a);
+            let uses = |name: &str| a.strategies.entries.get(name).map_or(0, |u| u.uses);
+            assert_eq!(uses("sampler.sample_bias_gradients"), 1, "{what}");
+            assert_eq!(s.count(OP_IMAGE_SAMPLE_IMPLICIT_LOD), 0, "{what}");
+            assert_eq!(s.count(OP_IMAGE_SAMPLE_EXPLICIT_LOD), 1, "{what}");
+            assert_eq!((s.count(OP_DPDX), s.count(OP_DPDY)), (1, 1), "{what}");
+            assert_eq!(s.glsl_count(GLSL_LENGTH), 2, "{what}");
+            s.reads_metals_bias(1, &what);
+            assert!(a.precision.contains(&PrecisionNote::GradFromBias), "{what}");
         }
     }
 }

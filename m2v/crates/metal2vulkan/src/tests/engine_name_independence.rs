@@ -11,28 +11,26 @@
 //! The check is metamorphic. Rewrite every identifier outside the contract (global symbols, named
 //! struct, class, and union types, named local values and labels) to a generated placeholder,
 //! assemble both texts (`llvm-as`), and compile every entry point of both libraries on two
-//! committed profiles: one that reaches buffers by device address and one that binds them
-//! (`vk12-floor`, Profile F). Structure and semantics are untouched, so each entry point must
-//! compile to the same final SPIR-V words or be refused with the same typed outcome. The engine
-//! writes no debug names and names every SPIR-V entry point `main`, so the words are compared
-//! whole. A kernel is compiled into a compute pipeline; any other stage is linked alone and
-//! relocated, as `src/tests/golden_hashes.rs` does.
+//! committed profiles: a discrete GPU and the runtime's floor (`runtime-floor`). Structure and
+//! semantics are untouched, so each entry point must compile to the same final SPIR-V words or be
+//! refused with the same typed outcome. The engine writes no debug names and names every SPIR-V
+//! entry point `main`, so the words are compared whole. A kernel is compiled into a compute
+//! pipeline; any other stage is linked alone and relocated, as `src/tests/golden_hashes.rs` does.
 //!
 //! The authored inputs below spell every user identifier as a near-miss of a name the engine does
 //! dispatch on, so a branch that matched loosely (`contains("texture_buffer")`,
 //! `starts_with("air")`, a bare `_cube_array`) is caught here rather than by a consumer. The sweep
 //! covers every committed opaque-pointer fixture (`validation/fixtures/public` and its
-//! `engine/` directory); real AIR leaves most values numbered, so each fixture perturbs a few
-//! names, but the sweep grows with the fixtures.
+//! `engine/` directory), in four tests that each take every fourth fixture; real AIR leaves most
+//! values numbered, so each fixture perturbs a few names, but the sweep grows with the fixtures.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::PathBuf;
 
-use crate::device::{Device, DeviceDescription, DevicePolicy};
+use crate::device::{Device, DeviceDescription};
 use crate::error::Error;
 use crate::library::{FunctionStage, Library};
 use crate::pipeline::testing::{
-    engine_dir, fixtures_dir, link_standalone, llvm_assemble, AssembleError,
+    engine_dir, fixtures_dir, link_standalone, try_llvm_assemble_text, AssembleError, HEADER,
 };
 use crate::pipeline::{ComputePipelineDescriptor, FunctionDescriptor, LoweringInputs, StageSource};
 use crate::Budget;
@@ -202,12 +200,11 @@ fn rename_names_the_contract_does_not_own(source: &str) -> (String, usize) {
 
 // ---- Compiling ----
 
-/// The two committed profiles every input compiles on: a device that reaches buffers by device
-/// address, and the Vulkan 1.2 floor, which binds them (Profile F).
-const PROFILES: [&str; 2] = ["nvidia-rtx5080-laptop", "vk12-floor"];
+/// The two committed profiles every input compiles on: a discrete GPU and the runtime's floor.
+const PROFILES: [&str; 2] = ["nvidia-rtx5080-laptop", "runtime-floor"];
 
 fn devices() -> Vec<(&'static str, Device)> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../metal2vulkan-validation/profiles");
+    let dir = metal2vulkan_devtools::profiles_dir();
     PROFILES
         .iter()
         .map(|&stem| {
@@ -216,8 +213,8 @@ fn devices() -> Vec<(&'static str, Device)> {
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let description = DeviceDescription::from_khronos_json(&text, None)
                 .unwrap_or_else(|e| panic!("{stem}: {e}"));
-            let device = Device::new(description, DevicePolicy::default())
-                .unwrap_or_else(|e| panic!("{stem}: {e}"));
+            let device =
+                Device::from_queries(description).unwrap_or_else(|e| panic!("{stem}: {e}"));
             (stem, device)
         })
         .collect()
@@ -293,18 +290,9 @@ fn compile_all(
     Ok(out)
 }
 
-/// `llvm-as` of `text`, through a scratch file that is removed at once.
-fn assemble(text: &str) -> Result<Vec<u8>, AssembleError> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "m2v-name-independence-{}-{}.ll",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&path, text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let assembled = llvm_assemble(&path);
-    std::fs::remove_file(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    assembled
+/// `llvm-as` of `text`, or why it rejects it.
+fn assemble(text: &str) -> Result<Vec<u8>, String> {
+    try_llvm_assemble_text(text).map_err(AssembleError::rejection)
 }
 
 /// What [`assert_name_independent`] found.
@@ -323,12 +311,8 @@ enum Checked {
 }
 
 /// Compile `source` and its renamed twin on `devices`, and require every entry point to compile to
-/// the same words or be refused the same way. `None` when `llvm-as` is not installed (printed).
-fn assert_name_independent(
-    label: &str,
-    source: &str,
-    devices: &[(&str, Device)],
-) -> Option<Checked> {
+/// the same words or be refused the same way.
+fn assert_name_independent(label: &str, source: &str, devices: &[(&str, Device)]) -> Checked {
     for prefix in [RENAMED_SYMBOL, RENAMED_TYPE, RENAMED_LOCAL] {
         assert!(
             !source.contains(prefix),
@@ -339,11 +323,7 @@ fn assert_name_independent(
     let (renamed_source, renamed) = rename_names_the_contract_does_not_own(source);
     let original = match assemble(source) {
         Ok(bitcode) => compile_all(&bitcode, devices),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return None;
-        }
-        Err(AssembleError::Rejected(why)) => return Some(Checked::Unassembled(why)),
+        Err(why) => return Checked::Unassembled(why),
     };
     let perturbed = match assemble(&renamed_source) {
         Ok(bitcode) => compile_all(&bitcode, devices),
@@ -390,10 +370,10 @@ fn assert_name_independent(
             perturbed.as_ref().map(|_| "decodes")
         ),
     }
-    Some(match original {
+    match original {
         Ok(entries) => Checked::Compared { entries, renamed },
         Err(why) => Checked::Undecodable(why),
-    })
+    }
 }
 
 fn brief(outcome: &Outcome) -> String {
@@ -416,12 +396,6 @@ fn compiled_modules(entries: &[(FunctionStage, Vec<Outcome>)]) -> Vec<&[u32]> {
 }
 
 // ---- Authored inputs ----
-
-/// The module header of the authored inputs: Metal 4's target and the AIR version metadata a
-/// compiled `.air` carries.
-const HEADER: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
-target triple = "air64_v28-apple-macosx26.0.0"
-"#;
 
 /// The module-level metadata every authored input ends with (numbered from 90 up, clear of the
 /// inputs' own).
@@ -533,9 +507,9 @@ const ENTRY_ALREADY_NAMED_MAIN: &str = r#"define void @main(ptr addrspace(1) nou
 
 /// Compile an authored input and its renamed twin; every entry point must compile on every
 /// profile. Returns the original's modules.
-fn authored_modules(label: &str, body: &str) -> Option<Vec<Vec<u32>>> {
+fn authored_modules(label: &str, body: &str) -> Vec<Vec<u32>> {
     let devices = devices();
-    let (entries, renamed) = match assert_name_independent(label, &authored(body), &devices)? {
+    let (entries, renamed) = match assert_name_independent(label, &authored(body), &devices) {
         Checked::Compared { entries, renamed } => (entries, renamed),
         Checked::Undecodable(why) => panic!("{label} does not decode: {why}"),
         Checked::Unassembled(why) => panic!("llvm-as rejects {label}: {why}"),
@@ -554,12 +528,10 @@ fn authored_modules(label: &str, body: &str) -> Option<Vec<Vec<u32>>> {
             );
         }
     }
-    Some(
-        compiled_modules(&entries)
-            .into_iter()
-            .map(<[u32]>::to_vec)
-            .collect(),
-    )
+    compiled_modules(&entries)
+        .into_iter()
+        .map(<[u32]>::to_vec)
+        .collect()
 }
 
 #[test]
@@ -570,7 +542,7 @@ fn identifiers_that_look_like_contract_names_are_still_just_identifiers() {
 /// The `Dim` operand of each `OpTypeImage` in `words` (SPIR-V: opcode 25, the dimension at word 3).
 fn image_dims(words: &[u32]) -> Vec<u32> {
     const HEADER_WORDS: usize = 5;
-    const OP_TYPE_IMAGE: u32 = 25;
+    const OP_TYPE_IMAGE: u32 = crate::spv::Op::TypeImage as u32;
     let mut dims = Vec::new();
     let mut index = HEADER_WORDS;
     while index < words.len() {
@@ -587,12 +559,10 @@ fn image_dims(words: &[u32]) -> Vec<u32> {
 #[test]
 fn the_texture_shape_comes_from_the_metadata_not_the_handle_type_name() {
     const DIM_2D: u32 = 1;
-    let Some(modules) = authored_modules(
+    let modules = authored_modules(
         "the misleadingly typed texture handle",
         MISLEADING_HANDLE_TYPE_NAME,
-    ) else {
-        return;
-    };
+    );
     for words in modules {
         assert_eq!(
             image_dims(&words),
@@ -630,13 +600,16 @@ fn fixtures() -> Vec<PathBuf> {
     paths
 }
 
-/// The same contract over every committed fixture: each entry point compiles to the same words, or
-/// is refused the same way, on both profiles once its names are rewritten.
-#[test]
-fn every_public_fixture_compiles_the_same_under_renamed_identifiers() {
+/// The tests the sweep is split into: part `p` takes each fixture whose position is `p` modulo the
+/// parts, so the parts together take every one.
+const SWEEP_PARTS: usize = 4;
+
+/// The same contract over part `part` of the committed fixtures: each entry point compiles to the
+/// same words, or is refused the same way, on both profiles once its names are rewritten.
+fn fixtures_compile_the_same_under_renamed_identifiers(part: usize) {
     let devices = devices();
     let (mut perturbed, mut compiled, mut unassembled) = (0usize, 0usize, 0usize);
-    for path in fixtures() {
+    for path in fixtures().into_iter().skip(part).step_by(SWEEP_PARTS) {
         let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
         let label = path
             .strip_prefix(fixtures_dir())
@@ -644,28 +617,50 @@ fn every_public_fixture_compiles_the_same_under_renamed_identifiers() {
             .display()
             .to_string();
         match assert_name_independent(&label, &source, &devices) {
-            None => return,
-            Some(Checked::Compared { entries, renamed }) if renamed > 0 => {
+            Checked::Compared { entries, renamed } if renamed > 0 => {
                 perturbed += 1;
                 compiled += usize::from(!compiled_modules(&entries).is_empty());
             }
-            Some(Checked::Compared { .. } | Checked::Undecodable(_)) => {}
-            Some(Checked::Unassembled(why)) => {
+            Checked::Compared { .. } | Checked::Undecodable(_) => {}
+            Checked::Unassembled(why) => {
                 eprintln!("{label}: this llvm-as rejects it, so it is not compared: {why}");
                 unassembled += 1;
             }
         }
     }
     eprintln!(
-        "{compiled} fixtures with a renamable identifier compiled an entry point ({perturbed} had \
-         a renamable identifier; this llvm-as rejected {unassembled})"
+        "part {} of {SWEEP_PARTS}: {compiled} fixtures with a renamable identifier compiled an \
+         entry point ({perturbed} had a renamable identifier; this llvm-as rejected {unassembled})",
+        part + 1
     );
-    // 401 of 432 at this guard's introduction; the floor leaves room for fixtures to come and go.
+    // 401 of 432 over the whole sweep at this guard's introduction; the floor of 300 over the
+    // whole, a quarter of it in each part, leaves room for fixtures to come and go.
     assert!(
-        compiled >= 300,
+        compiled >= 300 / SWEEP_PARTS,
         "only {compiled} fixtures (of {perturbed} with a renamable identifier) compiled an entry \
-         point, so the sweep checked far fewer than it did"
+         point in part {}, so the sweep checked far fewer than it did",
+        part + 1
     );
+}
+
+#[test]
+fn every_public_fixture_compiles_the_same_under_renamed_identifiers_part_1_of_4() {
+    fixtures_compile_the_same_under_renamed_identifiers(0);
+}
+
+#[test]
+fn every_public_fixture_compiles_the_same_under_renamed_identifiers_part_2_of_4() {
+    fixtures_compile_the_same_under_renamed_identifiers(1);
+}
+
+#[test]
+fn every_public_fixture_compiles_the_same_under_renamed_identifiers_part_3_of_4() {
+    fixtures_compile_the_same_under_renamed_identifiers(2);
+}
+
+#[test]
+fn every_public_fixture_compiles_the_same_under_renamed_identifiers_part_4_of_4() {
+    fixtures_compile_the_same_under_renamed_identifiers(3);
 }
 
 mod renamer_tests {

@@ -72,10 +72,22 @@ pub enum DemoteTy {
     Vector { elem: ScalarTy, len: u8 },
     /// A legalized aggregate of demotable members.
     Composite(Box<[DemoteTy]>),
-    /// A fat buffer pointer `(root u32, offset u32 | u64)`.
-    FatPtr { wide: bool },
+    /// A fat buffer pointer `(root u32, offset u32)`.
+    FatPtr,
+    /// A device address `u64`: a wide buffer pointer, the address it holds.
+    Address,
     /// A workgroup or private arena offset `u32`.
     ArenaOffset,
     /// A handle-table index `u32`.
     HandleIndex,
+}
+
+impl DemoteTy {
+    /// Whether this is a pointer's or a handle's representation.
+    pub fn is_pointer(&self) -> bool {
+        matches!(
+            self,
+            DemoteTy::FatPtr | DemoteTy::Address | DemoteTy::ArenaOffset | DemoteTy::HandleIndex
+        )
+    }
 }

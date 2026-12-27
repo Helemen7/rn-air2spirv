@@ -33,6 +33,10 @@
 //!   chain or a texel pointer. SPIRV-Cross writes an atomic's pointer as `&expr`, which MSL accepts
 //!   only for a place, so an atomic on a converted device address is refused (the builder's
 //!   `device_place` gives the address as a place).
+//! - **Non-uniform elements.** Every result that carries a non-uniform descriptor element to its
+//!   consumer is in the module's set of them, which the serializer decorates `NonUniform` from
+//!   (VUID-RuntimeSpirv-None-10148 and VUID-RuntimeSpirv-subgroupSize-10149). A value in the set for
+//!   another reason is no violation.
 //! - **Functions.** The static call graph has no cycle.
 //! - **Stage rules.** `OpKill`/`OpTerminateInvocation` only in fragment modules, and only in the
 //!   entry function when an interlock mode is declared; every builtin variable exists in the
@@ -40,19 +44,17 @@
 //! - **Derived facts.** The recorded entry interface and requirements equal what the module
 //!   contains (a transform that changes the module re-derives them).
 //! - **Profile rules** ([`verify`] only): no `Workgroup` initializer unless the profile enables
-//!   `shaderZeroInitializeWorkgroupMemory`, and the requirements are a subset of the profile
-//!   (`Internal(RequirementsExceedProfile)`).
+//!   `shaderZeroInitializeWorkgroupMemory`, and none but `OpConstantNull`; the requirements are a
+//!   subset of the profile (`Internal(RequirementsExceedProfile)`).
 //!
 //! A pass counts what it covered as it checks it, and that count is the module's public
 //! [`ModuleStats`]: the verifier runs on every translation, so the statistics cost nothing beyond
-//! it. A last pass over every instruction decides whether the module is inert
-//! ([`ModuleStats::inert`], `effects`).
+//! it.
 //!
 //! Work is linear in the module plus, per branch edge, the number of constructs it leaves; it is
 //! metered on the per-attempt [`Meter`] and every table is charged to its ledger.
 
 mod cfg;
-mod effects;
 mod rules;
 
 #[cfg(test)]
@@ -161,11 +163,14 @@ pub enum Violation {
     RequirementsStale,
     // ---- Profile ----
     /// A `Workgroup` variable with an initializer on a profile without
-    /// `shaderZeroInitializeWorkgroupMemory`.
+    /// `shaderZeroInitializeWorkgroupMemory`, or with one that is not `OpConstantNull`.
     WorkgroupInitializer(GlobalId),
     /// An atomic in `block` whose pointer operand `ptr` is not a place (a variable, an access
     /// chain, or a texel pointer).
     AtomicNotPlace { ptr: Value, block: BlockId },
+    /// A result in `block` that carries a non-uniform descriptor element and is not among the
+    /// values decorated `NonUniform`.
+    NonUniformUnmarked { value: Value, block: BlockId },
 }
 
 /// Why verification failed.
@@ -299,9 +304,9 @@ fn check_in(
         cfg::check_function(&facts, func, &mut constructs, &mut report, meter)?;
     }
     rules::check_places(m, &defs, meter)?;
+    rules::check_marks(m, meter)?;
     rules::check_stage(m)?;
     rules::check_derived(m)?;
-    report.inert = effects::inert(m, meter)?;
     Ok(report)
 }
 
