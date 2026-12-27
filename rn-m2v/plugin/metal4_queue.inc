@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #import "metal4_feedback.h"
+#include "metal4_waits.h"
 
 // Lower a whole Metal 4 commit into one existing runtime command. This keeps
 // native submission, event ordering, IOSurface publication and retirement in
@@ -175,6 +176,14 @@ static NSArray *rn4_take(id device, const id<MTL4CommandBuffer> *buffers, NSUInt
     }
 }
 
+static bool rn4_lower_wait(void *context, void *object, uint64_t value) {
+    RedNaviM2VCommandBuffer *cmd = (__bridge RedNaviM2VCommandBuffer *)context;
+    id<MTLEvent> event = (__bridge id<MTLEvent>)object;
+    [cmd rnHold:event];
+    [(id<MTLCommandBuffer>)cmd encodeWaitForEvent:event value:value];
+    return !cmd.error;
+}
+
 @interface RNM2V4Queue : NSObject <MTL4CommandQueue, RNM2V4QueueFeedback>
 @property(readonly) id<MTLDevice> device;
 @property(readonly) NSString *label;
@@ -186,11 +195,14 @@ static NSArray *rn4_take(id device, const id<MTL4CommandBuffer> *buffers, NSUInt
     RedNaviM2VQueue *_native;
     RNM2VCallbacks *_feedback;
     NSArray *_sets;
+    rn4_waits _waits;
 }
+- (void)dealloc { rn4_wait_clear(&_waits); }
 - (instancetype)initWithQueue:(RedNaviM2VQueue *)queue descriptor:(MTL4CommandQueueDescriptor *)desc {
     if ((self = [super init])) {
         _native = queue;
         _device = queue.device;
+        _waits = (rn4_waits){ .device = (__bridge const void *)_device, .refs = rn4_objects };
         _label = [desc.label copy];
         _feedback = [[RNM2VCallbacks alloc] initWithTarget:desc.feedbackQueue];
     }
@@ -220,13 +232,17 @@ static NSArray *rn4_take(id device, const id<MTL4CommandBuffer> *buffers, NSUInt
         } else {
             RNM2V4Replay *replay = [RNM2V4Replay new];
             replay->command = native;
-            @try { [replay encode:batch queueSets:_sets]; }
-            @catch (NSException *exception) {
+            @try {
+                if (!rn4_wait_encode(&_waits, rn4_lower_wait, (__bridge void *)native))
+                    [replay encode:batch queueSets:_sets];
+            } @catch (NSException *exception) {
                 [native recordFailure:exception.reason ?: @"Metal 4 reference rejected"];
             }
         }
+        BOOL consumesWaits = _waits.count && !native.error;
         id<MTLCommandBuffer> cmd = (id)native;
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (consumesWaits && done.error) self.rnEventError = done.error;
             // commands.m calls this after retirement/publication, even on
             // schedule failure. Reclaim before user callbacks can reset.
             for (RNM2V4Recording *r in batch) rn4_finish(&r->record, true);
@@ -246,6 +262,7 @@ static NSArray *rn4_take(id device, const id<MTL4CommandBuffer> *buffers, NSUInt
             }];
         }];
         [cmd commit];
+        if (consumesWaits) rn4_wait_clear(&_waits);
     }
 }
 - (void)commit:(const id<MTL4CommandBuffer> [])buffers count:(NSUInteger)count {
@@ -259,27 +276,42 @@ static NSArray *rn4_take(id device, const id<MTL4CommandBuffer> *buffers, NSUInt
     [self rnSubmit:buffers count:count handlers:handler ? @[[handler copy]] : @[]];
 }
 
-// A queue-level event occupies a position on the same native order as batch
-// commits. No CPU wait, host signal, guessed completion or cross-device import.
+// Signals must be submitted even without a subsequent compute batch. Also
+// flush a full prefix rather than dropping the 33rd distinct event.
+- (void)rnFlushWaitsAndSignal:(id<MTLEvent>)event value:(uint64_t)value {
+    id<MTLCommandBuffer> cmd = [(id<MTLCommandQueue>)_native commandBuffer];
+    if (!cmd) { rn_invalid(@"Metal 4 event command allocation failed"); return; }
+    if (rn4_wait_encode(&_waits, rn4_lower_wait, (__bridge void *)cmd)) {
+        rn_invalid(cmd.error.localizedDescription); return;
+    }
+    if (event) {
+        [(RedNaviM2VCommandBuffer *)cmd rnHold:event];
+        [cmd encodeSignalEvent:event value:value];
+        if (cmd.error) { rn_invalid(cmd.error.localizedDescription); return; }
+    }
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.error) {
+            self.rnEventError = done.error;
+            os_log_error(rn_log(), "Metal 4 queue event failed: %{public}@", done.error);
+        }
+    }];
+    [cmd commit];
+    rn4_wait_clear(&_waits);
+}
 - (void)rnEvent:(id<MTLEvent>)event value:(uint64_t)value signal:(BOOL)signal {
     if (![event isKindOfClass:RNM2VEvent.class] || event.device != _device || !((RNM2VEvent *)event).handle) {
         rn_invalid(@"foreign Metal 4 event"); return;
     }
     @synchronized (self) {
         if (self.rnEventError) { rn_invalid(@"prior Metal 4 event failed"); return; }
-        id<MTLCommandBuffer> cmd = [(id<MTLCommandQueue>)_native commandBuffer];
-        if (!cmd) { rn_invalid(@"Metal 4 event command allocation failed"); return; }
-        [(RedNaviM2VCommandBuffer *)cmd rnHold:event];
-        if (signal) [cmd encodeSignalEvent:event value:value];
-        else [cmd encodeWaitForEvent:event value:value];
-        if (cmd.error) { rn_invalid(cmd.error.localizedDescription); return; }
-        [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            if (done.error) {
-                self.rnEventError = done.error;
-                os_log_error(rn_log(), "Metal 4 queue event failed: %{public}@", done.error);
-            }
-        }];
-        [cmd commit];
+        if (signal) { [self rnFlushWaitsAndSignal:event value:value]; return; }
+        const void *device = (__bridge const void *)event.device;
+        rn4_result rc = rn4_wait_add(&_waits, device, (__bridge void *)event, value);
+        if (rc == RN4_CAPACITY) {
+            [self rnFlushWaitsAndSignal:nil value:0];
+            rc = rn4_wait_add(&_waits, device, (__bridge void *)event, value);
+        }
+        rn4_require(rc);
     }
 }
 - (void)signalEvent:(id<MTLEvent>)event value:(uint64_t)value { [self rnEvent:event value:value signal:YES]; }

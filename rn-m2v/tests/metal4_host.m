@@ -383,10 +383,30 @@ static void runHost(void) {
     event.device = other;
     INVALID([q waitForEvent:event value:3]);
     event.device = device;
+    [trace.ops removeAllObjects];
+    NSUInteger commands = trace.made;
     [q signalEvent:event value:3];
+    [q waitForEvent:event value:1];
     [q waitForEvent:event value:3];
+    [q waitForEvent:event value:2];
+    CHECK(trace.made == commands + 1);
+    encode(b, a, state, table);
+    trace.failDispatch = trace.dispatches + 1;
+    [q rnCommit:batch count:1 feedback:^(id<MTL4CommitFeedback> f) {
+        CHECK(f.error);
+        dispatch_semaphore_signal(done);
+    }];
+    awaitSignal(done);
+    CHECK([trace.ops[1] isEqual:@3] && [trace.ops[2] isEqual:@"begin"]);
+    [trace.ops removeAllObjects];
+    trace.failDispatch = 0;
     encode(b, a, state, table);
     [q commit:batch count:1];
+    CHECK([trace.ops[0] isEqual:@3] && [trace.ops[1] isEqual:@"begin"]);
+    [trace.ops removeAllObjects];
+    [q waitForEvent:event value:2];
+    [q signalEvent:event value:4];
+    CHECK([trace.ops isEqual:(@[@2, @4])]);
     encode(b, a, state, table);
     MTL4CommitOptions *options = [MTL4CommitOptions new];
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {

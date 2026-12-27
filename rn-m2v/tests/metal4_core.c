@@ -2,6 +2,7 @@
 // Exercise the actual recorder with object lifetimes and a strict command sink.
 // No shader execution, Metal framework, loader, device, or GPU address access.
 #include "../plugin/metal4_commands.h"
+#include "../plugin/metal4_waits.h"
 #include <stdio.h>
 
 #define CHECK(test) do { if (!(test)) { fprintf(stderr, "metal4:%d: %s\n", __LINE__, #test); abort(); } } while (0)
@@ -269,8 +270,49 @@ static void lifecycle(void) {
     OK(rn4_arena_destroy(&other));
 }
 
+typedef struct { rn4_wait seen[RN4_MAX_WAITS]; unsigned n, refuse; } wait_sink;
+static bool enqueue_wait(void *ctx, void *event, uint64_t value) {
+    wait_sink *w = ctx;
+    if (w->refuse && w->n + 1 == w->refuse) return false;
+    CHECK(w->n < RN4_MAX_WAITS);
+    w->seen[w->n++] = (rn4_wait){event, value};
+    return true;
+}
+
+static void dependencies(void) {
+    object event[RN4_MAX_WAITS+1];
+    for (unsigned i = 0; i <= RN4_MAX_WAITS; i++) atomic_init(&event[i].count, 1);
+    rn4_waits waits = { .device = &device, .refs = refs };
+    CHECK(rn4_wait_add(&waits, &foreign, event, 7) == RN4_FOREIGN);
+    CHECK(rn4_wait_add(&waits, &device, NULL, 0) == RN4_FOREIGN);
+    for (uint64_t i = 0; i < 1024; i++) OK(rn4_wait_add(&waits, &device, event, i));
+    OK(rn4_wait_add(&waits, &device, event + 1, UINT64_MAX));
+    OK(rn4_wait_add(&waits, &device, event, 2));
+    CHECK(waits.count == 2 && event[0].count == 2 && event[1].count == 2);
+    wait_sink log = { .refuse = 2 };
+    CHECK(rn4_wait_encode(&waits, enqueue_wait, &log) == RN4_BACKEND);
+    CHECK(waits.count == 2 && log.n == 1 && log.seen[0].value == 1023);
+    log = (wait_sink){0};
+    OK(rn4_wait_encode(&waits, enqueue_wait, &log));
+    CHECK(log.n == 2 && log.seen[0].event == event && log.seen[1].event == event+1);
+    CHECK(log.seen[1].value == UINT64_MAX);
+    // A subsequent replay error leaves waits available for the retry.
+    CHECK(waits.count == 2);
+    rn4_wait_clear(&waits);
+    CHECK(event[0].count == 1 && event[1].count == 1);
+    for (unsigned i = 0; i < RN4_MAX_WAITS; i++) OK(rn4_wait_add(&waits, &device, event+i, i));
+    CHECK(rn4_wait_add(&waits, &device, event+RN4_MAX_WAITS, 1) == RN4_CAPACITY);
+    OK(rn4_wait_add(&waits, &device, event+1, 100));
+    CHECK(waits.count == RN4_MAX_WAITS && waits.items[1].value == 100);
+    rn4_wait_clear(&waits);
+    OK(rn4_wait_add(&waits, &device, event+RN4_MAX_WAITS, 1));
+    rn4_wait_clear(&waits);
+    for (unsigned i = 0; i <= RN4_MAX_WAITS; i++) CHECK(event[i].count == 1);
+    puts("Metal 4 queue: 1026 consecutive waits -> 2 dependencies, refusal, retry and bounded flush passed");
+}
+
 int main(void) {
-    names(); slots(); snapshots(); lifecycle();
+    names(); slots(); snapshots(); lifecycle(); dependencies();
     puts("Metal 4 portable: live names, table snapshots, ordered replay, limits and 5000 resets passed");
     return 0;
 }
