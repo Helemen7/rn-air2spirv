@@ -9,6 +9,7 @@
 @public
     RedNaviM2VCommandBuffer *command;
     id<MTLComputeCommandEncoder> encoder;
+    id<MTLBlitCommandEncoder> blit;
     NSOrderedSet *resident;
 }
 @end
@@ -21,10 +22,30 @@ static bool rn4_lower(void *context, const rn4_op *op) {
     id<MTLComputeCommandEncoder> enc = replay->encoder;
     id device = cmd.queue.device;
     id object = (__bridge id)op->object;
-    if (cmd.error || (!enc && op->code != RN4_BEGIN)) return false;
+    if (cmd.error) return false;
+    if (!enc && op->code != RN4_BEGIN && op->code != RN4_BLIT_BEGIN && op->code != RN4_END &&
+        op->code != RN4_COPY && op->code != RN4_FILL) return false;
     switch (op->code) {
+        case RN4_BLIT_BEGIN:
+            if (enc || replay->blit) return false;
+            replay->blit = [(id<MTLCommandBuffer>)cmd blitCommandEncoder];
+            if (!replay->blit) return false;
+            break;
+        case RN4_COPY: {
+            id destination = (__bridge id)op->copy.dest;
+            if (!replay->blit || !rn4_live(object, device, RN4_BUFFER) ||
+                !rn4_live(destination, device, RN4_BUFFER)) return false;
+            [replay->blit copyFromBuffer:object sourceOffset:op->copy.from toBuffer:destination
+                       destinationOffset:op->copy.to size:op->length];
+            break;
+        }
+        case RN4_FILL:
+            if (!replay->blit || !rn4_live(object, device, RN4_BUFFER)) return false;
+            [replay->blit fillBuffer:object range:NSMakeRange(op->fill.offset, op->length)
+                               value:op->fill.value];
+            break;
         case RN4_BEGIN:
-            if (enc) return false;
+            if (enc || replay->blit) return false;
             replay->encoder = [(id<MTLCommandBuffer>)cmd computeCommandEncoder];
             if (!replay->encoder) return false;
             for (id allocation in replay->resident) {
@@ -85,8 +106,13 @@ static bool rn4_lower(void *context, const rn4_op *op) {
         case RN4_UPDATE_FENCE: [enc updateFence:object]; break;
         case RN4_WAIT_FENCE: [enc waitForFence:object]; break;
         case RN4_END:
-            [enc endEncoding];
-            replay->encoder = nil;
+            if (replay->blit) {
+                [replay->blit endEncoding];
+                replay->blit = nil;
+            } else if (enc) {
+                [enc endEncoding];
+                replay->encoder = nil;
+            } else return false;
             break;
     }
     return !cmd.error;
@@ -114,10 +140,12 @@ static bool rn4_lower(void *context, const rn4_op *op) {
             for (RNM2VResidencySet *set in r->sets) [all addObjectsFromArray:[snapshots objectForKey:set]];
             resident = all;
         }
-        if (rn4_replay(&r->record, rn4_lower, (__bridge void *)self) || encoder) {
+        if (rn4_replay(&r->record, rn4_lower, (__bridge void *)self) || encoder || blit) {
             [command recordFailure:@"Metal 4 command rejected during compute replay"];
             [encoder endEncoding];
+            [blit endEncoding];
             encoder = nil;
+            blit = nil;
             return;
         }
     }

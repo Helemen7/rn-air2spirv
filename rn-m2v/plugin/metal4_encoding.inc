@@ -129,7 +129,12 @@ static rn4_size rn4_dimensions(MTLSize size) {
     return (rn4_size){size.width, size.height, size.depth};
 }
 static BOOL rn4_compute_stages(MTLStages stages) {
-    return stages == MTLStageDispatch || stages == MTLStageAll;
+    return stages == MTLStageAll || (stages && !(stages & ~(MTLStageDispatch | MTLStageBlit)));
+}
+
+static rn4_resource rn4_direct_buffer(id<MTLBuffer> buffer, id device) {
+    if (!rn4_live(buffer, device, RN4_BUFFER)) return (rn4_resource){0};
+    return (rn4_resource){(__bridge void *)buffer, (__bridge const void *)device, RN4_BUFFER, 0, buffer.length};
 }
 
 @implementation RNM2V4ComputeEncoder {
@@ -146,7 +151,9 @@ static BOOL rn4_compute_stages(MTLStages stages) {
 }
 - (void)dealloc { if (_owner) [_owner rnCancel]; }
 - (id<MTL4CommandBuffer>)commandBuffer { return _owner; }
-- (MTLStages)stages { return _encoder.dispatched ? MTLStageDispatch : 0; }
+- (MTLStages)stages {
+    return (_encoder.dispatched ? MTLStageDispatch : 0) | (_encoder.blitted ? MTLStageBlit : 0);
+}
 - (void)rnCheck:(rn4_result)result {
     if (!result) return;
     // A rejected void call must never leave a committable prefix.
@@ -193,6 +200,16 @@ static BOOL rn4_compute_stages(MTLStages stages) {
                                       live ? &resource : NULL, address, rn4_dimensions(group));
     }
     [self rnCheck:result];
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)from
+              toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)to size:(NSUInteger)n {
+    rn4_resource source = rn4_direct_buffer(src, _owner.device);
+    rn4_resource dest = rn4_direct_buffer(dst, _owner.device);
+    [self rnCheck:rn4_copy(&_encoder, &source, from, &dest, to, n)];
+}
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
+    rn4_resource dest = rn4_direct_buffer(buffer, _owner.device);
+    [self rnCheck:rn4_fill(&_encoder, &dest, range.location, range.length, value)];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
     [self rnCheck:rn4_threadgroup_memory(&_encoder, index, length, _owner.device.maxThreadgroupMemoryLength)];

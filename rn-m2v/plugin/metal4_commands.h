@@ -11,17 +11,19 @@
 typedef enum {
     RN4_BEGIN, RN4_PIPELINE, RN4_BIND_BUFFER, RN4_BIND_TEXTURE, RN4_BIND_SAMPLER,
     RN4_GROUPS, RN4_THREADS, RN4_INDIRECT, RN4_MEMORY, RN4_BARRIER,
-    RN4_UPDATE_FENCE, RN4_WAIT_FENCE, RN4_END
+    RN4_UPDATE_FENCE, RN4_WAIT_FENCE, RN4_BLIT_BEGIN, RN4_COPY, RN4_FILL, RN4_END
 } rn4_opcode;
 
 typedef struct {
     rn4_opcode code;
-    uint32_t index;
+    union { uint32_t index, length; };
     void *object;
     union {
         struct { uint64_t offset, stride; } bind;
         struct { uint32_t grid[3], group[3]; } direct;
         struct { uint64_t offset; uint32_t group[3]; } indirect;
+        struct { void *dest; uint64_t from, to; } copy;
+        struct { uint64_t offset; uint8_t value; } fill;
         uint32_t bytes;
     };
 } rn4_op;
@@ -130,6 +132,7 @@ static inline rn4_op *rn4_append(rn4_record *r, rn4_op op) {
     rn4_op *dst = a->current->ops + a->cursor++;
     *dst = op;
     if (op.object) a->refs.retain(op.object);
+    if (op.code == RN4_COPY) a->refs.retain(op.copy.dest);
     r->count++;
     return dst;
 }
@@ -164,6 +167,7 @@ static inline bool rn4_visit(const rn4_record *r, rn4_emit emit, void *context) 
 static inline bool rn4_drop_op(void *context, const rn4_op *op) {
     rn4_arena *a = context;
     if (op->object) a->refs.release(op->object);
+    if (op->code == RN4_COPY) a->refs.release(op->copy.dest);
     return true;
 }
 
@@ -207,14 +211,15 @@ typedef struct {
     uint64_t max_threads, serial, version;
     uint64_t active[RN4_WORDS];
     const rn4_op *bound[RN4_SLOTS];
-    bool dispatched;
+    uint32_t memory[RN4_BUFFERS];
+    rn4_opcode pass;
+    bool dispatched, blitted;
 } rn4_encoder;
 
 static inline rn4_result rn4_compute_begin(rn4_encoder *e, rn4_record *r) {
     if (r->phase != RN4_OPEN) return RN4_STATE;
-    if (!rn4_append(r, (rn4_op){ .code = RN4_BEGIN })) return r->error;
     r->phase = RN4_ENCODING;
-    *e = (rn4_encoder){ .record = r };
+    *e = (rn4_encoder){ .record = r, .pass = RN4_END };
     return RN4_OK;
 }
 
@@ -226,10 +231,67 @@ static inline rn4_result rn4_check(const rn4_encoder *e) {
 static inline rn4_result rn4_compute_end(rn4_encoder *e) {
     rn4_record *r = e->record;
     if (!r || r->phase != RN4_ENCODING) return RN4_STATE;
-    rn4_append(r, (rn4_op){ .code = RN4_END });
+    if (e->pass != RN4_END) rn4_append(r, (rn4_op){ .code = RN4_END });
     r->phase = RN4_OPEN;
     e->record = NULL;
     return r->error;
+}
+
+// Metal 4 combines dispatch and blit. Open the first native pass lazily and
+// group adjacent transfers. The pinned runtime orders consecutive passes.
+// A resumed compute pass needs its own bindings even for an unchanged table.
+static inline rn4_result rn4_pass(rn4_encoder *e, rn4_opcode next) {
+    if (e->pass == next) return RN4_OK;
+    rn4_record *r = e->record;
+    bool resume = e->pass == RN4_BLIT_BEGIN;
+    if (e->pass != RN4_END && !rn4_append(r, (rn4_op){ .code = RN4_END })) return r->error;
+    if (!rn4_append(r, (rn4_op){ .code = next })) return r->error;
+    e->pass = next;
+    if (resume) {
+        e->serial = e->version = 0;
+        memset(e->active, 0, sizeof(e->active));
+        memset(e->bound, 0, sizeof(e->bound));
+        if (e->pipeline && !rn4_append(r, (rn4_op){ .code = RN4_PIPELINE, .object = e->pipeline }))
+            return r->error;
+        for (unsigned i = 0; i < RN4_BUFFERS; i++)
+            if (e->memory[i] && !rn4_append(r, (rn4_op){ .code = RN4_MEMORY, .index = i, .bytes = e->memory[i] }))
+                return r->error;
+    }
+    return RN4_OK;
+}
+
+static inline rn4_result rn4_span(const rn4_encoder *e, const rn4_resource *b, uint64_t at, uint64_t size) {
+    if (!b || !b->object || b->kind != RN4_BUFFER || b->device != e->record->arena->device)
+        return RN4_FOREIGN;
+    if (!size || size > UINT32_MAX || at > b->length || size > b->length - at) return RN4_RANGE;
+    return RN4_OK;
+}
+
+static inline rn4_result rn4_copy(rn4_encoder *e, const rn4_resource *src, uint64_t from,
+                                  const rn4_resource *dst, uint64_t to, uint64_t size) {
+    rn4_result rc = rn4_check(e);
+    if (!rc) rc = rn4_span(e, src, from, size);
+    if (!rc) rc = rn4_span(e, dst, to, size);
+    if (rc) return rc;
+    if (src->object == dst->object && (from < to ? to - from : from - to) < size) return RN4_RANGE;
+    if (rn4_pass(e, RN4_BLIT_BEGIN)) return e->record->error;
+    rn4_op op = { .code = RN4_COPY, .object = src->object, .length = (uint32_t)size,
+                  .copy = { dst->object, from, to } };
+    if (!rn4_append(e->record, op)) return e->record->error;
+    e->blitted = true;
+    return RN4_OK;
+}
+
+static inline rn4_result rn4_fill(rn4_encoder *e, const rn4_resource *dst, uint64_t at,
+                                  uint64_t size, uint8_t value) {
+    rn4_result rc = rn4_check(e);
+    if (!rc) rc = rn4_span(e, dst, at, size);
+    if (rc) return rc;
+    if (rn4_pass(e, RN4_BLIT_BEGIN)) return e->record->error;
+    rn4_op op = { .code = RN4_FILL, .object = dst->object, .length = (uint32_t)size, .fill = {at, value} };
+    if (!rn4_append(e->record, op)) return e->record->error;
+    e->blitted = true;
+    return RN4_OK;
 }
 
 static inline rn4_result rn4_pipeline(rn4_encoder *e, const void *device, void *object, uint64_t max_threads) {
@@ -238,6 +300,8 @@ static inline rn4_result rn4_pipeline(rn4_encoder *e, const void *device, void *
     if (device != e->record->arena->device || !object) return RN4_FOREIGN;
     if (!max_threads || max_threads > UINT32_MAX) return RN4_RANGE;
     if (e->pipeline != object) {
+        e->pipeline = NULL; // a new PSO supersedes any saved one
+        if (rn4_pass(e, RN4_BEGIN)) return e->record->error;
         if (!rn4_append(e->record, (rn4_op){ .code = RN4_PIPELINE, .object = object }))
             return e->record->error;
         e->pipeline = object;
@@ -251,6 +315,7 @@ static inline rn4_result rn4_pipeline(rn4_encoder *e, const void *device, void *
 // Scan only occupied or formerly occupied slots when a version changed.
 static inline rn4_result rn4_snapshot(rn4_encoder *e, const rn4_table *t) {
     if (t && t->device != e->record->arena->device) return RN4_FOREIGN;
+    if (rn4_pass(e, RN4_BEGIN)) return e->record->error;
     if (t && t->version && t->serial == e->serial && t->version == e->version) return RN4_OK;
     if (!t && !e->serial) return RN4_OK;
     for (unsigned w = 0; w < RN4_WORDS; w++) {
@@ -334,6 +399,10 @@ static inline rn4_result rn4_threadgroup_memory(rn4_encoder *e, uint64_t index, 
     rn4_result check = rn4_check(e);
     if (check) return check;
     if (index >= RN4_BUFFERS || bytes > UINT32_MAX || bytes > limit || (bytes & 15)) return RN4_RANGE;
+    if (e->memory[index] == bytes) return RN4_OK;
+    e->memory[index] = 0;
+    if (rn4_pass(e, RN4_BEGIN)) return e->record->error;
+    e->memory[index] = (uint32_t)bytes;
     rn4_append(e->record, (rn4_op){ .code = RN4_MEMORY, .index = (uint32_t)index, .bytes = (uint32_t)bytes });
     return e->record->error;
 }
@@ -344,6 +413,7 @@ static inline rn4_result rn4_sync(rn4_encoder *e, rn4_opcode code, const void *d
     if (device != e->record->arena->device) return RN4_FOREIGN;
     if (code == RN4_BARRIER ? fence != NULL :
         (!fence || (code != RN4_UPDATE_FENCE && code != RN4_WAIT_FENCE))) return RN4_UNSUPPORTED;
+    if (rn4_pass(e, RN4_BEGIN)) return e->record->error;
     rn4_append(e->record, (rn4_op){ .code = code, .object = fence });
     return e->record->error;
 }

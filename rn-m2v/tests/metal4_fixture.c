@@ -19,6 +19,19 @@ static bool run(void *ctx, const rn4_op *op) {
     cpu *machine = ctx;
     switch (op->code) {
         case RN4_BEGIN: machine->slot[0] = machine->slot[1] = NULL; break;
+        case RN4_BLIT_BEGIN: break;
+        case RN4_COPY: {
+            storage *src = op->object, *dst = op->copy.dest;
+            CHECK(src->refs && dst->refs && op->length == 4 && !op->copy.from && op->copy.to == 8);
+            memcpy(&dst->words[2], &src->words[0], 4);
+            break;
+        }
+        case RN4_FILL: {
+            storage *dst = op->object;
+            CHECK(dst->refs && op->length == 4 && op->fill.offset == 4);
+            memset(&dst->words[1], op->fill.value, 4);
+            break;
+        }
         case RN4_BIND_BUFFER: {
             storage *buffer = op->object;
             CHECK(buffer && buffer->refs && op->index < 2 && !(op->bind.offset % 4) && op->bind.offset < 16);
@@ -40,7 +53,8 @@ int main(void) {
     char device;
     rn4_refs refs = { retain, release };
     storage input = {{0xa5a51234, 0xc0de5678, 0x76000033, 0}, 0}, output = {{0,0,0,0xfeedface}, 0};
-    storage pipeline = {0};
+    storage pipeline = {0}, scratch = {0};
+    rn4_resource tmp = { &scratch, &device, RN4_BUFFER, 0, 16 };
     rn4_resource src = { &input, &device, RN4_BUFFER, UINT64_C(0xf000000000000100), 16 };
     rn4_resource dst = { &output, &device, RN4_BUFFER, UINT64_C(0xa000000000000200), 16 };
     rn4_arena arena;
@@ -58,6 +72,10 @@ int main(void) {
             CHECK(!rn4_set(&table, RN4_BUFFER, 0, src.base + 4 * j, false, 0, &src));
             CHECK(!rn4_set(&table, RN4_BUFFER, 1, dst.base + 4 * j, false, 0, &dst));
             CHECK(!rn4_dispatch(&encoder, &table, j == 1, one, one));
+            if (j == 0) {
+                CHECK(!rn4_copy(&encoder, &dst, 0, &tmp, 8, 4));
+                CHECK(!rn4_fill(&encoder, &tmp, 4, 4, 0x33));
+            }
         }
         CHECK(!rn4_compute_end(&encoder));
         CHECK(!rn4_seal(&b[i]));
@@ -69,7 +87,8 @@ int main(void) {
     for (unsigned i = 0; i < 2; i++) CHECK(!rn4_finish(&b[i], true));
     CHECK(!rn4_arena_destroy(&arena));
     CHECK(machine.dispatches == 3 && !memcmp(input.words, output.words, 12) && output.words[3] == 0xfeedface);
-    CHECK(!input.refs && !output.refs && !pipeline.refs);
+    CHECK(scratch.words[2] == input.words[0] && scratch.words[1] == 0x33333333);
+    CHECK(!input.refs && !output.refs && !pipeline.refs && !scratch.refs);
     puts("copy_word.ll native CPU replay: a5a51234 c0de5678 76000033, guard feedface intact");
     return 0;
 }

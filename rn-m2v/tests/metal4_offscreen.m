@@ -28,16 +28,9 @@ static BOOL complete(id<MTL4CommandQueue, RNM2V4QueueFeedback> queue, const id<M
         error = feedback.error;
         dispatch_semaphore_signal(done);
     };
-    MTL4CommitOptions *options = [MTL4CommitOptions new];
-    [options addFeedbackHandler:handler];
-    @try {
-        [queue commit:batch count:n options:options];
-    } @catch (NSException *exception) {
-        // Only this synchronous refusal is known to precede claiming the batch.
-        if (![exception.name isEqual:NSInvalidArgumentException] ||
-            ![exception.reason containsString:@"no readable feedback handlers"]) @throw;
-        [queue rnCommit:batch count:n feedback:handler];
-    }
+    // Always use the same explicit feedback path in the timing loop. The
+    // host test exercises both public commit overloads and unsupported options.
+    [queue rnCommit:batch count:n feedback:handler];
     if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10*NSEC_PER_SEC))) {
         fprintf(stderr, "Metal 4 completion timeout\n"); return NO;
     }
@@ -134,6 +127,37 @@ static int run(id<MTLDevice> dev, id<MTLComputePipelineState> pso, BOOL stress) 
             (unsigned long long)modern[63], (unsigned long long)modern[126]);
     }
 
+    // Verify actual transitions and data dependencies, including a resumed
+    // dispatch that uses the unchanged table to overwrite the zero fill.
+    [set addAllocation:legacy]; [set commit];
+    uint32_t blank[] = {0, 0, 0, words[3]};
+    memcpy(output.contents, blank, 16); memcpy(legacy.contents, blank, 16);
+    [batch[0] beginCommandBufferWithAllocator:a];
+    [batch[0] useResidencySet:set];
+    id<MTL4ComputeCommandEncoder> mixed = [batch[0] computeCommandEncoder];
+    CHECK(mixed);
+    [table setAddress:input.gpuAddress atIndex:0];
+    [table setAddress:output.gpuAddress atIndex:1];
+    [mixed setArgumentTable:table]; [mixed setComputePipelineState:pso];
+    [mixed dispatchThreadgroups:one threadsPerThreadgroup:one];
+    [mixed barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit
+                   visibilityOptions:MTL4VisibilityOptionDevice];
+    [mixed copyFromBuffer:output sourceOffset:0 toBuffer:legacy destinationOffset:8 size:4];
+    [mixed fillBuffer:legacy range:NSMakeRange(4,4) value:0x33];
+    [mixed barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit
+                   visibilityOptions:MTL4VisibilityOptionDevice];
+    [mixed fillBuffer:output range:NSMakeRange(0,4) value:0];
+    [mixed barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch
+                   visibilityOptions:MTL4VisibilityOptionDevice];
+    [mixed dispatchThreads:one threadsPerThreadgroup:one];
+    [mixed endEncoding]; [batch[0] endCommandBuffer];
+    CHECK(complete(q, batch, 1));
+    uint32_t copied[] = {0, 0x33333333, words[0], words[3]};
+    blank[0] = words[0];
+    CHECK(!memcmp(legacy.contents, copied, 16) && !memcmp(output.contents, blank, 16));
+    [a reset];
+    puts("Dispatch, copy, fill and resumed dispatch readbacks matched");
+
     // Explicit event dependency between two distinct Metal 4 queues. The
     // second command reads the first one's output through an indirect grid.
     id<MTL4CommandQueue, RNM2V4QueueFeedback> consumer = (id)[dev newMTL4CommandQueue];
@@ -143,7 +167,7 @@ static int run(id<MTLDevice> dev, id<MTLComputePipelineState> pso, BOOL stress) 
     const uint32_t counts[] = {1,1,1};
     memcpy(grid.contents, counts, 12);
     memset(output.contents, 0, 16); memset(legacy.contents, 0, 16);
-    [set addAllocation:grid]; [set addAllocation:legacy]; [set commit];
+    [set addAllocation:grid]; [set commit];
     [batch[0] beginCommandBufferWithAllocator:a];
     [batch[0] useResidencySet:set];
     id<MTL4ComputeCommandEncoder> producer = [batch[0] computeCommandEncoder];

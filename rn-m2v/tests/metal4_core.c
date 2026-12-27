@@ -189,6 +189,61 @@ static void snapshots(void) {
     OK(rn4_arena_destroy(&a));
 }
 
+static void mixed_passes(void) {
+    rn4_arena a;
+    rn4_record r = {0};
+    rn4_encoder e = {0};
+    rn4_table table;
+    object pipeline = {1}, supply = {1}, result = {1};
+    rn4_resource in = {&supply, &device, RN4_BUFFER, 0x1000, 64};
+    rn4_resource out = {&result, &device, RN4_BUFFER, 0x2000, 64};
+    OK(rn4_arena_init(&a, &device, refs, RN4_DEFAULT_LIMIT));
+    OK(rn4_table_init(&table, &device, refs, 1, 1, 0, 0, false));
+    OK(rn4_set(&table, RN4_BUFFER, 0, in.base, false, 0, &in));
+    OK(rn4_begin(&r, &a, &device));
+    OK(rn4_compute_begin(&e, &r));
+    CHECK(rn4_copy(&e, &in, 2, &in, 6, 8) == RN4_RANGE);
+    CHECK(rn4_copy(&e, &in, UINT64_MAX, &out, 0, 1) == RN4_RANGE);
+    CHECK(rn4_copy(&e, &in, 0, &out, 0, UINT64_MAX) == RN4_RANGE);
+    CHECK(rn4_copy(&e, &in, 0, &out, 63, 2) == RN4_RANGE);
+    CHECK(rn4_fill(&e, &out, UINT64_MAX, 4, 0) == RN4_RANGE);
+    CHECK(rn4_fill(&e, &out, 0, 0, 42) == RN4_RANGE);
+    out.device = &foreign;
+    CHECK(rn4_fill(&e, &out, 1, 1, 0) == RN4_FOREIGN);
+    CHECK(rn4_copy(&e, &in, 1, &out, 2, 4) == RN4_FOREIGN);
+    out.device = &device;
+    CHECK(!r.count && !e.dispatched && !e.blitted);
+    OK(rn4_fill(&e, &out, 0, 64, 0xa5));
+    CHECK(e.blitted && !e.dispatched);
+    OK(rn4_pipeline(&e, &device, &pipeline, 64));
+    OK(rn4_threadgroup_memory(&e, 2, 128, 1024));
+    OK(rn4_dispatch(&e, &table, false, one, one));
+    OK(rn4_copy(&e, &in, 12, &out, 4, 4));
+    OK(rn4_fill(&e, &out, 8, 4, 0xcc));
+    OK(rn4_copy(&e, &out, 4, &out, 8, 4));
+    OK(rn4_dispatch(&e, &table, true, one, one));
+    CHECK(e.blitted && e.dispatched);
+    OK(rn4_compute_end(&e));
+    OK(rn4_seal(&r));
+    rn4_table_destroy(&table);
+    OK(rn4_claim((rn4_record *[]){&r}, 1, &device));
+    drop(&supply); drop(&result); drop(&pipeline);
+    sink output = {0};
+    OK(rn4_replay(&r, emit, &output));
+    const rn4_opcode expected[] = { RN4_BLIT_BEGIN, RN4_FILL, RN4_END,
+        RN4_BEGIN, RN4_PIPELINE, RN4_MEMORY, RN4_BIND_BUFFER, RN4_GROUPS, RN4_END,
+        RN4_BLIT_BEGIN, RN4_COPY, RN4_FILL, RN4_COPY, RN4_END,
+        RN4_BEGIN, RN4_PIPELINE, RN4_MEMORY, RN4_BIND_BUFFER, RN4_THREADS, RN4_END };
+    CHECK(output.count == sizeof(expected)/sizeof(*expected));
+    for (size_t i = 0; i < output.count; i++) CHECK(output.ops[i].code == expected[i]);
+    CHECK(output.ops[10].copy.dest == &result && output.ops[10].copy.to == 4 && output.ops[10].length == 4);
+    CHECK(output.ops[11].fill.value == 0xcc && output.ops[16].bytes == 128 && output.ops[16].index == 2);
+    CHECK(output.ops[17].object == &supply && result.count > 0);
+    OK(rn4_finish(&r, true));
+    CHECK(!pipeline.count && !supply.count && !result.count);
+    OK(rn4_arena_destroy(&a));
+}
+
 static void make_record(rn4_record *r, rn4_arena *a, object *p, unsigned n) {
     rn4_encoder e = {0};
     OK(rn4_begin(r, a, a->device));
@@ -312,7 +367,7 @@ static void dependencies(void) {
 }
 
 int main(void) {
-    names(); slots(); snapshots(); lifecycle(); dependencies();
+    names(); slots(); snapshots(); mixed_passes(); lifecycle(); dependencies();
     puts("Metal 4 portable: live names, table snapshots, ordered replay, limits and 5000 resets passed");
     return 0;
 }

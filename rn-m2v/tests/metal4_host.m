@@ -99,6 +99,15 @@ static char token;
 }
 - (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group { [self rnDispatch:@"threads"]; }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group { [self rnDispatch:@"groups"]; }
+- (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)from
+              toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)to size:(NSUInteger)n {
+    CHECK(src && dst && src != dst && !from && to == 8 && n == 4);
+    [_command.trace.ops addObject:@"copy"];
+}
+- (void)fillBuffer:(id<MTLBuffer>)dst range:(NSRange)range value:(uint8_t)value {
+    CHECK(dst && range.location == 4 && range.length == 4 && value == 0x33);
+    [_command.trace.ops addObject:@"fill"];
+}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope { [_command.trace.ops addObject:@"barrier"]; }
 - (void)endEncoding { [_command.trace.ops addObject:@"end"]; }
 @end
@@ -108,6 +117,12 @@ static char token;
     HostSink *sink = [HostSink new];
     sink.command = self;
     [_trace.ops addObject:@"begin"];
+    return sink;
+}
+- (id)blitCommandEncoder {
+    HostSink *sink = [HostSink new];
+    sink.command = self;
+    [_trace.ops addObject:@"blit"];
     return sink;
 }
 - (void)rnHold:(id)object {
@@ -432,6 +447,43 @@ static void runHost(void) {
     }
     [a reset];
     CHECK(trace.declarations == 1);
+
+    // A Metal 4 encoder can mix transfers with compute. The second dispatch
+    // does not reselect the pipeline or the table.
+    HostBuffer *src = [HostBuffer new], *dst = [HostBuffer new];
+    src.device = dst.device = device;
+    src.base = 0x30000; dst.base = 0x40000; src.length = dst.length = 16;
+    [table setAddress:src.gpuAddress atIndex:0];
+    [trace.ops removeAllObjects];
+    [b beginCommandBufferWithAllocator:a];
+    id<MTL4ComputeCommandEncoder> sequence = [b computeCommandEncoder];
+    [sequence setComputePipelineState:(id)state];
+    [sequence setArgumentTable:table];
+    [sequence dispatchThreads:one threadsPerThreadgroup:one];
+    [sequence barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit
+                      visibilityOptions:MTL4VisibilityOptionDevice];
+    [sequence copyFromBuffer:(id)src sourceOffset:0 toBuffer:(id)dst destinationOffset:8 size:4];
+    [sequence fillBuffer:(id)dst range:NSMakeRange(4,4) value:0x33];
+    [sequence barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch
+                      visibilityOptions:MTL4VisibilityOptionDevice];
+    [sequence dispatchThreadgroups:one threadsPerThreadgroup:one];
+    CHECK([sequence stages] == (MTLStageDispatch | MTLStageBlit));
+    [sequence endEncoding]; [b endCommandBuffer];
+    [q rnCommit:batch count:1 feedback:^(id<MTL4CommitFeedback> f) {
+        CHECK(!f.error);
+        dispatch_semaphore_signal(done);
+    }];
+    awaitSignal(done);
+    CHECK([trace.ops isEqual:(@[@"begin", @"pso", @0, @"threads", @"barrier", @"end",
+        @"blit", @"copy", @"fill", @"end", @"begin", @"pso", @"barrier", @0, @"groups", @"end"])]);
+    [a reset];
+    [b beginCommandBufferWithAllocator:a];
+    sequence = [b computeCommandEncoder];
+    [sequence fillBuffer:(id)dst range:NSMakeRange(4,4) value:0x33];
+    INVALID([sequence dispatchThreadsWithIndirectBuffer:src.gpuAddress]);
+    INVALID([b endCommandBuffer]);
+    INVALID([q commit:batch count:1]);
+    [a reset];
 }
 
 int main(int argc, char **argv) {

@@ -8,11 +8,6 @@
     [self rnCheck:RN4_UNSUPPORTED];
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset
-    toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset
-    size:(NSUInteger)size {
-    [self rnCheck:RN4_UNSUPPORTED];
-}
-- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset
     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
     sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destinationTexture
     destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
@@ -63,9 +58,6 @@
 }
 - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source sourceRange:(NSRange)sourceRange
     destination:(id<MTLIndirectCommandBuffer>)destination destinationIndex:(NSUInteger)destinationIndex {
-    [self rnCheck:RN4_UNSUPPORTED];
-}
-- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     [self rnCheck:RN4_UNSUPPORTED];
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
