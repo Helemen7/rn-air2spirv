@@ -391,6 +391,7 @@ static void pack_color(MTLRenderPipelineColorAttachmentDescriptor *src, rn_m2v_c
 
 #include "pipeline_helpers.inc"
 #include "arguments.inc"
+#include "io_metal.inc"
 #include "reflection.inc"
 #include "table_objects.inc"
 #include "indirect.inc"

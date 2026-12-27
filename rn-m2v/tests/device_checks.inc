@@ -17,6 +17,9 @@ static int device_boundaries(id<MTLDevice> dev) {
     NSError *e=nil;
 #define REJECT(call) do { e=nil; CHECK(![dev call error:&e] && e.localizedDescription.length); } while (0)
     REJECT(newIOCommandQueueWithDescriptor:[MTLIOCommandQueueDescriptor new]);
+    REJECT(newIOCommandQueueWithDescriptor:foreign);
+    REJECT(newIOFileHandleWithURL:foreign);
+    REJECT(newIOHandleWithURL:foreign);
     REJECT(newIOHandleWithURL:url);
     REJECT(newIOFileHandleWithURL:url);
     REJECT(newIOHandleWithURL:url compressionMethod:MTLIOCompressionMethodLZ4);

@@ -15,6 +15,12 @@ MTLCommandQueue	setCompletionQueue: completionQueue	positive-case	tests/display.
 MTLRenderCommandEncoder	drawPrimitives:vertexStart:vertexCount:	device-case	plugin/test.m	offscreen	Rendering, games
 MTLComputeCommandEncoder	dispatchThreadgroups:threadsPerThreadgroup:	device-case	plugin/test.m	offscreen	Compute, Core Image candidate
 MTLTexture	getBytes:bytesPerRow:fromRegion:mipmapLevel:	device-case	plugin/test.m	offscreen	Color readback
-MTLDevice	newIOCommandQueueWithDescriptor:error: newIOFileHandleWithURL:error: newIOHandleWithURL:error:	refused	tests/device_checks.inc	mac-host	Game assets, local files
+MTLDevice	newIOCommandQueueWithDescriptor:error: newIOFileHandleWithURL:error: newIOHandleWithURL:error:	positive-case	tests/io_host.m	mac-host	Game assets, local files
 MTLDevice	newIOFileHandleWithURL:compressionMethod:error: newIOHandleWithURL:compressionMethod:error:	refused	tests/device_checks.inc	mac-host	Compressed files
 VideoToolbox	RedNaviVTRegisterDecoders	partial	tests/video_and_metal.m	offscreen	Desktop VCN helper, process admission in tests/video_client.c and tests/video_policy.py
+MTLIOFileHandle	label setLabel:	positive-case	tests/io_host.m	mac-host	Atomic copied labels
+MTLIOCommandQueue	label setLabel: commandBuffer commandBufferWithUnretainedReferences enqueueBarrier	positive-case	tests/io_host.m	mac-host	Weak references and barrier cancellation
+MTLIOCommandBuffer	label setLabel: pushDebugGroup: popDebugGroup loadBytes:size:sourceHandle:sourceHandleOffset:	positive-case	tests/io_host.m	mac-host	File offset, writable VM span and guard bytes
+MTLIOCommandBuffer	enqueue commit waitUntilCompleted tryCancel status error addCompletedHandler: addBarrier	positive-case	tests/io_host.m	mac-host	Completion after retirement, rejection and cancellation
+MTLIOCommandBuffer	loadBuffer:offset:size:sourceHandle:sourceHandleOffset: loadTexture:slice:level:size:sourceBytesPerRow:sourceBytesPerImage:destinationOrigin:sourceHandle:sourceHandleOffset:	positive-case	tests/io_host.m	offscreen	CPU ABI double, real GPU readback pending
+MTLIOCommandBuffer	copyStatusToBuffer:offset: signalEvent:value: waitForEvent:value:	refused	tests/io_host.m	mac-host	Unsupported commands fail the buffer

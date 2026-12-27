@@ -48,13 +48,13 @@
     return rn_pipeline_error(error, @"shader logging is unavailable");
 }
 - (id)newIOCommandQueueWithDescriptor:(MTLIOCommandQueueDescriptor *)descriptor error:(NSError **)error {
-    return rn_pipeline_error(error, @"Metal I/O queues are unavailable");
+    return [[RNM2VIOQueue alloc] initWithDevice:self descriptor:descriptor error:error];
 }
 - (id)newIOFileHandleWithURL:(NSURL *)url error:(NSError **)error {
-    return rn_pipeline_error(error, @"Metal I/O handles are unavailable");
+    return rn_io_file(self, url, error);
 }
 - (id)newIOFileHandleWithURL:(NSURL *)url compressionMethod:(MTLIOCompressionMethod)method error:(NSError **)error {
-    return rn_pipeline_error(error, @"compressed Metal I/O is unavailable");
+    return rn_io_failure(error, ENOTSUP, @"Compressed Metal I/O is unavailable", NO);
 }
 - (id)newIOHandleWithURL:(NSURL *)url error:(NSError **)error {
     return [self newIOFileHandleWithURL:url error:error];
