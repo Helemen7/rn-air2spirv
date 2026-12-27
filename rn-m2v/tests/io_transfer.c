@@ -1,0 +1,363 @@
+#include "io_runtime.h"
+#include <sys/mman.h>
+#include <time.h>
+
+enum { MiB = 1024 * 1024, BYTES = 16 * MiB, GUARD = 37, PAD = 0xa5 };
+static uint8_t *file_data, *output;
+static rn_m2v_device device, foreign;
+static rn_io_upload upload;
+static rn_io_stats stats;
+static atomic_bool cancelled;
+static const uint8_t *deny;
+static int fd;
+
+static bool writable(const void *p, size_t n) {
+    return p && n && p != deny;
+}
+static rn_io_reader reader = {pread, writable, &cancelled, &stats};
+
+static int execute(rn_io_request *ops, size_t n) {
+    stats = (rn_io_stats){0};
+    int rc = rn_io_execute(&upload, &reader, ops, n);
+    assert(device.pending == 0 && device.commands == 0);
+    assert(stats.waits == stats.submits && stats.peak_stage <= 2 * MiB);
+    return rc;
+}
+
+static void pattern(uint8_t *p, size_t n) {
+    uint32_t x = 0x54760;
+    for (size_t i = 0; i < n; i++) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        p[i] = (uint8_t)x;
+    }
+}
+
+static void fixture(void) {
+    const char *root = getenv("TMPDIR");
+    char path[1024];
+    int count = snprintf(path, sizeof(path), "%s/rn-io-XXXXXX", root ? root : "/tmp");
+    assert(count > 0 && (size_t)count < sizeof(path));
+    assert(rn_io_open(NULL, &fd) && fd == -1);
+    assert(rn_io_open("relative", &fd) && fd == -1);
+    assert(rn_io_open("/dev/null", &fd) && fd == -1);
+    assert(rn_io_open("/", &fd) && fd == -1);
+    int writer = mkstemp(path);
+    assert(writer >= 0);
+    file_data = malloc(BYTES);
+    output = malloc(BYTES + GUARD * 2);
+    assert(file_data && output);
+    pattern(file_data, BYTES);
+    for (size_t done = 0; done < BYTES; ) {
+        ssize_t n = write(writer, file_data + done, BYTES - done);
+        assert(n > 0);
+        done += (size_t)n;
+    }
+    assert(!close(writer));
+    assert(!rn_io_open(path, &fd) && fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    assert(!unlink(path));
+    int missing;
+    assert(rn_io_open(path, &missing) == ENOENT && missing == -1);
+    assert(!mkfifo(path, 0600));
+    assert(rn_io_open(path, &missing) && missing == -1);
+    assert(!unlink(path));
+    assert(lseek(fd, 77, SEEK_SET) == 77);
+    rn_io_upload_init(&upload, &device, 0);
+}
+
+static void filled(const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) assert(p[i] == PAD);
+}
+static void exact(size_t offset, size_t src, size_t n, size_t total) {
+    filled(output, offset);
+    assert(!memcmp(output + offset, file_data + src, n));
+    filled(output + offset + n, total - offset - n);
+}
+
+static int attempt;
+static ssize_t fragmented(int f, void *p, size_t n, off_t pos) {
+    if (attempt++ == 0) { errno = EINTR; return -1; }
+    return pread(f, p, n > 7 ? 7 : n, pos);
+}
+static ssize_t cut(int f, void *p, size_t n, off_t pos) {
+    if (attempt++ == 0) return pread(f, p, n > 5 ? 5 : n, pos);
+    return 0;
+}
+static ssize_t fail(int f, void *p, size_t n, off_t pos) {
+    (void)f; (void)p; (void)n; (void)pos;
+    errno = EIO;
+    return -1;
+}
+static ssize_t cancel_read(int f, void *p, size_t n, off_t pos) {
+    if (++attempt == 2) atomic_store(&cancelled, true);
+    return pread(f, p, n, pos);
+}
+
+static void raw_bytes(void) {
+    rn_io_request op = {.kind=RN_IO_BYTES, .file={&device,fd,35}, .bytes=output+GUARD, .size=122};
+    memset(output, PAD, 512);
+    reader.read_at = fragmented;
+    assert(!execute(&op, 1));
+    exact(GUARD, 35, 122, 512);
+    assert(stats.reads == 19 && stats.file_bytes == 122 && !stats.peak_stage && !stats.submits);
+    reader.read_at = pread;
+    memset(output, PAD, 512);
+    rn_io_request ops[] = {op, op};
+    ops[1].file.offset = BYTES - 121;
+    assert(execute(ops, 2) == ENODATA && stats.reads == 0);
+    filled(output, 512);
+    op.file.offset = BYTES - op.size;
+    assert(!execute(&op, 1));
+    exact(GUARD, BYTES - 122, 122, 512);
+    op.file.offset = INT64_MAX;
+    assert(execute(&op, 1) == EOVERFLOW);
+    op.file.offset = UINT64_MAX;
+    assert(execute(&op, 1) == EOVERFLOW);
+    op.file.offset = 0;
+    op.bytes = (void *)(UINTPTR_MAX - 10);
+    assert(execute(&op, 1) == EFAULT);
+    op.bytes = NULL;
+    assert(execute(&op, 1) == EFAULT);
+    op.size = 0;
+    assert(!execute(&op, 1) && !stats.reads);
+    op.file.device = &foreign;
+    assert(execute(&op, 1) == EBADF);
+    op.file.device = &device;
+    op.file.fd = -1;
+    assert(execute(&op, 1) == EBADF);
+    op = ops[0];
+    deny = op.bytes;
+    assert(execute(&op, 1) == EFAULT && !stats.reads);
+    deny = NULL;
+    reader.read_at = fail;
+    assert(execute(&op, 1) == EIO && !stats.file_bytes);
+    reader.read_at = pread;
+    assert(lseek(fd, 0, SEEK_CUR) == 77);
+}
+
+static rn_io_request buffer_op(rn_m2v_buffer *b, rn_io_storage storage, size_t n) {
+    return (rn_io_request){.kind=RN_IO_BUFFER, .file={&device,fd,5}, .offset=GUARD, .size=n,
+        .target={.device=&device, .storage=storage, .buffer=b, .length=b->length}};
+}
+
+static void buffers(void) {
+    rn_m2v_buffer b = {.device=&device, .data=output, .length=BYTES+2*GUARD};
+    const size_t size = 5*MiB+123;
+    for (int mode = RN_IO_SHARED; mode <= RN_IO_PRIVATE; ++mode) {
+        b.gpu_only = mode == RN_IO_PRIVATE;
+        b.modified_len = 0;
+        rn_io_request op = buffer_op(&b, mode, size);
+        memset(output, PAD, b.length);
+        assert(!execute(&op, 1));
+        exact(GUARD, 5, size, b.length);
+        assert(stats.file_bytes == size && stats.reads == 6);
+        if (b.gpu_only) {
+            assert(stats.peak_stage == 2*MiB && stats.allocations == 2 && !b.modified_len);
+            assert(stats.upload_bytes == size && stats.submits == 6);
+            assert(!execute(&op, 1) && !stats.allocations);
+        } else {
+            assert(!stats.peak_stage && !stats.allocations && !stats.submits && !stats.upload_bytes);
+            assert(b.modified == GUARD && b.modified_len == size);
+        }
+        memset(output, PAD, b.length);
+        op.offset = b.length - size + 1;
+        assert(execute(&op, 1) == ERANGE);
+        op.offset = SIZE_MAX;
+        assert(execute(&op, 1) == ERANGE);
+        op.offset = 0;
+        op.size = SIZE_MAX;
+        assert(execute(&op, 1) == ERANGE);
+        op.size = 32;
+        op.target.excluded = true;
+        assert(execute(&op, 1) == ENOTSUP);
+        op.target.excluded = false;
+        op.target.storage = 3;
+        assert(execute(&op, 1) == ENOTSUP);
+        op.target.storage = mode;
+        op.target.device = &foreign;
+        assert(execute(&op, 1) == EXDEV);
+        op.target.device = &device;
+        op.target.buffer = NULL;
+        assert(execute(&op, 1) != 0);
+        filled(output, b.length);
+    }
+    b.gpu_only = false;
+    rn_io_request op = buffer_op(&b, RN_IO_MANAGED, 33);
+    deny = output + GUARD;
+    assert(execute(&op, 1) == EFAULT);
+    deny = NULL;
+    attempt = 0;
+    reader.read_at = cut;
+    assert(execute(&op, 1) == ENODATA);
+    assert(b.modified_len == 5 && b.modified == GUARD);
+    exact(GUARD, 5, 5, b.length);
+    reader.read_at = pread;
+}
+
+static void faults(void) {
+    rn_m2v_buffer b = {.device=&device, .data=output, .length=BYTES, .gpu_only=true};
+    rn_io_request op = buffer_op(&b, RN_IO_PRIVATE, 3*MiB + 7);
+    for (int fault = IO_QUEUE; fault <= IO_WAIT; fault++) {
+        rn_io_upload_destroy(&upload);
+        io_released(&device);
+        rn_io_upload_init(&upload, &device, 0);
+        memset(output, PAD, BYTES);
+        device.fault = fault;
+        assert(execute(&op, 1) != 0);
+        filled(output, BYTES);
+        device.fault = IO_OK;
+        assert(!execute(&op, 1) && !upload.error[0]);
+        exact(GUARD, 5, op.size, BYTES);
+    }
+    attempt = 0;
+    reader.read_at = cancel_read;
+    memset(output, PAD, BYTES);
+    assert(execute(&op, 1) == ECANCELED);
+    assert(stats.waits == 1 && stats.reads == 2);
+    exact(GUARD, 5, MiB, BYTES);
+    assert(execute(&op, 1) == ECANCELED && !stats.reads);
+    atomic_store(&cancelled, false);
+    reader.read_at = pread;
+    rn_io_request small[2] = {op, op};
+    small[0].size = small[1].size = 11;
+    small[1].offset = GUARD + 11;
+    small[1].file.offset = 16;
+    memset(output, PAD, 128);
+    assert(!execute(small, 2) && stats.submits == 1);
+    exact(GUARD, 5, 22, 128);
+    rn_io_request fence[] = {small[0], {.kind=RN_IO_BARRIER}, small[1]};
+    assert(!execute(fence, 3) && stats.submits == 2);
+    rn_io_upload_destroy(&upload);
+    rn_io_upload_init(&upload, &device, 1);
+    assert(!execute(small, 2) && stats.submits == 2 && stats.peak_stage == MiB);
+}
+
+static void textures(void) {
+    // Check every byte of the selected subresource and its surrounding guards.
+    // The ABI double independently checks the level, face and slice.
+    rn_m2v_texture t = {.device=&device, .data=output+GUARD};
+    rn_io_request op = {.kind=RN_IO_TEXTURE, .file={&device,fd,17},
+        .target={.device=&device, .storage=RN_IO_PRIVATE, .texture=&t}};
+    uint8_t *oracle = malloc(BYTES);
+    assert(oracle);
+    for (unsigned i = 0; i < 280; ++i) {
+        size_t pixel = (size_t)1 << (i % 5);
+        unsigned level = i % 3;
+        rn_io_dimension dim = (rn_io_dimension)(i % 7);
+        bool line = dim == RN_IO_1D || dim == RN_IO_1D_ARRAY;
+        bool array = dim == RN_IO_1D_ARRAY || dim == RN_IO_2D_ARRAY || dim == RN_IO_CUBE_ARRAY;
+        bool cube = dim == RN_IO_CUBE || dim == RN_IO_CUBE_ARRAY;
+        bool volume = dim == RN_IO_3D;
+        // Multiplying by 2^level makes the requested subresource 32x24x6
+        // before applying the test's shape restrictions.
+        size_t width = 32, height = line ? 1 : cube ? 32 : 24, depth = volume ? 6 : 1;
+        rn_io_texture shape = {{width << level, line ? 1 : height << level, volume ? depth << level : 1},
+                               level+1, array ? 3 : 1, 1, pixel, dim};
+        unsigned slice = (unsigned)shape.arrays * (cube ? 6 : 1) - 1;
+        size_t ox = 1+i%3, oy = line ? 0 : 3, oz = volume ? 1 : 0;
+        size_t w = width-ox-i%9, h = line ? 1 : height-oy-i%4, d = volume ? 4 : 1;
+        size_t row = w*pixel;
+        size_t pitch = row + (i % 4 == 0 ? 0 : i % 4 == 1 ? pixel : i % 4 == 2 ? 1 : 127);
+        size_t image = (h-1)*pitch + row + 31;
+        size_t span = (d-1)*image + (h-1)*pitch + row;
+        size_t src = i % 2 ? BYTES - span : 17;
+        op.file.offset = src;
+        op.target.shape = shape;
+        op.target.storage = (rn_io_storage)(i % 3);
+        op.region = (rn_io_region){{ox,oy,oz}, {w,h,d}, slice,level,line ? 0 : pitch,volume ? image : 0};
+        t.slice = slice;
+        t.level = level;
+        t.texel = pixel;
+        t.pitch = pixel*width+3;
+        t.image_pitch = height*t.pitch+5;
+        t.depth = depth;
+        size_t total = t.image_pitch*depth+2*GUARD;
+        memset(output, PAD, total);
+        memset(oracle, PAD, total);
+        for (size_t z = 0; z < d; ++z)
+            for (size_t y = 0; y < h; ++y)
+                memcpy(oracle + GUARD + (oz+z)*t.image_pitch + (oy+y)*t.pitch + ox*pixel,
+                       file_data + src + z*image + y*pitch, row);
+        assert(!execute(&op, 1));
+        assert(op.layout.span == span && stats.upload_bytes == row*h*d);
+        assert(stats.file_bytes >= stats.upload_bytes && stats.file_bytes <= span);
+        assert(!memcmp(oracle, output, total));
+        op.file.offset = BYTES - span + 1;
+        assert(execute(&op, 1) == ENODATA && !stats.reads);
+        assert(!memcmp(oracle, output, total));
+    }
+    free(oracle);
+    // A multi-chunk upload with file padding that can be skipped by blit.
+    t = (rn_m2v_texture){&device, output+GUARD, 4096, 4096*768, 1, 4, 1, 1};
+    op.file.offset = 19;
+    op.target.shape = (rn_io_texture){{2048,1536,1},2,2,1,4,RN_IO_2D_ARRAY};
+    op.region = (rn_io_region){{4,4,0},{1000,760,1},1,1,4096,0};
+    memset(output, PAD, BYTES);
+    assert(!execute(&op, 1) && stats.reads == 3 && stats.submits == 3);
+    for (unsigned y = 0; y < 768; ++y) {
+        uint8_t *line = t.data + y*t.pitch;
+        if (y < 4 || y >= 764) { filled(line, t.pitch); continue; }
+        filled(line, 16);
+        assert(!memcmp(line+16, file_data+19+(y-4)*4096, 4000));
+        filled(line+4016, 80);
+    }
+    filled(output, GUARD);
+    filled(t.data+t.image_pitch, GUARD);
+
+#define REJECT_CHANGE(field, value) do { \
+        rn_io_request bad = op; bad.field = (value); \
+        assert(execute(&bad, 1) && !stats.reads && !stats.submits); \
+    } while (0)
+    REJECT_CHANGE(region.level, 2);
+    REJECT_CHANGE(region.level, UINT64_MAX);
+    REJECT_CHANGE(region.slice, 2);
+    REJECT_CHANGE(region.origin.x, 25);
+    REJECT_CHANGE(region.origin.y, UINT64_MAX);
+    REJECT_CHANGE(region.origin.z, 1);
+    REJECT_CHANGE(region.size.x, UINT64_MAX);
+    REJECT_CHANGE(region.size.y, 0);
+    REJECT_CHANGE(region.row_pitch, 3999);
+    REJECT_CHANGE(region.row_pitch, UINT64_MAX);
+    REJECT_CHANGE(region.image_pitch, 1);
+    REJECT_CHANGE(target.device, &foreign);
+    REJECT_CHANGE(target.excluded, true);
+    REJECT_CHANGE(target.storage, 3);
+    REJECT_CHANGE(target.texture, NULL);
+    REJECT_CHANGE(target.shape.samples, 2);
+    REJECT_CHANGE(target.shape.levels, 0);
+    REJECT_CHANGE(target.shape.levels, UINT64_MAX);
+    REJECT_CHANGE(target.shape.extent.x, UINT64_MAX);
+    REJECT_CHANGE(target.shape.extent.y, 0);
+    REJECT_CHANGE(target.shape.texel, 0);
+    REJECT_CHANGE(target.shape.texel, 3);
+    REJECT_CHANGE(target.shape.dimension, 99);
+    REJECT_CHANGE(target.shape.dimension, RN_IO_CUBE_ARRAY);
+    op.target.shape = (rn_io_texture){{64,64,8},2,1,1,4,RN_IO_3D};
+    op.region = (rn_io_region){{1,2,1},{10,8,3},0,1,48,384};
+    REJECT_CHANGE(region.image_pitch, 375);
+    REJECT_CHANGE(region.image_pitch, UINT64_MAX);
+    REJECT_CHANGE(region.origin.z, 2);
+    REJECT_CHANGE(region.slice, 1);
+    REJECT_CHANGE(target.shape.arrays, 2);
+    op.target.shape = (rn_io_texture){{64,64,1},1,2,1,4,RN_IO_CUBE_ARRAY};
+    op.region = (rn_io_region){{1,2,0},{10,8,1},11,0,48,0};
+    REJECT_CHANGE(region.slice, 12);
+    REJECT_CHANGE(target.shape.arrays, UINT32_MAX);
+#undef REJECT_CHANGE
+}
+
+int main(void) {
+    fixture();
+    raw_bytes();
+    buffers();
+    faults();
+    textures();
+    rn_io_upload_destroy(&upload);
+    io_released(&device);
+    assert(!close(fd));
+    free(output);
+    free(file_data);
+    puts("I/O file, bytes, shared/managed/private buffers, 280 texture layouts, batching, cancellation and retirement passed");
+    return 0;
+}
