@@ -296,18 +296,40 @@ static void loads(id<MTLDevice> dev, NSURL *url) {
     ready.device = (id)[RNIOTestDevice new];
     c = [q commandBuffer]; [c signalEvent:ready value:99]; finish(c, MTLIOStatusError);
     CHECK(ready.signaledValue == 78);
+    uint8_t original[sizeof(shared)];
+    memcpy(original,shared,sizeof(shared));
+    c = [q commandBuffer];
+    [c loadBuffer:(id)host offset:0 size:4 sourceHandle:f sourceHandleOffset:0];
+    [c copyStatusToBuffer:(id)host offset:8];
+    finish(c, MTLIOStatusError);
+    NSError *cause = c.error.userInfo[NSUnderlyingErrorKey];
+    CHECK(cause.code == ENOTSUP && !memcmp(shared,original,sizeof(shared)));
+    BOOL late = NO;
+    @try { [c addBarrier]; }
+    @catch (NSException *e) { late = [e.name isEqual:NSInvalidArgumentException]; }
+    CHECK(late && c.status == MTLIOStatusError && c.error.userInfo[NSUnderlyingErrorKey] == cause);
+
     t.pixelFormat = MTLPixelFormatBC1_RGBA;
     c = [q commandBuffer]; textureLoad(c,t,f); finish(c, MTLIOStatusError);
     t.pixelFormat = MTLPixelFormatRGBA8Unorm; t.framebufferOnly = YES;
     c = [q commandBuffer]; textureLoad(c,t,f); finish(c, MTLIOStatusError);
-    host.storageMode = MTLStorageModeMemoryless;
-    c = [q commandBuffer];
-    [c loadBuffer:(id)host offset:0 size:4 sourceHandle:f sourceHandleOffset:0];
-    finish(c, MTLIOStatusError);
-    host.device = [RNIOTestDevice new]; host.storageMode = MTLStorageModeShared;
-    c = [q commandBuffer];
-    [c loadBuffer:(id)host offset:0 size:4 sourceHandle:f sourceHandleOffset:0];
-    finish(c, MTLIOStatusError);
+    t.framebufferOnly = NO; t.buffer = host;
+    c = [q commandBuffer]; textureLoad(c,t,f); finish(c, MTLIOStatusError);
+    t.buffer = nil; t.protectionOptions = 1;
+    c = [q commandBuffer]; textureLoad(c,t,f); finish(c, MTLIOStatusError);
+    CHECK(!memcmp(pixels,expected,sizeof(expected)));
+    for (int invalid=0; invalid<5; ++invalid) {
+        host.storageMode = invalid == 0 ? MTLStorageModeMemoryless : MTLStorageModeShared;
+        host.protectionOptions = invalid == 1;
+        host.heap = invalid == 2 ? [NSObject new] : nil;
+        [(id<MTLResource>)host setPurgeableState:invalid == 3 ? MTLPurgeableStateVolatile :
+                                                             MTLPurgeableStateNonVolatile];
+        if (invalid == 4) host.device = [RNIOTestDevice new];
+        c = [q commandBuffer];
+        [c loadBuffer:(id)host offset:0 size:4 sourceHandle:f sourceHandleOffset:0];
+        finish(c, MTLIOStatusError);
+        CHECK(!memcmp(shared,original,sizeof(shared)));
+    }
 }
 
 static void failures(id<MTLDevice> dev, NSURL *url) {
