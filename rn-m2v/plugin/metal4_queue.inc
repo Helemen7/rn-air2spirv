@@ -67,6 +67,11 @@ static bool rn4_lower(void *context, const rn4_op *op) {
                 [enc setBuffer:object offset:op->bind.offset attributeStride:op->bind.stride atIndex:op->index];
             else [enc setBuffer:object offset:op->bind.offset atIndex:op->index];
             break;
+        case RN4_BUFFER_OFFSET:
+            if (op->bind.stride)
+                [enc setBufferOffset:op->bind.offset attributeStride:op->bind.stride atIndex:op->index];
+            else [enc setBufferOffset:op->bind.offset atIndex:op->index];
+            break;
         case RN4_BIND_TEXTURE:
             if (object && !rn4_live(object, device, RN4_TEXTURE)) return false;
             [enc setTexture:object atIndex:op->index];

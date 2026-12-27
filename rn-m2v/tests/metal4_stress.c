@@ -64,6 +64,12 @@ static bool verify(void *context, const rn4_op *op) {
         case RN4_BEGIN: t->actual = (model){0}; return true;
         case RN4_PIPELINE: case RN4_END: return true;
         case RN4_BIND_BUFFER: break;
+        case RN4_BUFFER_OFFSET:
+            CHECK(bit < RN4_BUFFERS && !op->object && t->actual.slot[bit].object);
+            CHECK(t->actual.slot[bit].object == op->bind.object);
+            t->actual.slot[bit].offset = op->bind.offset;
+            t->actual.slot[bit].stride = op->bind.stride;
+            return true;
         case RN4_BIND_TEXTURE: bit += 31; break;
         case RN4_BIND_SAMPLER: bit += 31 + 128; break;
         case RN4_GROUPS: case RN4_THREADS:

@@ -129,6 +129,72 @@ static void measure(enum mode mode, const char *name) {
            name, m.allocations, m.binds, m.claims/ROUNDS, m.peak,
            samples[ROUNDS/2-1], samples[ROUNDS*95/100-1], samples[ROUNDS*99/100-1]);
 }
+enum { STREAM_STEPS = 4096 };
+typedef struct {
+    unsigned full, moves, dispatches;
+    void *buffer;
+    uint64_t offset;
+} stream;
+
+static bool check_stream(void *ctx, const rn4_op *op) {
+    stream *s = ctx;
+    switch (op->code) {
+        case RN4_BEGIN: s->buffer = NULL; break;
+        case RN4_BIND_BUFFER:
+            s->buffer = op->object;
+            s->offset = op->bind.offset;
+            s->full++;
+            break;
+        case RN4_BUFFER_OFFSET:
+            REQUIRE(!op->object && s->buffer && op->bind.object == s->buffer);
+            s->offset = op->bind.offset;
+            s->moves++;
+            break;
+        case RN4_THREADS:
+            REQUIRE(s->buffer == owners && s->offset == 4 * s->dispatches);
+            s->dispatches++;
+            break;
+        case RN4_PIPELINE: case RN4_END: break;
+        default: return false;
+    }
+    return true;
+}
+
+// One rolling buffer. Change the offset on every dispatch, then drop the
+// table before replay and measure the remaining command-owned references.
+static void streaming(bool explicit) {
+    rn4_arena a;
+    rn4_record record = {0}, *r = &record;
+    rn4_table table;
+    rn4_encoder e = {0};
+    rn4_resource input = {owners, &device, RN4_BUFFER, 0x1000, 4 * STREAM_STEPS};
+    REQUIRE(!rn4_arena_init(&a, &device, refs, RN4_DEFAULT_LIMIT));
+    REQUIRE(!rn4_table_init(&table, &device, refs, 2, 1, 0, 0, false));
+    REQUIRE(!rn4_begin(r, &a, &device) && !rn4_compute_begin(&e, r));
+    REQUIRE(!rn4_pipeline(&e, &device, owners+5, 32));
+    for (unsigned i = 0; i < STREAM_STEPS; i++) {
+        uint64_t offset = 4 * i;
+        if (explicit) {
+            REQUIRE(rn4_append(r, (rn4_op){ .code = RN4_BIND_BUFFER, .object = owners, .bind.offset = offset }));
+        } else {
+            REQUIRE(!rn4_set(&table, RN4_BUFFER, 0, input.base + offset, false, 0, &input));
+        }
+        REQUIRE(!rn4_dispatch(&e, explicit ? NULL : &table, true, one, one));
+    }
+    REQUIRE(!rn4_compute_end(&e) && !rn4_seal(r));
+    rn4_table_destroy(&table);
+    REQUIRE(!rn4_claim(&r, 1, &device));
+    stream s = {0};
+    REQUIRE(!rn4_replay(r, check_stream, &s));
+    REQUIRE(s.dispatches == STREAM_STEPS && s.full + s.moves == STREAM_STEPS);
+    REQUIRE(s.full == (explicit ? STREAM_STEPS : 1) && owners[0] - 1 == (int)s.full);
+    printf("stream %-8s dispatch=%u full=%u offset=%u commandBufferRefs=%d\n",
+           explicit ? "explicit" : "table", s.dispatches, s.full, s.moves, owners[0] - 1);
+    REQUIRE(!rn4_finish(r, true));
+    REQUIRE(owners[0] == 1 && owners[5] == 1);
+    REQUIRE(!rn4_arena_destroy(&a));
+}
+
 int main(void) {
     printf("CPU model only: %d measured batches x %d records x %d dispatches, %d warmup batches\n",
            ROUNDS, BATCH, DRAWS, WARM);
@@ -136,5 +202,6 @@ int main(void) {
     measure(EXPLICIT, "explicit");
     measure(BATCHED, "batch");
     measure(CACHED, "batch+diff");
+    streaming(true); streaming(false);
     return 0;
 }

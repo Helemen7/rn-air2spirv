@@ -97,6 +97,14 @@ static char token;
     [_command.trace.ops addObject:@(stride)];
     [self setBuffer:buffer offset:offset atIndex:i];
 }
+- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)i {
+    [_command.trace.ops addObject:@"offset"];
+    [_command.trace.ops addObject:@(offset)];
+}
+- (void)setBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
+    [_command.trace.ops addObject:@(stride)];
+    [self setBufferOffset:offset atIndex:i];
+}
 - (void)setTexture:(id)texture atIndex:(NSUInteger)i {
     [_command.trace.ops addObject:texture ? @"texture" : @"clear-texture"];
 }
@@ -365,7 +373,7 @@ static void runHost(void) {
     INVALID([q commit:batch count:2]);
     INVALID([a reset]);
     NSArray *expected = @[@"begin", @"pso", @16, @4, @"texture", @"sampler", @"groups",
-        @"barrier", @8, @"clear-texture", @"clear-sampler", @"threads", @"end",
+        @"barrier", @"offset", @8, @"clear-texture", @"clear-sampler", @"threads", @"end",
         @"begin", @"pso", @8, @"threads", @"end"];
     CHECK([trace.ops isEqual:expected]);
 

@@ -9,7 +9,7 @@
 #include <stdatomic.h>
 
 typedef enum {
-    RN4_BEGIN, RN4_PIPELINE, RN4_BIND_BUFFER, RN4_BIND_TEXTURE, RN4_BIND_SAMPLER,
+    RN4_BEGIN, RN4_PIPELINE, RN4_BIND_BUFFER, RN4_BUFFER_OFFSET, RN4_BIND_TEXTURE, RN4_BIND_SAMPLER,
     RN4_GROUPS, RN4_THREADS, RN4_INDIRECT, RN4_MEMORY, RN4_IMAGEBLOCK, RN4_BARRIER,
     RN4_UPDATE_FENCE, RN4_WAIT_FENCE, RN4_BLIT_BEGIN, RN4_COPY, RN4_FILL, RN4_END
 } rn4_opcode;
@@ -21,7 +21,7 @@ typedef struct rn4_op {
     union { uint32_t index, length; };
     void *object;
     union {
-        struct { uint64_t offset, stride; } bind;
+        rn4_binding bind; // non-owning shadow. Only op.object owns a binding.
         struct { uint32_t grid[3], group[3]; } direct;
         struct { uint64_t offset; uint32_t group[3]; } indirect;
         struct { void *dest; uint64_t from, to; } copy;
@@ -337,11 +337,15 @@ static inline rn4_result rn4_snapshot(rn4_encoder *e, const rn4_table *t) {
             rn4_binding b = {0};
             if ((active >> pos) & 1) b = t->slots[kind][i];
             const rn4_op *old = e->bound[bit];
-            if (!old || b.object != old->object || b.offset != old->bind.offset ||
+            if (!old || b.object != old->bind.object || b.offset != old->bind.offset ||
                 b.stride != old->bind.stride) {
-                rn4_op op = { .code = kind == RN4_BUFFER ? RN4_BIND_BUFFER :
+                // The last full binding already retains this buffer through
+                // retirement. An offset-only op never crosses an encoder reset,
+                // unbind, resource change or return from a native blit pass.
+                bool move = kind == RN4_BUFFER && b.object && old && b.object == old->bind.object;
+                rn4_op op = { .code = move ? RN4_BUFFER_OFFSET : kind == RN4_BUFFER ? RN4_BIND_BUFFER :
                                       kind == RN4_TEXTURE ? RN4_BIND_TEXTURE : RN4_BIND_SAMPLER,
-                              .object = b.object, .index = i, .bind = { b.offset, b.stride } };
+                              .object = move ? NULL : b.object, .index = i, .bind = b };
                 const rn4_op *saved = rn4_append(e->record, op);
                 if (!saved) return e->record->error;
                 e->bound[bit] = b.object ? saved : NULL;

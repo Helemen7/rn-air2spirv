@@ -183,7 +183,7 @@ static void snapshots(void) {
     sink out = {0};
     OK(rn4_replay(&r, emit, &out));
     const rn4_opcode expected[] = { RN4_BEGIN, RN4_PIPELINE, RN4_BIND_BUFFER, RN4_BIND_TEXTURE,
-        RN4_BIND_SAMPLER, RN4_GROUPS, RN4_THREADS, RN4_BIND_BUFFER, RN4_THREADS, RN4_BIND_TEXTURE,
+        RN4_BIND_SAMPLER, RN4_GROUPS, RN4_THREADS, RN4_BUFFER_OFFSET, RN4_THREADS, RN4_BIND_TEXTURE,
         RN4_BIND_SAMPLER, RN4_THREADS, RN4_INDIRECT, RN4_BIND_BUFFER, RN4_GROUPS, RN4_BIND_BUFFER,
         RN4_THREADS, RN4_MEMORY, RN4_UPDATE_FENCE, RN4_END, RN4_BEGIN, RN4_WAIT_FENCE,
         RN4_UPDATE_FENCE, RN4_BARRIER, RN4_END };
@@ -192,6 +192,7 @@ static void snapshots(void) {
     CHECK(out.ops[2].object == &buf && out.ops[2].bind.offset == 4 && out.ops[2].bind.stride == 16);
     CHECK(out.ops[3].index == 127 && out.ops[4].index == 15);
     CHECK(out.ops[6].direct.grid[0] == 17 && out.ops[6].direct.group[0] == 4);
+    CHECK(!out.ops[7].object && out.ops[7].bind.object == &buf && out.ops[7].bind.offset == 4);
     CHECK(!out.ops[7].bind.stride && !out.ops[9].object && !out.ops[10].object);
     CHECK(out.ops[12].indirect.offset == 52 && out.ops[13].object == &next && !out.ops[15].object);
     OK(rn4_finish(&r, true));
