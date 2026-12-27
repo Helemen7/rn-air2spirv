@@ -17,7 +17,7 @@ impl Root {
     }
 }
 
-impl SharedHostImport {
+impl SurfaceBinding {
     pub(super) fn image(
         &self,
         device: &DeviceHandle,
@@ -36,9 +36,10 @@ impl SharedHostImport {
         }
         let (lease, index) =
             resources::reserve_texture_lease(device, desc.pixel_format, desc.usage)?;
-        let mut linear = self.mirror.is_some()
+        let mut linear = self.owner.chroma.is_none()
+            && self.mirror.is_some()
             && cached.is_none()
-            && damage::layout(desc, offset, pitch, self._block.len)
+            && damage::layout(desc, offset, pitch, self.buffer.length())
             && matches!(
                 self.buffer.texture_copy_cause(desc, offset, pitch),
                 Ok(None)

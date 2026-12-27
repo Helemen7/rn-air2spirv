@@ -26,6 +26,7 @@ fn clang_and_rust_agree_on_c_records() {
     check!(rn_m2v_stencil_desc, RnStencilDesc);
     check!(rn_m2v_depth_stencil_desc, RnDepthStencilDesc);
     check!(rn_m2v_texture_desc, RnTextureDesc);
+    check!(rn_m2v_x420_layout, X420Layout);
     check!(rn_m2v_sampler_desc, RnSamplerDesc);
     check!(rn_m2v_render_color_pass, RnRenderColorPass);
     check!(rn_m2v_render_depth_pass, RnRenderDepthPass);

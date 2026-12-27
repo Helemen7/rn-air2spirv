@@ -15,6 +15,7 @@
 
 #include "surface_pacing.h"
 #include "surface_output_test.h"
+#include "x420_test.h"
 
 static int fail(NSString *msg) {
     fprintf(stderr, "%s\n", msg.UTF8String);
@@ -30,7 +31,7 @@ static id load_library(id device, NSString *path, NSError **error) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc < 2) return fail(@"usage: rn_m2v_ws_compositor BUNDLE [--p0|--pacing|--handoff|--draw|--pressure|--overflow]");
+        if (argc < 2) return fail(@"usage: rn_m2v_ws_compositor BUNDLE [--x420|--p0|--pacing|--handoff|--draw|--pressure|--overflow]");
         setenv("RN_METAL_REQUEST", "1", 1);
         NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
         NSError *error = nil;
@@ -51,6 +52,15 @@ int main(int argc, char **argv) {
         id device = ((id (*)(id, SEL, unsigned))objc_msgSend)(raw, sel_registerName("initWithAcceleratorPort:"), service);
         if (service) IOObjectRelease(service);
         if (!device) return fail(@"initWithAcceleratorPort failed");
+
+        if (argc == 3 && !strcmp(argv[2], "--x420")) {
+            IOSurfaceRef s = rn_x420_fixture();
+            BOOL ok = s && checkX420(device, s);
+            if (s) CFRelease(s);
+            if (!ok) return fail(@"x420 plane mirror, refresh or publication failed");
+            puts("x420 two-plane reads, late edit and isolated luma write passed");
+            return 0;
+        }
 
         id core = load_library(device, @"/System/Library/Frameworks/CoreDisplay.framework/Versions/A/Resources/default.metallib", &error);
         if (!core) return fail(error.localizedDescription ?: @"CoreDisplay metallib refused");

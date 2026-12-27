@@ -35,35 +35,51 @@ pub(crate) struct HostImportKey {
     pub(crate) len: u64,
 }
 
+// One imported mapping and retain per IOSurface, including two-plane sources.
+// A binding holds the parent alive even if it is evicted from the recent cache.
 pub(crate) struct SharedHostImport {
-    root: Mutex<Option<surface_root::Root>>,
-    aliased: std::sync::atomic::AtomicBool,
-    pub(crate) buffer: Buffer,
+    first: ImportedPlane,
+    chroma: Option<Box<ImportedPlane>>,
     _block: Block,
-    mirror: Option<surfaces::Mirror>,
     surface_ctx: usize,
     sole_owner: Option<extern "C" fn(*mut c_void) -> i32>,
 }
 
-impl SharedHostImport {
-    fn new(
-        buffer: Buffer,
-        block: Block,
-        mirror: Option<surfaces::Mirror>,
-        surface_ctx: usize,
-        sole_owner: Option<extern "C" fn(*mut c_void) -> i32>,
-    ) -> Self {
-        Self {
-            root: Mutex::new(None),
-            aliased: std::sync::atomic::AtomicBool::new(false),
-            buffer,
-            _block: block,
-            mirror,
-            surface_ctx,
-            sole_owner,
+struct ImportedPlane {
+    root: Mutex<Option<surface_root::Root>>,
+    aliased: std::sync::atomic::AtomicBool,
+    buffer: Buffer,
+    start: u64,
+    mirror: Option<surfaces::Mirror>,
+}
+
+#[derive(Clone)]
+struct SurfaceBinding {
+    owner: Arc<SharedHostImport>,
+    chroma: bool,
+}
+
+impl std::ops::Deref for SurfaceBinding {
+    type Target = ImportedPlane;
+    fn deref(&self) -> &ImportedPlane {
+        if self.chroma {
+            self.owner
+                .chroma
+                .as_deref()
+                .expect("validated chroma binding")
+        } else {
+            &self.owner.first
         }
     }
+}
 
+impl SurfaceBinding {
+    fn same(&self, other: &Self) -> bool {
+        self.chroma == other.chroma && Arc::ptr_eq(&self.owner, &other.owner)
+    }
+}
+
+impl SharedHostImport {
     pub(crate) fn is_sole_owner(&self) -> bool {
         self.sole_owner
             .is_some_and(|f| f(self.surface_ctx as *mut c_void) != 0)
@@ -132,7 +148,7 @@ pub struct TextureHandle {
     texture: Texture,
     info: metal2vulkan_runtime::PixelFormatInfo,
     usage: TextureUsage,
-    shared_host: Option<Arc<SharedHostImport>>,
+    shared_host: Option<SurfaceBinding>,
     _buffer: Option<Buffer>,
     _block: Option<Block>,
     lease: Option<Lease>,
@@ -476,6 +492,8 @@ pub use pacing::*;
 mod damage;
 mod handoff;
 mod surface_root;
+mod x420;
+pub use x420::X420Layout;
 mod surfaces;
 pub use surfaces::*;
 

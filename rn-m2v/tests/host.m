@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <sys/mman.h>
+#import "x420_fixture.h"
 
 #define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "failed: %s\n", #condition); return 1; } } while (0)
 
@@ -123,7 +124,19 @@ int main(int argc, char **argv) {
         _Alignas(16) uint8_t dummy[64] = {0};
         CHECK((uintptr_t)(dummy+1)%vm_page_size != 0);
         CHECK(alignFn(dummy+1, sizeof(dummy)-1) == sizeof(dummy)-1);
+        rn_m2v_x420_layout planes = {0};
+        CHECK(!rn_x420_layout(menuSurface, menuBase, &planes));
         CFRelease(menuSurface);
+
+        IOSurfaceRef padded = rn_x420_fixture();
+        CHECK(padded && IOSurfaceLock(padded, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
+        void *base = IOSurfaceGetBaseAddress(padded);
+        CHECK(rn_x420_layout(padded, base, &planes));
+        CHECK(planes.width == 5632 && planes.height == 3524);
+        CHECK(planes.offsets[0] == 822720 && planes.offsets[1] == 42919040);
+        CHECK(planes.pitches[0] == 11584 && planes.pitches[1] == 11584);
+        CHECK(IOSurfaceUnlock(padded, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
+        CFRelease(padded);
 
         // Verify rn_host_range_writable accurately detects read-only shared
         // memory mappings (CoreAnimation r--/r-- SM=SHM) vs writable pages.

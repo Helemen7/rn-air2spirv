@@ -53,7 +53,7 @@ cp -R shaders "$work/"
 cp "$CARGO_TARGET_DIR/release/rn_m2v_floor" "$work/"
 for name in RedNaviM2VDriver RedNaviMTLDriver; do
     opts=()
-    if [[ $name == RedNaviMTLDriver ]]; then opts=(-DRN_M2V_DESKTOP); fi
+    if [[ $name == RedNaviMTLDriver ]]; then opts=(-DRN_M2V_DESKTOP -framework Security); fi
     bundle="$work/$name.bundle"
     mac="$bundle/Contents/MacOS"
     vk="$bundle/Contents/Resources/vk"

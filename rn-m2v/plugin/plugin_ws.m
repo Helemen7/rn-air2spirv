@@ -1,4 +1,4 @@
-// Only the desktop build accepts the system compositor and optional video client.
+// Desktop clients are selected before class registration and device creation.
 // Device methods are the typed implementations of RedNaviM2VDevice, not a second
 // Metal frontend. Their only access to device state is through -rnHandle.
 #import <Foundation/Foundation.h>
@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <os/log.h>
 #ifdef RN_M2V_DESKTOP
+#include "game_client.h"
 #import <IOKit/IOKitLib.h>
 #include <mach-o/dyld.h>
 #include <sys/stat.h>
@@ -176,22 +177,66 @@ static void scheduleVideoRegistration(void) {
 }
 #endif
 
+#ifdef RN_M2V_DESKTOP
+static BOOL nativePlayer(void) {
+    static dispatch_once_t once;
+    static BOOL signedPlayer;
+    dispatch_once(&once, ^{
+        char path[PATH_MAX];
+        uint32_t size = sizeof path;
+        if (!_NSGetExecutablePath(path, &size) && rn_player_path(path, geteuid()))
+            signedPlayer = rn_signed_player();
+    });
+    if (!signedPlayer || !geteuid()) return NO;
+    struct stat st;
+    if (!lstat("/Users/Shared/rednavi-off", &st) || errno != ENOENT) return NO;
+    return !excluded(@"/Users/Shared/rednavi-deny", @"RobloxPlayer") &&
+           !excluded(@"/Users/Shared/rednavi-on", @"!RobloxPlayer");
+}
+
+// Preferences are per user and read once, outside the render loop. A
+// preference never authorizes a process to open the device.
+unsigned rn_player_options(void) {
+    static dispatch_once_t once;
+    static unsigned options;
+    dispatch_once(&once, ^{
+        if (!nativePlayer()) return;
+#ifdef RN_M2V_FX314
+        if (RNM2VFXClient()) return;
+#endif
+        const char *hud = getenv("MTL_HUD_ENABLED");
+        if (hud && *hud && strcmp(hud, "0")) return;
+        CFStringRef panel = CFSTR("org.rednavi.RedNaviPanel");
+        if (CFPreferencesGetAppBooleanValue(CFSTR("RobloxImmediatePresent"), panel, NULL))
+            options |= RNPlayerImmediate;
+        if (CFPreferencesGetAppBooleanValue(CFSTR("RobloxPacingLog"), panel, NULL))
+            options |= RNPlayerMeasure;
+    });
+    return options;
+}
+
+static BOOL desktopClient(void) {
+    if (systemCompositor()) {
+        return !excluded(@"/Users/Shared/rednavi-deny", @"WindowServer") &&
+               !excluded(@"/Users/Shared/rednavi-on", @"!WindowServer");
+    }
+    if (nativePlayer()) return YES;
+#ifdef RN_M2V_FX314
+    if (RNM2VFXClient()) return YES;
+#endif
+#ifdef RN_M2V_VCN
+    return chromeVideoClient();
+#else
+    return NO;
+#endif
+}
+#endif
+
 int rn_device_admitted(unsigned port) {
 #ifdef RN_M2V_DESKTOP
     if (!port || !IOObjectConformsTo(port, "RedNaviAccel2")) return NO;
-    if (systemCompositor()) {
-        if (excluded(@"/Users/Shared/rednavi-deny", @"WindowServer") ||
-            excluded(@"/Users/Shared/rednavi-on", @"!WindowServer")) return NO;
-#ifdef RN_M2V_FX314
-    } else if (RNM2VFXClient()) {
-        // The service check above and gate below still apply.
-#endif
-    } else {
-#ifdef RN_M2V_VCN
-        if (!chromeVideoClient()) return NO;
-#else
-        return NO;
-#endif
+    @autoreleasepool {
+        if (!desktopClient()) return NO;
     }
     id gate = CFBridgingRelease(IORegistryEntryCreateCFProperty(port, CFSTR("RedNaviMetalGate"), NULL, 0));
     return [gate isKindOfClass:NSNumber.class] && [gate unsignedIntValue] == 2;
@@ -296,21 +341,8 @@ static rn_m2v_device *handle(id obj, SEL sel) {
 
 __attribute__((constructor)) static void register_device(void) {
 #ifdef RN_M2V_DESKTOP
-    if (systemCompositor()) {
-        @autoreleasepool {
-            if (excluded(@"/Users/Shared/rednavi-deny", @"WindowServer") ||
-                excluded(@"/Users/Shared/rednavi-on", @"!WindowServer")) return;
-        }
-#ifdef RN_M2V_FX314
-    } else if (RNM2VFXClient()) {
-        // FX routes are installed only after the Vulkan device is ready.
-#endif
-    } else {
-#ifdef RN_M2V_VCN
-        if (!chromeVideoClient()) return;
-#else
-        return;
-#endif
+    @autoreleasepool {
+        if (!desktopClient()) return;
     }
 #else
     if (!rn_probe_admitted()) return;

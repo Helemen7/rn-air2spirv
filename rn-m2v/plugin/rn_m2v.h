@@ -279,6 +279,11 @@ extern int rn_m2v_buffer_new_with_storage(rn_m2v_device *, uint64_t, uint32_t, r
 extern int rn_m2v_texture_import_surface(rn_m2v_device *, uint32_t, void *, uint64_t, const rn_m2v_texture_desc *, uint64_t, uint64_t, void *, rn_release, rn_sole_owner, rn_m2v_texture **, char *, size_t);
 typedef uint32_t (*rn_read_seed)(void *);
 extern int rn_m2v_texture_import_seeded_surface(rn_m2v_device *, uint32_t, void *, uint64_t, const rn_m2v_texture_desc *, uint64_t, uint64_t, void *, rn_release, rn_sole_owner, rn_read_seed, rn_m2v_texture **, char *, size_t);
+typedef struct {
+    uint64_t offsets[2], pitches[2];
+    uint32_t width, height;
+} rn_m2v_x420_layout;
+extern int rn_m2v_texture_import_planes(rn_m2v_device *, uint32_t, void *, uint64_t, const rn_m2v_texture_desc *, uint64_t, uint64_t, const rn_m2v_x420_layout *, void *, rn_release, rn_sole_owner, rn_read_seed, rn_m2v_texture **, char *, size_t);
 extern void rn_m2v_command_surface_published(const rn_m2v_command *, uint32_t, uint32_t, uint32_t);
 
 // Extended entry points use explicit descriptors so old probe clients keep their ABI.

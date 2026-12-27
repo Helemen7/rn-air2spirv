@@ -9,7 +9,7 @@ pub type ReadSeed = extern "C" fn(*mut c_void) -> u32;
 pub(super) const DEFAULT_LIMIT: u64 = 256 << 20;
 // Keep the normal client budget unchanged. A compositor can hold the
 // surfaces of several windows while preparing a second set for display.
-const COMPOSITOR_LIMIT: u64 = 512 << 20;
+pub(super) const COMPOSITOR_LIMIT: u64 = 512 << 20;
 const UNKNOWN: u64 = u64::MAX;
 static RESERVED: AtomicU64 = AtomicU64::new(0);
 static PEAK: AtomicU64 = AtomicU64::new(0);
@@ -67,23 +67,22 @@ pub(super) struct Mirror {
 impl Mirror {
     pub(super) fn make(
         device: &Device,
-        key: HostImportKey,
+        id: u32,
+        span: std::ops::Range<u64>,
         host: &Block,
         read: Option<ReadSeed>,
         limit: u64,
     ) -> Option<(Buffer, Self)> {
         let read = read?;
-        if key.surface_id == 0
-            || !(256 << 10..=32 << 20).contains(&key.len)
-            || device.has_unified_memory()
-        {
+        let len = span.end.checked_sub(span.start)?;
+        if id == 0 || len == 0 || span.end > host.len || device.has_unified_memory() {
             return None;
         }
-        if RESERVED.load(Ordering::Relaxed).saturating_add(key.len) > limit {
+        if RESERVED.load(Ordering::Relaxed).saturating_add(len) > limit {
             LIMIT_MISSES.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let private = device.take_block(MemoryClass::Private, key.len).ok()?;
+        let private = device.take_block(MemoryClass::Private, len).ok()?;
         if !private.device_local {
             return None;
         }
@@ -93,16 +92,16 @@ impl Mirror {
             return None;
         };
         let buffer = device
-            .new_managed_buffer((host.id, 0), Some((private.id, 0)), key.len, key.len)
+            .new_managed_buffer((host.id, span.start), Some((private.id, 0)), len, len)
             .ok()?;
         Some((
             buffer,
             Self {
                 _block: private,
-                host: device.new_buffer(host.id, 0, key.len, None).ok()?,
+                host: device.new_buffer(host.id, span.start, len, None).ok()?,
                 history: Mutex::new(handoff::History::default()),
                 _reservation: reservation,
-                id: key.surface_id,
+                id,
                 read,
                 seen: AtomicU64::new(UNKNOWN),
                 compositor: limit == COMPOSITOR_LIMIT,
@@ -110,22 +109,33 @@ impl Mirror {
         ))
     }
 
-    fn prepare(&self, import: &SharedHostImport, seed: u32) -> Result<bool, String> {
+    fn prepare(&self, import: &SurfaceBinding, seed: u32) -> Result<bool, String> {
         // Check here, after encoding. A retained texture may live across many
         // writes from another process, including partial updates.
-        let seed = u64::from(seed);
-        if seed == 0 || self.seen.load(Ordering::Acquire) != seed {
+        refresh_seed(&self.seen, seed, || {
             import
                 .buffer
-                .did_modify_range(0, import._block.len)
-                .map_err(|e| format!("refresh IOSurface: {e}"))?;
-            self.seen.store(seed, Ordering::Release);
-        }
-        Ok(seed == 0)
+                .did_modify_range(0, import.buffer.length())
+                .map_err(|e| format!("refresh IOSurface: {e}"))
+        })
     }
 }
 
-impl SharedHostImport {
+fn refresh_seed(
+    seen: &AtomicU64,
+    seed: u32,
+    upload: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let seed = u64::from(seed);
+    if seed != 0 && seen.load(Ordering::Acquire) == seed {
+        return Ok(false);
+    }
+    upload()?;
+    seen.store(seed, Ordering::Release);
+    Ok(true)
+}
+
+impl SurfaceBinding {
     // CPU replacement is outside the draw stream. Never re-use the old damage
     // baseline, even if the caller has not yet published an unlock seed.
     pub(super) fn invalidate_export(&self) {
@@ -159,7 +169,7 @@ impl Use {
 }
 
 struct Access {
-    import: Arc<SharedHostImport>,
+    import: SurfaceBinding,
     usage: Use,
     descriptor: TextureUsage,
     zero_seed: bool,
@@ -171,13 +181,15 @@ struct Access {
 pub(super) struct Surfaces {
     list: Vec<Access>,
     damage: damage::Damage,
-    target: Option<(Arc<SharedHostImport>, Texture, u64)>,
+    target: Option<(SurfaceBinding, Texture, u64)>,
     complex: bool,
     clear: bool,
     queue: u64,
     flight: Option<Arc<handoff::Flight>>,
     local: bool,
     chained: u64,
+    x420_reused: u64,
+    x420_refreshed: u64,
     render_may_write: Option<bool>,
 }
 
@@ -209,26 +221,17 @@ impl Surfaces {
         let Some(import) = &texture.shared_host else {
             return;
         };
-        if usage != Use::Write
-            && self
-                .target
-                .as_ref()
-                .is_some_and(|(s, _, _)| Arc::ptr_eq(s, import))
-        {
+        if usage != Use::Write && self.target.as_ref().is_some_and(|(s, _, _)| s.same(import)) {
             self.reject();
         }
         if import.mirror.is_none() {
             return;
         }
-        if let Some(prev) = self
-            .list
-            .iter_mut()
-            .find(|a| Arc::ptr_eq(&a.import, import))
-        {
+        if let Some(prev) = self.list.iter_mut().find(|a| a.import.same(import)) {
             prev.usage = prev.usage.max(usage);
         } else {
             self.list.push(Access {
-                import: Arc::clone(import),
+                import: import.clone(),
                 descriptor: texture.usage,
                 zero_seed: false,
                 patch: None,
@@ -238,9 +241,11 @@ impl Surfaces {
         }
     }
 
-    // Count a mirrored IOSurface once per command, under its first binding.
+    // Count each mirrored plane once per command, under its first binding.
     pub(super) fn count(&self, totals: &mut pacing::SurfacesUsed) {
         totals.chained += self.chained;
+        totals.x420_reused += self.x420_reused;
+        totals.x420_refreshed += self.x420_refreshed;
         for a in &self.list {
             let bin = if a.descriptor.is_empty() {
                 0
@@ -262,10 +267,10 @@ impl Surfaces {
                     totals.patch_bytes += r.bytes();
                     totals.requested += r.bytes();
                 } else {
-                    totals.requested += a.import._block.len;
+                    totals.requested += a.import.buffer.length();
                 }
             } else if a.usage == Use::RenderBinding {
-                totals.avoided += a.import._block.len;
+                totals.avoided += a.import.buffer.length();
             }
         }
     }
@@ -289,7 +294,7 @@ impl Surfaces {
             return;
         };
         if self.target.is_some()
-            || self.list.iter().any(|a| Arc::ptr_eq(&a.import, import))
+            || self.list.iter().any(|a| a.import.same(import))
             || store != 1
             || (load != 1 && load != 2)
         {
@@ -297,7 +302,7 @@ impl Surfaces {
         }
         self.clear = load == 2;
         self.damage.begin(w, h, load, store);
-        self.target = Some((Arc::clone(import), texture.texture.clone(), pitch));
+        self.target = Some((import.clone(), texture.texture.clone(), pitch));
         self.add(texture, Use::Write);
     }
     pub(super) fn reject(&mut self) {
@@ -320,7 +325,7 @@ impl Surfaces {
             && self
                 .list
                 .iter()
-                .all(|a| !a.usage.needs_sync(self.render_may_write) || Arc::ptr_eq(root, &a.import))
+                .all(|a| !a.usage.needs_sync(self.render_may_write) || root.same(&a.import))
     }
 
     fn local_allowed(&self, tex: &TextureHandle) -> bool {
@@ -331,12 +336,9 @@ impl Surfaces {
         self.sole_writer()
             && m.compositor
             && self.queue != 0
-            && tex
-                .shared_host
-                .as_ref()
-                .is_some_and(|s| Arc::ptr_eq(root, s))
+            && tex.shared_host.as_ref().is_some_and(|s| root.same(s))
             && root.layout(tex).is_some()
-            && (m.read)(root.surface_ctx as *mut c_void) != 0
+            && (m.read)(root.owner.surface_ctx as *mut c_void) != 0
     }
 
     // Wait on foreign queues outside the submission lock. Re-check because a
@@ -393,7 +395,7 @@ impl Surfaces {
                 && self
                     .target
                     .as_ref()
-                    .is_some_and(|(s, _, _)| Arc::ptr_eq(s, &a.import));
+                    .is_some_and(|(s, _, _)| s.same(&a.import));
             if self.local && output && aliased {
                 return Err("exclusive output acquired an alias".into());
             }
@@ -423,7 +425,7 @@ impl Surfaces {
                 a.seed = mirror.seen.load(Ordering::Acquire) as u32;
                 continue;
             }
-            let seed = (mirror.read)(a.import.surface_ctx as *mut c_void);
+            let seed = (mirror.read)(a.import.owner.surface_ctx as *mut c_void);
             a.seed = seed;
             if !handoff::can_recover(h.lost, seed, output && self.clear) {
                 return Err("IOSurface producer failed".into());
@@ -442,7 +444,12 @@ impl Surfaces {
                 if seed == 0 || mirror.seen.load(Ordering::Acquire) != u64::from(seed) {
                     h.baseline = None;
                 }
-                a.zero_seed = mirror.prepare(&a.import, seed)?;
+                let refresh = mirror.prepare(&a.import, seed)?;
+                a.zero_seed = seed == 0;
+                if a.import.owner.chroma.is_some() {
+                    self.x420_reused += u64::from(!refresh);
+                    self.x420_refreshed += u64::from(refresh);
+                }
             }
             if output
                 && !self.local
@@ -585,6 +592,25 @@ pub unsafe extern "C" fn rn_m2v_command_surface_published(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_planes_refresh_independently_and_retry_unknown_or_failed_versions() {
+        let y = AtomicU64::new(UNKNOWN);
+        let uv = AtomicU64::new(UNKNOWN);
+        for plane in [&uv, &y] {
+            assert!(refresh_seed(plane, 5, || Ok(())).unwrap());
+            assert!(!refresh_seed(plane, 5, || panic!("duplicate upload")).unwrap());
+        }
+        assert!(refresh_seed(&y, 6, || Ok(())).unwrap());
+        assert!(refresh_seed(&uv, 6, || Err("failed".into())).is_err());
+        assert_eq!(uv.load(Ordering::Relaxed), 5);
+        assert!(refresh_seed(&uv, 6, || Ok(())).unwrap());
+        for _ in 0..2 {
+            assert!(refresh_seed(&uv, 0, || Ok(())).unwrap());
+        }
+        assert!(refresh_seed(&uv, 6, || Ok(())).unwrap());
+        assert!(!refresh_seed(&y, 6, || panic!("unrelated upload")).unwrap());
+    }
 
     #[test]
     fn publication_never_claims_an_external_edit_or_failed_upload() {

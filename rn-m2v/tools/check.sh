@@ -43,7 +43,11 @@ clang "${flags[@]}" tests/registration.m -o "$work/rn_m2v_ws_probe"
 ln -s "$mac/librn_m2v.dylib" "$work/librn_m2v.dylib"
 clang "${plugin_flags[@]}" -Iplugin tests/display.m plugin/plugin.m plugin/plugin_ws.m plugin/commands.m plugin/display.m "$mac/librn_m2v.dylib" -o "$work/display"
 "$work/display"
-clang -fobjc-arc -Wall -Werror -Wno-deprecated-declarations -DRN_M2V_DESKTOP -fsyntax-only plugin/plugin_ws.m
+clang -fobjc-arc -Wall -Werror -Wno-deprecated-declarations -DRN_M2V_DESKTOP -fsyntax-only plugin/plugin_ws.m plugin/commands.m
+clang -fobjc-arc -Wall -Wextra -Werror -framework Security -framework Foundation tests/game_client.m -o "$work/game_client"
+"$work/game_client"
+clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation tests/game_pacing.m -o "$work/game_pacing"
+"$work/game_pacing"
 printf 'CPU-only bundle (no ICD): %s\n' "$bundle"
 clang -Wall -Wextra -Werror tests/video_client.c -o "$work/video_client"
 "$work/video_client"

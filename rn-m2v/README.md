@@ -1,10 +1,33 @@
 # rn-m2v：RedNavi 的外置 Metal 適配層
 
-**0.0.50 是獨立候選版，尚未通過 RX 7600 實機驗收。** 已安裝的 0.0.49 有自己的桌面紀錄。此處的建置和離線驗證不安裝驅動、不改 EFI，也不重啟服務。原有 `stage/` 屬舊產物。
+**RX 7600 已在原始 Mac Blue 桌面上確認 0.0.52 的大型 x420 快取重用。** 離屏像素與單一平面寫入測試仍待實機驗證。可用 `RNMetalSourceSHA256` 識別建置來源，並檢查執行檔是否匯入 `rn_m2v_texture_import_planes`。此處的建置和離線驗證不安裝驅動、不改 EFI，也不重啟服務。原有 `stage/` 屬舊產物。
+
+## 大型 x420 桌布的合成快取
+
+本版的 `plugin/x420.h` 和 `src/abi/x420.rs` 保留單一 IOSurface 匯入，亮度和色彩各自使用獨立的緩衝區和版本記錄。首次匯入須由已啟用合成器預算的裝置以 ShaderRead 讀取完整平面。僅處理 32 至 64 MiB、兩個平面互不重疊的 x420。亮度為 R16，色彩為半寬半高的 RG16。兩者都支援 Unorm 及 Uint。一般應用程式、其他多平面格式、未通過幾何檢查或無法同時配置兩個副本時沿用共享記憶體。
+
+每次提交依 IOSurface seed 決定是否更新。相同的非零版本能重用。零值或變更要重新傳輸。個別平面若被 blit 寫入，回寫範圍止於該平面最後一列的有效像素，不能覆蓋另一個平面。兩個平面都不具備局部回寫或直接顯示資格。原來的單平面政策和 512 MiB 合成器預算不變。
+
+- `make test-m2v-p0` 會驗證配置範圍、重疊和溢位拒絕、版本重用及失敗重試，並用合成的雙平面 IOSurface 驗證含邊界填補的偏移。
+- `rn_m2v_ws_compositor /絕對路徑/RedNaviM2VDriver.bundle --x420` 僅供備妥復原措施的離屏 GPU 測試。它檢查兩個副本、首尾像素、穩定版本無重傳、編碼後 CPU 修改及單獨亮度回寫。主機測試只編譯這個程式。
+- `x420_reuse_refresh` 依序記錄每段期間重用和要求更新的平面次數。比對同一桌布、解析度及動畫的 `shared_copy`、`managed_in`、`queued` 和每秒確認切換畫面的次數。兩個計數都為零時，沒有觀察到合格的平面使用。
+
+2026-12-27 在 RX 7600、1920×1080、100 Hz 下，兩版都以原始 Mac Blue 執行同一個小型 Core Animation 動畫，關閉所有臨時桌布。登入後使用 WindowServer 日誌的 senderImageUUID 辨認實際版本。本機正常登出後仍執行 0.0.50，重新開機才載入 0.0.52。
+
+| WindowServer 載入版本 | 每秒確認顯示的新畫面 | 平均 shared_copy | 平均排隊時間 | 排隊至少 8.192 ms 的命令 |
+|---|---:|---:|---:|---:|
+| 0.0.50 | 34.84 | 3697.5 MiB/s | 3.50 ms | 780 / 3230 |
+| 0.0.52 | 71.34 | 15.5 MiB/s | 0.29 ms | 0 / 7689 |
+
+更新率取自排除首秒後約 33 秒的全系統計數。其他欄位取自各兩段完整的 12 秒 WindowServer 紀錄。0.0.52 共重用 2636 次 x420 平面，要求更新 0 次，未觀察到佇列停滯或重設。這段測試仍有 510 次顯示請求被後續請求取代。未量測遊戲幀率。
+
+較早的 0.0.50 對照每段約 26 秒，排除首秒後，原桌布、純色遮蓋、還原桌布每秒確認切換畫面的次數依序為 36.22、72.27、35.29。
+
+之後在同一個 WindowServer 上，用系統內建 Mac Blue 靜態圖搭配不透明底層覆蓋原桌布，重跑同一個小型動畫。排除首秒後的 33.12 秒共確認切換 2,832 次，平均每秒 85.51 次。兩段完整的 12 秒紀錄中，WindowServer 的 `shared_copy` 為 28 及 23 MiB/s，原桌布的三段紀錄為 3,614、3,693 及 3,697 MiB/s。這些數字只反映當時的桌面合成負載。驗收驅動時應先關閉靜態覆蓋，再觀察原桌布的兩個平面能否重用。
 
 ## 0.0.50 與主倉庫整合
 
-在 `translator(darren)` 分支使用本子目錄時，先在 RedNavi 倉庫執行 `export RN_M2V_DIR="$(cd ../rn-air2spirv/rn-m2v && pwd)"`。然後在 RedNavi 倉庫執行 `make test-m2v`、`make mtl-m2v` 或 `make mtl-m2v-signed`。預設 `make mtl` 會偵測本目錄，可用 `RN_M2V_DIR` 指定其他路徑。主倉庫使用 `--output` 指定空目錄，並以 `--vcn-root` 帶入解碼器。通過檢查的 `build/Release/m2v/unsigned` 和 `build/Release/m2v/signed` 各自指向同一輪產出的桌面版、離屏版、SHA256SUMS 和介面清單。主倉庫的 `make mtl-legacy` 仍會寫入原有的 AIR 路徑。
+在相鄰的 RedNavi 倉庫執行 `make test-m2v`、`make mtl-m2v` 或 `make mtl-m2v-signed`。預設 `make mtl` 會偵測本目錄，可用 `RN_M2V_DIR` 指定其他路徑。主倉庫使用 `--output` 指定空目錄，並以 `--vcn-root` 帶入解碼器。通過檢查的 `build/Release/m2v/unsigned` 和 `build/Release/m2v/signed` 各自指向同一輪產出的桌面版、離屏版、SHA256SUMS 和介面清單。主倉庫的 `make mtl-legacy` 仍會寫入原有的 AIR 路徑。
 
 - `src/abi/advanced.rs` 和 `pipeline.rs` 接收 object、mesh、tessellation、管線設定及多重採樣位置。直接和間接呼叫使用相同裝置的 runtime。
 - `arguments.rs` 和 `reflection.rs` 從函式、特化常數、參數描述和管線取得型別、索引、巢狀佈局和綁定。沒有反射資料的 metallib 可以回傳 nil。屬性和函式常數按需要讀取。
@@ -53,7 +76,8 @@ bash tools/build-display.sh --sign
 可用 `RN_M2V_VK_DIR` 指定已簽署 RADV 所在目錄，用 `RN_M2V_LOADER` 指定雜湊匹配的 Vulkan loader。這個命令使用本機 RedNavi 的三層憑證及 `rcodesign 0.29.0`，只簽新建的候選副本，預設放在 `target/display.*/`。先簽 vk 與 MacOS 下的 dylib，再排除已簽過的 dylib 並封裝外層。封裝後逐一核對憑證鏈和 runtime 雜湊。未指定 `--sign` 時不讀簽名金鑰。兩個版本都使用已核對雜湊的 Khronos loader 和同包 RADV；透過上游 `Instance::with_drivers` 的 exclusive direct loading 選擇 ICD，避免使用排除 WindowServer 的系統 passthrough shim，不改全域環境。實機請使用同目錄的 `rn_m2v_floor`，而非舊版 `src/bin` 的硬編碼路徑。
 
 - `RedNaviM2VDriver.bundle` 給獨立的 `rn_m2v_plugin_test`、`rn_m2v_ws_probe`、`rn_m2v_ws_compositor`。每個程式都以側載 bundle 的絕對路徑為參數。`metadata/rn_m2v_ws_probe` 及 `coverage/rn_m2v_ws_probe` 僅檢查方法與類別，不開裝置。
-- `RedNaviMTLDriver.bundle` 是 `RN_M2V_DESKTOP` 候選版，預設只接受系統 WindowServer 映像、RedNaviAccel2 服務和 `RedNaviMetalGate=2`。下方的選用解碼版另接受 Chrome 的 GPU 輔助程序。兩者都檢查停用和拒絕檔案。部署前須實機測試。
+- `RedNaviMTLDriver.bundle` 是 `RN_M2V_DESKTOP` 候選版，要求 RedNaviAccel2 服務和 `RedNaviMetalGate=2`。桌面版接受系統 WindowServer 映像，選用解碼版另接受 Chrome 的 GPU 輔助程序。
+- `plugin/game_client.h` 讓非 root 執行的 `/Applications/Roblox.app/Contents/MacOS/RobloxPlayer` 在 HUD 和 MetalFX 都關閉時使用 Metal。主程式須通過 Apple 簽章、識別碼 `com.roblox.RobloxPlayer` 和團隊 `2CFABCH843` 檢查。選單列及安裝程式不符合這條規則。類別註冊和建立裝置時都檢查停用和拒絕檔案。可將 App 路徑傳給 `tests/game_client.m` 編譯出的測試程式核對簽章，不會啟動遊戲。
 - `plugin/commands.m` 保留 enqueue 次序，在每個 queue 的工作序列中依序提交及等待上游，使用另一條序列執行使用者回呼。`commitAndWaitUntilSubmitted` 等待 IOSurface 發布；`waitUntilCompleted` 在回呼外也等待完成回呼。`plugin/display.m` 對 render store 和 blit 的 IOSurface 目的地去重，完成後以寫入解鎖更新 seed；不把讀取當作寫入。drawable 的三種 present 請求延到成功完成後執行。失敗不呼叫 drawable；多表面發布不是原子交易。
 - 這條路徑依賴 `RedNaviAccel2` 現有的 IOSurface 主機拷貝分支來選擇顯示平面和可見區域，不自行映射顯存、申請 DCN 租約或 flip；不得和另一個直接輸出的 owner 混用。`tests/display.m` 在真實 IOSurface 上模擬 GPU fence 及 drawable，並不驗證實際 GPU、實際像素或螢幕。
 
@@ -101,7 +125,7 @@ bash tools/build-display.sh --sign --vcn-root ../RedNavi_navi33
 
 有 IOSurface 寫入、且未編碼事件等待的命令，呼叫 `waitUntilScheduled` 或 `commitAndWaitUntilScheduled` 時會等 GPU 回寫與 IOSurface 發布完成，避免主機端先讀到上一幀。一般命令仍可並行提交。顯式事件等待可能由呼叫者發出信號，此時若 CPU 要取用結果，請等命令完成。排程回呼仍代表已排程。
 
-`src/abi/surfaces.rs` 透過上游 managed buffer 在獨顯保留 IOSurface 副本，總上限為 256 MiB。提交時依 seed 更新，寫入後在同一命令尾端同步回主機。只快取單平面、每像素 4 位元組、高度超過 96 像素、配置長度介於 256 KiB 與 32 MiB 的表面。seed 為零時一律重傳。外部寫入者須依規定更新 seed。若無法配置本機顯存則沿用共享記憶體。
+`src/abi/surfaces.rs` 透過上游 managed buffer 在獨顯保留 IOSurface 副本，一般應用程式的預算為 256 MiB，合成器為 512 MiB。提交時依 seed 更新，寫入後在同一命令尾端同步回主機。單平面快取適用於每像素 4 位元組、高度超過 96 像素、配置長度介於 256 KiB 與 32 MiB 的表面。合成器另可快取上文所述的大型 x420。seed 為零時一律重傳。外部寫入者須依規定更新 seed。若無法配置本機顯存則沿用共享記憶體。
 
 進入本次建置印出的 `target/display.XXXXXXXX` 目錄後，在有復原環境的測試機執行以下離屏檢查。
 

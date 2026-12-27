@@ -15,6 +15,8 @@ pub(super) struct SurfacesUsed {
     pub patch_bytes: u64,
     pub local: u64,
     pub chained: u64,
+    pub x420_reused: u64,
+    pub x420_refreshed: u64,
 }
 
 #[derive(Default)]
@@ -105,7 +107,7 @@ impl Pacing {
                 "imported={} host_memory={} mirror_MiB_now_peak={}/{} budget_misses={} total_misses={} ",
                 "mean_us schedule={} queued={} behind={} gpu={} ge8192us_queue_gpu={}/{} ",
                 "submit={} lock={} handler={} flush={} ",
-                "region_exports={} region_bytes={} local_outputs={} chained={}"
+                "region_exports={} region_bytes={} local_outputs={} chained={} x420_reuse_refresh={}/{}"
             ),
             elapsed / 1_000_000,
             self.commands,
@@ -138,7 +140,7 @@ impl Pacing {
             mean(current.lock_ns, prior.lock_ns),
             mean(current.handler_ns, prior.handler_ns),
             mean(current.flush_ns, prior.flush_ns),
-            s.patches, s.patch_bytes, s.local, s.chained,
+            s.patches, s.patch_bytes, s.local, s.chained, s.x420_reused, s.x420_refreshed,
         );
         *self = Self {
             started: now,
@@ -219,6 +221,8 @@ mod tests {
         assert!(p.note(1, || panic!()).is_none());
         assert!(p.note(INTERVAL_NS, || panic!()).is_none());
         p.surfaces.zero_seed = 9;
+        p.surfaces.x420_reused = 81;
+        p.surfaces.x420_refreshed = 2;
         p.surfaces.patches = 1;
         p.surfaces.patch_bytes = 829440;
         let first = p
@@ -236,6 +240,7 @@ mod tests {
         assert!(first.contains("region_exports=1 region_bytes=829440"));
         assert!(first.contains("seed0=9 MiBps managed_in=1"));
         assert!(first.contains("gpu=150 "));
+        assert!(first.contains("x420_reuse_refresh=81/2"));
         assert!(first.contains("mirror_MiB_now_peak=439/510 budget_misses=7"));
         let second = p
             .note(2 * INTERVAL_NS + 1, || Totals {
@@ -251,6 +256,7 @@ mod tests {
         assert!(second.contains("gpu=20 "));
         assert!(second.contains("budget_misses=2 total_misses=9 "));
         assert!(second.contains("region_exports=0 region_bytes=0"));
+        assert!(second.contains("x420_reuse_refresh=0/0"));
         assert!(second.len() < 512);
     }
 }

@@ -860,7 +860,9 @@ pub unsafe extern "C" fn rn_m2v_texture_new_view(
             )
             .map_err(|e| format!("texture view: {e}"))?;
         if let Some(import) = &texture.shared_host {
-            import.aliased.store(true, std::sync::atomic::Ordering::Release);
+            import
+                .aliased
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         Ok(TextureHandle {
             texture: view,
@@ -932,7 +934,9 @@ pub unsafe extern "C" fn rn_m2v_texture_new_view_swizzle(
             )
             .map_err(|e| format!("texture swizzle view: {e}"))?;
         if let Some(import) = &texture.shared_host {
-            import.aliased.store(true, std::sync::atomic::Ordering::Release);
+            import
+                .aliased
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         Ok(TextureHandle {
             texture: view,
@@ -1071,6 +1075,43 @@ pub unsafe extern "C" fn rn_m2v_texture_import_seeded_surface(
     err: *mut c_char,
     errlen: usize,
 ) -> i32 {
+    rn_m2v_texture_import_planes(
+        device,
+        surface_id,
+        pointer,
+        len,
+        desc,
+        offset,
+        pitch,
+        std::ptr::null(),
+        ctx,
+        release,
+        sole_owner,
+        read_seed,
+        out,
+        err,
+        errlen,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_m2v_texture_import_planes(
+    device: *mut DeviceHandle,
+    surface_id: u32,
+    pointer: *mut c_void,
+    len: u64,
+    desc: *const RnTextureDesc,
+    offset: u64,
+    pitch: u64,
+    layout: *const X420Layout,
+    ctx: *mut c_void,
+    release: Option<extern "C" fn(*mut c_void)>,
+    sole_owner: Option<extern "C" fn(*mut c_void) -> i32>,
+    read_seed: Option<ReadSeed>,
+    out: *mut *mut TextureHandle,
+    err: *mut c_char,
+    errlen: usize,
+) -> i32 {
     let guard = Release {
         ctx: ctx as usize,
         release,
@@ -1126,29 +1167,47 @@ pub unsafe extern "C" fn rn_m2v_texture_import_seeded_surface(
                     .import_host_memory(pointer, len, Some(Box::new(move || drop(guard))))
             }
             .map_err(|e| format!("import: {e}"))?;
-            let (buffer, mirror) = match surfaces::Mirror::make(
-                &device.device,
-                key,
-                &block,
-                read_seed,
-                device.mirror_limit,
-            ) {
-                Some((buffer, mirror)) => (buffer, Some(mirror)),
-                None => (
-                    device
-                        .device
-                        .new_buffer(block.id, 0, len, None)
-                        .map_err(|e| format!("import buffer: {e}"))?,
-                    None,
-                ),
+            let limit = device.mirror_limit;
+            let pair = layout.as_ref().zip(read_seed).and_then(|(layout, read)| {
+                let ranges = layout.admit(len, limit, offset, resolved_pitch, &descriptor)?;
+                ImportedPlane::pair(&device.device, key, &block, ranges, read, limit)
+            });
+            let (first, chroma) = if let Some((y, uv)) = pair {
+                (y, Some(uv))
+            } else {
+                // No split means no mirror for a multi-plane allocation.
+                let packed = layout.is_null() && (256 << 10..=32 << 20).contains(&len);
+                let mirrored = if packed {
+                    surfaces::Mirror::make(
+                        &device.device,
+                        surface_id,
+                        0..len,
+                        &block,
+                        read_seed,
+                        limit,
+                    )
+                } else {
+                    None
+                };
+                let first = match mirrored {
+                    Some((buffer, mirror)) => ImportedPlane::new(0, buffer, Some(mirror)),
+                    None => {
+                        let buffer = device
+                            .device
+                            .new_buffer(block.id, 0, len, None)
+                            .map_err(|e| format!("import buffer: {e}"))?;
+                        ImportedPlane::new(0, buffer, None)
+                    }
+                };
+                (first, None)
             };
-            let shared = Arc::new(SharedHostImport::new(
-                buffer,
-                block,
-                mirror,
+            let shared = Arc::new(SharedHostImport {
+                first,
+                chroma,
+                _block: block,
                 surface_ctx,
                 sole_owner,
-            ));
+            });
             if surface_id != 0 {
                 let mut cache = device.host_cache.lock().unwrap_or_else(|e| e.into_inner());
                 // Another queue may have imported this surface while we were
@@ -1167,6 +1226,7 @@ pub unsafe extern "C" fn rn_m2v_texture_import_seeded_surface(
                 shared
             }
         };
+        let (shared, offset) = shared.bind(offset)?;
         let (texture, lease) = shared.image(device, &descriptor, offset, resolved_pitch)?;
         Ok(TextureHandle {
             texture,

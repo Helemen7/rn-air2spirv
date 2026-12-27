@@ -7,6 +7,7 @@
 #endif
 
 #ifdef RN_M2V_DESKTOP
+#import "game_pacing.h"
 #include <mach-o/dyld.h>
 #include <sys/stat.h>
 #import <os/log.h>
@@ -552,9 +553,14 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 - (void)rnQueueDrawable:(id<MTLDrawable>)drawable selector:(SEL)sel time:(CFTimeInterval)time {
     @synchronized (self) {
         if (_committed || self.error) return;
-        if (![_frame queueDrawable:drawable selector:sel time:time])
+        if (![_frame queueDrawable:drawable selector:sel time:time]) {
             [self recordFailure:@"invalid, duplicate or unsupported drawable presentation"];
+            return;
+        }
     }
+#ifdef RN_M2V_DESKTOP
+    rn_player_present(drawable, _queue.device, sel);
+#endif
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
     [self rnQueueDrawable:drawable selector:@selector(present) time:0];

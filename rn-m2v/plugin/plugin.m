@@ -12,6 +12,7 @@
 #include <string.h>
 
 #import "objects.h"
+#import "x420.h"
 #ifdef RN_M2V_FX314
 #import "fx314.h"
 #endif
@@ -2218,6 +2219,8 @@ static char g_rn_assertions_key;
     if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return nil;
     void *rootBase = IOSurfaceGetBaseAddress(surface);
     size_t totalAlloc = IOSurfaceGetAllocSize(surface);
+    rn_m2v_x420_layout layout;
+    bool x420 = planes == 2 && rn_x420_layout(surface, rootBase, &layout);
     void *planeBase = planes ? IOSurfaceGetBaseAddressOfPlane(surface, plane) : rootBase;
     uint64_t pitch = planes ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
     IOReturn unlock = IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
@@ -2248,16 +2251,14 @@ static char g_rn_assertions_key;
     size_t importLen = rn_page_aligned_import_len(rootBase, totalAlloc);
     rn_m2v_texture *tex = NULL;
     uint32_t sid = IOSurfaceGetID(surface);
-    // A managed mirror is shared by all wrappers of a single packed plane.
-    // Keep multi-plane imports on the ordinary path to avoid synchronizing
-    // another plane's bytes over an independent producer.
     // Narrow menu-bar strips may be updated without a seed transition.
-    rn_read_seed readSeed = planes == 0 && IOSurfaceGetHeight(surface) > 96 &&
-        IOSurfaceGetBytesPerElement(surface) == 4
-        ? surface_seed : NULL;
-    if (rn_m2v_texture_import_seeded_surface(self.rnHandle, sid, rootBase, importLen, &raw, offset, pitch,
-                                             (void *)CFRetain(surface), release_surface, surface_sole_owner,
-                                             readSeed, &tex, g_err, sizeof(g_err))) {
+    // Each validated x420 plane has a separate device span. Other multi-plane
+    // formats always use the shared path, as do non-compositor x420 clients.
+    bool packed = !planes && sh > 96 && IOSurfaceGetBytesPerElement(surface) == 4;
+    rn_read_seed readSeed = packed || x420 ? surface_seed : NULL;
+    if (rn_m2v_texture_import_planes(self.rnHandle, sid, rootBase, importLen, &raw, offset, pitch,
+                                     x420 ? &layout : NULL, (void *)CFRetain(surface), release_surface,
+                                     surface_sole_owner, readSeed, &tex, g_err, sizeof(g_err))) {
         if (self.rnHandle) {
             os_log_error(rn_log(), "rn-m2v iosurface import failed (%lux%lu fmt=%lu usage=0x%lx plane=%lu alloc=%zu import=%zu off=%llu pitch=%llu): %{public}s",
                          (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat,
