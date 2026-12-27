@@ -37,6 +37,7 @@ static void metadata(NSString *output) {
     CHECK(class_conformsToProtocol(registered, @protocol(MTLDevice)));
     CHECK(class_getMethodImplementation(wrapper, @selector(rnHandle)) !=
           class_getMethodImplementation(registered, @selector(rnHandle)));
+    rows = [NSMutableArray array];
     for (NSString *name in @[@"newIOFileHandleWithURL:error:", @"newIOHandleWithURL:error:",
             @"newIOCommandQueueWithDescriptor:error:", @"newIOFileHandleWithURL:compressionMethod:error:",
             @"newIOHandleWithURL:compressionMethod:error:"]) {
@@ -47,8 +48,9 @@ static void metadata(NSString *output) {
         struct objc_method_description d = protocol_getMethodDescription(@protocol(MTLDevice), sel, YES, YES);
         if (!d.types) d = protocol_getMethodDescription(@protocol(MTLDevice), sel, NO, YES);
         CHECK(d.types && matches(m, d.types) && matches(r, d.types));
+        [rows addObject:@{@"protocol":@"MTLDevice", @"selector":name, @"abiMatch":@YES,
+                          @"implementation":owner(registered,sel)}];
     }
-    rows = [NSMutableArray array];
     NSDictionary *io = @{@"MTLIOFileHandle":@"RNM2VIOFile", @"MTLIOCommandQueue":@"RNM2VIOQueue",
                          @"MTLIOCommandBuffer":@"RNM2VIOCommand"};
     CHECK(!report(io, @"Metal I/O required", YES) && !report(io, @"Metal I/O optional", NO));

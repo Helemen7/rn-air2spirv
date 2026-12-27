@@ -16,7 +16,9 @@ else
     sanitize+=(-no-pie)
 fi
 python3 -I tests/io_inventory.py
-python3 -I tools/io-inventory.py > "$work/source.tsv"
+inventory=(python3 -I tools/io-inventory.py)
+if [[ -n ${RN_IO_REFERENCE:-} ]]; then inventory+=(--reference "$RN_IO_REFERENCE"); fi
+"${inventory[@]}" > "$work/source.tsv"
 for suite in io_transfer io_queue; do
     "$compiler" "${flags[@]}" -O2 "tests/$suite.c" -o "$work/$suite"
     "$work/$suite"
@@ -35,6 +37,7 @@ fi
 "$work/io_bench"
 
 if [[ $platform != Darwin ]]; then
+    if [[ -n ${RN_IO_CALLS:-} ]]; then cp "$work/source.tsv" "$RN_IO_CALLS"; fi
     echo "Skipped macOS SDK, Objective-C host integration and offscreen compilation ($platform)"
     exit 0
 fi
@@ -58,4 +61,5 @@ clang "${objc[@]}" "${frameworks[@]}" "${sources[@]}" "$lib" -o "$work/io_host"
 "$work/io_host"
 cp "$work/io_host" "$work/rn_m2v_ws_probe"
 "$work/rn_m2v_ws_probe" "$work/io-abi.json"
-python3 -I tools/io-inventory.py --reference "$work" > "$work/host.tsv"
+"${inventory[@]}" --reference "$work" > "$work/host.tsv"
+if [[ -n ${RN_IO_CALLS:-} ]]; then cp "$work/host.tsv" "$RN_IO_CALLS"; fi
