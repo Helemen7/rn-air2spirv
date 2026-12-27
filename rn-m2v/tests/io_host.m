@@ -16,6 +16,8 @@ static rn_m2v_device runtime;
 static uint8_t bytes[256], shared[128], gpu[128], pixels[256];
 static rn_m2v_buffer hostBuffer, privateBuffer;
 static rn_m2v_texture texture;
+static rn_m2v_event timeline;
+void rn_m2v_event_release(rn_m2v_event *event) { CHECK(event == &timeline); }
 void rn_m2v_texture_release(rn_m2v_texture *t) { CHECK(t == &texture); }
 
 // Test-only device. Two identities deliberately share the same C token so an
@@ -145,6 +147,12 @@ static void loads(id<MTLDevice> dev, NSURL *url) {
     [c addBarrier];
     textureLoad(c,t,f);
     [c popDebugGroup];
+    timeline.device = &runtime;
+    RNM2VSharedEvent *ready = [RNM2VSharedEvent new];
+    ready.device = dev;
+    ready.handle = &timeline;
+    [c signalEvent:ready value:77];
+    [c waitForEvent:ready value:77];
     __block int calls = 0;
     [c addCompletedHandler:^(id<MTLIOCommandBuffer> completed) {
         CHECK(completed.status == MTLIOStatusComplete && !completed.error && ++calls == 1);
@@ -159,6 +167,7 @@ static void loads(id<MTLDevice> dev, NSURL *url) {
     }];
     finish(c, MTLIOStatusComplete);
     CHECK(calls == 2 && dst[0] == 0xa5 && dst[42] == 0xa5 && !memcmp(dst+1,bytes+19,41));
+    CHECK(ready.signaledValue == 77 && !timeline.early);
     CHECK(hostBuffer.modified == 5 && hostBuffer.modified_len == 33);
     CHECK(shared[4] == 0xa5 && shared[38] == 0xa5 && !memcmp(shared+5,bytes+1,33));
     CHECK(gpu[6] == 0xa5 && gpu[62] == 0xa5 && !memcmp(gpu+7,bytes+14,55));
@@ -168,6 +177,9 @@ static void loads(id<MTLDevice> dev, NSURL *url) {
     memcpy(expected+4*32+8,bytes+22,12);
     CHECK(!memcmp(pixels,expected,sizeof(expected)));
 
+    ready.device = (id)[RNIOTestDevice new];
+    c = [q commandBuffer]; [c signalEvent:ready value:99]; finish(c, MTLIOStatusError);
+    CHECK(ready.signaledValue == 77);
     t.pixelFormat = MTLPixelFormatBC1_RGBA;
     c = [q commandBuffer]; textureLoad(c,t,f); finish(c, MTLIOStatusError);
     t.pixelFormat = MTLPixelFormatRGBA8Unorm; t.framebufferOnly = YES;

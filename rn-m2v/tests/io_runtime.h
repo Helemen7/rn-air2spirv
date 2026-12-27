@@ -172,3 +172,23 @@ void rn_m2v_command_release(rn_m2v_command *c) {
     c->device->commands--;
     free(c);
 }
+
+struct rn_m2v_event {
+    rn_m2v_device *device;
+    atomic_uint_fast64_t value;
+    int (*wait)(const rn_m2v_event *, uint64_t, uint64_t);
+    bool refuse, early;
+};
+uint64_t rn_m2v_event_value(const rn_m2v_event *event) {
+    return atomic_load(&event->value);
+}
+void rn_m2v_event_signal(const rn_m2v_event *event, uint64_t value) {
+    rn_m2v_event *e = (rn_m2v_event *)event;
+    if (e->refuse) return;
+    e->early = e->device->pending != 0;
+    uint_fast64_t old = atomic_load(&e->value);
+    while (old < value && !atomic_compare_exchange_weak(&e->value,&old,value)) {}
+}
+int rn_m2v_event_wait(const rn_m2v_event *event, uint64_t value, uint64_t ms) {
+    return event->wait ? event->wait(event, value, ms) : 0;
+}

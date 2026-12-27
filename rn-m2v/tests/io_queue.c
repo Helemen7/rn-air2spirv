@@ -260,6 +260,49 @@ static void cancellation(void) {
     destroy(&q);
 }
 
+static gate event_waiting = GATE, event_sent = GATE, cancelling = GATE;
+static int wait_timeline(const rn_m2v_event *event, uint64_t value, uint64_t ms) {
+    assert(ms && ms <= 100);
+    signal_gate(&event_waiting);
+    wait_gate(&event_sent);
+    return rn_m2v_event_value(event) >= value;
+}
+static int wait_slice(const rn_m2v_event *event, uint64_t value, uint64_t ms) {
+    signal_gate(&cancelling);
+    struct timespec end;
+    assert(!clock_gettime(CLOCK_REALTIME, &end));
+    end.tv_nsec += (long)ms * 1000000;
+    if (end.tv_nsec >= 1000000000) { end.tv_nsec -= 1000000000; end.tv_sec++; }
+    gate timeout = GATE;
+    pthread_mutex_lock(&timeout.lock);
+    while (!pthread_cond_timedwait(&timeout.cond, &timeout.lock, &end)) {}
+    pthread_mutex_unlock(&timeout.lock);
+    close_gate(&timeout);
+    return rn_m2v_event_value(event) >= value;
+}
+static void timelines(void) {
+    queue q;
+    create(&q,2,0);
+    rn_m2v_event e = {.device=&q.device, .wait=wait_timeline};
+    sample reader, producer, stopped;
+    init(&reader,&q,0); init(&producer,&q,0); init(&stopped,&q,0);
+    reader.op=(rn_io_request){.kind=RN_IO_WAIT,.target.device=&q.device,.event=&e,.value=17};
+    producer.op=(rn_io_request){.kind=RN_IO_SIGNAL,.target.device=&q.device,.event=&e,.value=18};
+    assert(commit(&reader)); wait_gate(&event_waiting);
+    pending(&reader);
+    assert(commit(&producer)); done(&producer,0);
+    signal_gate(&event_sent); done(&reader,0);
+    e.wait=wait_slice;
+    stopped.op=(rn_io_request){.kind=RN_IO_WAIT,.target.device=&q.device,.event=&e,.value=19};
+    assert(commit(&stopped)); wait_gate(&cancelling);
+    rn_io_cancel(&stopped.job);
+    done(&stopped,ECANCELED);
+    assert(e.value == 18);
+    join_workers();
+    close_gate(&event_waiting); close_gate(&event_sent); close_gate(&cancelling);
+    destroy(&q);
+}
+
 static void stress(void) {
     queue q;
     create(&q,2,0);
@@ -300,8 +343,9 @@ int main(void) {
     rejection();
     callbacks();
     cancellation();
+    timelines();
     stress();
     assert(!fclose(file));
-    puts("I/O queues, barriers, first error, callback reentry, retirement and 576 racing jobs passed");
+    puts("I/O queues, barriers, shared events, first error, callback reentry, retirement and 576 racing jobs passed");
     return 0;
 }

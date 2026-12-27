@@ -2,8 +2,9 @@
 // Callers keep source, device and destination alive until rn_io_execute returns.
 #pragma once
 #include "io_upload.h"
+#include <time.h>
 
-typedef enum { RN_IO_BYTES, RN_IO_BUFFER, RN_IO_TEXTURE, RN_IO_BARRIER } rn_io_kind;
+typedef enum { RN_IO_BYTES, RN_IO_BUFFER, RN_IO_TEXTURE, RN_IO_BARRIER, RN_IO_SIGNAL, RN_IO_WAIT } rn_io_kind;
 typedef enum { RN_IO_SHARED, RN_IO_MANAGED, RN_IO_PRIVATE } rn_io_storage;
 typedef struct {
     rn_m2v_device *device;
@@ -28,6 +29,8 @@ typedef struct rn_io_request {
     void *bytes;
     size_t offset, size;
     rn_io_region region;
+    rn_m2v_event *event;
+    uint64_t value;
     // Scratch values populated only by preflight.
     size_t run_count, run_size;
     rn_io_layout layout;
@@ -59,6 +62,8 @@ static inline void rn_io_group(rn_io_request *first, size_t remaining) {
 
 static inline int rn_io_validate(rn_m2v_device *device, const rn_io_reader *r, rn_io_request *op) {
     if (op->kind == RN_IO_BARRIER) return 0;
+    if (op->kind == RN_IO_SIGNAL || op->kind == RN_IO_WAIT)
+        return !op->event ? EINVAL : (op->target.device == device ? 0 : EXDEV);
     if (op->file.device != device || op->file.fd < 0) return EBADF;
     rn_io_resource target = op->target;
     if (op->kind != RN_IO_BYTES) {
@@ -85,6 +90,29 @@ static inline int rn_io_validate(rn_m2v_device *device, const rn_io_reader *r, r
     return 0;
 }
 
+// Only same-device RNM2VSharedEvent objects reach this point. The pinned
+// runtime wakes a host wait immediately on signal. Finite slices let a
+// cancellation interrupt an otherwise indefinite dependency. A false return
+// *before* the timeout is a failed wait (e.g. device loss), never success.
+static inline int rn_io_event(const rn_io_reader *r, const rn_io_request *op) {
+    if (rn_io_cancelled(r)) return ECANCELED;
+    if (op->kind == RN_IO_SIGNAL) {
+        rn_m2v_event_signal(op->event, op->value);
+        return rn_m2v_event_value(op->event) >= op->value ? 0 : EIO;
+    }
+    if (rn_m2v_event_value(op->event) >= op->value) return 0;
+    const long ms = 25;
+    while (!rn_io_cancelled(r)) {
+        struct timespec start, end;
+        if (clock_gettime(CLOCK_MONOTONIC, &start)) return EIO;
+        if (rn_m2v_event_wait(op->event, op->value, ms)) return 0;
+        if (clock_gettime(CLOCK_MONOTONIC, &end)) return EIO;
+        if ((end.tv_sec - start.tv_sec) * 1000000000LL + end.tv_nsec - start.tv_nsec < ms * 1000000L)
+            return EIO;
+    }
+    return ECANCELED;
+}
+
 static inline int rn_io_execute(rn_io_upload *u, const rn_io_reader *r, rn_io_request *ops, size_t n) {
     if (!u->device || !u->count || (!ops && n) || !r->stats || !r->writable || !r->read_at)
         return EINVAL;
@@ -102,6 +130,11 @@ static inline int rn_io_execute(rn_io_upload *u, const rn_io_reader *r, rn_io_re
         rn_io_source f = op->file;
         if (rn_io_cancelled(r)) { rc = ECANCELED; break; }
         switch (op->kind) {
+        case RN_IO_SIGNAL:
+        case RN_IO_WAIT:
+            rc = rn_io_drain(u, r->stats, 0);
+            if (!rc) rc = rn_io_event(r, op);
+            break;
         case RN_IO_BARRIER:
             rc = rn_io_drain(u, r->stats, 0);
             break;
@@ -124,7 +157,8 @@ static inline int rn_io_execute(rn_io_upload *u, const rn_io_reader *r, rn_io_re
             break;
         }
     }
-    if (!rc && rn_io_cancelled(r)) rc = ECANCELED;
+    rn_io_slot *last = &u->slots[u->next];
+    if (!rc && last->command && !last->submitted && rn_io_cancelled(r)) rc = ECANCELED;
     // Even on cancellation or failure, outstanding copies own their slots.
     return rn_io_drain(u, r->stats, rc);
 }

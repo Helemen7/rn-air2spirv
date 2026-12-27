@@ -28,7 +28,8 @@ static int verify(id<MTLDevice> dev, NSURL *url, const uint8_t *src) {
     d.storageMode = MTLStorageModePrivate;
     d.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> texture = [dev newTextureWithDescriptor:d];
-    CHECK(priv && cpu.contents && back.contents && texture);
+    id<MTLSharedEvent> ready = [dev newSharedEvent];
+    CHECK(priv && cpu.contents && back.contents && texture && ready);
     memset(cpu.contents, 0xa5, 256);
     memset(back.contents, 0x6d, back.length);
     uint8_t raw[16] = {0};
@@ -48,6 +49,7 @@ static int verify(id<MTLDevice> dev, NSURL *url, const uint8_t *src) {
     [load loadTexture:texture slice:1 level:1 size:MTLSizeMake(3,4,1)
         sourceBytesPerRow:17 sourceBytesPerImage:0 destinationOrigin:MTLOriginMake(2,3,0)
         sourceHandle:f sourceHandleOffset:37];
+    [load signalEvent:ready value:7];
     __block NSUInteger calls = 0;
     [load addCompletedHandler:^(id<MTLIOCommandBuffer> done) {
         [done waitUntilCompleted];
@@ -55,19 +57,10 @@ static int verify(id<MTLDevice> dev, NSURL *url, const uint8_t *src) {
     }];
     [load commit];
     [init commit];
-    [load waitUntilCompleted];
-    [init waitUntilCompleted];
-    if (init.error || load.error) NSLog(@"Metal I/O error %@ %@",init.error,load.error);
-    CHECK(init.status == MTLIOStatusComplete && load.status == MTLIOStatusComplete && calls == 1);
-    CHECK(!memcmp(raw,src+13,16));
-    uint8_t expect[256];
-    memset(expect,0xa5,sizeof(expect));
-    memcpy(expect+17,src+11,49);
-    CHECK(!memcmp(cpu.contents,expect,sizeof(expect)));
-
-    // Read through an ordinary Metal command queue only after I/O completion.
+    // The ordinary command queue can be committed without a CPU completion wait.
     id<MTLCommandQueue> queue = [dev newCommandQueue];
     id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    [cmd encodeWaitForEvent:ready value:7];
     id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
     CHECK(blit);
     [blit copyFromBuffer:priv sourceOffset:0 toBuffer:back destinationOffset:0 size:256];
@@ -75,7 +68,24 @@ static int verify(id<MTLDevice> dev, NSURL *url, const uint8_t *src) {
         sourceSize:MTLSizeMake(8,8,1) toBuffer:back destinationOffset:256
         destinationBytesPerRow:256 destinationBytesPerImage:0];
     [blit endEncoding];
-    [cmd commit]; [cmd waitUntilCompleted];
+    [cmd commit];
+    [load waitUntilCompleted];
+    [init waitUntilCompleted];
+    if (ready.signaledValue < 7) {
+        // Drain even the failed test's consumer. Never claim publication.
+        ready.signaledValue = 7;
+        [cmd waitUntilCompleted];
+        NSLog(@"Missing I/O signal %@ %@", init.error, load.error);
+        return 1;
+    }
+    [cmd waitUntilCompleted];
+    if (init.error || load.error) NSLog(@"Metal I/O error %@ %@",init.error,load.error);
+    CHECK(init.status == MTLIOStatusComplete && load.status == MTLIOStatusComplete && calls == 1);
+    CHECK(!memcmp(raw,src+13,16));
+    uint8_t expect[256];
+    memset(expect,0xa5,sizeof(expect));
+    memcpy(expect+17,src+11,49);
+    CHECK(!memcmp(cpu.contents,expect,sizeof(expect)));
     CHECK(cmd.status == MTLCommandBufferStatusCompleted && !cmd.error);
     memset(expect,0xa5,sizeof(expect));
     memcpy(expect+5,src+31,71);

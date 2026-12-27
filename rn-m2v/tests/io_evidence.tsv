@@ -23,4 +23,5 @@ MTLIOCommandQueue	label setLabel: commandBuffer commandBufferWithUnretainedRefer
 MTLIOCommandBuffer	label setLabel: pushDebugGroup: popDebugGroup loadBytes:size:sourceHandle:sourceHandleOffset:	positive-case	tests/io_host.m	mac-host	File offset, writable VM span and guard bytes
 MTLIOCommandBuffer	enqueue commit waitUntilCompleted tryCancel status error addCompletedHandler: addBarrier	positive-case	tests/io_host.m	mac-host	Completion after retirement, rejection and cancellation
 MTLIOCommandBuffer	loadBuffer:offset:size:sourceHandle:sourceHandleOffset: loadTexture:slice:level:size:sourceBytesPerRow:sourceBytesPerImage:destinationOrigin:sourceHandle:sourceHandleOffset:	positive-case	tests/io_host.m	offscreen	CPU ABI double, real GPU readback pending
-MTLIOCommandBuffer	copyStatusToBuffer:offset: signalEvent:value: waitForEvent:value:	refused	tests/io_host.m	mac-host	Unsupported commands fail the buffer
+MTLIOCommandBuffer	copyStatusToBuffer:offset:	refused	tests/io_host.m	mac-host	Unsupported commands fail the buffer
+MTLIOCommandBuffer	signalEvent:value: waitForEvent:value:	positive-case	tests/io_host.m	offscreen	Local RNM2VSharedEvent only, wakeup and cancellation in tests/io_queue.c

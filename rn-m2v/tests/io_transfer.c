@@ -269,6 +269,39 @@ static void grouping(void) {
     filled(output, 512);
 }
 
+static void events(void) {
+    rn_m2v_event e = {.device=&device};
+    rn_m2v_buffer b = {.device=&device, .data=output, .length=BYTES, .gpu_only=true};
+    rn_io_request ops[] = {
+        buffer_op(&b,RN_IO_PRIVATE,123),
+        {.kind=RN_IO_SIGNAL,.event=&e,.target.device=&device,.value=42},
+        {.kind=RN_IO_WAIT,.event=&e,.target.device=&device,.value=41},
+    };
+    device.fault = IO_WAIT;
+    assert(execute(ops, 3) == EIO && !e.value && stats.waits == 1);
+    device.fault = IO_OK;
+    ops[1].target.device = &foreign;
+    assert(execute(ops, 3) == EXDEV && !e.value && !stats.reads);
+    ops[1].target.device = &device;
+    ops[2].event = NULL;
+    assert(execute(ops, 3) == EINVAL && !e.value && !stats.reads);
+    ops[2].event = &e;
+    e.refuse = true;
+    assert(execute(ops, 3) == EIO && !e.value && !e.early);
+    e.refuse = false;
+    assert(!execute(ops, 3) && e.value == 42 && !e.early);
+    assert(stats.waits == 1 && !memcmp(output+GUARD, file_data+5, 123));
+    ops[1].value = 7;
+    assert(!execute(ops+1, 2) && e.value == 42 && !stats.waits);
+    ops[2].value = 43;
+    // The double returns a failed wait immediately, like a lost device.
+    assert(execute(ops+2, 1) == EIO);
+    ops[1].value = 99;
+    atomic_store(&cancelled,true);
+    assert(execute(ops, 3) == ECANCELED && e.value == 42);
+    atomic_store(&cancelled,false);
+}
+
 static void textures(void) {
     // Check every byte of the selected subresource and its surrounding guards.
     // The ABI double independently checks the level, face and slice.
@@ -389,6 +422,7 @@ int main(void) {
     buffers();
     faults();
     grouping();
+    events();
     textures();
     rn_io_upload_destroy(&upload);
     io_released(&device);

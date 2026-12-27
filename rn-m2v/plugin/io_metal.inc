@@ -271,7 +271,13 @@ static void rn_io_notify_job(void *ptr) {
     @synchronized (self) {
         [self rnCheckEncoding];
         if (_failure) return;
-        if (op.kind != RN_IO_BARRIER) {
+        if (op.kind == RN_IO_SIGNAL || op.kind == RN_IO_WAIT) {
+            if (object_getClass(target) != RNM2VSharedEvent.class) {
+                [self rnFail:ENOTSUP message:@"Metal I/O requires a local RedNavi shared event"];
+                return;
+            }
+            [self rnKeep:target];
+        } else if (op.kind != RN_IO_BARRIER) {
             RNM2VIOFile *file = source;
             if (object_getClass(source) != RNM2VIOFile.class || file->_fd < 0 ||
                 file->_device != _owner->_device || file->_runtime != _owner->_runtime) {
@@ -313,10 +319,10 @@ static void rn_io_notify_job(void *ptr) {
     [self rnFail:ENOTSUP message:@"Metal I/O status copies are unavailable"];
 }
 - (void)signalEvent:(id<MTLSharedEvent>)event value:(uint64_t)value {
-    [self rnFail:ENOTSUP message:@"Metal I/O event signals are unavailable"];
+    [self rnAppend:(rn_io_request){.kind=RN_IO_SIGNAL, .value=value} source:nil target:event];
 }
 - (void)waitForEvent:(id<MTLSharedEvent>)event value:(uint64_t)value {
-    [self rnFail:ENOTSUP message:@"Metal I/O event waits are unavailable"];
+    [self rnAppend:(rn_io_request){.kind=RN_IO_WAIT, .value=value} source:nil target:event];
 }
 - (void)pushDebugGroup:(NSString *)name {
     @synchronized (self) {
@@ -384,6 +390,13 @@ static void rn_io_notify_job(void *ptr) {
     for (size_t i = 0; i < count; ++i) {
         rn_io_request *op = &ops[i];
         if (op->kind == RN_IO_BARRIER) continue;
+        if (op->kind == RN_IO_SIGNAL || op->kind == RN_IO_WAIT) {
+            RNM2VSharedEvent *event = _references[cursor++];
+            if ((id)event.device != _owner->_device || !event.handle) return EXDEV;
+            op->target.device = _owner->_runtime;
+            op->event = event.handle;
+            continue;
+        }
         RNM2VIOFile *file = _references[cursor++];
         op->file.device = file->_runtime;
         op->file.fd = file->_fd;
