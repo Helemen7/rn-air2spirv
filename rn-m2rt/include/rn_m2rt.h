@@ -43,6 +43,10 @@ rn_rt_buffer *rn_rt_buffer_new(rn_rt_device *, uint64_t length, uint32_t storage
 // A shared buffer that is the caller's own pages: address and length at a multiple of the page size. They stay mapped until `release` is called, once, on any
 // thread, after the buffer is freed and the GPU is done with it. On failure they are the caller's again and `release` is not called.
 rn_rt_buffer *rn_rt_buffer_new_no_copy(rn_rt_device *, void *bytes, uint64_t length, void (*release)(void *context), void *context);
+enum { RN_RT_DMA_BUF_DEVICE_LOCAL = 1 };
+// Imports a dma-buf fd of `length` bytes as a buffer with no host mapping. Takes ownership of `fd` on both success and failure.
+// flags: RN_RT_DMA_BUF_DEVICE_LOCAL requests pure device-local (DEVICE_LOCAL && !HOST_VISIBLE) memory.
+rn_rt_buffer *rn_rt_buffer_new_dma_buf(rn_rt_device *, int fd, uint64_t length, uint32_t flags);
 void rn_rt_buffer_free(rn_rt_buffer *);
 void *rn_rt_buffer_contents(const rn_rt_buffer *);        // null for RN_RT_PRIVATE
 uint64_t rn_rt_buffer_gpu_address(const rn_rt_buffer *);
@@ -56,6 +60,8 @@ typedef struct {       // MTLTextureDescriptor's fields, its enums by value; sto
 rn_rt_texture *rn_rt_texture_new(rn_rt_device *, const rn_rt_texture_desc *);
 // newTextureWithDescriptor:offset:bytesPerRow: (a texture buffer too). The texture keeps the buffer's memory.
 rn_rt_texture *rn_rt_texture_new_buffer(rn_rt_device *, const rn_rt_buffer *, const rn_rt_texture_desc *, uint64_t offset, uint64_t bytes_per_row);
+// newTextureWithDescriptor:offset:bytesPerRow: strictly in place over the buffer's memory (refuses rather than copying).
+rn_rt_texture *rn_rt_texture_new_buffer_in_place(rn_rt_device *, const rn_rt_buffer *, const rn_rt_texture_desc *, uint64_t offset, uint64_t bytes_per_row);
 // A view; swizzle: null for the texture's own.
 rn_rt_texture *rn_rt_texture_new_view(const rn_rt_texture *, uint32_t pixel_format, uint32_t texture_type, uint32_t level, uint32_t levels, uint32_t slice, uint32_t slices,
                                       const uint8_t swizzle[4]);
