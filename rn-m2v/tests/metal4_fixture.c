@@ -50,6 +50,27 @@ static bool run(void *ctx, const rn4_op *op) {
             machine->slot[op->index] = &buffer->words[op->bind.offset / 4];
             break;
         }
+        case RN4_EXECUTE: case RN4_EXECUTE_RANGE: {
+            // Test ICB: three one-word copies, each record selects its
+            // destination. The source comes from the inherited table.
+            storage *commands = op->object;
+            CHECK(commands && commands->refs && machine->slot[0] && machine->bound[1]);
+            CHECK(machine->slot[1] == machine->bound[1]->words);
+            unsigned first = op->icb.first, count = op->icb.count;
+            if (op->code == RN4_EXECUTE_RANGE) {
+                storage *range = op->icb.range;
+                CHECK(range && range->refs && op->icb.offset == 4);
+                first = range->words[1];
+                count = range->words[2];
+            }
+            CHECK(count && count <= 3 && first <= 3 - count);
+            for (unsigned i = first; i < first + count; i++) {
+                CHECK(commands->words[i] < 3);
+                copy_word(machine->slot[0], machine->slot[1] + commands->words[i]);
+                machine->dispatches++;
+            }
+            break;
+        }
         case RN4_GROUPS: case RN4_THREADS:
             CHECK(machine->slot[0] && machine->slot[1]);
             copy_word(machine->slot[0], machine->slot[1]);
@@ -61,7 +82,49 @@ static bool run(void *ctx, const rn4_op *op) {
     return true;
 }
 
+static void indirect_fixture(void) {
+    char device;
+    rn4_refs refs = { retain, release };
+    storage program = {{0, 1, 2, 0}, 0}, span = {{UINT32_MAX, 0, 1, 0}, 0};
+    storage source = {{0xa5a51234, 0xc0de5678, 0x76000033, 0}, 0}, pipeline = {0};
+    storage dest = {{0xdeadbeef, 0, 0, 0xfeedface}, 0};
+    rn4_resource src = { &source, &device, RN4_BUFFER, 0x2000, 16 };
+    rn4_resource dst = { &dest, &device, RN4_BUFFER, 0x3000, 16 };
+    rn4_resource range = { &span, &device, RN4_BUFFER, 0x4000, 12 };
+    rn4_icb commands = { &program, &device, 3 };
+    rn4_arena arena;
+    rn4_table table;
+    rn4_record record = {0}, *batch[] = {&record};
+    rn4_encoder encoder;
+    CHECK(!rn4_arena_init(&arena, &device, refs, RN4_DEFAULT_LIMIT));
+    CHECK(!rn4_table_init(&table, &device, refs, 2, 2, 0, 0, false));
+    CHECK(!rn4_begin(&record, &arena, &device));
+    CHECK(!rn4_compute_begin(&encoder, &record));
+    CHECK(!rn4_pipeline(&encoder, &device, &pipeline, 64));
+    CHECK(!rn4_set(&table, RN4_BUFFER, 0, src.base + 4, false, 0, &src));
+    CHECK(!rn4_set(&table, RN4_BUFFER, 1, dst.base, false, 0, &dst));
+    CHECK(!rn4_execute(&encoder, &table, commands, 1, 1, false, NULL, 0));
+    CHECK(!rn4_set(&table, RN4_BUFFER, 0, src.base + 8, false, 0, &src));
+    CHECK(!rn4_execute(&encoder, &table, commands, 0, 0, true, &range, range.base + 4));
+    CHECK(!rn4_compute_end(&encoder));
+    CHECK(!rn4_seal(&record));
+    rn4_table_destroy(&table);
+    // The bindings were captured at execute. The contents of the range
+    // buffer are consumed later by the backend, never by the recorder.
+    span.words[1] = 2;
+    CHECK(!rn4_claim(batch, 1, &device));
+    cpu machine = {0};
+    CHECK(!rn4_replay(&record, run, &machine));
+    CHECK(!rn4_finish(&record, true));
+    CHECK(!rn4_arena_destroy(&arena));
+    CHECK(!program.refs && !span.refs && !source.refs && !dest.refs && !pipeline.refs);
+    const uint32_t expected[] = {0xdeadbeef, 0xc0de5678, 0x76000033, 0xfeedface};
+    CHECK(machine.dispatches == 2 && !memcmp(dest.words, expected, sizeof(expected)));
+    puts(RN4_KERNEL " ICB CPU model: late range read, two snapshots, both guards intact");
+}
+
 int main(void) {
+    indirect_fixture();
     char device;
     rn4_refs refs = { retain, release };
     storage input = {{0xa5a51234, 0xc0de5678, 0x76000033, 0}, 0}, output = {{0,0,0,0xfeedface}, 0};
