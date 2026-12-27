@@ -483,10 +483,10 @@ pub(crate) unsafe fn on(e: *mut Encoder, f: impl FnOnce(&mut rt::RenderCommandEn
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_render_begin(c: *mut rt::CommandBuffer, pass: *const Pass) -> *mut Encoder {
+pub unsafe extern "C" fn rn_rt_render_begin(c: *mut crate::CommandBuffer, pass: *const Pass) -> *mut Encoder {
     call(null_mut(), || {
         let pass = (*pass).to_rt()?;
-        (*c).render_command_encoder(&pass).map(|e| give(Encoder::Direct(e))).map_err(|e| e.to_string())
+        (*c).cb.render_command_encoder(&pass).map(|e| give(Encoder::Direct(e))).map_err(|e| e.to_string())
     })
 }
 

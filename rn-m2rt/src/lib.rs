@@ -9,8 +9,8 @@ use std::fmt::Display;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr::{null_mut, NonNull};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ash::vk::{self, Handle};
@@ -468,50 +468,91 @@ pub unsafe extern "C" fn rn_rt_compute_pipeline_limits(p: *const Pipeline, max: 
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn rn_rt_queue_new(d: *mut Device, max: u32) -> *mut rt::CommandQueue {
-    call(null_mut(), || (*d).device.new_command_queue(if max == 0 { 64 } else { max }).map(give).map_err(|e| e.to_string()))
+pub struct Queue {
+    queue: rt::CommandQueue,
+    needs_timing: Arc<AtomicBool>,
+    cb_seq: AtomicU64,
+}
+
+pub struct CommandBuffer {
+    pub(crate) cb: rt::CommandBuffer,
+    needs_timing: Arc<AtomicBool>,
+}
+
+fn cb_timing_override() -> u8 {
+    // 0 = OnDemand (CB #0 per queue timed; untimed thereafter until times() is queried on that queue),
+    // 1 = AlwaysTimed (RN_M2V_TIMED=1 or RN_M2V_UNTIMED=0),
+    // 2 = AlwaysUntimed (RN_M2V_UNTIMED=1).
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if std::env::var_os("RN_M2V_TIMED").is_some_and(|v| v != "0" && !v.is_empty()) {
+            return 1;
+        }
+        match std::env::var("RN_M2V_UNTIMED").ok().as_deref() {
+            Some("0") => 1,
+            Some(v) if !v.is_empty() => 2,
+            _ => 0,
+        }
+    })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_queue_free(q: *mut rt::CommandQueue) {
+pub unsafe extern "C" fn rn_rt_queue_new(d: *mut Device, max: u32) -> *mut Queue {
+    call(null_mut(), || {
+        let queue = (*d).device.new_command_queue(if max == 0 { 64 } else { max }).map_err(|e| e.to_string())?;
+        Ok(give(Queue { queue, needs_timing: Arc::new(AtomicBool::new(false)), cb_seq: AtomicU64::new(0) }))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_rt_queue_free(q: *mut Queue) {
     take(q)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_command_buffer_new(q: *mut rt::CommandQueue) -> *mut rt::CommandBuffer {
-    call(null_mut(), || (*q).command_buffer().map(give).map_err(|e| e.to_string()))
+pub unsafe extern "C" fn rn_rt_command_buffer_new(q: *mut Queue) -> *mut CommandBuffer {
+    call(null_mut(), || {
+        let q = &*q;
+        let seq = q.cb_seq.fetch_add(1, Ordering::Relaxed);
+        let timed = match cb_timing_override() {
+            1 => true,
+            2 => false,
+            _ => seq == 0 || q.needs_timing.load(Ordering::Relaxed),
+        };
+        let cb = if timed { q.queue.command_buffer() } else { q.queue.untimed_command_buffer() }.map_err(|e| e.to_string())?;
+        Ok(give(CommandBuffer { cb, needs_timing: q.needs_timing.clone() }))
+    })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_command_buffer_free(c: *mut rt::CommandBuffer) {
+pub unsafe extern "C" fn rn_rt_command_buffer_free(c: *mut CommandBuffer) {
     take(c)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_command_buffer_enqueue(c: *mut rt::CommandBuffer) -> i32 {
-    done((*c).enqueue())
+pub unsafe extern "C" fn rn_rt_command_buffer_enqueue(c: *mut CommandBuffer) -> i32 {
+    done((*c).cb.enqueue())
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_command_buffer_commit(c: *mut rt::CommandBuffer) -> i32 {
-    done((*c).commit())
+pub unsafe extern "C" fn rn_rt_command_buffer_commit(c: *mut CommandBuffer) -> i32 {
+    done((*c).cb.commit())
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_command_buffer_wait_scheduled(c: *mut rt::CommandBuffer) -> i32 {
-    done((*c).wait_until_scheduled())
+pub unsafe extern "C" fn rn_rt_command_buffer_wait_scheduled(c: *mut CommandBuffer) -> i32 {
+    done((*c).cb.wait_until_scheduled())
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_command_buffer_wait_completed(c: *mut rt::CommandBuffer) -> i32 {
-    done((*c).wait_until_completed())
+pub unsafe extern "C" fn rn_rt_command_buffer_wait_completed(c: *mut CommandBuffer) -> i32 {
+    done((*c).cb.wait_until_completed())
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_command_buffer_status(c: *const rt::CommandBuffer) -> u32 {
+pub unsafe extern "C" fn rn_rt_command_buffer_status(c: *const CommandBuffer) -> u32 {
     use rt::CommandBufferStatus as S;
-    match (*c).status() {
+    match (*c).cb.status() {
         S::NotEnqueued => 0,
         S::Enqueued => 1,
         S::Committed => 2,
@@ -522,8 +563,8 @@ pub unsafe extern "C" fn rn_rt_command_buffer_status(c: *const rt::CommandBuffer
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_command_buffer_error(c: *const rt::CommandBuffer) -> i32 {
-    match (*c).error() {
+pub unsafe extern "C" fn rn_rt_command_buffer_error(c: *const CommandBuffer) -> i32 {
+    match (*c).cb.error() {
         None => 0,
         Some(e) => {
             fail(format!("{e:?}"));
@@ -533,11 +574,12 @@ pub unsafe extern "C" fn rn_rt_command_buffer_error(c: *const rt::CommandBuffer)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_command_buffer_times(c: *const rt::CommandBuffer, ks: *mut u64, ke: *mut u64, gs: *mut u64, ge: *mut u64) {
-    *ks = (*c).kernel_start_time();
-    *ke = (*c).kernel_end_time();
-    *gs = (*c).gpu_start_time();
-    *ge = (*c).gpu_end_time();
+pub unsafe extern "C" fn rn_rt_command_buffer_times(c: *const CommandBuffer, ks: *mut u64, ke: *mut u64, gs: *mut u64, ge: *mut u64) {
+    (*c).needs_timing.store(true, Ordering::Relaxed);
+    *ks = (*c).cb.kernel_start_time();
+    *ke = (*c).cb.kernel_end_time();
+    *gs = (*c).cb.gpu_start_time();
+    *ge = (*c).cb.gpu_end_time();
 }
 
 type Handler = extern "C" fn(*mut c_void);
@@ -554,23 +596,23 @@ fn handler(f: Handler, context: *mut c_void) -> impl FnOnce(&rt::CommandBuffer) 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_command_buffer_on_scheduled(c: *mut rt::CommandBuffer, f: Handler, context: *mut c_void) -> i32 {
-    done((*c).add_scheduled_handler(handler(f, context)))
+pub unsafe extern "C" fn rn_rt_command_buffer_on_scheduled(c: *mut CommandBuffer, f: Handler, context: *mut c_void) -> i32 {
+    done((*c).cb.add_scheduled_handler(handler(f, context)))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_command_buffer_on_completed(c: *mut rt::CommandBuffer, f: Handler, context: *mut c_void) -> i32 {
-    done((*c).add_completed_handler(handler(f, context)))
+pub unsafe extern "C" fn rn_rt_command_buffer_on_completed(c: *mut CommandBuffer, f: Handler, context: *mut c_void) -> i32 {
+    done((*c).cb.add_completed_handler(handler(f, context)))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_command_buffer_signal(c: *mut rt::CommandBuffer, e: *const rt::SharedEvent, value: u64) -> i32 {
-    done((*c).encode_signal_event((*e).as_event(), value))
+pub unsafe extern "C" fn rn_rt_command_buffer_signal(c: *mut CommandBuffer, e: *const rt::SharedEvent, value: u64) -> i32 {
+    done((*c).cb.encode_signal_event((*e).as_event(), value))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_command_buffer_wait_event(c: *mut rt::CommandBuffer, e: *const rt::SharedEvent, value: u64) -> i32 {
-    done((*c).encode_wait_for_event((*e).as_event(), value))
+pub unsafe extern "C" fn rn_rt_command_buffer_wait_event(c: *mut CommandBuffer, e: *const rt::SharedEvent, value: u64) -> i32 {
+    done((*c).cb.encode_wait_for_event((*e).as_event(), value))
 }
 
 #[no_mangle]
@@ -614,9 +656,9 @@ pub unsafe extern "C" fn rn_rt_event_wait(e: *mut rt::SharedEvent, value: u64, t
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_compute_begin(c: *mut rt::CommandBuffer, concurrent: i32) -> *mut rt::ComputeCommandEncoder {
+pub unsafe extern "C" fn rn_rt_compute_begin(c: *mut CommandBuffer, concurrent: i32) -> *mut rt::ComputeCommandEncoder {
     let kind = if concurrent != 0 { rt::DispatchType::Concurrent } else { rt::DispatchType::Serial };
-    call(null_mut(), || (*c).compute_command_encoder(kind).map(give).map_err(|e| e.to_string()))
+    call(null_mut(), || (*c).cb.compute_command_encoder(kind).map(give).map_err(|e| e.to_string()))
 }
 
 #[no_mangle]
@@ -687,8 +729,8 @@ pub unsafe extern "C" fn rn_rt_compute_end(e: *mut rt::ComputeCommandEncoder) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rn_rt_blit_begin(c: *mut rt::CommandBuffer) -> *mut rt::BlitCommandEncoder {
-    call(null_mut(), || (*c).blit_command_encoder().map(give).map_err(|e| e.to_string()))
+pub unsafe extern "C" fn rn_rt_blit_begin(c: *mut CommandBuffer) -> *mut rt::BlitCommandEncoder {
+    call(null_mut(), || (*c).cb.blit_command_encoder().map(give).map_err(|e| e.to_string()))
 }
 
 #[no_mangle]
