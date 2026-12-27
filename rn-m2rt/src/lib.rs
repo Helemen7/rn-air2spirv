@@ -212,6 +212,16 @@ pub unsafe extern "C" fn rn_rt_device_vram(d: *const Device) -> u64 {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn rn_rt_supports_restart_index(d: *const Device) -> i32 {
+    d.as_ref().map_or(0, |d| i32::from(d.device.supports_primitive_restart_index()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_rt_supports_sample_count(d: *const Device, count: u32) -> i32 {
+    d.as_ref().map_or(0, |d| i32::from(d.device.supports_texture_sample_count(count)))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn rn_rt_device_lost(d: *const Device) -> *const c_char {
     match (*d).device.loss() {
         None => std::ptr::null(),
