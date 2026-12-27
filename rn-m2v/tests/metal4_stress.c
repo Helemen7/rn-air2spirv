@@ -55,14 +55,33 @@ typedef struct { rn4_binding slot[RN4_SLOTS]; } model;
 typedef struct {
     model actual;
     const model *expected;
-    unsigned next;
+    unsigned next, fills;
+    rn4_opcode pass;
+    bool pipeline;
 } trace;
 static bool verify(void *context, const rn4_op *op) {
     trace *t = context;
     unsigned bit = op->index;
     switch (op->code) {
-        case RN4_BEGIN: t->actual = (model){0}; return true;
-        case RN4_PIPELINE: case RN4_END: return true;
+        case RN4_BLIT_BEGIN: case RN4_BEGIN:
+            CHECK(t->pass == RN4_END);
+            t->pass = op->code;
+            t->actual = (model){0};
+            t->pipeline = false;
+            return true;
+        case RN4_PIPELINE:
+            CHECK(t->pass == RN4_BEGIN);
+            t->pipeline = true;
+            return true;
+        case RN4_BARRIER: CHECK(t->pass == RN4_BEGIN); return true;
+        case RN4_END:
+            CHECK(t->pass != RN4_END);
+            t->pass = RN4_END;
+            return true;
+        case RN4_FILL:
+            CHECK(t->pass == RN4_BLIT_BEGIN && op->length == 4 && op->fill.value == t->next);
+            t->fills++;
+            return true;
         case RN4_BIND_BUFFER: break;
         case RN4_BUFFER_OFFSET:
             CHECK(bit < RN4_BUFFERS && !op->object && t->actual.slot[bit].object);
@@ -73,7 +92,7 @@ static bool verify(void *context, const rn4_op *op) {
         case RN4_BIND_TEXTURE: bit += 31; break;
         case RN4_BIND_SAMPLER: bit += 31 + 128; break;
         case RN4_GROUPS: case RN4_THREADS:
-            CHECK(t->next < STEPS);
+            CHECK(t->pass == RN4_BEGIN && t->pipeline && t->next < STEPS);
             for (unsigned i = 0; i < RN4_SLOTS; i++) {
                 rn4_binding a = t->actual.slot[i], b = t->expected[t->next].slot[i];
                 CHECK(a.object == b.object && a.offset == b.offset && a.stride == b.stride);
@@ -82,7 +101,7 @@ static bool verify(void *context, const rn4_op *op) {
             return true;
         default: return false;
     }
-    CHECK(bit < RN4_SLOTS);
+    CHECK(t->pass == RN4_BEGIN && bit < RN4_SLOTS);
     t->actual.slot[bit] = (rn4_binding){op->object, op->bind.offset, op->bind.stride};
     return true;
 }
@@ -105,7 +124,8 @@ static void differential(void) {
         OK(rn4_begin(&record, &arena, &device));
         OK(rn4_compute_begin(&encoder, &record));
         OK(rn4_pipeline(&encoder, &device, objects, 64));
-        unsigned selected = 0;
+        unsigned selected = 0, fills = 0;
+        rn4_resource scratch = { &device, &device, RN4_BUFFER, 0, 4 };
         for (unsigned j = 0; j < STEPS; j++) {
             unsigned k = roll(TABLES), kind = roll(3);
             unsigned index = roll(capacity[k][kind]);
@@ -120,15 +140,22 @@ static void differential(void) {
             states[k].slot[slot] = (rn4_binding){clear ? NULL : resource.object, offset, stride};
             if (roll(3) == 0) selected = roll(TABLES+1);
             const rn4_table *table = selected == TABLES ? NULL : &tables[selected];
+            // Exercise pass changes with either the same table or a new
+            // one. A barrier can close the blit before compute resumes.
+            if (roll(5) == 0) {
+                OK(rn4_fill(&encoder, &scratch, 0, 4, (uint8_t)j));
+                fills++;
+            }
+            if (roll(3) == 0) OK(rn4_sync(&encoder, RN4_BARRIER, &device, NULL));
             OK(rn4_dispatch(&encoder, table, roll(2) != 0, one, one));
             expected[j] = selected == TABLES ? (model){0} : states[selected];
         }
         OK(rn4_compute_end(&encoder));
         OK(rn4_seal(&record));
         OK(rn4_claim((rn4_record *[]){&record}, 1, &device));
-        trace log = { .expected = expected };
+        trace log = { .expected = expected, .pass = RN4_END };
         OK(rn4_replay(&record, verify, &log));
-        CHECK(log.next == STEPS);
+        CHECK(log.next == STEPS && log.pass == RN4_END && log.fills == fills);
         OK(rn4_finish(&record, true));
         OK(rn4_reset(&arena));
     }

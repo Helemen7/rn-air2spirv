@@ -468,6 +468,58 @@ static void lifecycle(void) {
     OK(rn4_arena_destroy(&other));
 }
 
+static void default_limits(void) {
+    // Exercise the actual production ceilings, not just tiny test arenas.
+    rn4_index catalog = {0};
+    static char cells[RN4_MAX_NAMES+1];
+    for (unsigned i = 1; i <= RN4_MAX_NAMES; i++)
+        OK(rn4_publish(&catalog, (rn4_name){ i, 1, cells + i, RN4_TEXTURE }));
+    rn4_name extra = { RN4_MAX_NAMES+1, 1, cells, RN4_TEXTURE };
+    CHECK(rn4_publish(&catalog, extra) == RN4_CAPACITY);
+    CHECK(rn4_lookup(&catalog, RN4_TEXTURE, RN4_MAX_NAMES)->cookie == cells + RN4_MAX_NAMES);
+    rn4_unpublish(&catalog, (rn4_name){ 1, 1, cells + 1, RN4_TEXTURE });
+    OK(rn4_publish(&catalog, extra));
+    CHECK(!rn4_lookup(&catalog, RN4_TEXTURE, 1));
+    CHECK(rn4_lookup(&catalog, RN4_TEXTURE, extra.base)->cookie == cells);
+    rn4_index_destroy(&catalog);
+
+    rn4_arena a;
+    rn4_record records[RN4_MAX_BATCH] = {0}, *batch[RN4_MAX_BATCH+1];
+    rn4_encoder e;
+    object p = {1};
+    OK(rn4_arena_init(&a, &device, refs, RN4_DEFAULT_LIMIT));
+    const size_t pages = RN4_DEFAULT_LIMIT / sizeof(rn4_page);
+    OK(rn4_begin(records, &a, &device));
+    OK(rn4_compute_begin(&e, records));
+    OK(rn4_pipeline(&e, &device, &p, 32));
+    for (size_t i = 2; i < pages * RN4_PAGE_OPS; i++)
+        OK(rn4_dispatch(&e, NULL, true, one, one));
+    CHECK(rn4_compute_end(&e) == RN4_CAPACITY); // even the final END did not fit
+    CHECK(a.allocations == pages && a.allocated == pages * sizeof(rn4_page));
+    CHECK(a.allocated <= RN4_DEFAULT_LIMIT && rn4_seal(records) == RN4_CAPACITY);
+    OK(rn4_finish(records, false));
+    OK(rn4_reset(&a));
+    for (unsigned i = 0; i < RN4_MAX_BATCH; i++) {
+        batch[i] = records+i;
+        make_record(batch[i], &a, &p, i+1);
+    }
+    batch[RN4_MAX_BATCH] = records;
+    CHECK(rn4_claim(batch, RN4_MAX_BATCH+1, &device) == RN4_RANGE);
+    batch[RN4_MAX_BATCH-1] = records;
+    CHECK(rn4_claim(batch, RN4_MAX_BATCH, &device) == RN4_DUPLICATE);
+    batch[RN4_MAX_BATCH-1] = records + RN4_MAX_BATCH-1;
+    OK(rn4_claim(batch, RN4_MAX_BATCH, &device));
+    for (unsigned i = RN4_MAX_BATCH; i; i--) {
+        CHECK(rn4_reset(&a) == RN4_BUSY);
+        OK(rn4_finish(batch[i-1], true));
+    }
+    OK(rn4_reset(&a));
+    CHECK(a.allocations == pages && p.count == 1);
+    printf("Metal 4 limits: %u live names, %u records, %zu / %u page bytes, full reset passed\n",
+           RN4_MAX_NAMES, RN4_MAX_BATCH, (size_t)a.allocated, RN4_DEFAULT_LIMIT);
+    OK(rn4_arena_destroy(&a));
+}
+
 typedef struct { rn4_wait seen[RN4_MAX_WAITS]; unsigned n, refuse; } wait_sink;
 static bool enqueue_wait(void *ctx, void *event, uint64_t value) {
     wait_sink *w = ctx;
@@ -510,7 +562,8 @@ static void dependencies(void) {
 }
 
 int main(void) {
-    names(); slots(); snapshots(); fence_order(); mixed_passes(); texture_transfers(); lifecycle(); dependencies();
+    names(); slots(); snapshots(); fence_order(); mixed_passes(); texture_transfers(); lifecycle();
+    default_limits(); dependencies();
     puts("Metal 4 portable: live names, table snapshots, ordered replay, limits and 5000 resets passed");
     return 0;
 }
