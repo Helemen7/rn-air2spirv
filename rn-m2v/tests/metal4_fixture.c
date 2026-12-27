@@ -5,7 +5,13 @@
 #include "../plugin/metal4_commands.h"
 #include <stdio.h>
 
+#ifdef RN4_C_REFERENCE
+#define RN4_KERNEL "C reference"
+static void copy_word(const uint32_t *in, uint32_t *out) { *out = *in; }
+#else
+#define RN4_KERNEL "copy_word.ll native"
 extern void copy_word(const uint32_t *, uint32_t *);
+#endif
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "fixture:%d: %s\n", __LINE__, #expr); abort(); } } while (0)
 typedef struct { uint32_t words[4]; unsigned refs; } storage;
 static void retain(void *p) { ((storage *)p)->refs++; }
@@ -97,6 +103,6 @@ int main(void) {
     CHECK(machine.dispatches == 4 && !memcmp(input.words, output.words, 12) && output.words[3] == 0xfeedface);
     CHECK(scratch.words[2] == input.words[0] && scratch.words[1] == 0x33333333);
     CHECK(!input.refs && !output.refs && !pipeline.refs && !scratch.refs);
-    puts("copy_word.ll native CPU replay: a5a51234 c0de5678 76000033, guard feedface intact");
+    puts(RN4_KERNEL " CPU replay: a5a51234 c0de5678 76000033, guard feedface intact");
     return 0;
 }
