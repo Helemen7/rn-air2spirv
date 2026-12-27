@@ -1,0 +1,307 @@
+#include "io_runtime.h"
+#include "../plugin/io_queue.h"
+#include <sched.h>
+
+// No timing assumptions. Gates stop a read, GPU retirement or callback at a
+// known point. alarm() turns a lock regression into a test failure.
+typedef struct { pthread_mutex_t lock; pthread_cond_t cond; bool open; } gate;
+#define GATE {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false}
+
+static void signal_gate(gate *g) {
+    pthread_mutex_lock(&g->lock);
+    g->open = true;
+    pthread_cond_broadcast(&g->cond);
+    pthread_mutex_unlock(&g->lock);
+}
+static void wait_gate(gate *g) {
+    pthread_mutex_lock(&g->lock);
+    while (!g->open) pthread_cond_wait(&g->cond, &g->lock);
+    pthread_mutex_unlock(&g->lock);
+}
+static void close_gate(gate *g) {
+    pthread_mutex_destroy(&g->lock);
+    pthread_cond_destroy(&g->cond);
+}
+
+typedef struct {
+    pthread_t thread;
+    void (*invoke)(void *);
+    void *arg;
+} task;
+static task tasks[1024];
+static size_t scheduled;
+static pthread_mutex_t task_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void *worker(void *ptr) {
+    task *t = ptr;
+    t->invoke(t->arg);
+    return NULL;
+}
+static void schedule(void *executor, void (*invoke)(void *), void *arg) {
+    assert(executor == tasks);
+    pthread_mutex_lock(&task_lock);
+    assert(scheduled < sizeof(tasks)/sizeof(tasks[0]));
+    task *t = &tasks[scheduled++];
+    *t = (task){.invoke=invoke, .arg=arg};
+    assert(!pthread_create(&t->thread, NULL, worker, t));
+    pthread_mutex_unlock(&task_lock);
+}
+static void join_workers(void) {
+    // Call only once all committed jobs have reached their callbacks.
+    for (size_t i = 0; i < scheduled; ++i) assert(!pthread_join(tasks[i].thread, NULL));
+    scheduled = 0;
+}
+
+typedef struct {
+    rn_io_queue queue;
+    rn_io_upload uploads[RN_IO_LANES];
+    rn_m2v_device device;
+} queue;
+static void create(queue *q, unsigned width, size_t limit) {
+    memset(q, 0, sizeof(*q));
+    assert(!rn_io_queue_init(&q->queue, width, limit, schedule, tasks));
+    for (unsigned i = 0; i < width; ++i) rn_io_upload_init(&q->uploads[i], &q->device, 0);
+}
+static void destroy(queue *q) {
+    assert(!q->queue.busy && !q->queue.head && !q->queue.tail && !q->queue.outstanding);
+    for (unsigned i = 0; i < q->queue.width; ++i) rn_io_upload_destroy(&q->uploads[i]);
+    io_released(&q->device);
+    rn_io_queue_destroy(&q->queue);
+}
+
+typedef struct sample {
+    rn_io_job job;
+    queue *parent;
+    rn_io_request op;
+    rn_io_stats stats;
+    gate *entered, *go, *handler, *resume;
+    struct sample *follow;
+    bool submit_follow;
+    int result;
+    atomic_int ran, notified, released;
+    uint8_t data[8];
+} sample;
+
+static int fd;
+static bool writable(const void *p, size_t n) { return p && n; }
+static void init(sample *s, queue *q, unsigned offset) {
+    *s = (sample){.parent=q, .op={.kind=RN_IO_BYTES, .file={&q->device,fd,offset},
+        .bytes=s->data, .size=sizeof(s->data)}};
+    rn_io_job_init(&s->job, &q->queue);
+}
+
+static int work(void *owner, unsigned lane, const atomic_bool *cancel) {
+    sample *s = owner;
+    assert(s->ran++ == 0 && lane < s->parent->queue.width);
+    if (s->entered) signal_gate(s->entered);
+    if (s->go) wait_gate(s->go);
+    rn_io_reader r = {pread, writable, cancel, &s->stats};
+    return rn_io_execute(&s->parent->uploads[lane], &r, &s->op, 1);
+}
+static bool commit(sample *s);
+static void notify(void *owner) {
+    sample *s = owner;
+    bool terminal;
+    assert(s->notified++ == 0);
+    s->result = rn_io_result(&s->job, &terminal);
+    assert(terminal && rn_io_wait(&s->job) == s->result); // Reentrant wait.
+    rn_io_cancel(&s->job);
+    assert(!commit(s));
+    if (s->handler) signal_gate(s->handler);
+    if (s->resume) wait_gate(s->resume);
+    if (s->follow) {
+        if (s->submit_follow) assert(commit(s->follow));
+        assert(!rn_io_wait(&s->follow->job));
+    }
+}
+static void release_owner(void *owner) {
+    sample *s = owner;
+    assert(s->notified == 1 && s->released++ == 0);
+}
+static bool commit(sample *s) {
+    return rn_io_commit(&s->job, s, work, notify, release_owner);
+}
+static void done(sample *s, int result) {
+    assert(rn_io_wait(&s->job) == result);
+    assert(s->notified == 1 && s->result == result);
+}
+static void pending(sample *s) {
+    bool terminal;
+    (void)rn_io_result(&s->job, &terminal);
+    assert(!terminal && !s->notified && !s->released);
+}
+
+static void order(void) {
+    queue a, b;
+    create(&a, 1, 0);
+    create(&b, 2, 0);
+    sample x, y, independent;
+    init(&x, &a, 0); init(&y, &a, 8); init(&independent, &b, 16);
+    y.op.bytes = x.data;
+    assert(rn_io_wait(&x.job) == EINVAL);
+    rn_io_enqueue(&x.job);
+    rn_io_enqueue(&x.job);
+    rn_io_enqueue(&y.job);
+    assert(commit(&y) && !commit(&y));
+    assert(commit(&independent));
+    done(&independent, 0);
+    assert(!memcmp(independent.data, "QRSTUVWX", 8));
+    pending(&y);
+    assert(!y.ran && commit(&x));
+    done(&x, 0); done(&y, 0);
+    assert(!memcmp(x.data, "IJKLMNOP", 8));
+    join_workers();
+    assert(x.released && y.released && independent.released);
+    destroy(&a); destroy(&b);
+}
+
+static void barriers(void) {
+    queue q;
+    create(&q, 2, 0);
+    gate started = GATE, go = GATE;
+    sample a, b, after, dropped, later;
+    init(&a,&q,0); init(&b,&q,8); init(&dropped,&q,0); init(&after,&q,16); init(&later,&q,8);
+    a.entered=&started; a.go=&go;
+    assert(commit(&a)); wait_gate(&started);
+    assert(commit(&b)); done(&b,0); // Another lane can run.
+    rn_io_barrier(&q.queue);
+    rn_io_enqueue(&dropped.job);
+    assert(commit(&after));
+    rn_io_abandon(&dropped.job);
+    assert(!after.ran);
+    rn_io_barrier(&q.queue);
+    assert(commit(&later));
+    pending(&after); pending(&later);
+    signal_gate(&go);
+    done(&a,0); done(&after,0); done(&later,0);
+    assert(!dropped.ran && !dropped.notified);
+    join_workers();
+    close_gate(&started); close_gate(&go);
+    destroy(&q);
+}
+
+static void rejection(void) {
+    queue q;
+    create(&q,1,1);
+    sample first, full, cancelled, next;
+    init(&first,&q,0); init(&full,&q,8); init(&cancelled,&q,16); init(&next,&q,0);
+    rn_io_enqueue(&first.job);
+    assert(commit(&full)); done(&full,EAGAIN);
+    assert(!full.ran);
+    rn_io_reject(&first.job,EXDEV);
+    rn_io_reject(&first.job,EIO);
+    rn_io_cancel(&first.job);
+    assert(commit(&first)); done(&first,EXDEV);
+    assert(!first.ran);
+    rn_io_cancel(&cancelled.job);
+    assert(commit(&cancelled)); done(&cancelled,ECANCELED);
+    assert(!cancelled.ran && !cancelled.stats.reads);
+    assert(commit(&next)); done(&next,0);
+    assert(!memcmp(next.data,"ABCDEFGH",8));
+    join_workers();
+    destroy(&q);
+}
+
+static void callbacks(void) {
+    queue q, other;
+    create(&q,1,1); create(&other,1,1);
+    sample a, b, x, y;
+    init(&a,&q,0); init(&b,&q,8);
+    a.follow=&b; a.submit_follow=true;
+    assert(commit(&a)); done(&a,0); done(&b,0);
+    assert(!memcmp(b.data,"IJKLMNOP",8));
+    // Neither handler can wait for the other's return indefinitely.
+    gate gx = GATE, gy = GATE;
+    init(&x,&q,0); init(&y,&other,8);
+    x.handler=&gx; x.resume=&gy; x.follow=&y;
+    y.handler=&gy; y.resume=&gx; y.follow=&x;
+    assert(commit(&x) && commit(&y)); done(&x,0); done(&y,0);
+    join_workers();
+    assert(a.released && b.released && x.released && y.released);
+    close_gate(&gx); close_gate(&gy);
+    destroy(&q); destroy(&other);
+}
+
+static gate gpu_entered = GATE, gpu_go = GATE;
+static void hold_upload(void) {
+    signal_gate(&gpu_entered);
+    wait_gate(&gpu_go);
+}
+
+static void cancellation(void) {
+    queue q;
+    create(&q,1,0);
+    sample reading, waiting, copy;
+    gate started = GATE, go = GATE;
+    init(&reading,&q,0); init(&waiting,&q,8);
+    reading.entered=&started; reading.go=&go;
+    assert(commit(&reading)); wait_gate(&started);
+    assert(commit(&waiting)); rn_io_cancel(&waiting.job); rn_io_cancel(&reading.job);
+    pending(&reading); pending(&waiting);
+    signal_gate(&go);
+    done(&reading,ECANCELED); done(&waiting,ECANCELED);
+    assert(!reading.stats.reads && !waiting.ran);
+    close_gate(&started); close_gate(&go);
+
+    init(&copy,&q,0);
+    rn_m2v_buffer dst = {.device=&q.device, .data=copy.data, .length=8, .gpu_only=true};
+    copy.op.kind=RN_IO_BUFFER;
+    copy.op.target=(rn_io_resource){.device=&q.device, .storage=RN_IO_PRIVATE, .buffer=&dst, .length=8};
+    q.device.on_wait = hold_upload;
+    assert(commit(&copy)); wait_gate(&gpu_entered);
+    rn_io_cancel(&copy.job); // Too late. The submission must retire before success.
+    pending(&copy);
+    assert(q.device.pending == 1 && !copy.data[0]);
+    signal_gate(&gpu_go);
+    done(&copy,0);
+    assert(!memcmp(copy.data,"ABCDEFGH",8) && !q.device.pending);
+    join_workers();
+    close_gate(&gpu_entered); close_gate(&gpu_go);
+    destroy(&q);
+}
+
+static void stress(void) {
+    queue q;
+    create(&q,2,0);
+    enum { COUNT = 96 };
+    sample *jobs = calloc(COUNT,sizeof(*jobs));
+    assert(jobs);
+    for (int round = 0; round < 6; ++round) {
+        for (int i = 0; i < COUNT; i++) {
+            init(&jobs[i],&q,0);
+            rn_io_enqueue(&jobs[i].job);
+            if (!(i%11)) rn_io_barrier(&q.queue);
+        }
+        for (int i = COUNT-1; i >= 0; i--) assert(commit(&jobs[i]));
+        for (int i = 0; i < COUNT; ++i) {
+            if ((i+round)%2) rn_io_cancel(&jobs[i].job);
+            if (!(i%3)) sched_yield();
+        }
+        for (int i = 0; i < COUNT; ++i) {
+            int rc = rn_io_wait(&jobs[i].job);
+            assert(!rc || (rc == ECANCELED && (i+round)%2));
+            if (!rc) assert(!memcmp(jobs[i].data,"ABCDEFGH",8));
+        }
+        join_workers();
+        for (int i = 0; i < COUNT; ++i) assert(jobs[i].released && jobs[i].notified == 1);
+    }
+    free(jobs);
+    destroy(&q);
+}
+
+int main(void) {
+    alarm(45);
+    FILE *file = tmpfile();
+    assert(file);
+    fd = fileno(file);
+    assert(write(fd, "ABCDEFGHIJKLMNOPQRSTUVWX", 24) == 24);
+    order();
+    barriers();
+    rejection();
+    callbacks();
+    cancellation();
+    stress();
+    assert(!fclose(file));
+    puts("I/O queues, barriers, first error, callback reentry, retirement and 576 racing jobs passed");
+    return 0;
+}
