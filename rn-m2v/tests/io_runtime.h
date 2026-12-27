@@ -2,6 +2,9 @@
 // Copy on wait (not on encode) so reuse before retirement corrupts the oracle.
 #pragma once
 #include "../plugin/io_load.h"
+#ifdef NDEBUG
+#error "I/O tests require active assertions"
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
