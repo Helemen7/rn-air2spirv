@@ -195,11 +195,92 @@ static int run(id<MTLDevice> dev, id<MTLComputePipelineState> pso, BOOL stress) 
     return 0;
 }
 
+static int sample(id<MTLDevice> dev, id<MTLComputePipelineState> pso) {
+    NSError *error = nil;
+    id<MTL4CommandQueue, RNM2V4QueueFeedback> q = (id)[dev newMTL4CommandQueue];
+    id<MTL4CommandAllocator> a = [dev newCommandAllocator];
+    id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+    MTL4ArgumentTableDescriptor *d = [MTL4ArgumentTableDescriptor new];
+    d.maxBufferBindCount = 1;
+    d.maxTextureBindCount = 4;
+    d.maxSamplerStateBindCount = 3;
+    d.initializeBindings = YES;
+    id<MTL4ArgumentTable> table = [dev newArgumentTableWithDescriptor:d error:&error];
+    CHECK(q && a && cb && table && !error);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:2 height:1 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> rg = [dev newTextureWithDescriptor:td], bw = [dev newTextureWithDescriptor:td];
+    const uint8_t redGreen[] = {255,0,0,255, 0,255,0,255};
+    const uint8_t blueWhite[] = {0,0,255,255, 255,255,255,255};
+    CHECK(rg.gpuResourceID._impl && bw.gpuResourceID._impl && rg.gpuResourceID._impl != bw.gpuResourceID._impl);
+    [rg replaceRegion:MTLRegionMake2D(0,0,2,1) mipmapLevel:0 withBytes:redGreen bytesPerRow:8];
+    [bw replaceRegion:MTLRegionMake2D(0,0,2,1) mipmapLevel:0 withBytes:blueWhite bytesPerRow:8];
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
+    sd.normalizedCoordinates = YES;
+    sd.supportArgumentBuffers = YES;
+    sd.sAddressMode = MTLSamplerAddressModeRepeat;
+    id<MTLSamplerState> repeat = [dev newSamplerStateWithDescriptor:sd];
+    sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    id<MTLSamplerState> clamp = [dev newSamplerStateWithDescriptor:sd];
+    CHECK(repeat.gpuResourceID._impl && clamp.gpuResourceID._impl &&
+        repeat.gpuResourceID._impl != clamp.gpuResourceID._impl);
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> out = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    CHECK(out.contents && out.gpuAddress && !(out.gpuAddress & 15));
+    float *actual = out.contents;
+    for (unsigned i = 0; i < 16; i++) actual[i] = -42.0f;
+    id<MTLResidencySet> set = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+    CHECK(set && !error);
+    [set addAllocation:rg]; [set addAllocation:bw]; [set addAllocation:out]; [set commit];
+    [cb beginCommandBufferWithAllocator:a];
+    [cb useResidencySet:set];
+    id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    CHECK(e);
+    [e setComputePipelineState:pso]; [e setArgumentTable:table];
+    MTLSize one = MTLSizeMake(1,1,1);
+    [table setTexture:rg.gpuResourceID atIndex:3];
+    [table setSamplerState:repeat.gpuResourceID atIndex:2];
+    [table setAddress:out.gpuAddress atIndex:0];
+    [e dispatchThreads:one threadsPerThreadgroup:one]; // repeat selects red
+    [table setSamplerState:clamp.gpuResourceID atIndex:2];
+    [table setAddress:out.gpuAddress + 16 atIndex:0];
+    [e dispatchThreads:one threadsPerThreadgroup:one]; // clamp selects green
+    [table setTexture:bw.gpuResourceID atIndex:3];
+    [table setAddress:out.gpuAddress + 32 atIndex:0];
+    [e dispatchThreads:one threadsPerThreadgroup:one]; // clamp on the new image selects white
+    [e endEncoding]; [cb endCommandBuffer];
+    [table setTexture:(MTLResourceID){0} atIndex:3];
+    [table setSamplerState:(MTLResourceID){0} atIndex:2];
+    [table setAddress:0 atIndex:0];
+    repeat = nil; clamp = nil;
+    CHECK(complete(q, &cb, 1));
+    const float expected[] = {1,0,0,1, 0,1,0,1, 1,1,1,1, -42,-42,-42,-42};
+    for (unsigned i = 0; i < 16; i++) CHECK(actual[i] == expected[i]);
+    [a reset];
+    puts("sample_rgba: repeat red, clamp green, rebound texture white, guard intact");
+    return 0;
+}
+
+static id<MTLComputePipelineState> kernel(id<MTLDevice> device, NSString *directory, NSString *name) {
+    NSString *path = [directory stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"bc"]];
+    NSData *bc = [NSData dataWithContentsOfFile:path];
+    if (!bc.length) { NSLog(@"missing fixture %@", path); return nil; }
+    dispatch_data_t data = dispatch_data_create(bc.bytes, bc.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NSError *error = nil;
+    id<MTLLibrary> lib = [device newLibraryWithData:data error:&error];
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    id<MTLComputePipelineState> pso = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+    if (!pso) NSLog(@"%@: %@", name, error);
+    return pso;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if ((argc != 4 && argc != 5) || strcmp(argv[1], "--offscreen") ||
             (argc == 5 && strcmp(argv[4], "--stress"))) {
-            fprintf(stderr, "usage: rn_m2v_plugin_test --offscreen ABSOLUTE_PROBE_BUNDLE COPY_WORD_BC [--stress]\n");
+            fprintf(stderr, "usage: rn_m2v_plugin_test --offscreen ABSOLUTE_PROBE_BUNDLE FIXTURE_DIR [--stress]\n");
             return 2;
         }
         NSString *path = @(argv[2]);
@@ -210,15 +291,12 @@ int main(int argc, char **argv) {
         Class cls = NSClassFromString(@"RedNaviM2VDevice");
         id<MTLDevice> dev = [[cls alloc] initWithAcceleratorPort:0];
         CHECK(dev);
-        NSData *bc = [NSData dataWithContentsOfFile:@(argv[3])];
-        CHECK(bc.length);
-        dispatch_data_t bytes = dispatch_data_create(bc.bytes, bc.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        id<MTLLibrary> lib = [dev newLibraryWithData:bytes error:&error];
-        id<MTLFunction> fn = [lib newFunctionWithName:@"copy_word"];
-        CHECK(fn);
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&error];
-        if (!pso) NSLog(@"copy_word: %@", error);
-        CHECK(pso);
-        return run(dev, pso, argc == 5);
+        NSString *directory = @(argv[3]);
+        id<MTLComputePipelineState> copy = kernel(dev, directory, @"copy_word");
+        CHECK(copy);
+        if (run(dev, copy, argc == 5)) return 1;
+        id<MTLComputePipelineState> rgba = kernel(dev, directory, @"sample_rgba");
+        CHECK(rgba);
+        return sample(dev, rgba);
     }
 }

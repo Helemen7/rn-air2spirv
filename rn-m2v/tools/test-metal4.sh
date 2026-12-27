@@ -52,6 +52,7 @@ if [[ $platform != Darwin || ${1:-} == --portable ]]; then
             exit 1
         fi
         "$clang_bin" -c -emit-llvm -Wno-override-module shaders/copy_word.ll -o "$work/copy_word.bc"
+        "$clang_bin" -c -emit-llvm -Wno-override-module tests/metal4_sample.ll -o "$work/sample_rgba.bc"
         mkdir -p "$work/translator/src"
         ln -s "$source_dir" "$work/translator/pin"
         cp tests/metal4_translate.rs "$work/translator/src/main.rs"
@@ -63,7 +64,7 @@ if [[ $platform != Darwin || ${1:-} == --portable ]]; then
         CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --offline --locked \
             --manifest-path "$work/translator/Cargo.toml" --target-dir "$work/build"
         cmp Cargo.lock "$work/translator/Cargo.lock"
-        export RN_M2V_METAL4_SOURCE="$source_dir" RN_M2V_METAL4_BITCODE="$work/copy_word.bc"
+        export RN_M2V_METAL4_SOURCE="$source_dir" RN_M2V_METAL4_BITCODE_DIR="$work"
         if [[ $platform == Linux ]]; then
             timeout --signal=KILL 20s prlimit --as=524288000 "$work/build/debug/rn-m2v"
         else
@@ -91,5 +92,6 @@ ln "$work/metal4_host" "$work/rn_m2v_ws_probe"
 "$work/rn_m2v_ws_probe" registered
 probe=$(mktemp -d "$PWD/target/metal4-offscreen.XXXXXXXX")
 xcrun clang -c -emit-llvm -Wno-override-module shaders/copy_word.ll -o "$probe/copy_word.bc"
+xcrun clang -c -emit-llvm -Wno-override-module tests/metal4_sample.ll -o "$probe/sample_rgba.bc"
 xcrun clang "${objc[@]}" tests/metal4_offscreen.m -o "$probe/rn_m2v_plugin_test"
 printf 'Offscreen probe built only (no GPU execution): %s\n' "$probe"
