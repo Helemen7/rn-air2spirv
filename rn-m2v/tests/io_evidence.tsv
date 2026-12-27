@@ -1,0 +1,20 @@
+protocol	selectors	evidence	test	verify	scope
+MTLDevice	newLibraryWithURL:error:	positive-case	tests/library.m	mac-host	QuartzCore, CoreDisplay, optional MPSImage library parsing
+MTLLibrary	newFunctionWithName: newFunctionWithDescriptor:completionHandler:	positive-case	tests/library.m	mac-host	QuartzCore function lookup
+MTLDevice	convertSparsePixelRegions:toTileRegions:withTileSize:alignmentMode:numRegions: convertSparseTileRegions:toPixelRegions:withTileSize:numRegions:	positive-case	tests/device_checks.inc	mac-host	CPU geometry only
+MTLDevice	newArgumentEncoderWithArguments: newResidencySetWithDescriptor:error:	positive-case	tests/advanced.m	mac-host	Host storage and residency snapshot
+MTLArgumentEncoder	setArgumentBuffer:startOffset:arrayElement: constantDataAtIndex: setTextures:withRange: setBuffer:offset:atIndex:	positive-case	tests/advanced.m	mac-host	Host storage
+MTLResidencySet	commit requestResidency endResidency addAllocations:count:	positive-case	tests/advanced.m	mac-host	Snapshot only
+MTLDevice	supportsFamily:	partial	tests/advanced.m	desktop	Chrome GPU helper conditional, Metal 4 refused
+MTLDevice	newTextureWithDescriptor:iosurface:plane: newLibraryWithData:error:	device-case	plugin/ws_compositor.m	offscreen	WindowServer, Core Animation, CoreDisplay
+MTLDevice	newBufferWithLength:options: newCommandQueue newTextureWithDescriptor:	device-case	plugin/test.m	offscreen	Compute and rendering
+MTLDevice	newBufferWithBytesNoCopy:length:options:deallocator:	partial	tests/host.m	offscreen	Aligned import or copy fallback, negative test only
+MTLCommandBuffer	enqueue commit waitUntilCompleted addCompletedHandler: presentDrawable: presentDrawable:atTime: presentDrawable:afterMinimumDuration:	positive-case	tests/display.m	desktop	WindowServer, Core Animation, host fence double
+MTLCommandBuffer	userDictionary globalTraceObjectID	positive-case	tests/host.m	mac-host	MPS integration metadata
+MTLCommandQueue	setCompletionQueue: completionQueue	positive-case	tests/display.m	mac-host	SkyLight callback target
+MTLRenderCommandEncoder	drawPrimitives:vertexStart:vertexCount:	device-case	plugin/test.m	offscreen	Rendering, games
+MTLComputeCommandEncoder	dispatchThreadgroups:threadsPerThreadgroup:	device-case	plugin/test.m	offscreen	Compute, Core Image candidate
+MTLTexture	getBytes:bytesPerRow:fromRegion:mipmapLevel:	device-case	plugin/test.m	offscreen	Color readback
+MTLDevice	newIOCommandQueueWithDescriptor:error: newIOFileHandleWithURL:error: newIOHandleWithURL:error:	refused	tests/device_checks.inc	mac-host	Game assets, local files
+MTLDevice	newIOFileHandleWithURL:compressionMethod:error: newIOHandleWithURL:compressionMethod:error:	refused	tests/device_checks.inc	mac-host	Compressed files
+VideoToolbox	RedNaviVTRegisterDecoders	partial	tests/video_and_metal.m	offscreen	Desktop VCN helper, process admission in tests/video_client.c and tests/video_policy.py
