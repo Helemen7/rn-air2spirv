@@ -37,7 +37,9 @@ pub unsafe extern "C" fn rn_m2v_library_new(
         return fail(err, errlen, "library bytes are empty");
     }
     let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
-    match Library::parse(slice).or_else(|_| Library::from_air(slice)) {
+    // parse already handles metallib, universal, wrapped and raw AIR. Retrying
+    // as AIR only parses a rejected module twice and loses the container error.
+    match Library::parse(slice) {
         Ok(library) => {
             unsafe { *out = Box::into_raw(Box::new(LibraryHandle { library })) };
             0

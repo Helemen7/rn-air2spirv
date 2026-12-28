@@ -23,6 +23,26 @@ static BOOL checkProtocol(Class cls, Protocol *protocol) {
     return ok;
 }
 
+@protocol RNSimulatorLibrary <NSObject>
+@property (atomic, copy) NSString *overrideTriple;
+@end
+
+// Verify the two ABI entries used by the simulator XPC bridge before invoking
+// them. Missing selectors abort the guest compositor, even with no apps open.
+static int checkSimulatorLibrary(id<RNSimulatorLibrary> library) {
+    Method setter = class_getInstanceMethod([library class], @selector(setOverrideTriple:));
+    Method getter = class_getInstanceMethod([library class], @selector(overrideTriple));
+    CHECK(setter && !strcmp(method_getTypeEncoding(setter), "v24@0:8@16"));
+    CHECK(getter && !strcmp(method_getTypeEncoding(getter), "@16@0:8"));
+    CHECK(!library.overrideTriple);
+    NSString *triple = @"air64-apple-ios26.0.0-simulator";
+    NSMutableString *input = [triple mutableCopy];
+    library.overrideTriple = input;
+    [input appendString:@" mutated"];
+    CHECK([library.overrideTriple isEqual:triple]);
+    return 0;
+}
+
 @protocol RNLabelAccess <NSObject>
 @property (atomic, copy) NSString *label;
 @end
@@ -57,7 +77,11 @@ static int checkLibrary(id<MTLDevice> device, NSString *file, NSString *entry) {
     CHECK(checkProtocol([library class], @protocol(MTLLibrary)));
     CHECK([library conformsToProtocol:@protocol(MTLLibrary)]);
     CHECK(library.type == MTLLibraryTypeExecutable && !library.installName);
+    CHECK(!checkSimulatorLibrary((id)library));
     id<MTLFunction> function = [library newFunctionWithName:entry];
+    CHECK([function respondsToSelector:NSSelectorFromString(@"bindings")]);
+    [(id<RNSimulatorLibrary>)library setOverrideTriple:nil];
+    CHECK(![(id<RNSimulatorLibrary>)library overrideTriple]);
     CHECK(function && [function.name isEqual:entry] && function.device == device);
     CHECK(checkProtocol([function class], @protocol(MTLFunction)));
     function.label = @"vertex";

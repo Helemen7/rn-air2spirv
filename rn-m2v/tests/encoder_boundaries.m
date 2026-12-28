@@ -97,6 +97,16 @@ int main(int argc,char **argv) {
             [seen addObject:protocol];
         }
         if (seen.count!=classes.count) return 4;
+        // Keep simulator-only ABI checks separate from public API coverage.
+        NSDictionary *simulator=@{
+            @"MTLRenderCommandEncoder":@[@"setDepthClipModeSPI:", @"setTriangleFrontFillMode:backFillMode:",
+                @"setVertexSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex:",
+                @"setFragmentSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex:"],
+            @"MTLComputeCommandEncoder":@[@"setSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex:"],
+            @"MTLBlitCommandEncoder":@[@"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:"]};
+        for (NSString *protocol in simulator)
+            for (NSString *selector in simulator[protocol])
+                if (check(protocol,selector,NSClassFromString(classes[protocol]),nil)) return 6;
         NSData *json=[NSJSONSerialization dataWithJSONObject:rows options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:NULL];
         if (![json writeToFile:@(argv[3]) atomically:YES]) return 5;
         printf("Encoder failure handling: %lu selectors across %lu protocols passed\n",rows.count,seen.count);

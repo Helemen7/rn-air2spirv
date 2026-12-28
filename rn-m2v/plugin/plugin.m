@@ -733,7 +733,8 @@ typedef struct { uint8_t key[32]; } RNM2VBitCodeHash;
     }
 }
 - (NSData *)bitcodeData { return [rn_metadata(self,RN_BITCODE) child:RN_CODE].code; }
-- (NSArray *)arguments { return rn_reflection(self).bindings; }
+- (NSArray *)bindings { return rn_reflection(self).bindings; }
+- (NSArray *)arguments { return self.bindings; }
 - (id)returnType { return nil; }
 - (NSArray *)importedLibraries { return @[]; }
 - (NSString *)name { return self.specializedName ?: self.functionName; }
@@ -1205,6 +1206,13 @@ typedef struct { uint8_t key[32]; } RNM2VBitCodeHash;
 - (void)setSamplerState:(RedNaviM2VSampler *)sampler atIndex:(NSUInteger)index {
     RN_ENCODE(rn_m2v_compute_set_sampler(_commands.handle, sampler ? sampler.handle : NULL, (uint32_t)index, g_err, sizeof(g_err)));
 }
+- (void)setSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)low lodMaxClamp:(float)high
+                    lodBias:(float)bias atIndex:(NSUInteger)index {
+    if (bias != 0 || index > UINT32_MAX) {
+        [_commands recordFailure:@"unsupported sampler bias or index"]; return;
+    }
+    [self setSamplerState:sampler lodMinClamp:low lodMaxClamp:high atIndex:index];
+}
 - (void)setSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
     RN_ENCODE(rn_m2v_compute_set_sampler_lod(_commands.handle, sampler ? ((RedNaviM2VSampler *)sampler).handle : NULL, lodMinClamp, lodMaxClamp, (uint32_t)index, g_err, sizeof(g_err)));
 }
@@ -1392,6 +1400,20 @@ _Static_assert(sizeof(MTLScissorRect) == sizeof(uint64_t) * 4, "MTLScissorRect l
                                                     depthStencilState ? ((RedNaviM2VDepthStencilState *)depthStencilState).handle : NULL,
                                                     g_err, sizeof(g_err)));
 }
+// The Simulator command decoder can use the SPI encodings even for
+// ordinary public raster states. Never narrow an unknown enum into a hit.
+- (void)setDepthClipModeSPI:(NSUInteger)mode {
+    if (mode != MTLDepthClipModeClip && mode != MTLDepthClipModeClamp) {
+        [_commands recordFailure:@"unsupported depth clip mode"]; return;
+    }
+    [self setDepthClipMode:(MTLDepthClipMode)mode];
+}
+- (void)setTriangleFrontFillMode:(NSUInteger)front backFillMode:(NSUInteger)back {
+    if (front != back || (front != MTLTriangleFillModeFill && front != MTLTriangleFillModeLines)) {
+        [_commands recordFailure:@"unsupported per-face triangle fill mode"]; return;
+    }
+    [self setTriangleFillMode:(MTLTriangleFillMode)front];
+}
 - (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode {
     RN_ENCODE(rn_m2v_render_set_depth_clip_mode(_commands.handle, (uint32_t)depthClipMode, g_err, sizeof(g_err)));
 }
@@ -1452,6 +1474,13 @@ _Static_assert(sizeof(MTLScissorRect) == sizeof(uint64_t) * 4, "MTLScissorRect l
     for (NSUInteger i = 0; i < range.length; i++)
         [self setVertexSamplerState:(RedNaviM2VSampler *)samplers[i] atIndex:range.location + i];
 }
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)low lodMaxClamp:(float)high
+                    lodBias:(float)bias atIndex:(NSUInteger)index {
+    if (bias != 0 || index > UINT32_MAX) {
+        [_commands recordFailure:@"unsupported sampler bias or index"]; return;
+    }
+    [self setVertexSamplerState:sampler lodMinClamp:low lodMaxClamp:high atIndex:index];
+}
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
     RN_ENCODE(rn_m2v_render_set_vertex_sampler_lod(_commands.handle, sampler ? ((RedNaviM2VSampler *)sampler).handle : NULL, lodMinClamp, lodMaxClamp, (uint32_t)index, g_err, sizeof(g_err)));
 }
@@ -1488,6 +1517,13 @@ _Static_assert(sizeof(MTLScissorRect) == sizeof(uint64_t) * 4, "MTLScissorRect l
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> [])samplers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++)
         [self setFragmentSamplerState:samplers[i] atIndex:range.location + i];
+}
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)low lodMaxClamp:(float)high
+                    lodBias:(float)bias atIndex:(NSUInteger)index {
+    if (bias != 0 || index > UINT32_MAX) {
+        [_commands recordFailure:@"unsupported sampler bias or index"]; return;
+    }
+    [self setFragmentSamplerState:sampler lodMinClamp:low lodMaxClamp:high atIndex:index];
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
     RN_ENCODE(rn_m2v_render_set_fragment_sampler_lod(_commands.handle, sampler ? ((RedNaviM2VSampler *)sampler).handle : NULL, lodMinClamp, lodMaxClamp, (uint32_t)index, g_err, sizeof(g_err)));
@@ -1593,6 +1629,14 @@ _Static_assert(sizeof(MTLScissorRect) == sizeof(uint64_t) * 4, "MTLScissorRect l
 @end
 
 @implementation RedNaviM2VBlitEncoder
+- (void)copyFromTexture:(id)source sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
+           sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size toTexture:(id)destination
+       destinationSlice:(NSUInteger)dstSlice destinationLevel:(NSUInteger)dstLevel
+      destinationOrigin:(MTLOrigin)dstOrigin options:(MTLBlitOption)options {
+    if (options) { [_commands recordFailure:@"unsupported texture copy options"]; return; }
+    [self copyFromTexture:source sourceSlice:slice sourceLevel:level sourceOrigin:origin sourceSize:size
+                toTexture:destination destinationSlice:dstSlice destinationLevel:dstLevel destinationOrigin:dstOrigin];
+}
 - (void)copyFromTexture:(id)source sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toTexture:(id)destination destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin {
     if ((sourceSlice | sourceLevel | destinationSlice | destinationLevel |
          sourceOrigin.x | sourceOrigin.y | sourceOrigin.z |
@@ -1762,6 +1806,10 @@ static id<MTLLibrary> rn_compiler_library(RedNaviM2VLibrary *source, RNCompileLi
     // may materialize twice, but all graphs use the first published library.
     id<MTLLibrary> library = load(source.device, @selector(newLibraryWithData:error:), data, error);
     if (!library) return rn_stitch_failure(error, @"Cannot open input metallib for stitching");
+    NSString *triple = source.overrideTriple;
+    SEL setTriple = @selector(setOverrideTriple:);
+    if (triple && [library respondsToSelector:setTriple])
+        ((void (*)(id, SEL, NSString *))objc_msgSend)(library, setTriple, triple);
     @synchronized (source) {
         if (!source.compilerLibrary) {
             source.compilerLibrary = library;

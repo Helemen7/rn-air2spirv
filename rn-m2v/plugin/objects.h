@@ -25,6 +25,9 @@ extern uint64_t rn_next_trace_id(void);
 
 @interface RedNaviM2VLibrary : NSObject <MTLLibrary>
 @property (atomic, copy) NSString *label;
+// SimMetalHost sets this before looking up functions in guest metallibs.
+// The AIR-to-SPIR-V path consumes the input AIR without retargeting it.
+@property (atomic, copy) NSString *overrideTriple;
 @property (nonatomic) rn_m2v_library *handle;
 @property (nonatomic, strong) dispatch_data_t stitchData;
 @property (nonatomic, strong) id<MTLLibrary> compilerLibrary;
