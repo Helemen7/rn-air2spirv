@@ -43,6 +43,10 @@ clang "${flags[@]}" tests/registration.m -o "$work/rn_m2v_ws_probe"
 ln -s "$mac/librn_m2v.dylib" "$work/librn_m2v.dylib"
 clang "${plugin_flags[@]}" -Iplugin tests/display.m plugin/plugin.m plugin/plugin_ws.m plugin/commands.m plugin/display.m "$mac/librn_m2v.dylib" -o "$work/display"
 "$work/display"
+clang "${flags[@]}" -O2 -Iplugin -Drn_m2v_render_draw_ex=rn_cost_draw \
+    -Drn_m2v_render_set_vertex_bytes=rn_cost_bytes tests/encoder_cost.m \
+    plugin/{plugin,plugin_ws,commands,display}.m "$mac/librn_m2v.dylib" -o "$work/encoder_cost"
+"$work/encoder_cost" --bench
 clang -fobjc-arc -Wall -Werror -Wno-deprecated-declarations -DRN_M2V_DESKTOP -fsyntax-only plugin/plugin_ws.m plugin/commands.m
 clang -fobjc-arc -Wall -Wextra -Werror -framework Security -framework Foundation tests/game_client.m -o "$work/game_client"
 "$work/game_client"

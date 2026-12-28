@@ -242,6 +242,22 @@ int main(void) {
         [(id<MTLCommandBuffer>)foreign encodeWaitForEvent:(id)[NSObject new] value:3];
         [foreign commitAndWaitUntilCompleted];
         CHECK(foreign.error && !foreign.submits);
+        // The frame returns success after running a reentrant presentation.
+        // Keep the first error through later failures and retirement.
+        TestCommand *reentrant = command(queue);
+        __weak TestCommand *duringPresent = reentrant;
+        __block NSError *firstError = nil;
+        TestDrawable *reporting = [TestDrawable new];
+        reporting.onPresent = ^{
+            [duringPresent recordFailure:@"failure during presentation"];
+            firstError = duringPresent.error;
+            [duringPresent recordFailure:@"later failure"];
+        };
+        [(id<MTLCommandBuffer>)reentrant presentDrawable:(id)reporting];
+        [reentrant commitAndWaitUntilCompleted];
+        CHECK([firstError.localizedDescription isEqualToString:@"failure during presentation"]);
+        CHECK(reentrant.error == firstError && !reentrant.rnCanEncode);
+        CHECK(((id<MTLCommandBuffer>)reentrant).status == MTLCommandBufferStatusError);
         TestCommand *thrown = command(queue);
         TestDrawable *broken = [TestDrawable new];
         broken.onPresent = ^{ [NSException raise:@"Test" format:@"presentation failed"]; };

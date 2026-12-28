@@ -129,11 +129,12 @@ extern uint64_t rn_next_trace_id(void);
 @interface RedNaviM2VCommandBuffer : NSObject
 @property (nonatomic) rn_m2v_command *handle;
 @property (nonatomic, strong) RedNaviM2VQueue *queue;
-@property (atomic, strong) NSError *error;
+@property (atomic, strong, readonly) NSError *error;
 @property (atomic, copy) NSString *label;
 @property (atomic) NSUInteger protectionOptions;
 @property (nonatomic, readonly) RNM2VFrame *frame;
 @property (nonatomic, readonly) BOOL committed;
+- (BOOL)rnCanEncode;
 - (void)rnHold:(id)resource;
 #ifdef RN_M2V_DCN_TARGETS
 - (void)rnCheckTargetReader:(RedNaviM2VTexture *)texture;

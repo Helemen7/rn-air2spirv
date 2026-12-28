@@ -1141,7 +1141,7 @@ typedef struct { uint8_t key[32]; } RNM2VBitCodeHash;
 @end
 
 // Never submit a partially encoded frame after the first runtime refusal.
-#define RN_ENCODE(call) do { if (!_commands || _commands.committed) return; if (!_commands.error && (call)) [_commands recordFailure:@(g_err)]; } while (0)
+#define RN_ENCODE(call) do { if (![_commands rnCanEncode]) return; if ((call)) [_commands recordFailure:@(g_err)]; } while (0)
 
 @implementation RNM2VEncoder
 - (instancetype)init {

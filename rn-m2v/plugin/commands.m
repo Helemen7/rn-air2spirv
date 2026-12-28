@@ -1,4 +1,5 @@
 #import "objects.h"
+#include <stdatomic.h>
 #ifdef RN_M2V_FX314
 #import "fx314.h"
 #endif
@@ -223,7 +224,14 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 - (id)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
 @end
 
+@interface RedNaviM2VCommandBuffer ()
+@property (atomic, strong, readwrite) NSError *error;
+@end
+
 @implementation RedNaviM2VCommandBuffer {
+    // Monotonic. Avoid locking and retaining the atomic NSError on every
+    // draw/bind. Commit and the first error both close this gate.
+    atomic_bool _encodingClosed;
 #ifdef RN_M2V_DCN_TARGETS
     RNM2VOutputLease *_displayOutput;
     RedNaviM2VTexture *_snapshotCandidate;
@@ -248,6 +256,7 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 }
 - (instancetype)init {
     if ((self = [super init])) {
+        atomic_init(&_encodingClosed, false);
         _frame = [RNM2VFrame new];
         _scheduledHandlers = [NSMutableArray new];
         _completedHandlers = [NSMutableArray new];
@@ -395,8 +404,21 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
         [_held addObject:resource];
     }
 }
+- (BOOL)rnCanEncode {
+    return !atomic_load_explicit(&_encodingClosed, memory_order_acquire);
+}
+- (void)rnRecordError:(NSError *)error {
+    // Serialize first-error selection with commit. The fast path only reads
+    // the gate, so publish the error before closing it.
+    @synchronized (self) {
+        if (self.error) return;
+        self.error = error;
+        atomic_store_explicit(&_encodingClosed, true, memory_order_release);
+    }
+}
 - (void)recordFailure:(NSString *)message {
-    if (!self.error) self.error = [NSError errorWithDomain:@"rn-m2v" code:1 userInfo:@{NSLocalizedDescriptionKey:message ?: @"runtime failure"}];
+    [self rnRecordError:[NSError errorWithDomain:@"rn-m2v" code:1
+        userInfo:@{NSLocalizedDescriptionKey:message ?: @"runtime failure"}]];
 }
 - (id)computeCommandEncoder {
     return [self computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
@@ -782,7 +804,12 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 #endif
     if (self.error || _localHandoff) [_frame discard];
     else {
-        @try { self.error = [_frame publishAfterCompletionForCommand:_handle]; }
+        @try {
+            // A drawable can reenter us while presenting. A successful return
+            // must not clear an error recorded by that callback.
+            NSError *publication = [_frame publishAfterCompletionForCommand:_handle];
+            if (publication) [self rnRecordError:publication];
+        }
         @catch (NSException *exception) { [self recordFailure:exception.reason ?: @"drawable presentation failed"]; }
     }
 #ifdef RN_M2V_DCN_TARGETS
@@ -866,6 +893,7 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 #endif
         _localHandoff = [self rnAdmitLocalOutput];
         _hostHandoff = _frame.hasSurfaceWrites && !_waitsForEvent && !_localHandoff;
+        atomic_store_explicit(&_encodingClosed, true, memory_order_release);
         _committed = YES;
         _state = MTLCommandBufferStatusCommitted;
         dispatch_group_enter(_scheduled);
