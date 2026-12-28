@@ -64,7 +64,20 @@ pub(super) struct Mirror {
     compositor: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum MirrorFailure {
+    Budget,
+    Unavailable,
+}
+
 impl Mirror {
+    pub(super) fn reclaimable_bytes(&self) -> Option<u64> {
+        self.history
+            .try_lock()
+            .is_ok_and(|h| h.latest.is_none() && h.lost.is_none() && !h.local)
+            .then_some(self._reservation.0)
+    }
+
     pub(super) fn make(
         device: &Device,
         id: u32,
@@ -72,33 +85,38 @@ impl Mirror {
         host: &Block,
         read: Option<ReadSeed>,
         limit: u64,
-    ) -> Option<(Buffer, Self)> {
-        let read = read?;
-        let len = span.end.checked_sub(span.start)?;
+    ) -> Result<(Buffer, Self), MirrorFailure> {
+        use MirrorFailure::{Budget, Unavailable};
+        let read = read.ok_or(Unavailable)?;
+        let len = span.end.checked_sub(span.start).ok_or(Unavailable)?;
         if id == 0 || len == 0 || span.end > host.len || device.has_unified_memory() {
-            return None;
+            return Err(Unavailable);
         }
         if RESERVED.load(Ordering::Relaxed).saturating_add(len) > limit {
             LIMIT_MISSES.fetch_add(1, Ordering::Relaxed);
-            return None;
+            return Err(Budget);
         }
-        let private = device.take_block(MemoryClass::Private, len).ok()?;
+        let private = device
+            .take_block(MemoryClass::Private, len)
+            .map_err(|_| Unavailable)?;
         if !private.device_local {
-            return None;
+            return Err(Unavailable);
         }
         // Charge the rounded allocation. Only the unrounded host span is valid.
         let Some(reservation) = Reservation::take(private.len, limit) else {
             LIMIT_MISSES.fetch_add(1, Ordering::Relaxed);
-            return None;
+            return Err(Budget);
         };
         let buffer = device
             .new_managed_buffer((host.id, span.start), Some((private.id, 0)), len, len)
-            .ok()?;
-        Some((
+            .map_err(|_| Unavailable)?;
+        Ok((
             buffer,
             Self {
                 _block: private,
-                host: device.new_buffer(host.id, span.start, len, None).ok()?,
+                host: device
+                    .new_buffer(host.id, span.start, len, None)
+                    .map_err(|_| Unavailable)?,
                 history: Mutex::new(handoff::History::default()),
                 _reservation: reservation,
                 id,
@@ -180,6 +198,9 @@ struct Access {
 #[derive(Default)]
 pub(super) struct Surfaces {
     list: Vec<Access>,
+    // Shared planes bypass managed transfers. Hold eligible fallbacks until
+    // completion so reimport cannot replace them while a command uses them.
+    pub(super) fallbacks: Vec<Arc<SharedHostImport>>,
     damage: damage::Damage,
     target: Option<(SurfaceBinding, Texture, u64)>,
     native: Option<(SurfaceBinding, Buffer)>,
@@ -227,6 +248,14 @@ impl Surfaces {
             self.reject();
         }
         if import.mirror.is_none() {
+            if import.owner.retry_x420
+                && !self
+                    .fallbacks
+                    .iter()
+                    .any(|held| Arc::ptr_eq(held, &import.owner))
+            {
+                self.fallbacks.push(import.owner.clone());
+            }
             return;
         }
         if let Some(prev) = self.list.iter_mut().find(|a| a.import.same(import)) {

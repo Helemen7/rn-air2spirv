@@ -53,8 +53,9 @@ static BOOL checkX420(id<MTLDevice> dev, IOSurfaceRef s) {
         [cb commit]; [cb waitUntilCompleted];
         rn_m2v_output_usage usage = {0};
         if (!seed || cb.error || IOSurfaceGetSeed(s) != seed ||
-            ![(id<RNM2VQueueHandoff>)cb rnOutputUsage:&usage] ||
-            usage.mirrored != 2 || usage.export_bytes) return NO;
+            ![(id<RNM2VQueueHandoff>)cb rnOutputUsage:&usage]) return NO;
+        if (!frame) printf("x420 required=2 mirrored=%llu\n", (unsigned long long)usage.mirrored);
+        if (usage.mirrored != 2 || usage.export_bytes) return NO;
         rn_m2v_target_stats after;
         if (counters(device, &after)) return NO;
         uint64_t uploaded = after.managed_bytes - prior.managed_bytes;
@@ -83,4 +84,46 @@ static BOOL checkX420(id<MTLDevice> dev, IOSurfaceRef s) {
     BOOL good = y[0] == 0x7c && y[1] == 0x7c && y[2] == 0x5a &&
         y[3523*11584+11264] == 0x5a && uv[0] == 0x5a && uv[1761*11584+11260] == 0x23;
     return !IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL) && good;
+}
+
+// Keep the same target IOSurface alive across the pressure burst. Holding
+// only its cache entry after retirement exercises promotion on a cache hit.
+static BOOL checkX420Recovery(id<MTLDevice> dev, IOSurfaceRef target) {
+    if (!target || IOSurfaceLock(target, 0, NULL)) return NO;
+    memset(IOSurfaceGetBaseAddress(target), 0x6b, IOSurfaceGetAllocSize(target));
+    if (IOSurfaceUnlock(target, 0, NULL)) return NO;
+    @autoreleasepool {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Unorm
+            width:5632 height:3524 mipmapped:NO];
+        d.usage = MTLTextureUsageShaderRead;
+        __attribute__((objc_precise_lifetime)) NSMutableArray *held = [NSMutableArray array];
+        for (unsigned i = 0; i < 8; i++) {
+            IOSurfaceRef other = rn_x420_fixture();
+            if (!other) return NO;
+            id tex = [dev newTextureWithDescriptor:d iosurface:other plane:0];
+            CFRelease(other);
+            if (!tex) return NO;
+            [held addObject:tex];
+        }
+        id<MTLTexture> texture = [dev newTextureWithDescriptor:d iosurface:target plane:0];
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        id<MTLBuffer> result = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!texture || !result.contents || !blit) return NO;
+        [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                   sourceSize:MTLSizeMake(1,1,1) toBuffer:result destinationOffset:0
+       destinationBytesPerRow:256 destinationBytesPerImage:256];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        rn_m2v_output_usage usage = {0};
+        if (cb.error || ![(id<RNM2VQueueHandoff>)cb rnOutputUsage:&usage] ||
+            memcmp(result.contents, "\x6b\x6b", 2)) return NO;
+        printf("x420 under pressure held=%lu mirrored=%llu pixel=ok\n",
+               (unsigned long)held.count, (unsigned long long)usage.mirrored);
+        if (usage.mirrored != 0) return NO;
+    }
+    return checkX420(dev, target);
 }

@@ -99,9 +99,10 @@ pub unsafe extern "C" fn rn_m2v_command_commit_async(
         return fail(err, errlen, e);
     }
     let leases = std::mem::take(&mut commands.leases);
+    let fallbacks = std::mem::take(&mut commands.surfaces.fallbacks);
     if let Err(e) = commands
         .commands
-        .add_completed_handler(move |_| drop(leases))
+        .add_completed_handler(move |_| drop((leases, fallbacks)))
     {
         commands.surfaces.invalidate();
         return fail(err, errlen, format!("completion: {e}"));

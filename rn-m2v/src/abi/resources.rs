@@ -3,7 +3,112 @@ use super::*;
 const HOST_CACHE_MAX_ENTRIES: usize = 32;
 const HOST_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
+// The iterator is oldest first. Plan the entire eviction before releasing
+// anything, so a pair that still cannot fit leaves all idle mirrors intact.
+fn x420_victims(
+    len: u64,
+    reserved: u64,
+    reclaimable: impl Iterator<Item = Option<u64>>,
+) -> Option<Vec<usize>> {
+    let mut need = len.saturating_sub(surfaces::COMPOSITOR_LIMIT.saturating_sub(reserved));
+    let mut selected = Vec::new();
+    if need != 0 {
+        for (i, bytes) in reclaimable.enumerate() {
+            if let Some(bytes) = bytes {
+                selected.push(i);
+                need = need.saturating_sub(bytes);
+                if need == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    (need == 0).then_some(selected)
+}
+
+// Recheck after allocation outside the cache lock. The only permitted
+// owners are the recent cache and the caller. A concurrent wrapper or
+// command must keep using its original authoritative mapping.
+fn publish_retry<T>(
+    current: &mut Arc<T>,
+    live: &mut Weak<T>,
+    held: Arc<T>,
+    attempt: Result<Arc<T>, surfaces::MirrorFailure>,
+    disable: impl FnOnce(&mut T),
+) -> Arc<T> {
+    if !Arc::ptr_eq(current, &held) || Arc::strong_count(&held) != 2 {
+        return held;
+    }
+    drop(held);
+    match attempt {
+        Ok(next) => *current = next,
+        Err(surfaces::MirrorFailure::Budget) => return current.clone(),
+        Err(surfaces::MirrorFailure::Unavailable) => {
+            // Release the cache's weak reference to permit exclusive access.
+            *live = Weak::new();
+            if let Some(entry) = Arc::get_mut(current) {
+                disable(entry);
+            }
+        }
+    }
+    *live = Arc::downgrade(current);
+    current.clone()
+}
+
 impl HostImportCache {
+    // Both a new import and an idle cached fallback can make room for a
+    // validated pair. Mirror::make still charges the actual rounded sizes.
+    fn prepare_x420(&mut self, key: HostImportKey, ctx: usize) -> bool {
+        let hit = self.live.contains_key(&key);
+        if hit
+            && !self.recent.iter().any(|e| {
+                e.key == key
+                    && e.shared.retry_x420
+                    && e.shared.surface_ctx == ctx
+                    && Arc::strong_count(&e.shared) == 1
+            })
+        {
+            return false;
+        }
+        let candidates = self.recent.iter().map(|entry| {
+            let shared = &entry.shared;
+            if Arc::strong_count(shared) != 1 {
+                return None;
+            }
+            std::iter::once(&shared.first)
+                .chain(shared.chroma.as_deref())
+                .try_fold(0u64, |bytes, plane| {
+                    bytes.checked_add(plane.mirror.as_ref()?.reclaimable_bytes()?)
+                })
+        });
+        let Some(indices) = x420_victims(key.len, surfaces::occupancy().0, candidates) else {
+            return false;
+        };
+        for i in indices.into_iter().rev() {
+            let old = self.recent.remove(i).unwrap();
+            self.recent_bytes -= old.key.len;
+            self.live.remove(&old.key);
+        }
+        hit
+    }
+
+    fn finish_x420(
+        &mut self,
+        key: HostImportKey,
+        original: Arc<SharedHostImport>,
+        attempt: Result<Arc<SharedHostImport>, surfaces::MirrorFailure>,
+    ) -> Arc<SharedHostImport> {
+        let Some(entry) = self.recent.iter_mut().find(|e| e.key == key) else {
+            return original;
+        };
+        let Some(live) = self.live.get_mut(&key) else {
+            return original;
+        };
+        publish_retry(&mut entry.shared, live, original, attempt, |old| {
+            old.retry_x420 = false;
+        })
+    }
+
     fn sweep(&mut self) {
         self.live.retain(|_, weak| weak.strong_count() > 0);
         let mut i = 0;
@@ -1144,21 +1249,78 @@ pub unsafe extern "C" fn rn_m2v_texture_import_planes(
             ptr: pointer.as_ptr() as usize,
             len,
         };
-        let cached = if surface_id != 0 {
+        let limit = device.mirror_limit;
+        let x420 = layout.as_ref().zip(read_seed).and_then(|(layout, read)| {
+            let ranges = layout.admit(len, limit, offset, resolved_pitch, &descriptor)?;
+            Some((ranges, read))
+        });
+        let bind = |shared: Arc<SharedHostImport>| -> Result<TextureHandle, String> {
+            let (shared, offset) = shared.bind(offset)?;
+            let (texture, lease) = shared.image(device, &descriptor, offset, resolved_pitch)?;
+            Ok(TextureHandle {
+                texture,
+                lease,
+                usage: descriptor.usage,
+                info,
+                shared_host: Some(shared),
+                _buffer: None,
+                _block: None,
+            })
+        };
+        let (cached, retry) = if surface_id != 0 {
             let mut cache = device.host_cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.evict_surface_mismatch(key);
             cache.sweep();
+            let retry = x420.is_some()
+                && !device.device.has_unified_memory()
+                && cache.prepare_x420(key, guard.ctx);
             let hit = cache.live.get(&key).and_then(Weak::upgrade);
             if let Some(ref shared) = hit {
                 cache.touch_recent(key, shared);
             }
-            hit
+            (hit, retry)
         } else {
-            None
+            (None, false)
         };
         let shared = if let Some(shared) = cached {
             drop(guard);
-            shared
+            let Some((ranges, read)) = x420.filter(|_| retry) else {
+                return bind(shared);
+            };
+            // Build both mirrors and the requested image over the existing
+            // host block. No second import or release callback is needed.
+            let mut image = None;
+            let attempt =
+                ImportedPlane::pair(&device.device, key, &shared._block, ranges, read, limit)
+                    .and_then(|(first, chroma)| {
+                        let next = Arc::new(SharedHostImport {
+                            first,
+                            chroma: Some(chroma),
+                            _block: shared._block.clone(),
+                            surface_ctx: shared.surface_ctx,
+                            sole_owner: shared.sole_owner,
+                            retry_x420: false,
+                        });
+                        image = Some(
+                            bind(next.clone()).map_err(|_| surfaces::MirrorFailure::Unavailable)?,
+                        );
+                        Ok(next)
+                    });
+            let winner = device
+                .host_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish_x420(key, shared, attempt);
+            if let Some(handle) = image {
+                if handle
+                    .shared_host
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(&s.owner, &winner))
+                {
+                    return Ok(handle);
+                }
+            }
+            winner
         } else {
             let surface_ctx = guard.ctx;
             let (block, _) = unsafe {
@@ -1167,12 +1329,11 @@ pub unsafe extern "C" fn rn_m2v_texture_import_planes(
                     .import_host_memory(pointer, len, Some(Box::new(move || drop(guard))))
             }
             .map_err(|e| format!("import: {e}"))?;
-            let limit = device.mirror_limit;
-            let pair = layout.as_ref().zip(read_seed).and_then(|(layout, read)| {
-                let ranges = layout.admit(len, limit, offset, resolved_pitch, &descriptor)?;
+            let pair = x420.map(|(ranges, read)| {
                 ImportedPlane::pair(&device.device, key, &block, ranges, read, limit)
             });
-            let (first, chroma) = if let Some((y, uv)) = pair {
+            let retry_x420 = matches!(pair, Some(Err(surfaces::MirrorFailure::Budget)));
+            let (first, chroma) = if let Some(Ok((y, uv))) = pair {
                 (y, Some(uv))
             } else {
                 // No split means no mirror for a multi-plane allocation.
@@ -1186,6 +1347,7 @@ pub unsafe extern "C" fn rn_m2v_texture_import_planes(
                         read_seed,
                         limit,
                     )
+                    .ok()
                 } else {
                     None
                 };
@@ -1202,6 +1364,7 @@ pub unsafe extern "C" fn rn_m2v_texture_import_planes(
                 (first, None)
             };
             let shared = Arc::new(SharedHostImport {
+                retry_x420,
                 first,
                 chroma,
                 _block: block,
@@ -1226,17 +1389,7 @@ pub unsafe extern "C" fn rn_m2v_texture_import_planes(
                 shared
             }
         };
-        let (shared, offset) = shared.bind(offset)?;
-        let (texture, lease) = shared.image(device, &descriptor, offset, resolved_pitch)?;
-        Ok(TextureHandle {
-            texture,
-            lease,
-            usage: descriptor.usage,
-            info,
-            shared_host: Some(shared),
-            _buffer: None,
-            _block: None,
-        })
+        bind(shared)
     })();
     match result {
         Ok(handle) => {
@@ -1560,4 +1713,62 @@ pub unsafe extern "C" fn rn_m2v_use_heap(
         err,
         n,
     )
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use surfaces::MirrorFailure::{Budget, Unavailable};
+
+    #[test]
+    fn x420_reclamation_is_all_or_nothing_for_misses_and_cached_fallbacks() {
+        let plan = |reserved, entries: &[Option<u64>]| {
+            x420_victims(63_770_368, reserved, entries.iter().copied())
+        };
+        // Active, dirty and unmirrored entries contribute no bytes.
+        assert_eq!(plan(508 << 20, &[None, Some(61 << 20)]), Some(vec![1]));
+        assert_eq!(plan(508 << 20, &[None, Some(8 << 20)]), None);
+        assert_eq!(
+            plan(
+                508 << 20,
+                &[Some(8 << 20), None, Some(50 << 20), Some(1 << 20)]
+            ),
+            Some(vec![0, 2])
+        );
+        assert_eq!(
+            plan(surfaces::COMPOSITOR_LIMIT - 63_770_368, &[]),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn x420_retry_preserves_original_and_stops_after_non_budget_failure() {
+        for (failure, retry) in [(Budget, true), (Unavailable, false)] {
+            let mut slot = Arc::new(true);
+            let held = slot.clone();
+            let ptr = Arc::as_ptr(&held);
+            let mut live = Arc::downgrade(&slot);
+            let result = publish_retry(&mut slot, &mut live, held, Err(failure), |retry| {
+                *retry = false
+            });
+            assert_eq!(Arc::as_ptr(&result), ptr);
+            assert!(Arc::ptr_eq(&live.upgrade().unwrap(), &result));
+            assert_eq!(*result, retry);
+        }
+    }
+
+    #[test]
+    fn x420_retry_must_still_be_exclusive_after_allocation() {
+        let mut slot = Arc::new(1);
+        let mut live = Arc::downgrade(&slot);
+        let mut upgrade = |slot: &mut Arc<i32>| {
+            let held = slot.clone();
+            publish_retry(slot, &mut live, held, Ok(Arc::new(2)), |_| unreachable!())
+        };
+        let command = slot.clone();
+        assert!(Arc::ptr_eq(&upgrade(&mut slot), &command));
+        drop(command);
+        assert_eq!(*upgrade(&mut slot), 2);
+        assert!(Arc::ptr_eq(&slot, &live.upgrade().unwrap()));
+    }
 }

@@ -39,6 +39,7 @@ pub(crate) struct HostImportKey {
 // A binding holds the parent alive even if it is evicted from the recent cache.
 pub(crate) struct SharedHostImport {
     first: ImportedPlane,
+    retry_x420: bool,
     chroma: Option<Box<ImportedPlane>>,
     _block: Block,
     surface_ctx: usize,

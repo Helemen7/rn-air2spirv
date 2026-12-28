@@ -29,9 +29,58 @@ static id load_library(id device, NSString *path, NSError **error) {
     return [device newLibraryWithData:data error:error];
 }
 
+// The ABI microbenchmark omits the runtime. Exercise the actual translator
+// with a tiny offscreen target, timing recording separately from submission.
+static BOOL checkEncode(id<MTLDevice> device, id<MTLRenderPipelineState> pso) {
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:32 height:32 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+    if (!queue || !tex) return NO;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = tex;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    float verts[6] = {-1, -1, 3, -1, -1, 3};
+    float uvs[6] = {0, 1, 2, 1, 0, -1};
+    float mvp[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    for (int i = -16; i < 128; i++) @autoreleasepool {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+        if (!enc) return NO;
+        [enc setRenderPipelineState:pso];
+        [enc setViewport:(MTLViewport){0, 0, 32, 32, 0, 1}];
+        [enc setVertexBytes:verts length:sizeof(verts) atIndex:0];
+        [enc setVertexBytes:uvs length:sizeof(uvs) atIndex:1];
+        float fill[4] = {1, i % 2 ? 1.f : 0.f, 0, 1};
+        [enc setFragmentBytes:fill length:sizeof(fill) atIndex:0];
+        uint64_t t = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        [enc setVertexBytes:mvp length:sizeof(mvp) atIndex:2];
+        for (int j = 0; j < 256; j++)
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        uint64_t done = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        if (cb.status != MTLCommandBufferStatusCompleted) return NO;
+        uint8_t pixel[4] = {0};
+        [tex getBytes:pixel bytesPerRow:4 fromRegion:MTLRegionMake2D(16, 16, 1, 1) mipmapLevel:0];
+        if (pixel[0] || pixel[1] != (i % 2 ? 255 : 0) || pixel[2] != 255 || pixel[3] != 255) {
+            fprintf(stderr, "unexpected pixel %u,%u,%u,%u\n", pixel[0], pixel[1], pixel[2], pixel[3]);
+            return NO;
+        }
+        if (i >= 0) printf("frame=%d encode_ns=%llu through_wait_ns=%llu\n", i,
+            (unsigned long long)(end - t), (unsigned long long)(done - t));
+    }
+    return YES;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc < 2) return fail(@"usage: rn_m2v_ws_compositor BUNDLE [--x420|--p0|--pacing|--handoff|--draw|--pressure|--overflow]");
+        if (argc < 2) return fail(@"usage: rn_m2v_ws_compositor BUNDLE [--x420|--x420-recovery|--encode|--p0|--pacing|--handoff|--draw|--pressure|--overflow]");
         setenv("RN_METAL_REQUEST", "1", 1);
         NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
         NSError *error = nil;
@@ -53,9 +102,10 @@ int main(int argc, char **argv) {
         if (service) IOObjectRelease(service);
         if (!device) return fail(@"initWithAcceleratorPort failed");
 
-        if (argc == 3 && !strcmp(argv[2], "--x420")) {
+        BOOL recovery = argc == 3 && !strcmp(argv[2], "--x420-recovery");
+        if (recovery || (argc == 3 && !strcmp(argv[2], "--x420"))) {
             IOSurfaceRef s = rn_x420_fixture();
-            BOOL ok = s && checkX420(device, s);
+            BOOL ok = s && (recovery ? checkX420Recovery(device, s) : checkX420(device, s));
             if (s) CFRelease(s);
             if (!ok) return fail(@"x420 plane mirror, refresh or publication failed");
             puts("x420 two-plane reads, late edit and isolated luma write passed");
@@ -78,6 +128,9 @@ int main(int argc, char **argv) {
         id pso = [device newRenderPipelineStateWithDescriptor:pd error:&error];
         if (!pso) return fail(error.localizedDescription ?: @"ViewportToNDC+ColorFill refused");
         printf("ViewportToNDC+ColorFill: compiled\n");
+
+        if (argc == 3 && !strcmp(argv[2], "--encode"))
+            return checkEncode(device, pso) ? 0 : fail(@"offscreen encoder test failed");
 
         MTLFunctionConstantValues *gpuConstants = [MTLFunctionConstantValues new];
         uint32_t available = 0, optional = 0;

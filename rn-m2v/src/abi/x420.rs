@@ -90,17 +90,17 @@ impl ImportedPlane {
         ranges: [Range<u64>; 2],
         read: surfaces::ReadSeed,
         limit: u64,
-    ) -> Option<(Self, Box<Self>)> {
+    ) -> Result<(Self, Box<Self>), surfaces::MirrorFailure> {
         let make = |span: Range<u64>| {
             let start = span.start;
             let (buf, mirror) =
                 surfaces::Mirror::make(device, key.surface_id, span, block, Some(read), limit)?;
-            Some(Self::new(start, buf, Some(mirror)))
+            Ok(Self::new(start, buf, Some(mirror)))
         };
         // Allocation is all or nothing. A failed second reservation drops
         // the first and the caller uses the original shared mapping.
         let [y, uv] = ranges;
-        Some((make(y)?, Box::new(make(uv)?)))
+        Ok((make(y)?, Box::new(make(uv)?)))
     }
 }
 
