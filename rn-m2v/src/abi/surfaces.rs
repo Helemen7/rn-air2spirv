@@ -183,6 +183,7 @@ pub(super) struct Surfaces {
     damage: damage::Damage,
     target: Option<(SurfaceBinding, Texture, u64)>,
     native: Option<(SurfaceBinding, Buffer)>,
+    snapshot: Option<(Texture, Buffer)>,
     complex: bool,
     clear: bool,
     queue: u64,
@@ -481,6 +482,19 @@ impl Surfaces {
             let mut blit = command
                 .blit_command_encoder()
                 .map_err(|e| format!("IOSurface blit: {e}"))?;
+            // This final read can't dirty any pixel. Encode it next to the
+            // host export instead of opening a user blit (which must revoke
+            // damage tracking). The rotating slot always gets a FULL frame.
+            if let Some((image, dst)) = &self.snapshot {
+                let place = TexturePlace { slice: 0, level: 0, origin: [0; 3] };
+                let layout = BufferLayout {
+                    offset: 0,
+                    bytes_per_row: 7680,
+                    bytes_per_image: NATIVE_BYTES,
+                };
+                blit.copy_from_texture_to_buffer(image, place, [1920, 1080, 1], dst, layout)
+                    .map_err(|e| format!("final IOSurface snapshot: {e}"))?;
+            }
             for a in writes() {
                 if let Some((_, src)) = self.native.as_ref().filter(|(s, _)| s.same(&a.import)) {
                     let mirror = a.import.mirror.as_ref().unwrap();
@@ -544,6 +558,48 @@ impl Surfaces {
 
 const NATIVE_BYTES: u64 = 7680 * 1080;
 
+// Only the internal terminal copy into a fresh private display slot may
+// share the export encoder. The public blit path remains conservative.
+// Decline without side effects so the caller can still use that path.
+#[no_mangle]
+pub unsafe extern "C" fn rn_m2v_command_plan_snapshot(
+    command: *mut CommandHandle,
+    buffer: *const BufferHandle,
+    texture: *const TextureHandle,
+) -> i32 {
+    let (Some(c), Some(b), Some(t)) = (command.as_mut(), buffer.as_ref(), texture.as_ref()) else {
+        return 1;
+    };
+    let Some(s) = &t.shared_host else { return 1 };
+    if c.render.is_some()
+        || c.compute.is_some()
+        || c.blit.is_some()
+        || c.commands.status() != CommandBufferStatus::NotEnqueued
+        || c.surfaces.local
+        || c.surfaces.native.is_some()
+        || c.surfaces.snapshot.is_some()
+        || b.buffer.length() != NATIVE_BYTES
+        || b.buffer.contents().is_some()
+        || s.start != 0
+        || s.chroma
+        || s.owner.chroma.is_some()
+        || !s.mirror.as_ref().is_some_and(|m| m.compositor)
+        || s.layout(t) != Some((1920, 1080, 7680))
+        || !c.surfaces.list.iter().any(|a| a.import.same(s) && a.usage == Use::Write)
+    {
+        return 1;
+    }
+    {
+        let root = s.root.lock().unwrap_or_else(|e| e.into_inner());
+        if !root.as_ref().is_some_and(|r| r.desc.pixel_format == PixelFormat::BGRA8Unorm) {
+            return 1;
+        }
+    }
+    c.leases.extend(t.lease.iter().cloned());
+    c.surfaces.snapshot = Some((t.texture.clone(), b.buffer.clone()));
+    0
+}
+
 // Called after the final encoder. Export straight from the linear render
 // buffer into the imported host pages in this submission. A refusal leaves
 // the encoder free to materialize into its original texture instead.
@@ -565,6 +621,7 @@ pub unsafe extern "C" fn rn_m2v_command_export_target(
         || c.surfaces.native.is_some()
         || b.buffer.length() != NATIVE_BYTES
         || b.buffer.contents().is_some()
+        || c.surfaces.snapshot.is_some()
         || s.chroma
         || s.owner.chroma.is_some()
         || s.start != 0
@@ -607,6 +664,7 @@ pub unsafe extern "C" fn rn_m2v_command_keep_local(
     if c.render.is_some()
         || c.compute.is_some()
         || c.blit.is_some()
+        || c.surfaces.snapshot.is_some()
         || !c.surfaces.local_allowed(t)
         || c.commands.status() != CommandBufferStatus::NotEnqueued
     {

@@ -1082,7 +1082,10 @@ pub unsafe extern "C" fn rn_m2v_render_begin_samples(
                 if color_count == 1 && idx == 0 && depth.is_null() && stencil.is_null()
                     && item.level == 0 && item.slice == 0 && item.depth_plane == 0
                     && item.resolve_texture.is_null() && count == 0 && pass.render_target_array_length <= 1
-                    && pass.render_target_width == 0 && pass.render_target_height == 0 {
+                    && ((pass.render_target_width == 0 && pass.render_target_height == 0)
+                        || tex.shared_host.as_ref().and_then(|s| s.layout(tex)).is_some_and(
+                            |(w, h, _)| pass.render_target_width == w && pass.render_target_height == h,
+                        )) {
                     commands.surfaces.attachment(tex, item.load_action, item.store_action);
                 } else {
                     commands.surfaces.record(tex,true);
@@ -1321,10 +1324,15 @@ pub unsafe extern "C" fn rn_m2v_render_set_scissor_rects(
     err: *mut c_char,
     errlen: usize,
 ) -> i32 {
-    if let Some(cmd) = commands.as_mut() { cmd.surfaces.reject(); }
-    let Some(enc) = commands.as_mut().and_then(|c| c.render.as_mut()) else {
+    let Some(cmd) = commands.as_mut() else {
+        return fail(err, errlen, "command buffer is null");
+    };
+    let Some(enc) = cmd.render.as_mut() else {
         return fail(err, errlen, "no render encoder");
     };
+    if count != 1 || rects.is_null() {
+        cmd.surfaces.reject();
+    }
     if count == 0 || rects.is_null() || count > 32 {
         return fail(err, errlen, "invalid scissor rects");
     }
@@ -1339,8 +1347,16 @@ pub unsafe extern "C" fn rn_m2v_render_set_scissor_rects(
         })
         .collect();
     match enc.set_scissor_rects(&list) {
-        Ok(()) => 0,
-        Err(e) => fail(err, errlen, format!("scissor rects: {e}")),
+        Ok(()) => {
+            if count == 1 {
+                cmd.surfaces.scissor(raw[0], raw[1], raw[2], raw[3]);
+            }
+            0
+        }
+        Err(e) => {
+            cmd.surfaces.reject();
+            fail(err, errlen, format!("scissor rects: {e}"))
+        }
     }
 }
 

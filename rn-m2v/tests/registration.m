@@ -75,6 +75,18 @@ int main(int argc, char **argv) {
             ![device conformsToProtocol:@protocol(MTLDevice)] ||
             !class_getInstanceMethod(device, sel_registerName("featureProfile")) ||
             !class_getInstanceMethod(device, @selector(newCommandQueueWithDescriptor:))) return 3;
+        // The superclass may implement the selectors with an empty limits
+        // table. Verify both the ABI and the actual adapter implementation.
+        for (NSString *name in @[@"minConstantBufferAlignmentBytes", @"supportsMemorylessRenderTargets",
+             @"maxTextureWidth2D", @"maxTextureHeight2D", @"maxTextureLayers", @"maxFragmentTextures",
+             @"supportsTileShaders", @"supportsNativeHardwareFP16", @"maxColorAttachments",
+             @"requiredLinearTextureBytesPerRowForDescriptor:"]) {
+            SEL query=NSSelectorFromString(name);
+            Method base=class_getInstanceMethod(accel,query);
+            Method actual=class_getInstanceMethod(device,query);
+            if (!actual || (base && (method_getImplementation(base)==method_getImplementation(actual) ||
+                                    strcmp(method_getTypeEncoding(base),method_getTypeEncoding(actual))))) return 3;
+        }
         NSBundle *owner = ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("bundleForClass"));
         if (![owner.bundlePath isEqual:bundle.bundlePath]) return 4;
 

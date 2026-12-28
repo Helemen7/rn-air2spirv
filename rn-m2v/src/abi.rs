@@ -104,6 +104,7 @@ pub struct DeviceHandle {
     host_cache: Mutex<HostImportCache>,
     pacing: Mutex<pacing::Pacing>,
     mirror_limit: u64,
+    limits: DeviceLimits,
     textures: Pool,
     samplers: Pool,
     device: Device,
@@ -352,9 +353,9 @@ pub unsafe extern "C" fn rn_m2v_open(
         let devices = instance
             .physical_devices()
             .map_err(|e| format!("physical devices: {e}"))?;
-        let physical = devices
+        let (physical, fp16) = devices
             .iter()
-            .find(|physical| physical.check().is_ok())
+            .find_map(|p| p.check().ok().map(|caps| (p, caps.float16)))
             .ok_or_else(|| "no Vulkan device meets the runtime floor".to_string())?;
 
         let mut options = DeviceOptions::default();
@@ -369,6 +370,7 @@ pub unsafe extern "C" fn rn_m2v_open(
             host_cache: Mutex::new(HostImportCache::default()),
             pacing: Mutex::new(pacing::Pacing::default()),
             mirror_limit: surfaces::DEFAULT_LIMIT,
+            limits: DeviceLimits::read(&device, fp16),
             textures,
             samplers,
             device,
@@ -557,6 +559,47 @@ pub unsafe extern "C" fn rn_m2v_compute_width(state: *const ComputeHandle) -> u3
         .as_ref()
         .map_or(0, |s| s.state.thread_execution_width())
 }
+// Queried once from the same physical device the runtime actually opened.
+// Separate return type preserves the layout of the existing caps entry point.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DeviceLimits {
+    texture_1d: u32,
+    texture_2d: u32,
+    texture_3d: u32,
+    cube: u32,
+    layers: u32,
+    texels: u32,
+    constant_alignment: u64,
+    fp16: u32,
+}
+
+impl DeviceLimits {
+    fn read(device: &Device, fp16: bool) -> Self {
+        let raw = device.raw();
+        // SAFETY: both handles are borrowed from the same live runtime device.
+        let limits = unsafe {
+            raw.instance.get_physical_device_properties(raw.physical_device)
+        }
+        .limits;
+        Self {
+            texture_1d: limits.max_image_dimension1_d.min(16384),
+            texture_2d: limits.max_image_dimension2_d.min(16384),
+            texture_3d: limits.max_image_dimension3_d.min(2048),
+            cube: limits.max_image_dimension_cube.min(16384),
+            layers: limits.max_image_array_layers.min(2048),
+            texels: limits.max_texel_buffer_elements.min(16 * 1024 * 1024),
+            constant_alignment: limits.min_uniform_buffer_offset_alignment.max(256),
+            fp16: u32::from(fp16),
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_m2v_device_limits(device: *const DeviceHandle) -> DeviceLimits {
+    device.as_ref().map_or_else(DeviceLimits::default, |d| d.limits)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rn_m2v_device_min_linear_align(
     device: *const DeviceHandle,
@@ -573,6 +616,28 @@ pub unsafe extern "C" fn rn_m2v_device_min_linear_align(
         .minimum_linear_texture_alignment(pf)
         .unwrap_or(0)
 }
+// Share the runtime's format geometry with Metal's linear row query.
+#[no_mangle]
+pub unsafe extern "C" fn rn_m2v_device_linear_row(
+    device: *const DeviceHandle,
+    format: u32,
+    width: u32,
+) -> u64 {
+    let Some(d) = device.as_ref() else { return 0 };
+    let Ok(pf) = pixel_format(format) else { return 0 };
+    if width == 0 || width > d.limits.texture_2d {
+        return 0;
+    }
+    let info = d.device.pixel_format_info(format.into());
+    let align = d.device.minimum_linear_texture_alignment(pf).unwrap_or(0);
+    if align == 0 {
+        return 0;
+    }
+    tight_row_bytes(info, width)
+        .and_then(|bytes| bytes.checked_next_multiple_of(align))
+        .unwrap_or(0)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rn_m2v_device_min_texbuf_align(
     device: *const DeviceHandle,

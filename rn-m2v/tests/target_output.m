@@ -37,6 +37,10 @@ int rn_target_begin_native(struct rn_target_link *link, uint32_t id, const uint6
     nativeRequests++;
     return rn_target_begin(link,id,addresses,ticket);
 }
+// The fake C handles have no backing image. Exercise the generic fallback.
+int rn_m2v_command_plan_snapshot(rn_m2v_command *cmd, const rn_m2v_buffer *b, const rn_m2v_texture *s) {
+    return 1;
+}
 int rn_m2v_command_export_target(rn_m2v_command *cmd, const rn_m2v_buffer *b, const rn_m2v_texture *s) {
     CHECK(b==(void *)&spare[3] && s==original);
     if (refuseExport) return 1;

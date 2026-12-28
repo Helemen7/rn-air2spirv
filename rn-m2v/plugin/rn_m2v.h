@@ -139,6 +139,7 @@ extern int rn_m2v_blit_copy_texture(rn_m2v_command *, rn_m2v_texture *, rn_m2v_t
 extern int rn_m2v_blit_copy_texture_region(rn_m2v_command *, rn_m2v_texture *, uint32_t, uint32_t, rn_m2v_texture *, uint32_t, uint32_t, uint32_t, uint32_t, char *, size_t);
 extern void rn_m2v_blit_end(rn_m2v_command *);
 extern int rn_m2v_command_commit(rn_m2v_command *, char *, size_t);
+extern int rn_m2v_command_plan_snapshot(rn_m2v_command *, const rn_m2v_buffer *, const rn_m2v_texture *);
 extern int rn_m2v_command_export_target(rn_m2v_command *, const rn_m2v_buffer *, const rn_m2v_texture *);
 extern int rn_m2v_command_keep_local(rn_m2v_command *, const rn_m2v_texture *);
 // Logical synchronization requests for an already completed command.
@@ -253,6 +254,7 @@ extern int rn_m2v_render_set_vertex_buffer_stride(rn_m2v_command *, rn_m2v_buffe
 extern int rn_m2v_render_set_vertex_buffer_offset_stride(rn_m2v_command *, uint64_t, uint64_t, uint32_t, char *, size_t);
 extern int rn_m2v_render_set_vertex_bytes_stride(rn_m2v_command *, const void *, uint64_t, uint64_t, uint32_t, char *, size_t);
 extern uint64_t rn_m2v_device_min_linear_align(const rn_m2v_device *, uint32_t);
+extern uint64_t rn_m2v_device_linear_row(const rn_m2v_device *, uint32_t, uint32_t);
 extern uint64_t rn_m2v_device_min_texbuf_align(const rn_m2v_device *, uint32_t);
 extern uint32_t rn_m2v_device_read_write_tier(const rn_m2v_device *);
 extern int rn_m2v_texture_new_view_swizzle(rn_m2v_device *, rn_m2v_texture *, uint32_t, uint32_t, uint32_t, uint32_t,
@@ -331,6 +333,12 @@ typedef struct {
 } rn_m2v_facts;
 typedef struct { uint32_t arguments, functions, render_functions, positions, sampler_count; } rn_m2v_caps;
 extern uint64_t rn_m2v_allocated_bytes(const rn_m2v_device *);
+typedef struct {
+    uint32_t texture_1d, texture_2d, texture_3d, cube, layers, texels;
+    uint64_t constant_alignment;
+    uint32_t fp16;
+} rn_m2v_limits;
+extern rn_m2v_limits rn_m2v_device_limits(const rn_m2v_device *);
 extern rn_m2v_caps rn_m2v_device_caps(const rn_m2v_device *);
 extern int rn_m2v_sample_positions(const rn_m2v_device *, uint64_t, float (*)[2]);
 extern int rn_m2v_render_begin_samples(rn_m2v_command *, const rn_m2v_render_color_pass *, uint32_t,

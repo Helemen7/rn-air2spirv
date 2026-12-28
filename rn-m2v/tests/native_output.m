@@ -4,6 +4,14 @@
 #import "target_output.h"
 #import "rn_target_transport.h"
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr,"native:%d %s\n",__LINE__,#x); abort(); } } while (0)
+@protocol RNTestDeviceLimits
+- (NSUInteger)maxTextureWidth2D;
+- (NSUInteger)maxTextureHeight2D;
+- (NSUInteger)maxFragmentTextures;
+- (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescriptor *)desc;
+- (NSUInteger)minConstantBufferAlignmentBytes;
+- (BOOL)supportsMemorylessRenderTargets;
+@end
 static IOSurfaceRef surface;
 static unsigned tickets, ready, aborted;
 static BOOL refuse, busy;
@@ -90,6 +98,13 @@ int main(int argc,const char **argv) { @autoreleasepool {
     REQUIRE(argc==3);
     id<MTLDevice,RNScanoutTestDevice> device=rn_open_test_device(argv[1],argv[2]);
     REQUIRE(device);
+    id<RNTestDeviceLimits> caps=(id)device;
+    NSUInteger align=caps.minConstantBufferAlignmentBytes;
+    REQUIRE(!caps.supportsMemorylessRenderTargets && align>=256 && !(align&(align-1)));
+    REQUIRE(caps.maxFragmentTextures==128);
+    REQUIRE(caps.maxTextureWidth2D>=1920 && caps.maxTextureHeight2D>=1080);
+    printf("limits 2D %lux%lu alignment %lu\n",(unsigned long)caps.maxTextureWidth2D,
+           (unsigned long)caps.maxTextureHeight2D,(unsigned long)align);
     RNM2VEnableTargets(device);
     id<MTLCommandQueue> q=[device newCommandQueue];
     surface=IOSurfaceCreate((__bridge CFDictionaryRef)@{
@@ -100,6 +115,12 @@ int main(int argc,const char **argv) { @autoreleasepool {
                                   width:1920 height:1080 mipmapped:NO];
     desc.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
     desc.storageMode=MTLStorageModeShared;
+    MTLTextureDescriptor *narrow=[desc copy];
+    narrow.width=129;
+    NSUInteger row=[caps requiredLinearTextureBytesPerRowForDescriptor:narrow];
+    NSUInteger pitchAlign=[device minimumLinearTextureAlignmentForPixelFormat:narrow.pixelFormat];
+    REQUIRE(pitchAlign && row>=129*4 && row-129*4<pitchAlign && !(row%pitchAlign));
+    REQUIRE(![caps requiredLinearTextureBytesPerRowForDescriptor:nil]);
     id<MTLTexture> tex=[device newTextureWithDescriptor:desc iosurface:surface plane:0];
     id<MTLBuffer> read=[device newBufferWithLength:7680*1080 options:MTLResourceStorageModeShared];
     REQUIRE(tex && read);
@@ -168,6 +189,68 @@ int main(int argc,const char **argv) { @autoreleasepool {
         finish(next);
         REQUIRE(!memcmp(read.contents,pattern,7680*1080));
         printf("LOAD frame=%u slot=%u IOSurface, private buffer and GPU reader match\n",i,lastReady);
+    }}
+    // Even when the IOSurface can be patched, each private slot has an
+    // unrelated previous occupant. Compare every pixel on both sides.
+    NSError *error=nil;
+    NSData *libData=[NSData dataWithContentsOfFile:@"/System/Library/Frameworks/CoreDisplay.framework/Versions/A/Resources/default.metallib"];
+    REQUIRE(libData.length);
+    dispatch_data_t data=dispatch_data_create(libData.bytes,libData.length,NULL,DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    id<MTLLibrary> core=[device newLibraryWithData:data error:&error];
+    MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];
+    pd.vertexFunction=[core newFunctionWithName:@"ViewportToNDC"];
+    pd.fragmentFunction=[core newFunctionWithName:@"ColorFill"];
+    pd.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
+    id<MTLRenderPipelineState> pso=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+    REQUIRE(pso);
+    for (unsigned i=0; i<8; i++) { @autoreleasepool {
+        if (i==2) {
+            REQUIRE(!IOSurfaceLock(surface,0,NULL));
+            ((uint32_t *)IOSurfaceGetBaseAddress(surface))[0]=pattern[0]=0xff123456u;
+            REQUIRE(!IOSurfaceUnlock(surface,0,NULL));
+        }
+        pass.renderTargetWidth=i==5 ? 1920 : 0;
+        pass.renderTargetHeight=i==5 ? 1080 : 0;
+        id<MTLCommandBuffer> cb=[q commandBuffer];
+        id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:pass];
+        REQUIRE(e);
+        const float v[]={-1,-1,3,-1,-1,3}, uv[]={0,1,2,1,0,-1}, fill[]={1,0,0,1};
+        const float mvp[]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+        [e setRenderPipelineState:pso];
+        [e setViewport:(MTLViewport){0,0,1920,1080,0,1}];
+        unsigned x0=1344-64*i;
+        MTLScissorRect rect={x0,720,576,360};
+        if (i==6) [e setScissorRects:&rect count:1];
+        else [e setScissorRect:rect];
+        [e setVertexBytes:v length:sizeof(v) atIndex:0];
+        [e setVertexBytes:uv length:sizeof(uv) atIndex:1];
+        [e setVertexBytes:mvp length:sizeof(mvp) atIndex:2];
+        [e setFragmentBytes:fill length:sizeof(fill) atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+        if (i==4) {
+            id<MTLRenderCommandEncoder> last=[cb renderCommandEncoderWithDescriptor:pass];
+            REQUIRE(last); [last endEncoding];
+        }
+        if (i==7) {
+            // A later public blit revokes the final-pass contract.
+            id<MTLBlitCommandEncoder> b=[cb blitCommandEncoder];
+            REQUIRE(b); [b endEncoding];
+        }
+        finish(cb);
+        REQUIRE(ready==14+i-(i==7) && aborted==2);
+        rn_m2v_output_usage usage={0};
+        REQUIRE([(id<RNM2VQueueHandoff>)cb rnOutputUsage:&usage]);
+        printf("snapshot %u slot %u exported %llu region %llu\n",i,lastReady,
+               (unsigned long long)usage.export_bytes,(unsigned long long)usage.region_bytes);
+        for (unsigned y=720; y<1080; y++)
+            for (unsigned x=x0; x<x0+576; x++) pattern[y*1920+x]=0xffff0000u;
+        REQUIRE(!IOSurfaceLock(surface,kIOSurfaceLockReadOnly,NULL));
+        REQUIRE(!memcmp(IOSurfaceGetBaseAddress(surface),pattern,7680*1080));
+        REQUIRE(!IOSurfaceUnlock(surface,kIOSurfaceLockReadOnly,NULL));
+        if (i!=7) verifySlot(pattern);
+        if (i==2 || i==4 || i==7) REQUIRE(!usage.region_bytes && usage.export_bytes>=7680*1080);
+        else REQUIRE(usage.region_bytes==576*360*4 && usage.export_bytes==usage.region_bytes);
     }}
     free(pattern);
 #endif

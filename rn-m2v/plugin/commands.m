@@ -11,6 +11,50 @@
 #include <mach-o/dyld.h>
 #include <sys/stat.h>
 #import <os/log.h>
+#ifdef RN_M2V_DCN_TARGETS
+#include <os/lock.h>
+#include <time.h>
+
+// Only commands with a real display lease. Record intervals on the same
+// monotonic clock across both serial queues. No IDs, addresses or pixels.
+typedef struct {
+    uint64_t commit, queued, worker, scheduled;
+} RNDisplayTimes;
+typedef struct {
+    uint64_t count, prepare, dispatch, submit, retire, publish, total, peak, over5, over10;
+} RNDisplaySpan;
+static os_unfair_lock rnSpanLock = OS_UNFAIR_LOCK_INIT;
+static RNDisplaySpan rnSpan;
+static uint64_t rnTime(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
+
+static void rnObserveDisplay(RNDisplayTimes t, uint64_t retired, uint64_t published) {
+    uint64_t total = published - t.commit;
+    os_unfair_lock_lock(&rnSpanLock);
+    rnSpan.count++;
+    rnSpan.prepare += t.queued - t.commit;
+    rnSpan.dispatch += t.worker - t.queued;
+    rnSpan.submit += t.scheduled - t.worker;
+    rnSpan.retire += retired - t.scheduled;
+    rnSpan.publish += published - retired;
+    rnSpan.total += total;
+    if (total > rnSpan.peak) rnSpan.peak = total;
+    rnSpan.over5 += total > 5000000;
+    rnSpan.over10 += total > 10000000;
+    os_unfair_lock_unlock(&rnSpanLock);
+}
+
+static void rnReportDisplay(os_log_t log) {
+    os_unfair_lock_lock(&rnSpanLock);
+    RNDisplaySpan s = rnSpan;
+    rnSpan = (RNDisplaySpan){0};
+    os_unfair_lock_unlock(&rnSpanLock);
+    if (!s.count) return;
+    uint64_t scale = s.count * 1000;
+    os_log(log, "rn-m2v display outputs=%{public}llu mean_us prepare=%{public}llu dispatch=%{public}llu submit_to_scheduled=%{public}llu scheduled_to_retired=%{public}llu publish=%{public}llu total=%{public}llu peak_us=%{public}llu over5ms=%{public}llu over10ms=%{public}llu",
+           s.count, s.prepare/scale, s.dispatch/scale, s.submit/scale, s.retire/scale,
+           s.publish/scale, s.total/scale, s.peak/1000, s.over5, s.over10);
+}
+#endif
 
 // The desktop bundle can also be loaded in a video helper. Match the actual
 // system executable once, independently of that client's Metal admission.
@@ -33,11 +77,12 @@ static void reportPacing(RedNaviM2VQueue *queue, const rn_m2v_command *command) 
         os_log(log, "rn-m2v pacing %{public}s", summary);
 #ifdef RN_M2V_DCN_TARGETS
 #define RN_DCN_READ(x) atomic_load_explicit(&(x),memory_order_relaxed)
-        os_log(log, "rn-m2v dcn totals passes=%{public}llu load=%{public}llu direct=%{public}llu candidates=%{public}llu attempts=%{public}llu copies=%{public}llu copy_errors=%{public}llu ready=%{public}llu pool_denied=%{public}llu",
+        os_log(log, "rn-m2v dcn totals passes=%{public}llu load=%{public}llu direct=%{public}llu candidates=%{public}llu attempts=%{public}llu copies=%{public}llu copy_errors=%{public}llu ready=%{public}llu pool_denied=%{public}llu joined=%{public}llu",
                RN_DCN_READ(rnPasses), RN_DCN_READ(rnLoads), RN_DCN_READ(rnDirectTries),
                RN_DCN_READ(rnCandidates), RN_DCN_READ(rnSnapshotTries), RN_DCN_READ(rnSnapshotCopies),
-               RN_DCN_READ(rnCopyRefusals), RN_DCN_READ(rnSnapshotReady), RN_DCN_READ(rnPoolDenied));
+               RN_DCN_READ(rnCopyRefusals), RN_DCN_READ(rnSnapshotReady), RN_DCN_READ(rnPoolDenied), RN_DCN_READ(rnJoinedCopies));
 #undef RN_DCN_READ
+        rnReportDisplay(log);
 #endif
     }
 }
@@ -180,6 +225,9 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
     RNM2VOutputLease *_displayOutput;
     RedNaviM2VTexture *_snapshotCandidate;
     BOOL _finalPass;
+#ifdef RN_M2V_DESKTOP
+    RNDisplayTimes _times;
+#endif
 #endif
     RNM2VTicket *_ticket;
     RNM2VCallbacks *_callbacks;
@@ -309,6 +357,13 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
     RN_DCN_COUNT(rnSnapshotTries);
     RNM2VOutputLease *lease = [pool acquire:tex device:[(RedNaviM2VDevice *)_queue.device rnHandle] native:YES];
     if (!lease) return;
+    if (!rn_m2v_command_plan_snapshot(_handle,lease.buffer,tex.handle)) {
+        lease.snapshot = YES;
+        _displayOutput = lease;
+        RN_DCN_COUNT(rnSnapshotCopies);
+        RN_DCN_COUNT(rnJoinedCopies);
+        return;
+    }
     if (rn_m2v_blit_begin(_handle, g_err, sizeof(g_err))) {
         RN_DCN_COUNT(rnCopyRefusals);
         [lease cancel];
@@ -706,6 +761,9 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 }
 - (void)rnRetireSubmitted:(BOOL)submitted {
     if (submitted) [self rnAwaitRetirement];
+#if defined(RN_M2V_DESKTOP) && defined(RN_M2V_DCN_TARGETS)
+    uint64_t retired = _times.queued ? rnTime() : 0;
+#endif
 #ifdef RN_M2V_DCN_TARGETS
     if (_displayOutput) {
         _displayOutput.submitted = submitted && self.error != nil;
@@ -728,14 +786,22 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
     if (_displayOutput) { [_displayOutput cancel]; _displayOutput = nil; }
 #endif
     NSArray *handlers;
+    // Publish coherent pixels before releasing the encoder's potentially
+    // large resource set. Destruction can take locks or run user code.
+    __attribute__((objc_precise_lifetime)) NSSet *resources;
     @synchronized (self) {
         if (!self.error) _state = MTLCommandBufferStatusCompleted;
         _retired = YES;
+        resources = _held;
         _held = nil;
         handlers = _completedHandlers;
         _completedHandlers = nil;
     }
     dispatch_group_leave(_published);
+#if defined(RN_M2V_DESKTOP) && defined(RN_M2V_DCN_TARGETS)
+    if (retired && !self.error) rnObserveDisplay(_times,retired,rnTime());
+#endif
+    resources = nil;
     [_callbacks notify:^{
         for (MTLCommandBufferHandler handler in handlers) handler((id)self);
         dispatch_group_leave(self->_completed);
@@ -745,8 +811,14 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 #endif
 }
 - (void)rnExecute {
+#if defined(RN_M2V_DESKTOP) && defined(RN_M2V_DCN_TARGETS)
+    if (_times.queued) _times.worker = rnTime();
+#endif
     BOOL submitted = !self.error && [self rnSubmit];
     BOOL scheduled = submitted && [self rnAwaitSchedule];
+#if defined(RN_M2V_DESKTOP) && defined(RN_M2V_DCN_TARGETS)
+    if (_times.queued) _times.scheduled = rnTime();
+#endif
     @synchronized (self) {
         if (scheduled) {
             _state = MTLCommandBufferStatusScheduled;
@@ -765,6 +837,9 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 - (void)commit {
     @synchronized (self) {
         if (_committed) return;
+#if defined(RN_M2V_DESKTOP) && defined(RN_M2V_DCN_TARGETS)
+        if (_displayOutput || _snapshotCandidate) _times.commit = rnTime();
+#endif
         // A malformed host-side buffer without a queue must still terminate.
         if (!_queue) { _queue = [RedNaviM2VQueue new]; [self recordFailure:@"missing queue"]; }
         if (!_ticket) _ticket = [_queue.order reserve];
@@ -793,6 +868,9 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
         dispatch_group_enter(_scheduled);
         dispatch_group_enter(_published);
         dispatch_group_enter(_completed);
+#if defined(RN_M2V_DESKTOP) && defined(RN_M2V_DCN_TARGETS)
+        if (_displayOutput && !_displayOutput.demoted) _times.queued = rnTime();
+#endif
         [_queue.order resolve:_ticket work:^{ [self rnExecute]; }];
         _ticket = nil;
     }

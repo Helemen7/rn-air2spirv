@@ -9,7 +9,7 @@ static char targetKey;
 
 // Counts only. Never record IOSurface identities, image data or addresses.
 static _Atomic unsigned long long rnPasses, rnLoads, rnCandidates, rnSnapshotTries,
-    rnSnapshotCopies, rnCopyRefusals, rnSnapshotReady, rnPoolDenied, rnDirectTries;
+    rnSnapshotCopies, rnJoinedCopies, rnCopyRefusals, rnSnapshotReady, rnPoolDenied, rnDirectTries;
 #define RN_DCN_COUNT(counter) ((void)atomic_fetch_add_explicit(&(counter),1,memory_order_relaxed))
 
 // A snapshot never substitutes an attachment. It reads the final stored

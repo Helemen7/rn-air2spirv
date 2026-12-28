@@ -8,6 +8,23 @@
 @end
 
 @implementation RNScanoutDevice
+// This standalone fixture has no platform capability table. Its test
+// surface is packed BGRA, not a hardware video conversion surface.
+- (BOOL)supportsYCBCRFormats { return NO; }
+- (BOOL)supportsYCBCRFormats12 { return NO; }
+- (BOOL)supportsYCBCRFormatsPQ { return NO; }
+- (BOOL)supportsYCBCRFormatsXR { return NO; }
+- (BOOL)supportsYCBCRPackedFormats12 { return NO; }
+- (BOOL)supportsYCBCRPackedFormatsPQ { return NO; }
+- (BOOL)supportsYCBCRPackedFormatsXR { return NO; }
+- (BOOL)supportsLossyCompression { return NO; }
+- (BOOL)supportsSIMDGroup { return NO; }
+- (BOOL)supportsSIMDShuffleAndFill { return NO; }
+- (BOOL)supportsSIMDReduction { return NO; }
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {
+    return [(id<MTLDevice>)self minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm];
+}
+- (NSUInteger)iosurfaceTextureAlignmentBytes { return self.iosurfaceReadOnlyTextureAlignmentBytes; }
 - (rn_m2v_device *)rnHandle { return _testDevice; }
 - (void)dealloc { rn_m2v_close(_testDevice); }
 - (BOOL)sampleAfterIdle:(rn_m2v_target_stats *)out {

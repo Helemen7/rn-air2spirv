@@ -19,6 +19,7 @@ EXPECTED = {
     "function_type": -1, "metadata": -1, "sample_positions": -1, "layout_offset": "UINT64_MAX",
 }
 STRUCT_FIELDS = {
+    "rn_m2v_limits": "texture_1d texture_2d texture_3d cube layers texels constant_alignment fp16",
     "rn_m2v_caps": "arguments functions render_functions positions sampler_count",
     "rn_m2v_fit": "size align",
     "rn_m2v_facts": ("bytes indirect shared_bytes image_sample max_object max_mesh max_groups "

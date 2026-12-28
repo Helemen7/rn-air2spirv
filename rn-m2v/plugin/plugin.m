@@ -1780,6 +1780,36 @@ static char g_rn_assertions_key;
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return rn_m2v_threadgroup_memory(self.rnHandle); }
 - (NSUInteger)maxBufferLength { return 1ull << 30; }
+// QuartzCore also queries these on the plain offscreen device. Do not
+// depend on an Apple driver's private feature table or claim tile memory.
+- (BOOL)supportsMemorylessRenderTargets { return NO; }
+- (BOOL)isFramebufferReadSupported { return NO; }
+- (BOOL)supportsTileShaders { return NO; }
+- (BOOL)supportsNativeHardwareFP16 { return rn_m2v_device_limits(self.rnHandle).fp16 != 0; }
+- (NSUInteger)minConstantBufferAlignmentBytes {
+    return rn_m2v_device_limits(self.rnHandle).constant_alignment ?: 256;
+}
+// Argument table lengths enforced by the pinned runtime's encoder.rs.
+// These are per-stage slots, independent of the bindless heap sizes.
+- (NSUInteger)maxColorAttachments { return 8; }
+- (NSUInteger)maxVertexBuffers { return 31; }
+- (NSUInteger)maxFragmentBuffers { return 31; }
+- (NSUInteger)maxComputeBuffers { return 31; }
+- (NSUInteger)maxVertexTextures { return 128; }
+- (NSUInteger)maxFragmentTextures { return 128; }
+- (NSUInteger)maxComputeTextures { return 128; }
+- (NSUInteger)maxVertexSamplers { return 16; }
+- (NSUInteger)maxFragmentSamplers { return 16; }
+- (NSUInteger)maxComputeSamplers { return 16; }
+- (NSUInteger)maxTextureWidth1D { return rn_m2v_device_limits(self.rnHandle).texture_1d; }
+- (NSUInteger)maxTextureWidth2D { return rn_m2v_device_limits(self.rnHandle).texture_2d; }
+- (NSUInteger)maxTextureHeight2D { return rn_m2v_device_limits(self.rnHandle).texture_2d; }
+- (NSUInteger)maxTextureWidth3D { return rn_m2v_device_limits(self.rnHandle).texture_3d; }
+- (NSUInteger)maxTextureHeight3D { return rn_m2v_device_limits(self.rnHandle).texture_3d; }
+- (NSUInteger)maxTextureDepth3D { return rn_m2v_device_limits(self.rnHandle).texture_3d; }
+- (NSUInteger)maxTextureDimensionCube { return rn_m2v_device_limits(self.rnHandle).cube; }
+- (NSUInteger)maxTextureLayers { return rn_m2v_device_limits(self.rnHandle).layers; }
+- (NSUInteger)maxTextureBufferWidth { return rn_m2v_device_limits(self.rnHandle).texels; }
 - (uint64_t)recommendedMaxWorkingSetSize { return 6ull << 30; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport {
     return self.rnHandle ? (MTLReadWriteTextureTier)rn_m2v_device_read_write_tier(self.rnHandle) : MTLReadWriteTextureTier1;
@@ -1859,6 +1889,11 @@ static char g_rn_assertions_key;
     return self.rnHandle ? rn_m2v_device_samples(self.rnHandle, count) != 0 : count == 1;
 }
 - (BOOL)supportsSampleCount:(NSUInteger)count { return [self supportsTextureSampleCount:count]; }
+- (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescriptor *)desc {
+    if (!desc || !desc.width || desc.width > UINT32_MAX || desc.pixelFormat > UINT32_MAX ||
+        desc.sampleCount != 1) return 0;
+    return rn_m2v_device_linear_row(self.rnHandle, (uint32_t)desc.pixelFormat, (uint32_t)desc.width);
+}
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
     uint64_t align = self.rnHandle ? rn_m2v_device_min_linear_align(self.rnHandle, (uint32_t)format) : 0;
     return align ? (NSUInteger)align : 256;
