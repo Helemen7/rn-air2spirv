@@ -98,11 +98,12 @@ static void check(const uint32_t *pixels,uint32_t color) {
 }
 // Strided BGRA data must survive both IOSurface upload and render-store.
 // Vary every pixel so an incorrect stride cannot pass with a flat color.
-static void checkSurfacePitch(id<MTLDevice> device, NSUInteger w, NSUInteger h) { @autoreleasepool {
-    NSUInteger pitch=IOSurfaceAlignProperty(kIOSurfaceBytesPerRow,w*4);
+static void checkSurfacePitch(id<MTLDevice> device, NSUInteger w, NSUInteger h, NSUInteger supplied) { @autoreleasepool {
+    NSUInteger pitch=supplied ?: IOSurfaceAlignProperty(kIOSurfaceBytesPerRow,w*4);
     id<RNTestDeviceLimits> caps=(id)device;
     REQUIRE(pitch>=w*4 && caps.iosurfaceTextureAlignmentBytes && caps.iosurfaceReadOnlyTextureAlignmentBytes);
-    REQUIRE(!(pitch%caps.iosurfaceTextureAlignmentBytes) && !(pitch%caps.iosurfaceReadOnlyTextureAlignmentBytes));
+    if (supplied) REQUIRE(!(pitch % 4));
+    else REQUIRE(!(pitch%caps.iosurfaceTextureAlignmentBytes) && !(pitch%caps.iosurfaceReadOnlyTextureAlignmentBytes));
     IOSurfaceRef s=IOSurfaceCreate((__bridge CFDictionaryRef)@{
         (id)kIOSurfaceWidth:@(w),(id)kIOSurfaceHeight:@(h),(id)kIOSurfaceBytesPerRow:@(pitch),
         (id)kIOSurfaceBytesPerElement:@4,(id)kIOSurfacePixelFormat:@(0x42475241)});
@@ -172,9 +173,14 @@ int main(int argc,const char **argv) { @autoreleasepool {
            (unsigned long)caps.maxTextureHeight2D,(unsigned long)align);
     // Exercise both menu bar strips and the affected Qt window without
     // letting any of these small surfaces enter the scanout fixture.
-    checkSurfacePitch(device,44,30);
-    checkSurfacePitch(device,1876,30);
-    checkSurfacePitch(device,875,600);
+    checkSurfacePitch(device,44,30,0);
+    checkSurfacePitch(device,1876,30,0);
+    checkSurfacePitch(device,875,600,0);
+    // RenderBox icon rows rejected by the Simulator deserializer when the
+    // device advertised system allocation alignment for existing surfaces.
+    checkSurfacePitch(device,17,17,0x44);
+    checkSurfacePitch(device,146,146,0x248);
+    checkSurfacePitch(device,15,17,0x44);
     RNM2VEnableTargets(device);
     id<MTLCommandQueue> q=[device newCommandQueue];
     surface=IOSurfaceCreate((__bridge CFDictionaryRef)@{

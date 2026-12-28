@@ -51,7 +51,7 @@ def snapshot(path, deny, clients=HELPERS):
     return (parent.st_ino, *version(st)[1:], int(permitted))
 
 
-def header(root, icon_uid=None):
+def header(root, icon_uid=None, sim_uid=None):
     lines = []
     groups = {'VIDEO': HELPERS}
     if icon_uid is not None:
@@ -59,6 +59,12 @@ def header(root, icon_uid=None):
             raise ValueError('icon opt-in requires the current login user')
         groups['ICON'] = {'iconservicesagent'}
         lines.append('#define RN_M2V_ICON_UID %d' % icon_uid)
+    if sim_uid is not None:
+        if sim_uid < 501 or sim_uid != os.getuid() or os.geteuid() != sim_uid:
+            raise ValueError('Simulator opt-in requires the current login user')
+        groups['SIM'] = {'Simulator', 'SimMetalHost', 'SimRenderServer',
+                         'com.apple.CoreSimulator.CoreSimulatorService'}
+        lines.append('#define RN_M2V_SIM_UID %d' % sim_uid)
     for kind, clients in groups.items():
         for key, deny in [('deny', True), ('on', False)]:
             fields = snapshot(root / ('rednavi-' + key), deny, clients)
@@ -69,4 +75,5 @@ def header(root, icon_uid=None):
 
 if __name__ == '__main__':
     uid = os.getuid() if os.getenv('RN_M2V_USER_ICONS') == '1' else None
-    Path(sys.argv[1]).write_text(header(Path('/Users/Shared'), uid), encoding='ascii')
+    sim = os.getuid() if os.getenv('RN_M2V_SIMULATOR') == '1' else None
+    Path(sys.argv[1]).write_text(header(Path('/Users/Shared'), uid, sim), encoding='ascii')

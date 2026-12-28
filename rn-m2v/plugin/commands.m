@@ -9,6 +9,9 @@
 
 #ifdef RN_M2V_DESKTOP
 #import "game_pacing.h"
+#if defined(RN_M2V_SIM_UID) && RN_M2V_SIM_UID >= 501
+#include "simulator_client.h"
+#endif
 #include <mach-o/dyld.h>
 #include <sys/stat.h>
 #import <os/log.h>
@@ -63,13 +66,19 @@ static void reportPacing(RedNaviM2VQueue *queue, const rn_m2v_command *command) 
     static os_log_t log;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        char executable[PATH_MAX];
+        char executable[PATH_MAX] = {0};
         uint32_t size = sizeof executable;
         struct stat actual, expected;
-        if (!_NSGetExecutablePath(executable, &size) && !stat(executable, &actual) &&
+        if (_NSGetExecutablePath(executable, &size)) return;
+        if (!stat(executable, &actual) &&
             !stat("/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer", &expected) &&
             actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino)
             log = os_log_create("org.rednavi.m2v", "pacing");
+#if defined(RN_M2V_SIM_UID) && RN_M2V_SIM_UID >= 501
+        // Only commands from admitted workers reach this point.
+        else if (rn_sim_requirement(executable, getuid(), geteuid(), RN_M2V_SIM_UID))
+            log = os_log_create("org.rednavi.m2v", "simulator");
+#endif
     });
     if (!log || !command) return;
     char summary[768];

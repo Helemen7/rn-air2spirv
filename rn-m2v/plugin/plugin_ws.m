@@ -155,6 +155,47 @@ static BOOL userIconRenderer(void) {
 }
 #endif
 
+#if defined(RN_M2V_SIM_UID) && RN_M2V_SIM_UID >= 501
+#include "simulator_client.h"
+// Recheck disable switches and the signed control-file snapshot on each
+// device admission. Only the identity of the running image is immutable.
+static BOOL simulatorIdentity(BOOL *isDiscovery, BOOL *isHost) {
+    static BOOL verified, discovery, host;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char path[PATH_MAX];
+        uint32_t size = sizeof path;
+        if (!_NSGetExecutablePath(path, &size)) {
+            discovery = !strcmp(path, RN_SIM_DISCOVERY);
+            host = !strcmp(path, RN_SIM_METAL_HOST);
+            verified = rn_sim_signed(rn_sim_requirement(path, getuid(), geteuid(), RN_M2V_SIM_UID));
+        }
+    });
+    if (isDiscovery) *isDiscovery = discovery;
+    if (isHost) *isHost = host;
+    return verified && getuid() == RN_M2V_SIM_UID && geteuid() == RN_M2V_SIM_UID;
+}
+
+// This is an immutable capability of an already admitted device. It never
+// grants device access or alters admission when a live switch changes.
+BOOL rn_sim_metal_host(void) {
+    BOOL host;
+    return simulatorIdentity(NULL, &host) && host;
+}
+
+static BOOL simulatorWorker(void) {
+    BOOL discovery;
+    if (!simulatorIdentity(&discovery, NULL)) return NO;
+    struct stat st;
+    if (!lstat("/Users/Shared/rednavi-off", &st) || errno != ENOENT ||
+        !lstat("/Users/Shared/rednavi-simulator-off", &st) || errno != ENOENT) return NO;
+    if (discovery && !rn_sim_discovery_opted_in("/Users/Shared/rednavi-simulator-metal-on", RN_M2V_SIM_UID))
+        return NO;
+    return unchangedPolicy("/Users/Shared/rednavi-deny", (RNVideoDecision)RN_SIM_DENY) &&
+           unchangedPolicy("/Users/Shared/rednavi-on", (RNVideoDecision)RN_SIM_ON);
+}
+#endif
+
 // The standalone VT test can register the decoders explicitly without a
 // Metal device. The module owns process-lifetime VideoToolbox callbacks.
 __attribute__((visibility("default"))) uint32_t RedNaviVTRegisterDecoders(void) {
@@ -237,6 +278,9 @@ static BOOL desktopClient(void) {
     }
 #if defined(RN_M2V_VCN) && defined(RN_M2V_ICON_UID) && RN_M2V_ICON_UID >= 501
     if (userIconRenderer()) return YES;
+#endif
+#if defined(RN_M2V_VCN) && defined(RN_M2V_SIM_UID) && RN_M2V_SIM_UID >= 501
+    if (simulatorWorker()) return YES;
 #endif
     if (nativePlayer()) return YES;
 #ifdef RN_M2V_FX314
@@ -336,6 +380,9 @@ static rn_m2v_device *handle(id obj, SEL sel) {
     }
 #if defined(RN_M2V_DESKTOP) && defined(RN_M2V_VCN)
     if (chromeVideoClient()) videoDiagnostic("runtime ready");
+#if defined(RN_M2V_SIM_UID) && RN_M2V_SIM_UID >= 501
+    if (simulatorWorker()) os_log(OS_LOG_DEFAULT, "rn-m2v: Simulator worker ready");
+#endif
 #if defined(RN_M2V_ICON_UID) && RN_M2V_ICON_UID >= 501
     if (userIconRenderer()) os_log(OS_LOG_DEFAULT, "rn-m2v: user icon renderer ready");
 #endif

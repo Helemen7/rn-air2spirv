@@ -102,6 +102,8 @@ extern int rn_m2v_render_pipeline_ex(rn_m2v_device *, rn_m2v_library *, const ch
                                     const rn_m2v_color_attachment *, const rn_m2v_vertex_attr *, uint32_t,
                                     const rn_m2v_vertex_layout *, uint32_t, const rn_m2v_constant *, uint32_t,
                                     const rn_m2v_constant *, uint32_t, rn_m2v_render **, char *, size_t);
+extern uint64_t rn_m2v_render_code_bytes(const rn_m2v_render *);
+extern int rn_m2v_render_finish(const rn_m2v_render *);
 extern void rn_m2v_render_release(rn_m2v_render *);
 extern int rn_m2v_texture_new(rn_m2v_device *, uint32_t, uint32_t, rn_m2v_texture **, char *, size_t);
 extern int rn_m2v_texture_new_fmt(rn_m2v_device *, uint32_t, uint32_t, uint32_t, rn_m2v_texture **, char *, size_t);

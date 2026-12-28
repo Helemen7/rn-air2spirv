@@ -415,6 +415,23 @@ pub unsafe extern "C" fn rn_m2v_render_pipeline(
     }
 }
 
+// Fast size gate on the state creation path. Avoid computing unrelated
+// imageblock, threadgroup, and mesh properties for every small UI pipeline.
+#[no_mangle]
+pub unsafe extern "C" fn rn_m2v_render_code_bytes(state: *const RenderHandle) -> u64 {
+    state.as_ref().map_or(0, |s| s.state.allocated_size())
+}
+
+// Best effort only. The runtime shares a finish with a racing first draw,
+// and a failed speculative compile is retried normally by that draw.
+#[no_mangle]
+pub unsafe extern "C" fn rn_m2v_render_finish(state: *const RenderHandle) -> i32 {
+    let Some(state) = state.as_ref() else {
+        return 1;
+    };
+    i32::from(state.state.finish_pipeline().is_err())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rn_m2v_render_release(state: *mut RenderHandle) {
     if !state.is_null() {

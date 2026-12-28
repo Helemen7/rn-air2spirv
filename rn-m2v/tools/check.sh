@@ -57,6 +57,10 @@ clang -Wall -Wextra -Werror tests/video_client.c -o "$work/video_client"
 "$work/video_client"
 clang -fobjc-arc -Wall -Werror -Wno-deprecated-declarations -DRN_M2V_DESKTOP -DRN_M2V_VCN -fsyntax-only plugin/plugin_ws.m
 python3 -I tests/video_policy.py
+clang -fobjc-arc -Wall -Wextra -Werror -framework Security -framework Foundation tests/simulator_client.m -o "$work/simulator_client"
+"$work/simulator_client"
+clang -fobjc-arc -Wall -Werror -Wno-deprecated-declarations -DRN_M2V_DESKTOP -DRN_M2V_VCN \
+    -DRN_M2V_SIM_UID=501 '-DRN_SIM_DENY={0}' '-DRN_SIM_ON={0}' -fsyntax-only plugin/plugin_ws.m plugin/commands.m
 mkdir "$work/coverage"
 clang "${flags[@]}" tests/metal_coverage.m -o "$work/coverage/rn_m2v_ws_probe"
 "$work/coverage/rn_m2v_ws_probe" "$bundle" "$work/metal-coverage.json"

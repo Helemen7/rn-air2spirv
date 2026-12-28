@@ -398,6 +398,55 @@ static void pack_color(MTLRenderPipelineColorAttachmentDescriptor *src, rn_m2v_c
 #include "residency.inc"
 #include "metal4_device.inc" // also publishes the three GPU name getters below
 
+#if defined(RN_M2V_SIM_UID) && RN_M2V_SIM_UID >= 501
+#include "simulator_client.h"
+extern BOOL rn_sim_metal_host(void);
+
+// Finish the expensive native compile between state creation and first draw.
+// Keep the XPC path nonblocking, with one compiler and at most four retained
+// states per host. Saturation leaves the usual lazy path intact.
+static void rn_sim_prepare_render(RedNaviM2VRenderState *state) {
+    if (!rn_sim_metal_host()) return;
+    uint64_t bytes = rn_m2v_render_code_bytes(state.handle);
+    if (!rn_sim_large_pipeline(bytes)) return;
+    static dispatch_queue_t queue;
+    static dispatch_semaphore_t slots;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        slots = dispatch_semaphore_create(4);
+        queue = dispatch_queue_create("org.rednavi.sim.pipeline",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    });
+    static _Atomic unsigned startup;
+    static _Atomic unsigned skipped;
+    if (dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW)) {
+        atomic_fetch_add_explicit(&skipped, 1, memory_order_relaxed);
+        return;
+    }
+    // A utility queue alone can stretch a cold make over several seconds
+    // during concurrent process launches. Give the initial pair a bounded
+    // user-initiated priority without running on the submitting XPC thread.
+    bool early = rn_sim_take_startup_ticket(&startup);
+    qos_class_t qos = early ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
+    uint64_t queued = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    dispatch_block_t task = dispatch_block_create_with_qos_class(
+        DISPATCH_BLOCK_ENFORCE_QOS_CLASS, qos, 0, ^{
+        // ARC holds the wrapper, device and sampler leases through finish.
+        uint64_t begin = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        int rc = rn_m2v_render_finish(state.handle);
+        cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu;
+        uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - begin;
+        dispatch_semaphore_signal(slots);
+        os_log(rn_log(), "rn-m2v simulator pipeline preparation bytes=%llu us=%llu result=%d "
+               "queue_us=%llu cpu_us=%llu startup=%d skipped=%u",
+               bytes, elapsed / 1000, rc, (begin - queued) / 1000, cpu / 1000, early,
+               atomic_load_explicit(&skipped, memory_order_relaxed));
+    });
+    dispatch_async(queue, task);
+}
+#endif
+
 static id rn_m2v_make_render_pipeline(rn_m2v_device *device, MTLRenderPipelineDescriptor *desc,
     MTLAutoreleasedRenderPipelineReflection *reflection, NSError **error) {
     if (reflection) *reflection=nil;
@@ -464,6 +513,9 @@ static id rn_m2v_make_render_pipeline(rn_m2v_device *device, MTLRenderPipelineDe
     out.linked = @{@(MTLRenderStageVertex):rn_callable(desc.vertexLinkedFunctions),
                    @(MTLRenderStageFragment):rn_callable(desc.fragmentLinkedFunctions)};
     out.label = desc.label;
+#if defined(RN_M2V_SIM_UID) && RN_M2V_SIM_UID >= 501
+    rn_sim_prepare_render(out);
+#endif
     return out;
 }
 
@@ -2042,6 +2094,13 @@ static char g_rn_assertions_key;
 // allocates rows using the system IOSurface alignment. The stricter linear
 // MTLBuffer pitch applies only to the separate buffer-backed texture path.
 - (NSUInteger)iosurfaceTextureAlignmentBytes {
+#if defined(RN_M2V_SIM_UID) && RN_M2V_SIM_UID >= 501
+    // SimMetalHost validates existing CGImage rows before calling our import.
+    // Packed BGRA rows can be just 0x44 or 0x248 bytes. The copy-backed
+    // texture path accepts complete texels and retains the actual row pitch.
+    // Do not apply the host allocation preference to those guest surfaces.
+    if (rn_sim_metal_host()) return 4;
+#endif
     return IOSurfaceGetPropertyAlignment(kIOSurfaceBytesPerRow) ?: 64;
 }
 - (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {

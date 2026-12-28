@@ -502,3 +502,9 @@ fn translate_tessellation_stages() {
         check_spirv(&stage.spirv);
     }
 }
+
+#[test]
+fn render_finish_rejects_missing_state() {
+    assert_eq!(unsafe { rn_m2v_render_code_bytes(ptr::null()) }, 0);
+    assert_ne!(unsafe { rn_m2v_render_finish(ptr::null()) }, 0);
+}
