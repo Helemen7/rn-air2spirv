@@ -396,6 +396,7 @@ static void pack_color(MTLRenderPipelineColorAttachmentDescriptor *src, rn_m2v_c
 #include "table_objects.inc"
 #include "indirect.inc"
 #include "residency.inc"
+#include "metal4_device.inc" // also publishes the three GPU name getters below
 
 static id rn_m2v_make_render_pipeline(rn_m2v_device *device, MTLRenderPipelineDescriptor *desc,
     MTLAutoreleasedRenderPipelineReflection *reflection, NSError **error) {

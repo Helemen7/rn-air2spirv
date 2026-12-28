@@ -66,19 +66,32 @@
 // Pipeline-local handles are exposed by the pipeline state objects only.
 - (id)functionHandleWithFunction:(id<MTLFunction>)function { return nil; }
 - (id)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function { return nil; }
-- (id)newCommandAllocator { return nil; }
-- (id)newMTL4CommandQueue { return nil; }
-- (id)newCommandBuffer { return nil; }
+- (id<MTL4CommandAllocator>)newCommandAllocator {
+    return rn4_ready(self) ? [[RNM2V4Allocator alloc] initWithDevice:self label:nil] : nil;
+}
+- (id<MTL4CommandQueue>)newMTL4CommandQueue { return rn4_queue(self, nil, NULL); }
+- (id<MTL4CommandBuffer>)newCommandBuffer {
+    return rn4_ready(self) ? [[RNM2V4CommandBuffer alloc] initWithDevice:self] : nil;
+}
 - (id)newPipelineDataSetSerializerWithDescriptor:(MTL4PipelineDataSetSerializerDescriptor *)d { return nil; }
 - (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type { return 0; }
-- (id)newCommandAllocatorWithDescriptor:(MTL4CommandAllocatorDescriptor *)d error:(NSError **)error {
-    return rn_pipeline_error(error, @"Metal 4 command allocators are unavailable");
+- (id<MTL4CommandAllocator>)newCommandAllocatorWithDescriptor:(MTL4CommandAllocatorDescriptor *)d error:(NSError **)error {
+    if (![d isKindOfClass:MTL4CommandAllocatorDescriptor.class])
+        return rn_pipeline_error(error, @"invalid Metal 4 allocator descriptor");
+    if (!rn4_ready(self)) return rn_pipeline_error(error, @"Metal 4 requires a live non-FX device");
+    return [[RNM2V4Allocator alloc] initWithDevice:self label:d.label] ?:
+        rn_pipeline_error(error, @"Metal 4 allocator initialization failed");
 }
-- (id)newMTL4CommandQueueWithDescriptor:(MTL4CommandQueueDescriptor *)d error:(NSError **)error {
-    return rn_pipeline_error(error, @"Metal 4 command queues are unavailable");
+- (id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(MTL4CommandQueueDescriptor *)d error:(NSError **)error {
+    if (![d isKindOfClass:MTL4CommandQueueDescriptor.class])
+        return rn_pipeline_error(error, @"invalid Metal 4 queue descriptor");
+    return rn4_queue(self, d, error);
 }
-- (id)newArgumentTableWithDescriptor:(MTL4ArgumentTableDescriptor *)d error:(NSError **)error {
-    return rn_pipeline_error(error, @"Metal 4 argument tables are unavailable");
+- (id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(MTL4ArgumentTableDescriptor *)d error:(NSError **)error {
+    if (![d isKindOfClass:MTL4ArgumentTableDescriptor.class])
+        return rn_pipeline_error(error, @"invalid Metal 4 argument table descriptor");
+    if (!rn4_ready(self)) return rn_pipeline_error(error, @"Metal 4 requires a live non-FX device");
+    return [[RNM2V4Table alloc] initWithDevice:self descriptor:d error:error];
 }
 - (id)newTextureViewPoolWithDescriptor:(MTLResourceViewPoolDescriptor *)d error:(NSError **)error {
     return rn_pipeline_error(error, @"texture view pools are unavailable");
