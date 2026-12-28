@@ -340,6 +340,12 @@ static void runHost(void) {
     qd.feedbackQueue = target;
     qd.label = @"compute";
     id<MTL4CommandQueue, RNM2V4QueueFeedback> q = (id)[device newMTL4CommandQueueWithDescriptor:qd error:&error];
+    // The SDK declares feedbackQueue as assign. On macOS 26.7.4 the
+    // descriptor nevertheless releases a non-null value in -dealloc.
+    // Clear our borrowed pointer, then test the queue's own lifetime.
+    qd.feedbackQueue = nil;
+    qd = nil;
+    target = nil;
     CHECK(q && !error && q.device == device && [q.label isEqual:@"compute"]);
     CHECK([device newMTL4CommandQueue] && [device newCommandAllocator]);
     MTL4ArgumentTableDescriptor *d = [MTL4ArgumentTableDescriptor new];
