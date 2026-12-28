@@ -73,7 +73,7 @@ import plistlib, sys
 name, dest, revision, video = sys.argv[1:]
 info = plistlib.loads(Path('plugin/Info.plist').read_bytes())
 info.update(CFBundleExecutable=name, CFBundleName=name, CFBundleIdentifier='org.rednavi.'+name,
-            CFBundleVersion='0.0.55', CFBundleShortVersionString='0.0.55',
+            CFBundleVersion='0.0.56', CFBundleShortVersionString='0.0.56',
             RNMetalBackend='rn-m2v', RNMetal2VulkanRevision=revision,
             RNVideoDecoder=bool(video and name=='RedNaviMTLDriver'),
             CFBundleInfoDictionaryVersion='6.0', CFBundleDevelopmentRegion='en')

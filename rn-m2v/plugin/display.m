@@ -12,6 +12,7 @@ static NSError *publicationError(NSString *message, NSInteger code) {
     NSHashTable *_drawables;
     BOOL _consumed;
     id _output;
+    BOOL _mirrored;
     BOOL (^_publishOutput)(IOSurfaceRef, uint32_t);
 }
 
@@ -52,13 +53,15 @@ static NSError *publicationError(NSString *message, NSInteger code) {
            _writes.count == 1 && _writes[@(IOSurfaceGetID(surface))] == (__bridge id)surface;
 }
 
-- (void)installOutputForSurface:(IOSurfaceRef)surface publish:(BOOL (^)(IOSurfaceRef, uint32_t))publish {
+- (void)installOutputForSurface:(IOSurfaceRef)surface mirrored:(BOOL)mirrored publish:(BOOL (^)(IOSurfaceRef, uint32_t))publish {
     _output = (__bridge id)surface;
+    _mirrored = mirrored;
     _publishOutput = [publish copy];
 }
 
 - (void)discard {
     _output = nil;
+    _mirrored = NO;
     _publishOutput = nil;
     _consumed = YES;
     _writes = nil;
@@ -73,6 +76,7 @@ static NSError *publicationError(NSString *message, NSInteger code) {
 - (NSError *)publishAfterCompletionForCommand:(const rn_m2v_command *)command {
     if (_consumed) return publicationError(@"frame already retired", 1);
     id output = _output;
+    BOOL mirrored = _mirrored;
     BOOL (^publish)(IOSurfaceRef, uint32_t) = _publishOutput;
     NSDictionary *writes = _writes;
     NSArray *presentations = _presentations;
@@ -93,7 +97,9 @@ static NSError *publicationError(NSString *message, NSInteger code) {
         if (rc != kIOReturnSuccess) return publicationError(@"IOSurface publication unlock failed", rc);
         if (output) {
             if (!publish(surface, after)) return publicationError(@"display handoff and full recovery failed", 3);
-            continue;
+            // Snapshots also completed the normal host export. Advance its
+            // seed exactly once so the following LOAD sees this generation.
+            if (!mirrored) continue;
         }
         if (command) rn_m2v_command_surface_published(command, IOSurfaceGetID(surface), before, after);
     }

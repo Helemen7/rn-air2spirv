@@ -13,7 +13,7 @@
 - (NSError *)publishAfterCompletion;
 - (NSError *)publishAfterCompletionForCommand:(const rn_m2v_command *)command;
 - (BOOL)hasOnlyOutput:(IOSurfaceRef)surface;
-- (void)installOutputForSurface:(IOSurfaceRef)surface publish:(BOOL (^)(IOSurfaceRef, uint32_t))publish;
+- (void)installOutputForSurface:(IOSurfaceRef)surface mirrored:(BOOL)mirrored publish:(BOOL (^)(IOSurfaceRef, uint32_t))publish;
 - (void)discard;
 @end
 

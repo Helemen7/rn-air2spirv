@@ -12,6 +12,8 @@ static char spare[16];
 static rn_m2v_texture *original = (void *)&spare[0], *chosen;
 static BOOL refuseExport;
 static unsigned exports, restored, nativeRequests;
+static unsigned snapshots;
+static BOOL rejectSnapshot;
 static unsigned allocated, acquired, published, aborted, readbacks, localRequests;
 static uint32_t outputSeed;
 static BOOL busy, failPublish, allowLocal, failCopy;
@@ -80,6 +82,16 @@ int rn_m2v_command_new(rn_m2v_queue *q, rn_m2v_command **c, char *e, size_t n) {
 }
 void rn_m2v_command_release(rn_m2v_command *c) {}
 int rn_m2v_blit_begin(rn_m2v_command *c, char *e, size_t n) { return 0; }
+int rn_m2v_blit_copy_texture_to_buffer(rn_m2v_command *c, rn_m2v_texture *src,
+        uint32_t slice, uint32_t level, uint32_t x, uint32_t y, uint32_t z,
+        uint32_t w, uint32_t h, uint32_t depth, rn_m2v_buffer *dst,
+        uint64_t off, uint64_t row, uint64_t image, uint32_t opts, char *err, size_t len) {
+    CHECK(src==original && dst==(void *)&spare[3]);
+    CHECK(!slice && !level && !x && !y && !z && !off && !opts);
+    CHECK(w==1920 && h==1080 && depth==1 && row==7680 && image==bytes);
+    snapshots++;
+    return rejectSnapshot;
+}
 int rn_m2v_blit_copy_buffer_to_buffer(rn_m2v_command *c, rn_m2v_buffer *src, uint64_t x,
                                       rn_m2v_buffer *dst, uint64_t y, uint64_t count, char *e, size_t n) {
     CHECK(src==(void *)&spare[3] && dst==(void *)&spare[8] && !x && !y && count==bytes);
@@ -227,8 +239,10 @@ int main(void) {
         CHECK(!nativeRequests);
         RNM2VEnableTargets(queue.device);
         pass.colorAttachments[0].loadAction=MTLLoadActionLoad;
+        busy=YES;
         CHECK([standard(queue,pass,NO,NO) commitAndWaitUntilSubmitted]);
-        CHECK(!nativeRequests);
+        CHECK(nativeRequests==1 && !snapshots);
+        nativeRequests=0;
         pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;
         busy=YES;
         CHECK([standard(queue,pass,NO,NO) commitAndWaitUntilSubmitted]);
@@ -261,6 +275,40 @@ int main(void) {
         failAt=0;
         CHECK([standard(queue,pass,NO,NO) commitAndWaitUntilSubmitted]);
         puts("rn-m2v native: standard encoder, host export, late encoders, alias, refusal and GPU failure passed");
+        RNM2VEnableTargets(queue.device);
+        pass.colorAttachments[0].loadAction=MTLLoadActionLoad;
+        unsigned pubs=published, cancels=aborted, requests=nativeRequests;
+        TestCommand *load=standard(queue,pass,NO,NO);
+        CHECK(nativeRequests==requests && !snapshots);
+        before=IOSurfaceGetSeed(s);
+        CHECK([load commitAndWaitUntilSubmitted]);
+        CHECK(nativeRequests==requests+1 && snapshots==1 && published==pubs+1);
+        CHECK(outputSeed!=before && outputSeed==IOSurfaceGetSeed(s));
+        CHECK([standard(queue,pass,NO,YES) commitAndWaitUntilSubmitted]);
+        CHECK(snapshots==1 && nativeRequests==requests+1);
+        rejectSnapshot=YES;
+        before=IOSurfaceGetSeed(s);
+        CHECK([standard(queue,pass,NO,NO) commitAndWaitUntilSubmitted]);
+        CHECK(aborted==cancels+1 && snapshots==2 && published==pubs+1 && before!=IOSurfaceGetSeed(s));
+        rejectSnapshot=NO;
+        TestCommand *multi=standard(queue,pass,NO,NO);
+        id<MTLRenderCommandEncoder> final=[(id<MTLCommandBuffer>)multi renderCommandEncoderWithDescriptor:pass];
+        CHECK(final && chosen==original);
+        [final endEncoding];
+        CHECK([multi commitAndWaitUntilSubmitted] && snapshots==3 && published==pubs+2);
+        tex.width=1919;
+        CHECK([standard(queue,pass,NO,NO) commitAndWaitUntilSubmitted] && snapshots==3);
+        tex.width=1920;
+        pass.colorAttachments[0].storeAction=MTLStoreActionDontCare;
+        CHECK([standard(queue,pass,NO,NO) commitAndWaitUntilSubmitted] && snapshots==3);
+        pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        failAt=2;
+        before=IOSurfaceGetSeed(s);
+        CHECK(![standard(queue,pass,NO,NO) commitAndWaitUntilSubmitted]);
+        CHECK(snapshots==4 && published==pubs+2 && before==IOSurfaceGetSeed(s));
+        failAt=0;
+        CHECK([standard(queue,pass,NO,NO) commitAndWaitUntilSubmitted] && snapshots==4);
+        puts("Native LOAD: deferred copy, final pass, alias, busy, geometry, discard, failure and quarantine passed");
         CFRelease(s);
         puts("rn-m2v P0: real IOSurface, pass routing, busy/alias, retirement, full repair, quarantine and queue handoff passed");
     }

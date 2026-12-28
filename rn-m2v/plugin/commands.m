@@ -29,8 +29,17 @@ static void reportPacing(RedNaviM2VQueue *queue, const rn_m2v_command *command) 
     if (!log || !command) return;
     char summary[768];
     if (rn_m2v_command_desktop_stats([(RedNaviM2VDevice *)queue.device rnHandle], command,
-                                     summary, sizeof(summary)))
+                                     summary, sizeof(summary))) {
         os_log(log, "rn-m2v pacing %{public}s", summary);
+#ifdef RN_M2V_DCN_TARGETS
+#define RN_DCN_READ(x) atomic_load_explicit(&(x),memory_order_relaxed)
+        os_log(log, "rn-m2v dcn totals passes=%{public}llu load=%{public}llu direct=%{public}llu candidates=%{public}llu attempts=%{public}llu copies=%{public}llu copy_errors=%{public}llu ready=%{public}llu pool_denied=%{public}llu",
+               RN_DCN_READ(rnPasses), RN_DCN_READ(rnLoads), RN_DCN_READ(rnDirectTries),
+               RN_DCN_READ(rnCandidates), RN_DCN_READ(rnSnapshotTries), RN_DCN_READ(rnSnapshotCopies),
+               RN_DCN_READ(rnCopyRefusals), RN_DCN_READ(rnSnapshotReady), RN_DCN_READ(rnPoolDenied));
+#undef RN_DCN_READ
+#endif
+    }
 }
 #endif
 
@@ -169,6 +178,7 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 @implementation RedNaviM2VCommandBuffer {
 #ifdef RN_M2V_DCN_TARGETS
     RNM2VOutputLease *_displayOutput;
+    RedNaviM2VTexture *_snapshotCandidate;
     BOOL _finalPass;
 #endif
     RNM2VTicket *_ticket;
@@ -255,6 +265,9 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 - (BOOL)retainedReferences { return YES; }
 #ifdef RN_M2V_DCN_TARGETS
 - (void)rnCheckTargetReader:(RedNaviM2VTexture *)texture {
+    if (_snapshotCandidate && texture.iosurface &&
+        IOSurfaceGetID(texture.iosurface) == IOSurfaceGetID(_snapshotCandidate.iosurface))
+        _snapshotCandidate = nil;
     if (!_displayOutput || _displayOutput.demoted || !texture.iosurface ||
         IOSurfaceGetID(texture.iosurface) != IOSurfaceGetID((__bridge IOSurfaceRef)_displayOutput.surfaceObject)) return;
     if (_displayOutput.original) _displayOutput.otherReader = YES;
@@ -264,6 +277,8 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 // visible through the original texture before any subsequent GPU work. The
 // slot remains leased until this command has actually retired.
 - (BOOL)rnMaterializeOutput {
+    // Another encoder or an event invalidates the previous final-pass proof.
+    _snapshotCandidate = nil;
     RNM2VOutputLease *lease = _displayOutput;
     if (!lease.original || lease.demoted) return YES;
     if (_current || self.error || _committed) return NO;
@@ -276,6 +291,39 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
     if (failed) { [self recordFailure:@(g_err)]; return NO; }
     lease.demoted = YES;
     return YES;
+}
+
+// Late path for a stored compositor pass. Never redirect LOAD to an empty
+// rotating slot. The original render, its dependencies and the normal
+// IOSurface writeback stay intact. Only the GPU copies to the leased slot.
+- (void)rnSnapshotFinalOutput {
+    RedNaviM2VTexture *tex = _snapshotCandidate;
+    _snapshotCandidate = nil;
+    if (!tex || _displayOutput || _current || self.error || _localOutput ||
+        ![_frame hasOnlyOutput:tex.iosurface]) return;
+    RNM2VTargetPool *pool = objc_getAssociatedObject(_queue.device, &targetKey);
+    if (!pool) return;
+#ifdef RN_M2V_FX314
+    if (RNM2VFXActive(_queue.device)) return;
+#endif
+    RN_DCN_COUNT(rnSnapshotTries);
+    RNM2VOutputLease *lease = [pool acquire:tex device:[(RedNaviM2VDevice *)_queue.device rnHandle] native:YES];
+    if (!lease) return;
+    if (rn_m2v_blit_begin(_handle, g_err, sizeof(g_err))) {
+        RN_DCN_COUNT(rnCopyRefusals);
+        [lease cancel];
+        return;
+    }
+    int failed = rn_m2v_blit_copy_texture_to_buffer(_handle,tex.handle,0,0,0,0,0,
+        1920,1080,1,lease.buffer,0,7680,7680*1080,0,g_err,sizeof(g_err));
+    rn_m2v_blit_end(_handle);
+    // Even a partially encoded copy must keep the slot until retirement.
+    // Never publish on failure. Uncertain retirement quarantines the pool.
+    lease.demoted = failed != 0;
+    lease.snapshot = YES;
+    _displayOutput = lease;
+    if (failed) RN_DCN_COUNT(rnCopyRefusals);
+    else RN_DCN_COUNT(rnSnapshotCopies);
 }
 #endif
 - (void)rnHold:(id)resource {
@@ -466,13 +514,19 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
     float xy[8][2];
     for (NSUInteger i=0;i<count;i++) { xy[i][0]=samples[i].x; xy[i][1]=samples[i].y; }
 #ifdef RN_M2V_DCN_TARGETS
-    if (allowTarget && !_displayOutput && !_current && !_frame.hasSurfaceWrites &&
-        !_hasEvent && !_encodedPass && !_localOutput && !_localSets.count && !_queue.rnSets.count) {
+    if (allowTarget && !_displayOutput && !_current && !_localOutput) {
         RNM2VTargetPool *pool = objc_getAssociatedObject(_queue.device,&targetKey);
 #ifdef RN_M2V_FX314
         if (pool && RNM2VFXActive(_queue.device)) pool = nil;
 #endif
-        if (pool && rnEligibleTarget(desc,_queue.device,native)) {
+        if (pool && native) {
+            RN_DCN_COUNT(rnPasses);
+            if (desc.colorAttachments[0].loadAction == MTLLoadActionLoad) RN_DCN_COUNT(rnLoads);
+        }
+        BOOL first = !_frame.hasSurfaceWrites && !_hasEvent && !_encodedPass &&
+                     !_localSets.count && !_queue.rnSets.count;
+        if (pool && first && rnEligibleTarget(desc,_queue.device,native,NO)) {
+            if (native) RN_DCN_COUNT(rnDirectTries);
             RedNaviM2VTexture *texture = (id)desc.colorAttachments[0].texture;
             _displayOutput = [pool acquire:texture device:[(RedNaviM2VDevice *)_queue.device rnHandle]
                                     native:native];
@@ -485,6 +539,9 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
                     colors[0].clear_a = 1;
                 }
             }
+        } else if (pool && native && rnEligibleTarget(desc,_queue.device,YES,YES)) {
+            _snapshotCandidate = (id)desc.colorAttachments[0].texture;
+            RN_DCN_COUNT(rnCandidates);
         }
     }
 #endif
@@ -655,7 +712,7 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
         if (self.error || _displayOutput.demoted) [_displayOutput cancel];
         else {
             RNM2VOutputLease *lease = _displayOutput;
-            [_frame installOutputForSurface:(__bridge IOSurfaceRef)lease.surfaceObject
+            [_frame installOutputForSurface:(__bridge IOSurfaceRef)lease.surfaceObject mirrored:lease.snapshot
                                    publish:^BOOL(IOSurfaceRef s, uint32_t seed) {
                 return [lease publish:s seed:seed];
             }];
@@ -727,6 +784,7 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
                 [self recordFailure:@"exclusive display pass acquired another consumer or lost its store"];
             }
         }
+        if (_snapshotCandidate) [self rnSnapshotFinalOutput];
 #endif
         _localHandoff = [self rnAdmitLocalOutput];
         _hostHandoff = _frame.hasSurfaceWrites && !_waitsForEvent && !_localHandoff;

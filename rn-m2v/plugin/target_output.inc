@@ -3,10 +3,18 @@
 #import "target_output.h"
 #import "rn_target_transport.h"
 #import <objc/runtime.h>
+#include <stdatomic.h>
 
 static char targetKey;
 
-static BOOL rnEligibleTarget(MTLRenderPassDescriptor *desc, id device, BOOL native) {
+// Counts only. Never record IOSurface identities, image data or addresses.
+static _Atomic unsigned long long rnPasses, rnLoads, rnCandidates, rnSnapshotTries,
+    rnSnapshotCopies, rnCopyRefusals, rnSnapshotReady, rnPoolDenied, rnDirectTries;
+#define RN_DCN_COUNT(counter) ((void)atomic_fetch_add_explicit(&(counter),1,memory_order_relaxed))
+
+// A snapshot never substitutes an attachment. It reads the final stored
+// image, including all pixels retained by LOAD, after the pass has ended.
+static BOOL rnEligibleTarget(MTLRenderPassDescriptor *desc, id device, BOOL native, BOOL snapshot) {
     if (!desc || desc.depthAttachment.texture || desc.stencilAttachment.texture ||
         desc.visibilityResultBuffer || (desc.renderTargetWidth && (!native || desc.renderTargetWidth != 1920)) ||
         (desc.renderTargetHeight && (!native || desc.renderTargetHeight != 1080)) ||
@@ -19,7 +27,8 @@ static BOOL rnEligibleTarget(MTLRenderPassDescriptor *desc, id device, BOOL nati
     if (![tex isKindOfClass:RedNaviM2VTexture.class] || tex.device != device ||
         !tex.handle || tex.parentTexture || tex.buffer || tex.heap || tex.iosurfacePlane ||
         att.resolveTexture || att.level || att.slice || att.depthPlane ||
-        (att.loadAction != MTLLoadActionClear && !(native && att.loadAction == MTLLoadActionDontCare)) || att.storeAction != MTLStoreActionStore ||
+        (att.loadAction != MTLLoadActionClear && !(native && att.loadAction == MTLLoadActionDontCare) &&
+         !(snapshot && att.loadAction == MTLLoadActionLoad)) || att.storeAction != MTLStoreActionStore ||
         att.storeActionOptions || tex.pixelFormat != MTLPixelFormatBGRA8Unorm ||
         tex.textureType != MTLTextureType2D || tex.sampleCount != 1 || tex.depth != 1 ||
         tex.mipmapLevelCount != 1 || tex.arrayLength != 1 || tex.width != 1920 || tex.height != 1080 ||
@@ -44,7 +53,7 @@ static BOOL rnEligibleTarget(MTLRenderPassDescriptor *desc, id device, BOOL nati
 // Only standard Metal passes keep a host image and may grow a later pass.
 @property(nonatomic,strong) RedNaviM2VTexture *original;
 @property(nonatomic) rn_m2v_buffer *buffer;
-@property(nonatomic) BOOL demoted, otherReader;
+@property(nonatomic) BOOL demoted, otherReader, snapshot;
 - (BOOL)publish:(IOSurfaceRef)surface seed:(uint32_t)seed;
 - (void)cancel;
 @end
@@ -60,7 +69,7 @@ static BOOL rnEligibleTarget(MTLRenderPassDescriptor *desc, id device, BOOL nati
 }
 - (RNM2VOutputLease *)acquire:(RedNaviM2VTexture *)texture device:(rn_m2v_device *)device native:(BOOL)native;
 - (void)cancel:(struct rn_target_ticket)ticket uncertain:(BOOL)uncertain;
-- (BOOL)finish:(struct rn_target_ticket)ticket surface:(IOSurfaceRef)surface seed:(uint32_t)seed native:(BOOL)native;
+- (BOOL)finish:(struct rn_target_ticket)ticket surface:(IOSurfaceRef)surface seed:(uint32_t)seed native:(BOOL)native snapshot:(BOOL)snapshot;
 @end
 
 void RNM2VEnableTargets(id device) {
@@ -104,7 +113,7 @@ void RNM2VEnableTargets(id device) {
 }
 - (RNM2VOutputLease *)acquire:(RedNaviM2VTexture *)texture device:(rn_m2v_device *)device native:(BOOL)native {
     @synchronized (self) {
-        if (![self prepare:device native:native]) return nil;
+        if (![self prepare:device native:native]) { RN_DCN_COUNT(rnPoolDenied); return nil; }
         IOSurfaceRef surface = texture.iosurface;
         RNM2VOutputLease *output = [RNM2VOutputLease new];
         output.surfaceObject = (__bridge id)surface;
@@ -128,9 +137,12 @@ void RNM2VEnableTargets(id device) {
         if (uncertain || !rn_target_finish(_link,ticket,0,0)) _quarantined = YES;
     }
 }
-- (BOOL)finish:(struct rn_target_ticket)ticket surface:(IOSurfaceRef)s seed:(uint32_t)seed native:(BOOL)native {
+- (BOOL)finish:(struct rn_target_ticket)ticket surface:(IOSurfaceRef)s seed:(uint32_t)seed native:(BOOL)native snapshot:(BOOL)snapshot {
     @synchronized (self) {
-        if (!_quarantined && rn_target_finish(_link,ticket,seed,1)) return YES;
+        if (!_quarantined && rn_target_finish(_link,ticket,seed,1)) {
+            if (snapshot) RN_DCN_COUNT(rnSnapshotReady);
+            return YES;
+        }
         if (native) {
             // The GPU has already refreshed the complete host image.
             // An unacknowledged release cannot make the pool reusable.
@@ -168,7 +180,7 @@ void RNM2VEnableTargets(id device) {
 @implementation RNM2VOutputLease
 - (BOOL)publish:(IOSurfaceRef)surface seed:(uint32_t)seed {
     if (!_ticket.token || surface != (__bridge IOSurfaceRef)_surfaceObject) return NO;
-    BOOL ok = [_pool finish:_ticket surface:surface seed:seed native:(_original != nil)];
+    BOOL ok = [_pool finish:_ticket surface:surface seed:seed native:(_original != nil) snapshot:_snapshot];
     _ticket.token = 0;
     return ok;
 }

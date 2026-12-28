@@ -8,6 +8,36 @@ static IOSurfaceRef surface;
 static unsigned tickets, ready, aborted;
 static BOOL refuse, busy;
 static char linkStorage;
+#ifdef RN_TEST_SNAPSHOT
+// The test redirects allocation in commands.m only. Keep borrowed handles
+// to the actual rotating private buffers, owned by the test device's pool.
+static rn_m2v_buffer *slots[3];
+static rn_m2v_device *gpu;
+static unsigned slotCount, lastReady;
+int rn_test_target_new(rn_m2v_device *dev,uint32_t w,uint32_t h,uint64_t pitch,
+                       rn_m2v_buffer **b,rn_m2v_texture **t,char *err,size_t n) {
+    int rc=rn_m2v_target_new(dev,w,h,pitch,b,t,err,n);
+    if (!rc) { REQUIRE(slotCount<3); gpu=dev; slots[slotCount++]=*b; }
+    return rc;
+}
+static void verifySlot(const void *expected) {
+    char error[512]={0};
+    rn_m2v_queue *q=NULL;
+    rn_m2v_command *cmd=NULL;
+    rn_m2v_buffer *dst=NULL;
+    REQUIRE(slotCount==3 && lastReady<3 && !rn_m2v_queue_new(gpu,&q,error,sizeof(error)));
+    REQUIRE(!rn_m2v_buffer_new(gpu,7680*1080,&dst,error,sizeof(error)));
+    REQUIRE(!rn_m2v_command_new(q,&cmd,error,sizeof(error)));
+    REQUIRE(!rn_m2v_blit_begin(cmd,error,sizeof(error)));
+    REQUIRE(!rn_m2v_blit_copy_buffer_to_buffer(cmd,slots[lastReady],0,dst,0,7680*1080,error,sizeof(error)));
+    rn_m2v_blit_end(cmd);
+    REQUIRE(!rn_m2v_command_commit(cmd,error,sizeof(error)));
+    REQUIRE(rn_m2v_buffer_contents(dst) && !memcmp(rn_m2v_buffer_contents(dst),expected,7680*1080));
+    rn_m2v_command_release(cmd);
+    rn_m2v_buffer_release(dst);
+    rn_m2v_queue_release(q);
+}
+#endif
 struct rn_target_link *rn_target_open(void) { return (void *)&linkStorage; }
 void rn_target_close(struct rn_target_link *link) {}
 int rn_target_begin(struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
@@ -27,6 +57,9 @@ int rn_target_finish(struct rn_target_link *link, struct rn_target_ticket ticket
     if (!publish) { aborted++; return 1; }
     REQUIRE(seed && seed == IOSurfaceGetSeed(surface));
     if (refuse) return 0;
+#ifdef RN_TEST_SNAPSHOT
+    lastReady=ticket.slot;
+#endif
     ready++;
     return 1;
 }
@@ -94,6 +127,41 @@ int main(int argc,const char **argv) { @autoreleasepool {
         printf("frame=%d tickets=%u ready=%u abort=%u IOSurface+GPU reader ok\n",i,tickets,ready,aborted);
     }}
     REQUIRE(tickets==9 && ready==7 && aborted==2);
+#ifdef RN_TEST_SNAPSHOT
+    pass.colorAttachments[0].loadAction=MTLLoadActionLoad;
+    uint32_t *pattern=malloc(7680*1080);
+    REQUIRE(pattern);
+    for (unsigned i=0;i<6;i++) { @autoreleasepool {
+        for (unsigned j=0;j<1920*1080;j++)
+            pattern[j]=0xff000000u|((j*101u+i*5009u)&0xffffffu);
+        REQUIRE(!IOSurfaceLock(surface,0,NULL));
+        memcpy(IOSurfaceGetBaseAddress(surface),pattern,7680*1080);
+        REQUIRE(!IOSurfaceUnlock(surface,0,NULL));
+        uint32_t seed=IOSurfaceGetSeed(surface);
+        id<MTLCommandBuffer> cb=[q commandBuffer];
+        for (unsigned j=0;j<1+(i&1);j++) {
+            id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:pass];
+            REQUIRE(e);
+            [e endEncoding];
+        }
+        finish(cb);
+        REQUIRE(tickets==10+i && ready==8+i && aborted==2 && IOSurfaceGetSeed(surface)!=seed);
+        REQUIRE(!IOSurfaceLock(surface,kIOSurfaceLockReadOnly,NULL));
+        REQUIRE(!memcmp(IOSurfaceGetBaseAddress(surface),pattern,7680*1080));
+        REQUIRE(!IOSurfaceUnlock(surface,kIOSurfaceLockReadOnly,NULL));
+        verifySlot(pattern);
+        id<MTLCommandBuffer> next=[q commandBuffer];
+        id<MTLBlitCommandEncoder> blit=[next blitCommandEncoder];
+        [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+            sourceSize:MTLSizeMake(1920,1080,1) toBuffer:read destinationOffset:0
+            destinationBytesPerRow:7680 destinationBytesPerImage:7680*1080];
+        [blit endEncoding];
+        finish(next);
+        REQUIRE(!memcmp(read.contents,pattern,7680*1080));
+        printf("LOAD frame=%u slot=%u IOSurface, private buffer and GPU reader match\n",i,lastReady);
+    }}
+    free(pattern);
+#endif
     CFRelease(surface);
     puts("Native Metal offscreen host coherence passed. DCN endpoint simulated.");
 } }
