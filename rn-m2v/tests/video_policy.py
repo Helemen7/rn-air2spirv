@@ -10,6 +10,7 @@ with TemporaryDirectory() as t:
     assert not snapshot(p, True)[-1]
     p.write_text('Another Application\n')
     original = snapshot(p, True)
+    assert original[:2] == (p.parent.lstat().st_ino, p.lstat().st_ino)
     assert original[-1] and 'Another Application' not in api['header'](Path(t))
     p.write_text(' Google Chrome Helper (Aperitif) # disabled\n')
     assert snapshot(p, True) != original and not snapshot(p, True)[-1]

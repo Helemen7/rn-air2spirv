@@ -96,6 +96,69 @@ static void check(const uint32_t *pixels,uint32_t color) {
         }
     }
 }
+// Strided BGRA data must survive both IOSurface upload and render-store.
+// Vary every pixel so an incorrect stride cannot pass with a flat color.
+static void checkSurfacePitch(id<MTLDevice> device, NSUInteger w, NSUInteger h) { @autoreleasepool {
+    NSUInteger pitch=IOSurfaceAlignProperty(kIOSurfaceBytesPerRow,w*4);
+    id<RNTestDeviceLimits> caps=(id)device;
+    REQUIRE(pitch>=w*4 && caps.iosurfaceTextureAlignmentBytes && caps.iosurfaceReadOnlyTextureAlignmentBytes);
+    REQUIRE(!(pitch%caps.iosurfaceTextureAlignmentBytes) && !(pitch%caps.iosurfaceReadOnlyTextureAlignmentBytes));
+    IOSurfaceRef s=IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth:@(w),(id)kIOSurfaceHeight:@(h),(id)kIOSurfaceBytesPerRow:@(pitch),
+        (id)kIOSurfaceBytesPerElement:@4,(id)kIOSurfacePixelFormat:@(0x42475241)});
+    REQUIRE(s && IOSurfaceGetBytesPerRow(s)==pitch && !IOSurfaceLock(s,0,NULL));
+    uint8_t *base=IOSurfaceGetBaseAddress(s);
+    REQUIRE(base);
+    for (NSUInteger y=0;y<h;y++)
+        for (NSUInteger x=0;x<w;x++)
+            ((uint32_t *)(base+y*pitch))[x]=0xff000000u | (uint32_t)(y*w+x);
+    REQUIRE(!IOSurfaceUnlock(s,0,NULL));
+    MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                width:w height:h mipmapped:NO];
+    d.storageMode=MTLStorageModeShared;
+    d.usage=MTLTextureUsageShaderRead;
+    NSUInteger linear=[caps requiredLinearTextureBytesPerRowForDescriptor:d];
+    REQUIRE(linear>=w*4);
+    id<MTLCommandQueue> queue=[device newCommandQueue];
+    id<MTLTexture> src=[device newTextureWithDescriptor:d iosurface:s plane:0];
+    id<MTLBuffer> buf=[device newBufferWithLength:linear*h options:MTLResourceStorageModeShared];
+    REQUIRE(queue && src && buf);
+    id<MTLCommandBuffer> cb=[queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit=[cb blitCommandEncoder];
+    REQUIRE(blit);
+    [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+           sourceSize:MTLSizeMake(w,h,1) toBuffer:buf destinationOffset:0
+           destinationBytesPerRow:linear destinationBytesPerImage:linear*h];
+    [blit endEncoding];
+    finish(cb);
+    REQUIRE(buf.contents);
+    for (NSUInteger y=0;y<h;y++)
+        for (NSUInteger x=0;x<w;x++)
+            REQUIRE(((uint32_t *)((uint8_t *)buf.contents+y*linear))[x]==(0xff000000u | (uint32_t)(y*w+x)));
+    d.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;
+    id<MTLTexture> dst=[device newTextureWithDescriptor:d iosurface:s plane:0];
+    REQUIRE(dst);
+    MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture=dst;
+    pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor=MTLClearColorMake(1,0,1,1);
+    cb=[queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc=[cb renderCommandEncoderWithDescriptor:pass];
+    REQUIRE(enc);
+    [enc endEncoding];
+    finish(cb);
+    REQUIRE(!IOSurfaceLock(s,kIOSurfaceLockReadOnly,NULL));
+    base=IOSurfaceGetBaseAddress(s);
+    REQUIRE(base);
+    for (NSUInteger y=0;y<h;y++)
+        for (NSUInteger x=0;x<w;x++)
+            REQUIRE(((uint32_t *)(base+y*pitch))[x]==0xffff00ffu);
+    REQUIRE(!IOSurfaceUnlock(s,kIOSurfaceLockReadOnly,NULL));
+    CFRelease(s);
+    printf("IOSurface %lux%lu pitch %lu, linear %lu: upload + render-store passed\n",
+           (unsigned long)w,(unsigned long)h,(unsigned long)pitch,(unsigned long)linear);
+} }
 int main(int argc,const char **argv) { @autoreleasepool {
     REQUIRE(argc==3);
     id<MTLDevice,RNScanoutTestDevice> device=rn_open_test_device(argv[1],argv[2]);
@@ -107,6 +170,11 @@ int main(int argc,const char **argv) { @autoreleasepool {
     REQUIRE(caps.maxTextureWidth2D>=1920 && caps.maxTextureHeight2D>=1080);
     printf("limits 2D %lux%lu alignment %lu\n",(unsigned long)caps.maxTextureWidth2D,
            (unsigned long)caps.maxTextureHeight2D,(unsigned long)align);
+    // Exercise both menu bar strips and the affected Qt window without
+    // letting any of these small surfaces enter the scanout fixture.
+    checkSurfacePitch(device,44,30);
+    checkSurfacePitch(device,1876,30);
+    checkSurfacePitch(device,875,600);
     RNM2VEnableTargets(device);
     id<MTLCommandQueue> q=[device newCommandQueue];
     surface=IOSurfaceCreate((__bridge CFDictionaryRef)@{
@@ -122,8 +190,8 @@ int main(int argc,const char **argv) { @autoreleasepool {
     NSUInteger row=[caps requiredLinearTextureBytesPerRowForDescriptor:narrow];
     NSUInteger pitchAlign=[device minimumLinearTextureAlignmentForPixelFormat:narrow.pixelFormat];
     REQUIRE(pitchAlign && row>=129*4 && row-129*4<pitchAlign && !(row%pitchAlign));
-    REQUIRE(caps.iosurfaceReadOnlyTextureAlignmentBytes == pitchAlign);
-    REQUIRE(caps.iosurfaceTextureAlignmentBytes == pitchAlign);
+    REQUIRE(caps.iosurfaceReadOnlyTextureAlignmentBytes == caps.iosurfaceTextureAlignmentBytes);
+    REQUIRE(caps.iosurfaceTextureAlignmentBytes == (IOSurfaceGetPropertyAlignment(kIOSurfaceBytesPerRow) ?: 64));
     REQUIRE(![caps requiredLinearTextureBytesPerRowForDescriptor:nil]);
     id<MTLTexture> tex=[device newTextureWithDescriptor:desc iosurface:surface plane:0];
     id<MTLBuffer> read=[device newBufferWithLength:7680*1080 options:MTLResourceStorageModeShared];

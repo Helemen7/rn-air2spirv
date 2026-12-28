@@ -103,20 +103,14 @@ static BOOL chromeVideoClient(void) {
 // reading the list. The signed build carries a single eligibility decision.
 // If the original file changes, require a fresh decision. A missing switch
 // is different from a switch whose status the process cannot determine.
-typedef struct {
-    uint64_t dev, ino, size, mtime, ctime, allow;
-} RNVideoDecision;
 #ifndef RN_VIDEO_DENY
 #define RN_VIDEO_DENY {0}
 #define RN_VIDEO_ON {0}
 #endif
 static BOOL unchangedPolicy(const char *path, RNVideoDecision v) {
-    struct stat st;
+    struct stat dir, st;
     if (lstat(path, &st)) return errno == ENOENT && !v.ino;
-    return v.allow && S_ISREG(st.st_mode) &&
-        (uint64_t)st.st_dev == v.dev && st.st_ino == v.ino && (uint64_t)st.st_size == v.size &&
-        st.st_mtimespec.tv_sec * 1000000000ULL + st.st_mtimespec.tv_nsec == v.mtime &&
-        st.st_ctimespec.tv_sec * 1000000000ULL + st.st_ctimespec.tv_nsec == v.ctime;
+    return !lstat("/Users/Shared", &dir) && rn_policy_matches(v, &dir, &st);
 }
 
 static BOOL videoAllowed(const char *name) {

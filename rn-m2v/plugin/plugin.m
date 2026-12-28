@@ -1990,9 +1990,11 @@ static char g_rn_assertions_key;
 }
 // Core Image uses both values as divisors before asking us to import
 // the surface. The inherited Metal feature table can return zero here.
-// Both access modes use the same packed IOSurface import path.
+// Both access modes use the packed IOSurface import path. Core Animation
+// allocates rows using the system IOSurface alignment. The stricter linear
+// MTLBuffer pitch applies only to the separate buffer-backed texture path.
 - (NSUInteger)iosurfaceTextureAlignmentBytes {
-    return [self minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm];
+    return IOSurfaceGetPropertyAlignment(kIOSurfaceBytesPerRow) ?: 64;
 }
 - (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {
     return [self iosurfaceTextureAlignmentBytes];

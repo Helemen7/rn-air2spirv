@@ -84,9 +84,10 @@ int main(int argc, char **argv) {
         CHECK([[(id)nullDev vendorName] isEqual:@"AMD"]);
         CHECK(![(id)nullDev isDepth24Stencil8PixelFormatSupported]);
         CHECK([(id)nullDev supportsSampleCount:1] && ![(id)nullDev supportsSampleCount:4]);
-        CHECK([nullDev minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm] >= 1);
-        CHECK([(id)nullDev iosurfaceTextureAlignmentBytes] == 256);
-        CHECK([(id)nullDev iosurfaceReadOnlyTextureAlignmentBytes] == 256);
+        NSUInteger surfaceAlign = IOSurfaceGetPropertyAlignment(kIOSurfaceBytesPerRow) ?: 64;
+        CHECK([(id)nullDev iosurfaceTextureAlignmentBytes] == surfaceAlign);
+        CHECK([(id)nullDev iosurfaceReadOnlyTextureAlignmentBytes] == surfaceAlign);
+        CHECK([nullDev minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm] == 256);
         CHECK([nullDev minimumTextureBufferAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm] >= 1);
         CHECK([(id)nullDev isSystemDefaultDevice]);
         CHECK(![(id)nullDev metalAssertionsEnabled]);

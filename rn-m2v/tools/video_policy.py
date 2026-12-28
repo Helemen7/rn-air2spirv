@@ -24,6 +24,9 @@ def snapshot(path, deny, clients=HELPERS):
         return (0, 0, 0, 0, 0, 0)
     if not stat.S_ISREG(st.st_mode) or st.st_size > 32768:
         raise ValueError('unsafe video control file')
+    parent = path.parent.lstat()
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_dev != st.st_dev:
+        raise ValueError('unsafe video control directory')
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as f:
         if version(os.fstat(fd)) != version(st):
@@ -40,7 +43,12 @@ def snapshot(path, deny, clients=HELPERS):
             raise ValueError('invalid entry in video control')
         if (deny or entry.startswith('!')) and entry.lstrip('!').strip() in clients:
             permitted = False
-    return (*version(st), int(permitted))
+    # Device numbers can change on reboot. Use them only for live comparisons,
+    # pinning the directory and file inodes in the signed profile instead.
+    current = path.parent.lstat()
+    if (current.st_dev, current.st_ino) != (parent.st_dev, parent.st_ino):
+        raise ValueError('video control directory changed during build')
+    return (parent.st_ino, *version(st)[1:], int(permitted))
 
 
 def header(root, icon_uid=None):
