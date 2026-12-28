@@ -580,6 +580,20 @@ pub unsafe extern "C" fn rn_rt_command_buffer_on_scheduled(c: *mut rt::CommandBu
     done((*c).add_scheduled_handler(handler(f, context)))
 }
 
+/// Calls its handler when it goes, whether the runtime called it or dropped it: a command buffer that ends before its submission drops its submitted handlers.
+struct Always(Handler, Context);
+impl Drop for Always {
+    fn drop(&mut self) {
+        (self.0)(self.1 .0)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_rt_command_buffer_on_submitted(c: *mut rt::CommandBuffer, f: Handler, context: *mut c_void) -> i32 {
+    let always = Always(f, Context(context));
+    done((*c).add_submitted_handler(move |_| drop(always)))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rn_rt_command_buffer_on_completed(c: *mut rt::CommandBuffer, f: Handler, context: *mut c_void) -> i32 {
     done((*c).add_completed_handler(handler(f, context)))

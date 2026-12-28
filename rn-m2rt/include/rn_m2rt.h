@@ -140,6 +140,9 @@ int rn_rt_command_buffer_error(const rn_rt_command_buffer *);        // 0: it di
 void rn_rt_command_buffer_times(const rn_rt_command_buffer *, uint64_t *kernel_start, uint64_t *kernel_end, uint64_t *gpu_start, uint64_t *gpu_end);
 typedef void (*rn_rt_handler)(void *context);                        // called once, on a thread of the runtime
 int rn_rt_command_buffer_on_scheduled(rn_rt_command_buffer *, rn_rt_handler, void *context);
+// Called once the driver has the work, which can be after the command buffer is scheduled: what another process submits from then on runs after it. Also called, before the completion's, for
+// one that ends without having been submitted, and at once where this returns 0. It runs on the thread that submits for every queue: no call of the runtime's that waits.
+int rn_rt_command_buffer_on_submitted(rn_rt_command_buffer *, rn_rt_handler, void *context);
 int rn_rt_command_buffer_on_completed(rn_rt_command_buffer *, rn_rt_handler, void *context);
 int rn_rt_command_buffer_signal(rn_rt_command_buffer *, const rn_rt_event *, uint64_t value);
 int rn_rt_command_buffer_wait_event(rn_rt_command_buffer *, const rn_rt_event *, uint64_t value);
