@@ -218,7 +218,7 @@ pub unsafe extern "C" fn rn_m2v_mesh_texture(
     render!(cmd, e, err, cap, {
         let tex = tex.as_ref().map(|t| {
             cmd.surfaces.record_shader(t, true);
-            cmd.leases.extend(t.lease.iter().cloned());
+            cmd.leases.hold_optional(&t.lease);
             &t.texture
         });
         if mesh != 0 {
@@ -242,7 +242,7 @@ pub unsafe extern "C" fn rn_m2v_mesh_sampler(
 ) -> i32 {
     render!(cmd, e, err, cap, {
         let s = s.as_ref().map(|v| {
-            cmd.leases.push(v.lease.clone());
+            cmd.leases.hold(&v.lease);
             &v.sampler
         });
         match (mesh, lod) {

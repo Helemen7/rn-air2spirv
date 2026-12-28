@@ -340,7 +340,7 @@ pub unsafe extern "C" fn rn_m2v_use_resource(
                 (Some(b), None, None) => Resource::Buffer(&b.buffer),
                 (None, Some(t), None) => {
                     c.surfaces.record(t, usage & 2 != 0);
-                    c.leases.extend(t.lease.iter().cloned());
+                    c.leases.hold_optional(&t.lease);
                     Resource::Texture(&t.texture)
                 }
                 (None, None, Some(i)) => Resource::IndirectCommandBuffer(i),

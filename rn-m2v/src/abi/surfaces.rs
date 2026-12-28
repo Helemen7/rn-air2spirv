@@ -595,7 +595,7 @@ pub unsafe extern "C" fn rn_m2v_command_plan_snapshot(
             return 1;
         }
     }
-    c.leases.extend(t.lease.iter().cloned());
+    c.leases.hold_optional(&t.lease);
     c.surfaces.snapshot = Some((t.texture.clone(), b.buffer.clone()));
     0
 }

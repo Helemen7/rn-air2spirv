@@ -1,6 +1,6 @@
 //! C ABI the thin Metal plug-in calls. Handles are owned boxes.
 
-use crate::slots::{Lease, Pool};
+use crate::slots::{CommandLeases, Lease, Pool};
 use crate::{cstr, write_err};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues, FunctionStage};
 use metal2vulkan::metal::{
@@ -174,7 +174,7 @@ pub struct CommandHandle {
     compute: Option<ComputeCommandEncoder>,
     render: Option<RenderCommandEncoder>,
     blit: Option<BlitCommandEncoder>,
-    leases: Vec<Lease>,
+    leases: CommandLeases,
     surfaces: surfaces::Surfaces,
 }
 

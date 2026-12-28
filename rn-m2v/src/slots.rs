@@ -11,6 +11,29 @@ pub(crate) struct Slots {
 }
 pub(crate) type Lease = Arc<Slots>;
 
+// A command often rebinds the same pipeline, textures and samplers. Keep one
+// strong reference when possible. A miss outside this small window only adds
+// a redundant reference, never evicts an earlier one or skips a binding.
+#[derive(Default)]
+pub(crate) struct CommandLeases(Vec<Lease>);
+
+impl CommandLeases {
+    #[inline]
+    pub fn hold(&mut self, lease: &Lease) {
+        let mut recent = self.0.iter().rev().take(4);
+        if !recent.any(|held| Arc::ptr_eq(held, lease)) {
+            self.0.push(lease.clone());
+        }
+    }
+
+    #[inline]
+    pub fn hold_optional(&mut self, lease: &Option<Lease>) {
+        if let Some(lease) = lease {
+            self.hold(lease);
+        }
+    }
+}
+
 impl Pool {
     pub fn grant(device: &Device, class: IndexClass) -> Result<Self, String> {
         let range = class.range();
@@ -80,6 +103,89 @@ mod tests {
         drop(pipeline);
         for _ in 0..10000 {
             assert!(pool.reserve(3).is_ok());
+        }
+    }
+
+    #[test]
+    fn repeated_bindings_keep_slots_until_each_command_retires() {
+        let pool = Pool(Arc::new(Mutex::new((1..=8).collect())));
+        let handles: Vec<_> = (0..8).map(|_| pool.one().unwrap()).collect();
+        let mut first = CommandLeases::default();
+        first.hold_optional(&None);
+        for lease in handles[..4].iter().cycle().take(1024) {
+            first.hold(lease);
+        }
+        assert_eq!(first.0.len(), 4);
+        // Numeric IDs can coincide across sampler and texture pools.
+        let other = Pool(Arc::new(Mutex::new(vec![handles[0].index()])));
+        first.hold(&other.one().unwrap());
+        assert!(other.one().is_err());
+        for lease in &handles[4..] {
+            first.hold(lease);
+        }
+        // Revisit an older binding, then share it with another command.
+        first.hold(&handles[0]);
+        let mut second = CommandLeases::default();
+        let id = handles[0].index();
+        second.hold_optional(&Some(handles[0].clone()));
+        let retiring = std::mem::take(&mut first);
+        drop(handles);
+        assert!(pool.one().is_err());
+        drop(retiring);
+        assert!(other.one().is_ok());
+        let others = pool.reserve(7).unwrap();
+        assert!(!others.ids.contains(&id));
+        assert!(pool.one().is_err());
+        drop(second);
+        assert_eq!(pool.one().unwrap().index(), id);
+    }
+
+    // CPU-only. Include allocation and release of the reference list. Cycling
+    // over five leases measures repeated misses just beyond the window.
+    #[test]
+    #[ignore = "cargo test --release --offline --locked --lib bench_command_leases -- --ignored --nocapture"]
+    fn bench_command_leases() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const N: usize = 4096;
+        const BATCHES: usize = 8;
+        const TRIALS: usize = 129;
+        let pool = Pool(Arc::new(Mutex::new((1..=N as u32).collect())));
+        let handles: Vec<_> = (0..N).map(|_| pool.one().unwrap()).collect();
+        for unique in [1, 4, 5, N] {
+            let stream: Vec<_> = handles[..unique].iter().cycle().take(N).collect();
+            let mut results = [Vec::new(), Vec::new()];
+            for trial in 0..=TRIALS {
+                for arm in [trial % 2, 1 - trial % 2] {
+                    let start = Instant::now();
+                    for _ in 0..BATCHES {
+                        let mut held = CommandLeases::default();
+                        if arm == 0 {
+                            for &lease in black_box(&stream) {
+                                held.0.push(lease.clone());
+                            }
+                        } else {
+                            for &lease in black_box(&stream) {
+                                held.hold(lease);
+                            }
+                        }
+                        assert_eq!(
+                            black_box(&held.0).len(),
+                            if arm == 0 || unique > 4 { N } else { unique }
+                        );
+                    }
+                    if trial > 0 {
+                        results[arm].push(start.elapsed().as_nanos() as f64 / (BATCHES * N) as f64);
+                    }
+                }
+            }
+            let [before, after] = results.map(|mut times| {
+                times.sort_by(f64::total_cmp);
+                times[TRIALS / 2]
+            });
+            println!(
+                "{unique}/{N} unique, median ns/bind baseline={before:.2} candidate={after:.2}"
+            );
         }
     }
 }

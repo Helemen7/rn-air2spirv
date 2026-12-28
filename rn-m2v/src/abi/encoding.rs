@@ -38,7 +38,7 @@ pub unsafe extern "C" fn rn_m2v_compute_set_pipeline(
     let Some(encoder) = commands.compute.as_mut() else {
         return fail(err, errlen, "no compute encoder");
     };
-    commands.leases.extend(state.leases.iter().cloned());
+    commands.leases.hold_optional(&state.leases);
     match encoder.set_compute_pipeline_state(&state.state) {
         Ok(()) => 0,
         Err(e) => fail(err, errlen, format!("set compute: {e}")),
@@ -147,7 +147,7 @@ pub unsafe extern "C" fn rn_m2v_render_set_pipeline(
     let Some(encoder) = commands.render.as_mut() else {
         return fail(err, errlen, "no render encoder");
     };
-    commands.leases.extend(state.leases.iter().cloned());
+    commands.leases.hold_optional(&state.leases);
     commands.surfaces.render_pipeline(state.may_write_texture);
     match encoder.set_render_pipeline_state(&state.state) {
         Ok(()) => 0,
@@ -194,7 +194,7 @@ pub unsafe extern "C" fn rn_m2v_render_begin_ex(
         return fail(err, errlen, "texture is null");
     };
     commands.surfaces.attachment(texture, load, store);
-    commands.leases.extend(texture.lease.iter().cloned());
+    commands.leases.hold_optional(&texture.lease);
     let mut pass = RenderPassDescriptor::default();
     pass.color_attachments[0].texture = Some(texture.texture.clone());
     if load > 2 {
@@ -325,7 +325,7 @@ pub unsafe extern "C" fn rn_m2v_render_set_vertex_texture(
     };
     let texture = texture.as_ref().map(|item| {
         commands.surfaces.record_shader(item, true);
-        commands.leases.extend(item.lease.iter().cloned());
+        commands.leases.hold_optional(&item.lease);
         &item.texture
     });
     match encoder.set_vertex_texture(texture, index) {
@@ -350,7 +350,7 @@ pub unsafe extern "C" fn rn_m2v_render_set_fragment_texture(
     };
     let texture = texture.as_ref().map(|item| {
         commands.surfaces.record_shader(item, true);
-        commands.leases.extend(item.lease.iter().cloned());
+        commands.leases.hold_optional(&item.lease);
         &item.texture
     });
     match encoder.set_fragment_texture(texture, index) {
@@ -374,7 +374,7 @@ pub unsafe extern "C" fn rn_m2v_render_set_fragment_sampler(
         return fail(err, errlen, "no render encoder");
     };
     let sampler = sampler.as_ref().map(|item| {
-        commands.leases.push(item.lease.clone());
+        commands.leases.hold(&item.lease);
         &item.sampler
     });
     match encoder.set_fragment_sampler_state(sampler, index) {
@@ -559,9 +559,8 @@ pub unsafe extern "C" fn rn_m2v_blit_copy_texture(
     };
     commands.surfaces.record(source, false);
     commands.surfaces.record(destination, true);
-    commands
-        .leases
-        .extend(source.lease.iter().chain(destination.lease.iter()).cloned());
+    commands.leases.hold_optional(&source.lease);
+    commands.leases.hold_optional(&destination.lease);
     let Some(encoder) = commands.blit.as_mut() else {
         return fail(err, errlen, "no blit encoder");
     };
@@ -596,9 +595,8 @@ pub unsafe extern "C" fn rn_m2v_blit_copy_texture_region(
     };
     commands.surfaces.record(source, false);
     commands.surfaces.record(destination, true);
-    commands
-        .leases
-        .extend(source.lease.iter().chain(destination.lease.iter()).cloned());
+    commands.leases.hold_optional(&source.lease);
+    commands.leases.hold_optional(&destination.lease);
     let Some(encoder) = commands.blit.as_mut() else {
         return fail(err, errlen, "no blit encoder");
     };
@@ -680,7 +678,7 @@ pub unsafe extern "C" fn rn_m2v_compute_set_sampler(
         return fail(err, errlen, "no compute encoder");
     };
     let sampler = sampler.as_ref().map(|item| {
-        commands.leases.push(item.lease.clone());
+        commands.leases.hold(&item.lease);
         &item.sampler
     });
     match encoder.set_sampler_state(sampler, index) {
@@ -704,7 +702,7 @@ pub unsafe extern "C" fn rn_m2v_render_set_vertex_sampler(
         return fail(err, errlen, "no render encoder");
     };
     let sampler = sampler.as_ref().map(|item| {
-        commands.leases.push(item.lease.clone());
+        commands.leases.hold(&item.lease);
         &item.sampler
     });
     match encoder.set_vertex_sampler_state(sampler, index) {
@@ -729,7 +727,7 @@ pub unsafe extern "C" fn rn_m2v_compute_set_texture(
     };
     let texture = texture.as_ref().map(|item| {
         commands.surfaces.record_shader(item, false);
-        commands.leases.extend(item.lease.iter().cloned());
+        commands.leases.hold_optional(&item.lease);
         &item.texture
     });
     match encoder.set_texture(texture, index) {
@@ -1090,7 +1088,7 @@ pub unsafe extern "C" fn rn_m2v_render_begin_samples(
                 } else {
                     commands.surfaces.record(tex,true);
                 }
-                commands.leases.extend(tex.lease.iter().cloned());
+                commands.leases.hold_optional(&tex.lease);
                 let att = &mut pass.color_attachments[idx];
                 att.texture = Some(tex.texture.clone());
                 att.level = item.level;
@@ -1102,7 +1100,7 @@ pub unsafe extern "C" fn rn_m2v_render_begin_samples(
                     ClearColor::new(item.clear_r, item.clear_g, item.clear_b, item.clear_a);
                 if let Some(res) = unsafe { item.resolve_texture.as_ref() } {
                     commands.surfaces.record(res, true);
-                    commands.leases.extend(res.lease.iter().cloned());
+                    commands.leases.hold_optional(&res.lease);
                     att.resolve_texture = Some(res.texture.clone());
                     att.resolve_level = item.resolve_level;
                     att.resolve_slice = item.resolve_slice;
@@ -1123,7 +1121,7 @@ pub unsafe extern "C" fn rn_m2v_render_begin_samples(
                 return fail(err, errlen, "unsupported depth resolve filter");
             };
             commands.surfaces.record(tex, true);
-            commands.leases.extend(tex.lease.iter().cloned());
+            commands.leases.hold_optional(&tex.lease);
             pass.depth_attachment.texture = Some(tex.texture.clone());
             pass.depth_attachment.level = d.level;
             pass.depth_attachment.slice = d.slice;
@@ -1133,7 +1131,7 @@ pub unsafe extern "C" fn rn_m2v_render_begin_samples(
             pass.depth_attachment.depth_resolve_filter = rf;
             if let Some(res) = unsafe { d.resolve_texture.as_ref() } {
                 commands.surfaces.record(res, true);
-                commands.leases.extend(res.lease.iter().cloned());
+                commands.leases.hold_optional(&res.lease);
                 pass.depth_attachment.resolve_texture = Some(res.texture.clone());
                 pass.depth_attachment.resolve_level = d.resolve_level;
                 pass.depth_attachment.resolve_slice = d.resolve_slice;
@@ -1153,7 +1151,7 @@ pub unsafe extern "C" fn rn_m2v_render_begin_samples(
                 return fail(err, errlen, "unsupported stencil resolve filter");
             };
             commands.surfaces.record(tex, true);
-            commands.leases.extend(tex.lease.iter().cloned());
+            commands.leases.hold_optional(&tex.lease);
             pass.stencil_attachment.texture = Some(tex.texture.clone());
             pass.stencil_attachment.level = s.level;
             pass.stencil_attachment.slice = s.slice;
@@ -1163,7 +1161,7 @@ pub unsafe extern "C" fn rn_m2v_render_begin_samples(
             pass.stencil_attachment.stencil_resolve_filter = rf;
             if let Some(res) = unsafe { s.resolve_texture.as_ref() } {
                 commands.surfaces.record(res, true);
-                commands.leases.extend(res.lease.iter().cloned());
+                commands.leases.hold_optional(&res.lease);
                 pass.stencil_attachment.resolve_texture = Some(res.texture.clone());
                 pass.stencil_attachment.resolve_level = s.resolve_level;
                 pass.stencil_attachment.resolve_slice = s.resolve_slice;
@@ -1401,9 +1399,8 @@ pub unsafe extern "C" fn rn_m2v_blit_copy_texture_ex(
     };
     commands.surfaces.record(source, false);
     commands.surfaces.record(destination, true);
-    commands
-        .leases
-        .extend(source.lease.iter().chain(destination.lease.iter()).cloned());
+    commands.leases.hold_optional(&source.lease);
+    commands.leases.hold_optional(&destination.lease);
     let Some(encoder) = commands.blit.as_mut() else {
         return fail(err, errlen, "no blit encoder");
     };
@@ -1457,7 +1454,7 @@ pub unsafe extern "C" fn rn_m2v_blit_copy_buffer_to_texture(
         return fail(err, errlen, "destination texture is null");
     };
     commands.surfaces.record(destination, true);
-    commands.leases.extend(destination.lease.iter().cloned());
+    commands.leases.hold_optional(&destination.lease);
     let Some(encoder) = commands.blit.as_mut() else {
         return fail(err, errlen, "no blit encoder");
     };
@@ -1529,7 +1526,7 @@ pub unsafe extern "C" fn rn_m2v_blit_copy_texture_to_buffer(
         return fail(err, errlen, "destination buffer is null");
     };
     commands.surfaces.record(source, false);
-    commands.leases.extend(source.lease.iter().cloned());
+    commands.leases.hold_optional(&source.lease);
     let Some(encoder) = commands.blit.as_mut() else {
         return fail(err, errlen, "no blit encoder");
     };
@@ -1620,7 +1617,7 @@ pub unsafe extern "C" fn rn_m2v_blit_generate_mipmaps(
         return fail(err, errlen, "texture is null");
     };
     commands.surfaces.record(texture, true);
-    commands.leases.extend(texture.lease.iter().cloned());
+    commands.leases.hold_optional(&texture.lease);
     let Some(encoder) = commands.blit.as_mut() else {
         return fail(err, errlen, "no blit encoder");
     };
@@ -1666,7 +1663,7 @@ pub unsafe extern "C" fn rn_m2v_blit_synchronize_texture(
         return fail(err, errlen, "texture is null");
     };
     commands.surfaces.record(texture, false);
-    commands.leases.extend(texture.lease.iter().cloned());
+    commands.leases.hold_optional(&texture.lease);
     let Some(encoder) = commands.blit.as_mut() else {
         return fail(err, errlen, "no blit encoder");
     };
@@ -1782,7 +1779,7 @@ pub unsafe extern "C" fn rn_m2v_compute_set_sampler_lod(
         return fail(err, errlen, "no compute encoder");
     };
     let sampler = sampler.as_ref().map(|item| {
-        commands.leases.push(item.lease.clone());
+        commands.leases.hold(&item.lease);
         &item.sampler
     });
     match encoder.set_sampler_state_with_lod_clamps(sampler, lod_min, lod_max, index) {
@@ -2107,7 +2104,7 @@ pub unsafe extern "C" fn rn_m2v_render_set_vertex_sampler_lod(
         return fail(err, errlen, "no render encoder");
     };
     let sampler = sampler.as_ref().map(|item| {
-        commands.leases.push(item.lease.clone());
+        commands.leases.hold(&item.lease);
         &item.sampler
     });
     match encoder.set_vertex_sampler_state_with_lod_clamps(sampler, lod_min, lod_max, index) {
@@ -2133,7 +2130,7 @@ pub unsafe extern "C" fn rn_m2v_render_set_fragment_sampler_lod(
         return fail(err, errlen, "no render encoder");
     };
     let sampler = sampler.as_ref().map(|item| {
-        commands.leases.push(item.lease.clone());
+        commands.leases.hold(&item.lease);
         &item.sampler
     });
     match encoder.set_fragment_sampler_state_with_lod_clamps(sampler, lod_min, lod_max, index) {

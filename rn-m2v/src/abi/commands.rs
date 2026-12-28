@@ -65,7 +65,7 @@ pub unsafe extern "C" fn rn_m2v_command_new(
                     compute: None,
                     render: None,
                     blit: None,
-                    leases: Vec::new(),
+                    leases: CommandLeases::default(),
                     surfaces: surfaces::Surfaces::new(queue.serial),
                 }))
             };
