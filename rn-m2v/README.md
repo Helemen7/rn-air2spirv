@@ -1,6 +1,40 @@
 # rn-m2v：RedNavi 的外置 Metal 適配層
 
-**RX 7600 已在原始 Mac Blue 桌面上確認 0.0.52 的大型 x420 快取重用。** 離屏像素與單一平面寫入測試仍待實機驗證。可用 `RNMetalSourceSHA256` 識別建置來源，並檢查執行檔是否匯入 `rn_m2v_texture_import_planes`。此處的建置和離線驗證不安裝驅動、不改 EFI，也不重啟服務。原有 `stage/` 屬舊產物。
+**RX 7600 已在原始 Mac Blue 桌面上確認 0.0.52 的大型 x420 快取重用。** 0.0.63 已在離屏測試中驗證像素、單一平面寫入及壓力解除後的重新匯入。可用 `RNMetalSourceSHA256` 識別建置來源，並檢查執行檔是否匯入 `rn_m2v_texture_import_planes`。此處的建置和離線驗證不安裝驅動、不改 EFI，也不重啟服務。原有 `stage/` 屬舊產物。
+
+## 0.0.65 模擬器測試版
+
+預設關閉模擬器的裝置註冊。從 RedNavi 目錄建置選用版，沿用正式簽章流程。以下命令只在建置目錄建立候選版本。
+
+```sh
+RN_M2V_DCN_TARGETS=1 RN_M2V_INTEGRATED_FX=1 RN_M2V_USER_ICONS=1 RN_M2V_SIMULATOR=1 \
+  bash tools/rn_m2v_build.sh "$HOME/rn-air2spirv/rn-m2v" "$PWD/build/sim-perf/simulator" 1
+```
+
+Xcode 26.5／iOS 26.5 的 0.0.63 初版僅確認主機端 `SimRenderServer` 可以使用 RX 7600。App 回報 `No Metal device`。撤回的 0.0.63 偵測實驗則在啟動時引發七次 `backboardd` 中止。模擬器內的 Metal 日誌全部指向 `-[RedNaviM2VLibrary setOverrideTriple:]`。同一版本號可能對應不同建置，應核對 `RNMetalSourceSHA256` 與載入映像 UUID。
+
+0.0.65 在函式庫物件保存模擬器傳入的目標字串，直接轉譯時保留原有 AIR。加入繪圖指令解碼器使用的裁剪、填充、取樣和紋理複製入口。不支援的分面填充、偏移及複製選項會回報命令錯誤。用模擬器的 QuartzCore 函式庫離線查找與實際啟動的驗證應分開報告。
+
+`RN_M2V_SIMULATOR=1` 限定編譯時的 `RNMetalSimulatorUID`，核對 Apple 簽章、識別碼及完整路徑。預設僅允許 `SimMetalHost` 與 `SimRenderServer` 這兩個工作程序。只有在 `/Users/Shared/rednavi-simulator-metal-on` 為該使用者擁有的 0600 空白一般檔案、連結數為 1 時，才另外允許同一使用者的 `com.apple.CoreSimulator.CoreSimulatorService` 查詢 GPU。這項查詢的結果可能由服務快取，測試開關須在服務啟動前就位。切換時應先確認全部模擬器已關閉，且沒有 Xcode 工作正在進行。停用時移除測試建立的檔案並讓閒置服務重新啟動。原有裝置閘門、全域停用、`rednavi-simulator-off` 及拒絕清單仍有效。工作程序不取得桌面顯示目標。
+
+只有經過身分核對的 SimMetalHost 會向反序列化器回報 4 位元組 IOSurface 列對齊。既有的 CGImage 列距可能是 68 或 584，與系統建議的新分配對齊不同。逐像素離屏測試另含 15 像素寬、列距 68 的填充樣本。其他工作程序、原生桌面及線性 MTLBuffer 都保留原設定。兩份 0.0.65 建置中，請使用來源雜湊 `ebfd43991df2802cbc83d415c13608b66fbaefef162e08ad768bf35eab3506c7` 的列距修正版。先前的建置會在 SpringBoard 轉換圖示紋理時引起 IOSurface validation failed。
+
+用 RedNavi 的 `tools/sim_bench/run.py --require-booted` 配合外部崩潰監測，只針對專用測試機。記錄實際載入映像、模擬器日誌、命令完成率與畫面。UIKit 回呼或主機端離屏回放都不足以確認 App 內的 Metal 顯示。
+
+命令編碼器在首次錯誤和提交時關閉編碼，避免每次呼叫都存取 atomic NSError。命令會保留近期重複資源的第一份引用直至完成，不省略綁定操作。大型 x420 的重試限於重新匯入時已沒有其他使用者的快取項目。回收空間時略過未完成、只存於裝置或曾有輸出寫入的副本。
+
+`tools/check.sh` 的 `encoder_cost` 測量 Objective-C 編碼器至兩個替代 ABI 函式的成本，每組一次 setVertexBytes 及 256 次 draw。可用 `cargo test --release --offline --locked --lib bench_command_leases -- --ignored --nocapture` 對照不同資源重用率的引用管理成本。這兩項 CPU 測試均不提交 GPU 工作。端到端效果要以相同模擬器、畫面尺寸與工作負載的幀時間比較。
+
+在簽署完成的建置目錄，以下兩項測試限於備妥復原措施的獨立離屏程序。它們不更換系統驅動，也不要求直接輸出。
+
+```bash
+./rn_m2v_ws_compositor "$PWD/RedNaviM2VDriver.bundle" --x420-recovery
+./rn_m2v_ws_compositor "$PWD/RedNaviM2VDriver.bundle" --encode
+```
+
+第一項用八個其他大型紋理佔用預算，確認目標能回退且像素正確。釋放壓力後，重新匯入同一個目標並執行完整的雙平面測試。RX 7600 上的 0.0.62 重新匯入後仍為零個副本，0.0.63 恢復兩個。持續被用戶端持有的映射仍需放手才能升級。
+
+第二項在 32 × 32 目標上以同一三角形重複繪製 256 次，交替改變顏色並在每幀完成後驗證像素。每個程序暖身 16 幀、取樣 128 幀。encode_ns 從一次 setVertexBytes 至最後一個 draw 返回，through_wait_ns 從相同起點量至 waitUntilCompleted 返回。兩者都不包含像素讀回。請以相同程式交錯測量新舊離屏 bundle。模擬器的 IPC、合成和顯示要另行測量。
 
 ## 0.0.54 原生 WindowServer 輸出
 
