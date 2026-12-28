@@ -33,16 +33,17 @@
     return rn_pipeline_error(error, @"Metal binary archives are unavailable");
 }
 - (id)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)d error:(NSError **)error {
-    if (error) *error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
-        userInfo:@{NSLocalizedDescriptionKey:@"function stitching is unavailable"}];
-    return nil;
+    return rn_compile_graph((id)self, d, error);
 }
 - (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)d
     completionHandler:(MTLNewLibraryCompletionHandler)handler {
     if (!handler) return;
-    NSError *error=nil;
-    id lib=[self newLibraryWithStitchedDescriptor:d error:&error];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ handler(lib,error); });
+    MTLStitchedLibraryDescriptor *snapshot = [d isKindOfClass:MTLStitchedLibraryDescriptor.class] ? [d copy] : nil;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+        NSError *error = nil;
+        id library = [self newLibraryWithStitchedDescriptor:snapshot error:&error];
+        handler(library, error);
+    }});
 }
 - (id)newLogStateWithDescriptor:(MTLLogStateDescriptor *)d error:(NSError **)error {
     return rn_pipeline_error(error, @"shader logging is unavailable");

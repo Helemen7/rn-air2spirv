@@ -110,9 +110,9 @@ typedef struct {
 #define RN_VIDEO_DENY {0}
 #define RN_VIDEO_ON {0}
 #endif
-static BOOL chromePolicy(const char *path, RNVideoDecision v) {
+static BOOL unchangedPolicy(const char *path, RNVideoDecision v) {
     struct stat st;
-    if (lstat(path, &st)) return errno == ENOENT;
+    if (lstat(path, &st)) return errno == ENOENT && !v.ino;
     return v.allow && S_ISREG(st.st_mode) &&
         (uint64_t)st.st_dev == v.dev && st.st_ino == v.ino && (uint64_t)st.st_size == v.size &&
         st.st_mtimespec.tv_sec * 1000000000ULL + st.st_mtimespec.tv_nsec == v.mtime &&
@@ -132,13 +132,34 @@ static BOOL videoAllowed(const char *name) {
     if (!strcmp(name, "rn_vt_decoder_test"))
         return !excluded(@"/Users/Shared/rednavi-deny", @(name)) &&
                !excluded(@"/Users/Shared/rednavi-on", [@"!" stringByAppendingString:@(name)]);
-    if (!chromePolicy("/Users/Shared/rednavi-deny", (RNVideoDecision)RN_VIDEO_DENY) ||
-        !chromePolicy("/Users/Shared/rednavi-on", (RNVideoDecision)RN_VIDEO_ON)) {
+    if (!unchangedPolicy("/Users/Shared/rednavi-deny", (RNVideoDecision)RN_VIDEO_DENY) ||
+        !unchangedPolicy("/Users/Shared/rednavi-on", (RNVideoDecision)RN_VIDEO_ON)) {
         videoDiagnostic("shared configuration disabled, unavailable or changed");
         return NO;
     }
     return YES;
 }
+
+#if defined(RN_M2V_ICON_UID) && RN_M2V_ICON_UID >= 501
+// A signed build may opt in exactly one login user's icon renderer. The
+// system instance, Dock itself and arbitrary programs with the same name
+// stay outside this path. No display targets or video decoder registration.
+static BOOL userIconRenderer(void) {
+    if (getuid() != RN_M2V_ICON_UID || geteuid() != RN_M2V_ICON_UID ||
+        strcmp(videoExecutable(), "iconservicesagent")) return NO;
+    static const char expected[] = "/System/Library/CoreServices/iconservicesagent";
+    char path[PATH_MAX];
+    uint32_t size = sizeof path;
+    struct stat st;
+    if (_NSGetExecutablePath(path, &size) || strcmp(path, expected) ||
+        lstat(expected, &st) || !S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 022))
+        return NO;
+    if (!lstat("/Users/Shared/rednavi-off", &st) || errno != ENOENT ||
+        !lstat("/Users/Shared/rednavi-icons-off", &st) || errno != ENOENT) return NO;
+    return unchangedPolicy("/Users/Shared/rednavi-deny", (RNVideoDecision)RN_ICON_DENY) &&
+           unchangedPolicy("/Users/Shared/rednavi-on", (RNVideoDecision)RN_ICON_ON);
+}
+#endif
 
 // The standalone VT test can register the decoders explicitly without a
 // Metal device. The module owns process-lifetime VideoToolbox callbacks.
@@ -220,6 +241,9 @@ static BOOL desktopClient(void) {
         return !excluded(@"/Users/Shared/rednavi-deny", @"WindowServer") &&
                !excluded(@"/Users/Shared/rednavi-on", @"!WindowServer");
     }
+#if defined(RN_M2V_VCN) && defined(RN_M2V_ICON_UID) && RN_M2V_ICON_UID >= 501
+    if (userIconRenderer()) return YES;
+#endif
     if (nativePlayer()) return YES;
 #ifdef RN_M2V_FX314
     if (RNM2VFXClient()) return YES;
@@ -318,6 +342,9 @@ static rn_m2v_device *handle(id obj, SEL sel) {
     }
 #if defined(RN_M2V_DESKTOP) && defined(RN_M2V_VCN)
     if (chromeVideoClient()) videoDiagnostic("runtime ready");
+#if defined(RN_M2V_ICON_UID) && RN_M2V_ICON_UID >= 501
+    if (userIconRenderer()) os_log(OS_LOG_DEFAULT, "rn-m2v: user icon renderer ready");
+#endif
 #endif
 #ifdef RN_M2V_DESKTOP
     if (systemCompositor()) {

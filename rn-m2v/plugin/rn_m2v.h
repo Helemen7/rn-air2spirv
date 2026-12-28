@@ -89,6 +89,7 @@ extern void rn_m2v_buffer_release(rn_m2v_buffer *);
 extern int rn_m2v_library_new(const uint8_t *, size_t, rn_m2v_library **, char *, size_t);
 extern int rn_m2v_function_type(rn_m2v_library *, const char *);
 extern int rn_m2v_library_is_dynamic(const rn_m2v_library *);
+extern int rn_m2v_library_has_visible(const rn_m2v_library *);
 // Borrowed UTF-8 bytes; copy before releasing the library.
 extern const uint8_t *rn_m2v_library_install_name(const rn_m2v_library *, size_t *);
 extern uint32_t rn_m2v_library_function_count(rn_m2v_library *);

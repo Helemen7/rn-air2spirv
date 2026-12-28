@@ -626,6 +626,7 @@ static void rn_apply_buffer_options(RedNaviM2VBuffer *out, MTLResourceOptions op
     fn.functionType = (MTLFunctionType)stage;
     fn.specialized = values != nil;
     fn.constants = rn_capture_constants(values);
+    if (fn.functionType == MTLFunctionTypeVisible) fn.stitchConstants = values;
     if (values && (!fn.constants || fn.constants.count > 128)) {
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
                                           userInfo:@{NSLocalizedDescriptionKey:@"unsupported function constants"}];
@@ -638,6 +639,7 @@ static void rn_apply_buffer_options(RedNaviM2VBuffer *out, MTLResourceOptions op
     // The public name can change; runtime pipeline lookup still uses the original entry.
     fn.specializedName = descriptor.specializedName;
     fn.options = descriptor.options;
+    if (fn.functionType == MTLFunctionTypeVisible) fn.stitchDescriptor = descriptor;
     fn.specialized = YES;
     return fn;
 }
@@ -1738,6 +1740,94 @@ _Static_assert(sizeof(MTLScissorRect) == sizeof(uint64_t) * 4, "MTLScissorRect l
 #include "heap.inc"
 
 
+// Metal's graph compiler consumes its own function metadata. Only give it
+// functions rebuilt from the originating library on this same device. Import
+// its result into the adapter so every dispatched kernel still runs on RADV.
+typedef id __attribute__((ns_returns_retained)) (*RNCompileLibrary)(id, SEL, id, NSError **);
+
+static id rn_stitch_failure(NSError **error, NSString *reason) {
+    if (error && !*error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain
+        code:MTLLibraryErrorUnsupported userInfo:@{NSLocalizedDescriptionKey:reason}];
+    return nil;
+}
+
+static id<MTLLibrary> rn_compiler_library(RedNaviM2VLibrary *source, RNCompileLibrary load, NSError **error) {
+    dispatch_data_t data;
+    @synchronized (source) {
+        if (source.compilerLibrary) return source.compilerLibrary;
+        data = source.stitchData;
+    }
+    if (!data) return rn_stitch_failure(error, @"No input metallib for stitching");
+    // Do not call out to the framework under a wrapper lock. Racing callers
+    // may materialize twice, but all graphs use the first published library.
+    id<MTLLibrary> library = load(source.device, @selector(newLibraryWithData:error:), data, error);
+    if (!library) return rn_stitch_failure(error, @"Cannot open input metallib for stitching");
+    @synchronized (source) {
+        if (!source.compilerLibrary) {
+            source.compilerLibrary = library;
+            source.stitchData = nil;
+        }
+        return source.compilerLibrary;
+    }
+}
+
+static dispatch_data_t rn_compiler_bytes(id compiled) {
+    for (NSString *key in @[@"libraryDataContents", @"bitcodeData"]) {
+        SEL sel = NSSelectorFromString(key);
+        if (![compiled respondsToSelector:sel]) continue;
+        NSData *data = ((id (*)(id, SEL))objc_msgSend)(compiled, sel);
+        if ([data isKindOfClass:NSData.class] && data.length)
+            return dispatch_data_create(data.bytes, data.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    }
+    return nil;
+}
+
+static id rn_compile_graph(id<MTLDevice> device, MTLStitchedLibraryDescriptor *desc, NSError **error) {
+    if (error) *error = nil;
+    Class base = objc_getClass("_MTLDevice");
+    SEL compile = @selector(newLibraryWithStitchedDescriptor:error:);
+    Method loader = class_getInstanceMethod(base, @selector(newLibraryWithData:error:));
+    Method compiler = class_getInstanceMethod(base, compile);
+    if (!loader || !compiler || ![device isKindOfClass:base] ||
+        ![desc isKindOfClass:MTLStitchedLibraryDescriptor.class] ||
+        !desc.functions.count || !desc.functionGraphs.count)
+        return rn_stitch_failure(error, @"Stitching needs a registered device, functions and graphs");
+    if (@available(macOS 15.0, *)) {
+        if (desc.binaryArchives.count || desc.options)
+            return rn_stitch_failure(error, @"Stitched binary archives are unavailable");
+    }
+    for (MTLFunctionStitchingGraph *graph in desc.functionGraphs) {
+        if (![graph isKindOfClass:MTLFunctionStitchingGraph.class] || !graph.functionName.length)
+            return rn_stitch_failure(error, @"Invalid stitching graph");
+    }
+    RNCompileLibrary load = (RNCompileLibrary)method_getImplementation(loader);
+    RNCompileLibrary stitch = (RNCompileLibrary)method_getImplementation(compiler);
+    NSMutableArray *inputs = [NSMutableArray arrayWithCapacity:desc.functions.count];
+    for (RedNaviM2VFunction *fn in desc.functions) {
+        if (![fn isKindOfClass:RedNaviM2VFunction.class] || fn.library.device != device ||
+            fn.functionType != MTLFunctionTypeVisible || fn.stitchDescriptor.binaryArchives.count)
+            return rn_stitch_failure(error, @"Expected visible functions owned by this device without archives");
+        id<MTLLibrary> source = rn_compiler_library(fn.library, load, error);
+        if (!source) return nil;
+        id<MTLFunction> input;
+        if (fn.stitchDescriptor)
+            input = [source newFunctionWithDescriptor:fn.stitchDescriptor error:error];
+        else if (fn.stitchConstants)
+            input = [source newFunctionWithName:fn.functionName constantValues:fn.stitchConstants error:error];
+        else
+            input = [source newFunctionWithName:fn.functionName];
+        if (!input) return rn_stitch_failure(error, @"Cannot specialize a stitching input");
+        [inputs addObject:input];
+    }
+    MTLStitchedLibraryDescriptor *graph = [desc copy];
+    graph.functions = inputs;
+    id compiled = stitch(device, compile, graph, error);
+    if (!compiled) return rn_stitch_failure(error, @"Metal stitching failed");
+    dispatch_data_t bytes = rn_compiler_bytes(compiled);
+    if (!bytes) return rn_stitch_failure(error, @"Stitched library has no importable data");
+    return [device newLibraryWithData:bytes error:error];
+}
+
 static char g_rn_assertions_key;
 
 @implementation RedNaviM2VDevice
@@ -1898,6 +1988,15 @@ static char g_rn_assertions_key;
     uint64_t align = self.rnHandle ? rn_m2v_device_min_linear_align(self.rnHandle, (uint32_t)format) : 0;
     return align ? (NSUInteger)align : 256;
 }
+// Core Image uses both values as divisors before asking us to import
+// the surface. The inherited Metal feature table can return zero here.
+// Both access modes use the same packed IOSurface import path.
+- (NSUInteger)iosurfaceTextureAlignmentBytes {
+    return [self minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm];
+}
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {
+    return [self iosurfaceTextureAlignmentBytes];
+}
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {
     uint64_t align = self.rnHandle ? rn_m2v_device_min_texbuf_align(self.rnHandle, (uint32_t)format) : 0;
     return align ? (NSUInteger)align : 256;
@@ -2053,23 +2152,8 @@ static char g_rn_assertions_key;
                 if (error) *error = compileErr;
                 return nil;
             }
-            NSData *rawData = nil;
-            SEL ldcSel = sel_registerName("libraryDataContents");
-            if ([compiled respondsToSelector:ldcSel]) {
-                id obj = ((id (*)(id, SEL))objc_msgSend)(compiled, ldcSel);
-                if ([obj isKindOfClass:NSData.class]) rawData = (NSData *)obj;
-            }
-            if (!rawData.length) {
-                SEL bcSel = sel_registerName("bitcodeData");
-                if ([compiled respondsToSelector:bcSel]) {
-                    id obj = ((id (*)(id, SEL))objc_msgSend)(compiled, bcSel);
-                    if ([obj isKindOfClass:NSData.class]) rawData = (NSData *)obj;
-                }
-            }
-            if (rawData.length) {
-                dispatch_data_t data = dispatch_data_create(rawData.bytes, rawData.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-                return [self newLibraryWithData:data error:error];
-            }
+            dispatch_data_t data = rn_compiler_bytes(compiled);
+            if (data) return [self newLibraryWithData:data error:error];
         }
     }
     if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
@@ -2117,6 +2201,9 @@ static char g_rn_assertions_key;
         return nil;
     }
     RedNaviM2VLibrary *out = [RedNaviM2VLibrary new];
+    // Retain immutable bytes only for potential stitching inputs. Other
+    // libraries (including compiled compute kernels) need no second image.
+    if (rn_m2v_library_has_visible(lib)) out.stitchData = mapped;
     out.device = (id)self;
     out.handle = lib;
     return out;

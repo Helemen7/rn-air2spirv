@@ -55,6 +55,16 @@ pub unsafe extern "C" fn rn_m2v_library_is_dynamic(library: *const LibraryHandle
         as i32
 }
 
+/// Only visible functions can be inputs to a Metal stitching graph.
+#[no_mangle]
+pub unsafe extern "C" fn rn_m2v_library_has_visible(library: *const LibraryHandle) -> i32 {
+    library.as_ref().is_some_and(|h| {
+        h.library
+            .functions()
+            .any(|f| matches!(f.stage, FunctionStage::Visible))
+    }) as i32
+}
+
 /// Borrowed UTF-8, valid until the library is released. Not NUL-terminated.
 #[no_mangle]
 pub unsafe extern "C" fn rn_m2v_library_install_name(

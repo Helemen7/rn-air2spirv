@@ -73,7 +73,7 @@ import plistlib, sys
 name, dest, revision, video = sys.argv[1:]
 info = plistlib.loads(Path('plugin/Info.plist').read_bytes())
 info.update(CFBundleExecutable=name, CFBundleName=name, CFBundleIdentifier='org.rednavi.'+name,
-            CFBundleVersion='0.0.58', CFBundleShortVersionString='0.0.58',
+            CFBundleVersion='0.0.59', CFBundleShortVersionString='0.0.59',
             RNMetalBackend='rn-m2v', RNMetal2VulkanRevision=revision,
             RNVideoDecoder=bool(video and name=='RedNaviMTLDriver'),
             CFBundleInfoDictionaryVersion='6.0', CFBundleDevelopmentRegion='en')
@@ -101,6 +101,9 @@ PY
     cp "$runtime" "$mac/"
     if [[ $name == RedNaviMTLDriver && -n $video_root ]]; then
         python3 -I tools/video_policy.py "$work/video_profile.h"
+        if [[ ${RN_M2V_USER_ICONS:-0} == 1 ]]; then
+            plutil -insert RNMetalUserIconsUID -integer "$(id -u)" "$bundle/Contents/Info.plist"
+        fi
         opts+=(-DRN_M2V_VCN -include "$work/video_profile.h")
         bash "$video_root/tools/rn_build_vt_decoder.sh" "$mac/librn_vcn.dylib"
         pre="$video_root/prebuilt/vcn-macos-x86_64"

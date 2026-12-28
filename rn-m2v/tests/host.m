@@ -12,6 +12,8 @@
 #define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "failed: %s\n", #condition); return 1; } } while (0)
 
 @interface NSObject (RNHostChecks)
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes;
+- (NSUInteger)iosurfaceTextureAlignmentBytes;
 - (instancetype)initWithAcceleratorPort:(unsigned)port;
 - (void)setDevice:(id)device;
 - (void)setCompletionQueue:(dispatch_queue_t)queue;
@@ -83,6 +85,8 @@ int main(int argc, char **argv) {
         CHECK(![(id)nullDev isDepth24Stencil8PixelFormatSupported]);
         CHECK([(id)nullDev supportsSampleCount:1] && ![(id)nullDev supportsSampleCount:4]);
         CHECK([nullDev minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm] >= 1);
+        CHECK([(id)nullDev iosurfaceTextureAlignmentBytes] == 256);
+        CHECK([(id)nullDev iosurfaceReadOnlyTextureAlignmentBytes] == 256);
         CHECK([nullDev minimumTextureBufferAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm] >= 1);
         CHECK([(id)nullDev isSystemDefaultDevice]);
         CHECK(![(id)nullDev metalAssertionsEnabled]);

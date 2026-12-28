@@ -14,6 +14,7 @@ import tempfile
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
 EXPECTED = {
+    "library_has_visible": 0,
     "fx_device": 0, "wait_idle": 0, "event_wait": 0, "library_is_dynamic": 0, "device_samples": 0,
     "command_desktop_stats": 0, "command_status": 5, "device_read_write_tier": 1,
     "function_type": -1, "metadata": -1, "sample_positions": -1, "layout_offset": "UINT64_MAX",

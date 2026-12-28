@@ -1,7 +1,7 @@
-"""Write signed build inputs for Chrome's GPU helper.
+"""Write signed build inputs for Chrome's GPU helper and optional user icons.
 
 The sandbox can stat the shared control files, but cannot read their contents.
-Record only a narrow Chrome eligibility decision, not other processes' names.
+Record an eligibility bit for each client without including the control lists.
 A replaced, edited or inaccessible control file invalidates this decision.
 """
 import os
@@ -17,7 +17,7 @@ def version(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def snapshot(path, deny):
+def snapshot(path, deny, clients=HELPERS):
     try:
         st = path.lstat()
     except FileNotFoundError:
@@ -38,19 +38,27 @@ def snapshot(path, deny):
             continue
         if entry == '!' or len(entry.encode()) > 127:
             raise ValueError('invalid entry in video control')
-        if (deny or entry.startswith('!')) and entry.lstrip('!').strip() in HELPERS:
+        if (deny or entry.startswith('!')) and entry.lstrip('!').strip() in clients:
             permitted = False
     return (*version(st), int(permitted))
 
 
-def header(root):
+def header(root, icon_uid=None):
     lines = []
-    for key, deny in [('deny', True), ('on', False)]:
-        fields = snapshot(root / ('rednavi-' + key), deny)
-        lines.append('#define RN_VIDEO_%s { %s }' %
-                     (key.upper(), ', '.join(str(x) + 'ULL' for x in fields)))
+    groups = {'VIDEO': HELPERS}
+    if icon_uid is not None:
+        if icon_uid < 501 or icon_uid != os.getuid() or os.geteuid() != icon_uid:
+            raise ValueError('icon opt-in requires the current login user')
+        groups['ICON'] = {'iconservicesagent'}
+        lines.append('#define RN_M2V_ICON_UID %d' % icon_uid)
+    for kind, clients in groups.items():
+        for key, deny in [('deny', True), ('on', False)]:
+            fields = snapshot(root / ('rednavi-' + key), deny, clients)
+            lines.append('#define RN_%s_%s { %s }' %
+                         (kind, key.upper(), ', '.join(str(x) + 'ULL' for x in fields)))
     return '\n'.join(lines) + '\n'
 
 
 if __name__ == '__main__':
-    Path(sys.argv[1]).write_text(header(Path('/Users/Shared')), encoding='ascii')
+    uid = os.getuid() if os.getenv('RN_M2V_USER_ICONS') == '1' else None
+    Path(sys.argv[1]).write_text(header(Path('/Users/Shared'), uid), encoding='ascii')

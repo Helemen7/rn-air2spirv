@@ -109,6 +109,8 @@ int main(int argc, char **argv) {
             @"isDepth24Stencil8PixelFormatSupported",
             @"supportsSampleCount:",
             @"minimumLinearTextureAlignmentForPixelFormat:",
+            @"iosurfaceReadOnlyTextureAlignmentBytes",
+            @"iosurfaceTextureAlignmentBytes",
             @"minimumTextureBufferAlignmentForPixelFormat:",
             @"newBufferWithDescriptor:",
             @"isSystemDefaultDevice",

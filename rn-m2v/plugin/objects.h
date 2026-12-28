@@ -26,12 +26,16 @@ extern uint64_t rn_next_trace_id(void);
 @interface RedNaviM2VLibrary : NSObject <MTLLibrary>
 @property (atomic, copy) NSString *label;
 @property (nonatomic) rn_m2v_library *handle;
+@property (nonatomic, strong) dispatch_data_t stitchData;
+@property (nonatomic, strong) id<MTLLibrary> compilerLibrary;
 @property (nonatomic, strong) id<MTLDevice> device;
 @end
 
 @interface RedNaviM2VFunction : NSObject <MTLFunction>
 @property (atomic, copy) NSString *label;
 @property (nonatomic, strong) RedNaviM2VLibrary *library;
+@property (nonatomic, copy) MTLFunctionConstantValues *stitchConstants;
+@property (nonatomic, copy) MTLFunctionDescriptor *stitchDescriptor;
 @property (nonatomic, copy) NSString *functionName;
 @property (nonatomic, copy) NSString *specializedName;
 @property (nonatomic) MTLFunctionType functionType;

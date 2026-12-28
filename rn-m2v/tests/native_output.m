@@ -5,6 +5,8 @@
 #import "rn_target_transport.h"
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr,"native:%d %s\n",__LINE__,#x); abort(); } } while (0)
 @protocol RNTestDeviceLimits
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes;
+- (NSUInteger)iosurfaceTextureAlignmentBytes;
 - (NSUInteger)maxTextureWidth2D;
 - (NSUInteger)maxTextureHeight2D;
 - (NSUInteger)maxFragmentTextures;
@@ -120,6 +122,8 @@ int main(int argc,const char **argv) { @autoreleasepool {
     NSUInteger row=[caps requiredLinearTextureBytesPerRowForDescriptor:narrow];
     NSUInteger pitchAlign=[device minimumLinearTextureAlignmentForPixelFormat:narrow.pixelFormat];
     REQUIRE(pitchAlign && row>=129*4 && row-129*4<pitchAlign && !(row%pitchAlign));
+    REQUIRE(caps.iosurfaceReadOnlyTextureAlignmentBytes == pitchAlign);
+    REQUIRE(caps.iosurfaceTextureAlignmentBytes == pitchAlign);
     REQUIRE(![caps requiredLinearTextureBytesPerRowForDescriptor:nil]);
     id<MTLTexture> tex=[device newTextureWithDescriptor:desc iosurface:surface plane:0];
     id<MTLBuffer> read=[device newBufferWithLength:7680*1080 options:MTLResourceStorageModeShared];
