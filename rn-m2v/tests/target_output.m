@@ -29,6 +29,9 @@ int rn_target_begin(struct rn_target_link *link, uint32_t id, const uint64_t *ad
     *ticket=(struct rn_target_ticket){++acquired, 1, 9};
     return 1;
 }
+unsigned rn_target_native_count(const struct rn_target_link *link) { return 3; }
+int rn_target_begin_wide(struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
+                         struct rn_target_ticket *ticket) { abort(); }
 int rn_target_begin_native(struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
                            struct rn_target_ticket *ticket) {
     nativeRequests++;

@@ -11,13 +11,13 @@ static char linkStorage;
 #ifdef RN_TEST_SNAPSHOT
 // The test redirects allocation in commands.m only. Keep borrowed handles
 // to the actual rotating private buffers, owned by the test device's pool.
-static rn_m2v_buffer *slots[3];
+static rn_m2v_buffer *slots[RN_TARGET_MAX_SLOTS];
 static rn_m2v_device *gpu;
 static unsigned slotCount, lastReady;
 int rn_test_target_new(rn_m2v_device *dev,uint32_t w,uint32_t h,uint64_t pitch,
                        rn_m2v_buffer **b,rn_m2v_texture **t,char *err,size_t n) {
     int rc=rn_m2v_target_new(dev,w,h,pitch,b,t,err,n);
-    if (!rc) { REQUIRE(slotCount<3); gpu=dev; slots[slotCount++]=*b; }
+    if (!rc) { REQUIRE(slotCount<RN_TARGET_MAX_SLOTS); gpu=dev; slots[slotCount++]=*b; }
     return rc;
 }
 static void verifySlot(const void *expected) {
@@ -25,7 +25,7 @@ static void verifySlot(const void *expected) {
     rn_m2v_queue *q=NULL;
     rn_m2v_command *cmd=NULL;
     rn_m2v_buffer *dst=NULL;
-    REQUIRE(slotCount==3 && lastReady<3 && !rn_m2v_queue_new(gpu,&q,error,sizeof(error)));
+    REQUIRE(slotCount==RN_TARGET_MAX_SLOTS && lastReady<slotCount && !rn_m2v_queue_new(gpu,&q,error,sizeof(error)));
     REQUIRE(!rn_m2v_buffer_new(gpu,7680*1080,&dst,error,sizeof(error)));
     REQUIRE(!rn_m2v_command_new(q,&cmd,error,sizeof(error)));
     REQUIRE(!rn_m2v_blit_begin(cmd,error,sizeof(error)));
@@ -44,16 +44,25 @@ int rn_target_begin(struct rn_target_link *link, uint32_t id, const uint64_t *ad
                     struct rn_target_ticket *ticket) { abort(); }
 int rn_target_begin_native(struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
                            struct rn_target_ticket *ticket) {
+    abort();
+}
+unsigned rn_target_native_count(const struct rn_target_link *link) { return RN_TARGET_MAX_SLOTS; }
+int rn_target_begin_wide(struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
+                         struct rn_target_ticket *ticket) {
     REQUIRE(link && id == IOSurfaceGetID(surface));
+    for (unsigned i=0;i<RN_TARGET_MAX_SLOTS;i++) {
+        REQUIRE(addresses[i]);
+        for (unsigned j=0;j<i;j++) REQUIRE(addresses[i]!=addresses[j]);
+    }
     REQUIRE(addresses[0] && addresses[1] && addresses[2] && addresses[0]!=addresses[1] &&
             addresses[1]!=addresses[2] && addresses[2]!=addresses[0]);
     if (busy) return 0;
-    unsigned slot=tickets%3;
+    unsigned slot=tickets%RN_TARGET_MAX_SLOTS;
     *ticket=(struct rn_target_ticket){++tickets,slot,7};
     return 1;
 }
 int rn_target_finish(struct rn_target_link *link, struct rn_target_ticket ticket, uint32_t seed, int publish) {
-    REQUIRE(link && ticket.epoch==7 && ticket.token && ticket.slot==(ticket.token-1)%3);
+    REQUIRE(link && ticket.epoch==7 && ticket.token && ticket.slot==(ticket.token-1)%RN_TARGET_MAX_SLOTS);
     if (!publish) { aborted++; return 1; }
     REQUIRE(seed && seed == IOSurfaceGetSeed(surface));
     if (refuse) return 0;

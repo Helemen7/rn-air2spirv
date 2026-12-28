@@ -60,9 +60,10 @@ static BOOL rnEligibleTarget(MTLRenderPassDescriptor *desc, id device, BOOL nati
 
 @interface RNM2VTargetPool : NSObject {
     struct rn_target_link *_link;
-    rn_m2v_texture *_textures[3];
-    rn_m2v_buffer *_buffers[3];
-    uint64_t _va[3];
+    rn_m2v_texture *_textures[RN_TARGET_MAX_SLOTS];
+    rn_m2v_buffer *_buffers[RN_TARGET_MAX_SLOTS];
+    uint64_t _va[RN_TARGET_MAX_SLOTS];
+    unsigned _count;
     rn_m2v_buffer *_staging;
     rn_m2v_queue *_repair;
     BOOL _quarantined;
@@ -80,7 +81,7 @@ void RNM2VEnableTargets(id device) {
 - (void)dealloc {
     // IOServiceClose restores the display before releasing the BO pins.
     rn_target_close(_link);
-    for (unsigned i=0;i<3;i++) {
+    for (unsigned i=0;i<RN_TARGET_MAX_SLOTS;i++) {
         rn_m2v_texture_release(_textures[i]);
         rn_m2v_buffer_release(_buffers[i]);
     }
@@ -94,13 +95,24 @@ void RNM2VEnableTargets(id device) {
         _link = rn_target_open();
         if (!_link) return NO;
         _quarantined = YES;
-        for (unsigned i=0;i<3;i++) {
-            if (rn_m2v_target_new(device,1920,1080,7680,&_buffers[i],&_textures[i],error,sizeof(error)))
-                return NO;
-            _va[i] = rn_m2v_buffer_gpu_address(_buffers[i]);
-            if (!_va[i]) return NO;
+        _count = native ? rn_target_native_count(_link) : 3;
+        if (_count != 3 && _count != RN_TARGET_MAX_SLOTS) return NO;
+        for (unsigned i=0;i<_count;i++) {
+            if (!rn_m2v_target_new(device,1920,1080,7680,&_buffers[i],&_textures[i],error,sizeof(error)))
+                _va[i] = rn_m2v_buffer_gpu_address(_buffers[i]);
+            if (_va[i]) continue;
+            if (i < 3) return NO;
+            // Extra slots are optional. Never renegotiate after first use.
+            for (unsigned j=3;j<=i;j++) {
+                rn_m2v_texture_release(_textures[j]); _textures[j] = NULL;
+                rn_m2v_buffer_release(_buffers[j]); _buffers[j] = NULL;
+                _va[j] = 0;
+            }
+            _count = 3;
+            break;
         }
     }
+    if (!native && _count != 3) return NO;
     // Only exclusive, hostless passes need a separate recovery queue.
     if (!native && !_repair) {
         _quarantined = YES;
@@ -118,9 +130,10 @@ void RNM2VEnableTargets(id device) {
         RNM2VOutputLease *output = [RNM2VOutputLease new];
         output.surfaceObject = (__bridge id)surface;
         struct rn_target_ticket ticket = {};
-        int granted = native ? rn_target_begin_native(_link,IOSurfaceGetID(surface),_va,&ticket)
+        int granted = _count > 3 ? rn_target_begin_wide(_link,IOSurfaceGetID(surface),_va,&ticket)
+                    : native ? rn_target_begin_native(_link,IOSurfaceGetID(surface),_va,&ticket)
                              : rn_target_begin(_link,IOSurfaceGetID(surface),_va,&ticket);
-        if (!granted || ticket.slot >= 3) return nil;
+        if (!granted || ticket.slot >= _count) return nil;
         if (native) {
             output.original = texture;
             output.buffer = _buffers[ticket.slot];
