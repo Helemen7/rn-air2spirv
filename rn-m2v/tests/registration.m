@@ -4,6 +4,12 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
+@protocol RNQueuePriorityProbe
+- (NSUInteger)getGPUPriority;
+- (NSUInteger)getBackgroundGPUPriority;
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority;
+@end
+
 static struct objc_method_description find_proto_method(Protocol *proto, SEL sel) {
     if (!proto || !strcmp(protocol_getName(proto), "NSObject")) {
         return (struct objc_method_description){NULL, NULL};
@@ -126,11 +132,19 @@ int main(int argc, char **argv) {
         if (check_selectors(queueCls, @[@"MTLCommandQueue", @"MTLCommandQueueSPI"], @[
             @"setCompletionQueue:", @"completionQueue", @"setSubmissionQueue:",
             @"setGPUPriority:", @"setGPUPriority:offset:", @"setBackgroundGPUPriority:",
-            @"setBackgroundGPUPriority:offset:", @"getGPUPriority", @"maxCommandBufferCount",
+            @"setBackgroundGPUPriority:offset:", @"getGPUPriority", @"getBackgroundGPUPriority",
+            @"maxCommandBufferCount",
             @"commandBufferWithDescriptor:",
             @"setStatEnabled:", @"setStatLocations:", @"setStatOptions:",
             @"addPerfSampleHandler:", @"requestCounters:withIndex:",
         ])) return 7;
+        // Match RenderBox's startup queries with no hardware or runtime handle.
+        id<RNQueuePriorityProbe> priority = [queueCls new];
+        NSUInteger initial = [priority getGPUPriority];
+        if (!priority || [priority getBackgroundGPUPriority] != initial ||
+            [priority setBackgroundGPUPriority:initial + 1] ||
+            [priority getBackgroundGPUPriority] != initial ||
+            [priority getGPUPriority] != initial) return 7;
         Method qTrace = class_getInstanceMethod(queueCls, sel_registerName("globalTraceObjectID"));
         if (!qTrace || strcmp(method_getTypeEncoding(qTrace), "Q16@0:8")) return 7;
 

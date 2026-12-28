@@ -157,6 +157,9 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 }
 - (uint64_t)globalTraceObjectID { return _traceID; }
 - (NSUInteger)getGPUPriority { return 2; }
+// RenderBox reads both values before preloading resources. RADV uses
+// one fixed priority for this queue, including while in the background.
+- (NSUInteger)getBackgroundGPUPriority { return [self getGPUPriority]; }
 - (void)setStatEnabled:(BOOL)enabled { (void)enabled; }
 - (void)setStatLocations:(NSUInteger)locations { (void)locations; }
 - (void)setStatOptions:(NSUInteger)options { (void)options; }
