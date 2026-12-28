@@ -232,6 +232,8 @@ void rn_rt_depth_stencil_free(rn_rt_depth_stencil *);
 // type, depth, length; threadgroup memory's alignment, size.
 char *rn_rt_render_reflection(const rn_rt_render_desc *);
 char *rn_rt_compute_reflection(const rn_rt_library *, const char *name, const rn_rt_constant *, uint32_t nconstants);
+// One function with its linked functions: {"kernel": [...]} for a kernel, {"function": [...]} for any other; null also for a metallib's function without reflection data.
+char *rn_rt_function_reflection(const rn_rt_function *);
 // The air.stitching_info node of the library's function i ([[stitchable]] functions have one), as nested JSON arrays: a node is an array, then strings, integers and null (also for an
 // operand that is none of these, such as a function). Null when the function has none or its AIR is not readable.
 char *rn_rt_function_stitching(const rn_rt_library *, uint32_t i);

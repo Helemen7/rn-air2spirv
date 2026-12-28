@@ -5,11 +5,12 @@ use std::ffi::{c_char, CString};
 use std::fmt::Write;
 use std::ptr::null_mut;
 
+use metal2vulkan::library::FunctionStage;
 use metal2vulkan::pipeline::{ComputePipelineDescriptor, StageSource};
 use metal2vulkan::reflection::{ArrayType, Binding, PointerType, StructType, TextureReferenceType};
 use metal2vulkan::Budget;
 
-use crate::render::{Described, PipelineDescriptor};
+use crate::render::{Described, Function, PipelineDescriptor};
 use crate::{call, function_descriptor, Constant};
 
 pub(crate) fn string(out: &mut String, s: &str) {
@@ -203,6 +204,25 @@ pub unsafe extern "C" fn rn_rt_compute_reflection(
         let r = ComputePipelineDescriptor::new(StageSource::Function(stage)).reflection(&Budget::default()).map_err(|e| e.to_string())?;
         let mut out = String::from("{");
         bindings(&mut out, "kernel", r.bindings());
+        out.push('}');
+        give(out)
+    })
+}
+
+/// One function's bindings, with its linked functions: {"kernel": [...]} for a kernel, as its pipeline states them, {"function": [...]} for any other, as its library does; freed by
+/// rn_rt_string_free. Null for a function of a metallib without reflection data, which Metal does not reflect either.
+#[no_mangle]
+pub unsafe extern "C" fn rn_rt_function_reflection(function: *const Function) -> *mut c_char {
+    call(null_mut(), || {
+        let stage = function.as_ref().ok_or("no function")?.described()?.ok_or("no function")?;
+        let mut out = String::from("{");
+        if stage.function.info().stage == FunctionStage::Kernel {
+            let r = ComputePipelineDescriptor::new(StageSource::Function(stage)).reflection(&Budget::default()).map_err(|e| e.to_string())?;
+            bindings(&mut out, "kernel", r.bindings());
+        } else {
+            let r = stage.function.reflection(&Budget::default()).map_err(|e| e.to_string())?.ok_or("the function's library has no reflection of it")?;
+            bindings(&mut out, "function", r.bindings());
+        }
         out.push('}');
         give(out)
     })
