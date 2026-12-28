@@ -436,14 +436,48 @@ pub(crate) unsafe fn function_descriptor(
     Ok(stage)
 }
 
+#[repr(C)]
+pub struct DynamicLibrary {
+    pub library: *const rt::Library,
+}
+
+pub(crate) unsafe fn dynamic_libraries(dynamic: *const DynamicLibrary, ndynamic: u32) -> Result<metal2vulkan::pipeline::DynamicLibraries, String> {
+    let mut out = metal2vulkan::pipeline::DynamicLibraries::new();
+    if ndynamic == 0 || dynamic.is_null() {
+        return Ok(out);
+    }
+    for i in 0..ndynamic as usize {
+        let e = &*dynamic.add(i);
+        let library = e.library.as_ref().ok_or("no dynamic library")?.clone();
+        let lib = metal2vulkan::library::DynamicLibrary::loaded(library).map_err(|err| err.to_string())?;
+        out = out.with_preloaded(lib);
+    }
+    Ok(out)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rn_rt_compute_pipeline_new(
     d: *mut Device,
     function: *const render::Function,
     options: *const ComputeOptions,
 ) -> *mut Pipeline {
+    rn_rt_compute_pipeline_new_preloaded(d, function, options, std::ptr::null(), 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_rt_compute_pipeline_new_preloaded(
+    d: *mut Device,
+    function: *const render::Function,
+    options: *const ComputeOptions,
+    dynamic: *const DynamicLibrary,
+    ndynamic: u32,
+) -> *mut Pipeline {
     call(null_mut(), || {
-        let stage = (*function).described()?.ok_or("no function")?;
+        let mut stage = (*function).described()?.ok_or("no function")?;
+        let libraries = dynamic_libraries(dynamic, ndynamic)?;
+        if !libraries.is_empty() {
+            stage = stage.with_libraries(libraries);
+        }
         let mut descriptor = ComputePipelineDescriptor::new(StageSource::Function(stage));
         if let Some(o) = options.as_ref() {
             descriptor.max_total_threads_per_threadgroup = Some(o.max_total_threads_per_threadgroup).filter(|&n| n != 0);

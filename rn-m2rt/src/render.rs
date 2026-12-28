@@ -264,11 +264,49 @@ impl Drop for Pipeline {
     }
 }
 
+fn add_dynamic_libs(stage: &mut metal2vulkan::pipeline::StageSource, pre: &metal2vulkan::pipeline::DynamicLibraries, extra: &metal2vulkan::pipeline::DynamicLibraries) {
+    let metal2vulkan::pipeline::StageSource::Function(ref mut f) = stage else { return; };
+    for l in &pre.preloaded { f.libraries = std::mem::take(&mut f.libraries).with_preloaded(l.clone()); }
+    for l in &extra.preloaded { f.libraries = std::mem::take(&mut f.libraries).with_preloaded(l.clone()); }
+}
+
+fn apply_dynamic_libs(described: &mut Described, pre: &metal2vulkan::pipeline::DynamicLibraries, vertex: &metal2vulkan::pipeline::DynamicLibraries, fragment: &metal2vulkan::pipeline::DynamicLibraries) {
+    match described {
+        Described::Vertex(d) => {
+            add_dynamic_libs(&mut d.vertex, pre, vertex);
+            if let Some(f) = d.fragment.as_mut() { add_dynamic_libs(f, pre, fragment); }
+        }
+        Described::Mesh(d) => {
+            add_dynamic_libs(&mut d.mesh, pre, vertex);
+            if let Some(f) = d.object.as_mut() { add_dynamic_libs(f, pre, vertex); }
+            if let Some(f) = d.fragment.as_mut() { add_dynamic_libs(f, pre, fragment); }
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rn_rt_render_pipeline_new(d: *mut Device, descriptor: *const PipelineDescriptor) -> *mut Pipeline {
+    rn_rt_render_pipeline_new_preloaded(d, descriptor, std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null(), 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rn_rt_render_pipeline_new_preloaded(
+    d: *mut Device,
+    descriptor: *const PipelineDescriptor,
+    preloaded: *const crate::DynamicLibrary,
+    npreloaded: u32,
+    vertex_preloaded: *const crate::DynamicLibrary,
+    nvertex_preloaded: u32,
+    fragment_preloaded: *const crate::DynamicLibrary,
+    nfragment_preloaded: u32,
+) -> *mut Pipeline {
     call(null_mut(), || {
+        let pre = crate::dynamic_libraries(preloaded, npreloaded)?;
+        let vertex = crate::dynamic_libraries(vertex_preloaded, nvertex_preloaded)?;
+        let fragment = crate::dynamic_libraries(fragment_preloaded, nfragment_preloaded)?;
         let d = &*d;
-        let described = (*descriptor).to_rt()?;
+        let mut described = (*descriptor).to_rt()?;
+        apply_dynamic_libs(&mut described, &pre, &vertex, &fragment);
         let samplers = d.samplers.clone();
         let mut made = Pipeline { state: None, ids: Vec::new(), samplers: samplers.clone() };
         let ids = &mut made.ids;

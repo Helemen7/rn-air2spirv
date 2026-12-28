@@ -122,7 +122,9 @@ typedef struct {
     uint32_t max_total_threads_per_threadgroup;      // 0: the device's
     uint32_t multiple_of_execution_width;
 } rn_rt_compute_options;
+typedef struct { const rn_rt_library *library; } rn_rt_dynamic_library;   // a preloaded dynamic library
 rn_rt_compute_pipeline *rn_rt_compute_pipeline_new(rn_rt_device *, const rn_rt_function *, const rn_rt_compute_options *);
+rn_rt_compute_pipeline *rn_rt_compute_pipeline_new_preloaded(rn_rt_device *, const rn_rt_function *, const rn_rt_compute_options *, const rn_rt_dynamic_library *, uint32_t ndynamic);
 void rn_rt_compute_pipeline_free(rn_rt_compute_pipeline *);
 void rn_rt_compute_pipeline_limits(const rn_rt_compute_pipeline *, uint32_t *max_threads, uint32_t *execution_width, uint32_t *static_threadgroup_memory);
 
@@ -223,6 +225,10 @@ typedef struct {       // MTLRenderPipelineDescriptor, and MTLMeshRenderPipeline
 } rn_rt_render_desc;
 typedef struct rn_rt_render_pipeline rn_rt_render_pipeline;
 rn_rt_render_pipeline *rn_rt_render_pipeline_new(rn_rt_device *, const rn_rt_render_desc *);
+rn_rt_render_pipeline *rn_rt_render_pipeline_new_preloaded(rn_rt_device *, const rn_rt_render_desc *,
+                                                            const rn_rt_dynamic_library *preloaded, uint32_t npreloaded,
+                                                            const rn_rt_dynamic_library *vertex_preloaded, uint32_t nvertex_preloaded,
+                                                            const rn_rt_dynamic_library *fragment_preloaded, uint32_t nfragment_preloaded);
 void rn_rt_render_pipeline_free(rn_rt_render_pipeline *);
 typedef struct { uint32_t compare, stencil_fail, depth_fail, pass, read_mask, write_mask; } rn_rt_stencil;
 typedef struct { uint32_t depth_compare, depth_write; rn_rt_stencil front, back; } rn_rt_depth_stencil_desc;
