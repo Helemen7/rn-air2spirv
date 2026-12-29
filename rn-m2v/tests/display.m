@@ -127,16 +127,76 @@ static void samplePositionsTest(void) {
     puts("compositor: default and custom sample positions passed");
 }
 
+static CF_RETURNS_RETAINED IOSurfaceRef createTestSurface(void) {
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth:@8, (id)kIOSurfaceHeight:@8,
+        (id)kIOSurfaceBytesPerElement:@4, (id)kIOSurfaceBytesPerRow:@64,
+        (id)kIOSurfacePixelFormat:@(0x42475241)});
+    CHECK(surface);
+    return surface;
+}
+
+static void surfaceWritesTest(void) {
+    IOSurfaceRef a = createTestSurface(), b = createTestSurface();
+    IOSurfaceRef alias = IOSurfaceLookup(IOSurfaceGetID(a));
+    CHECK(alias && IOSurfaceGetID(alias) == IOSurfaceGetID(a));
+    uint32_t seedA = IOSurfaceGetSeed(a), seedB = IOSurfaceGetSeed(b);
+    RNM2VFrame *frame = [RNM2VFrame new];
+    [frame writeSurface:a store:YES];
+    [frame writeSurface:b store:NO];
+    CHECK([frame hasOnlyOutput:a]);
+    [frame writeSurface:alias store:YES];
+    CHECK([frame hasOnlyOutput:alias] && [frame hasOnlyOutput:a] == (alias == a));
+    [frame writeSurface:a store:NO];
+    CHECK(!frame.hasSurfaceWrites);
+
+    [frame writeSurface:a store:YES];
+    [frame writeSurface:b store:YES];
+    CHECK(frame.hasSurfaceWrites && ![frame hasOnlyOutput:a] && ![frame hasOnlyOutput:b]);
+    [frame writeSurface:alias store:NO];
+    CHECK([frame hasOnlyOutput:b]);
+    __block unsigned calls = 0;
+    [frame installOutputForSurface:b mirrored:YES publish:^BOOL(IOSurfaceRef s, uint32_t seed) {
+        CHECK(s == b && seed == seedB + 1);
+        ++calls;
+        return YES;
+    }];
+    CHECK(![frame publishAfterCompletion] && calls == 1 && !frame.hasSurfaceWrites);
+    CHECK(IOSurfaceGetSeed(a) == seedA && IOSurfaceGetSeed(b) == seedB + 1);
+    [frame writeSurface:a store:YES];
+    CHECK(!frame.hasSurfaceWrites && [frame publishAfterCompletion] && calls == 1);
+
+    frame = [RNM2VFrame new];
+    [frame writeSurface:b store:YES];
+    [frame writeSurface:a store:YES];
+    [frame writeSurface:alias store:YES];
+    CHECK(![frame publishAfterCompletion]);
+    CHECK(IOSurfaceGetSeed(a) == seedA + 1 && IOSurfaceGetSeed(b) == seedB + 2);
+    frame = [RNM2VFrame new];
+    [frame writeSurface:a store:YES];
+    [frame writeSurface:b store:YES];
+    [frame installOutputForSurface:a mirrored:YES publish:^BOOL(IOSurfaceRef s, uint32_t seed) {
+        ++calls;
+        return YES;
+    }];
+    CHECK([frame publishAfterCompletion] && calls == 1);
+    CHECK(IOSurfaceGetSeed(a) == seedA + 1 && IOSurfaceGetSeed(b) == seedB + 2);
+
+    frame = [RNM2VFrame new];
+    [frame writeSurface:a store:YES];
+    CFRelease(a);
+    CHECK(![frame publishAfterCompletion] && IOSurfaceGetSeed(alias) == seedA + 2);
+    CFRelease(alias);
+    CFRelease(b);
+}
+
 int main(void) {
     @autoreleasepool {
         alarm(12);
         samplePositionsTest();
         compositorQueueTest();
-        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
-            (id)kIOSurfaceWidth:@8, (id)kIOSurfaceHeight:@8,
-            (id)kIOSurfaceBytesPerElement:@4, (id)kIOSurfaceBytesPerRow:@64,
-            (id)kIOSurfacePixelFormat:@(0x42475241)});
-        CHECK(surface);
+        surfaceWritesTest();
+        IOSurfaceRef surface = createTestSurface();
         uint32_t seed = IOSurfaceGetSeed(surface);
         RedNaviM2VQueue *queue = [RedNaviM2VQueue new];
         TestCommand *c = command(queue);

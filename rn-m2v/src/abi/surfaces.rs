@@ -191,7 +191,7 @@ struct Access {
     usage: Use,
     descriptor: TextureUsage,
     zero_seed: bool,
-    patch: Option<damage::Rect>,
+    patch_bytes: u64,
     seed: u32,
 }
 
@@ -206,6 +206,7 @@ pub(super) struct Surfaces {
     native: Option<(SurfaceBinding, Buffer)>,
     snapshot: Option<(Texture, Buffer)>,
     complex: bool,
+    multiple_passes: bool,
     clear: bool,
     queue: u64,
     flight: Option<Arc<handoff::Flight>>,
@@ -265,7 +266,7 @@ impl Surfaces {
                 import: import.clone(),
                 descriptor: texture.usage,
                 zero_seed: false,
-                patch: None,
+                patch_bytes: 0,
                 seed: 0,
                 usage,
             });
@@ -293,10 +294,15 @@ impl Surfaces {
             if a.usage.needs_sync(self.render_may_write) {
                 if self.local {
                     totals.local += 1;
-                } else if let Some(r) = a.patch {
+                } else if a.patch_bytes != 0 {
                     totals.patches += 1;
-                    totals.patch_bytes += r.bytes();
-                    totals.requested += r.bytes();
+                    totals.patch_bytes += a.patch_bytes;
+                    totals.requested += a.patch_bytes;
+                    if self.multiple_passes || self.damage.regions().len() > 1 {
+                        // Both cases previously requested a full managed sync.
+                        totals.sparse_outputs += 1;
+                        totals.sparse_saved += a.import.buffer.length() - a.patch_bytes;
+                    }
                 } else {
                     totals.requested += a.import.buffer.length();
                 }
@@ -313,8 +319,8 @@ impl Surfaces {
         }
     }
 
-    // A single, direct LOAD/STORE of the cached root is sufficient to prove
-    // damage. All other writers, aliasing views and later passes opt out.
+    // Only consecutive LOAD/STORE passes on the exact same cached root
+    // can extend the damage. Reads of that root and other writers reject it.
     pub(super) fn attachment(&mut self, texture: &TextureHandle, load: u32, store: u32) {
         let Some(import) = &texture.shared_host else {
             self.reject();
@@ -324,8 +330,18 @@ impl Surfaces {
             self.record(texture, true);
             return;
         };
-        if self.target.is_some()
-            || self.list.iter().any(|a| a.import.same(import))
+        if let Some((root, _, _)) = &self.target {
+            self.multiple_passes = true;
+            if !self.clear && load == 1 && store == 1 && root.same(import) {
+                // Already registered as a writer. Reset this encoder's scissor.
+                self.damage.begin(w, h, load, store);
+                return;
+            }
+            self.reject();
+            self.add(texture, Use::Write);
+            return;
+        }
+        if self.list.iter().any(|a| a.import.same(import))
             || store != 1
             || (load != 1 && load != 2)
         {
@@ -365,6 +381,7 @@ impl Surfaces {
         };
         let Some(m) = &root.mirror else { return false };
         self.sole_writer()
+            && !self.multiple_passes
             && m.compositor
             && self.queue != 0
             && tex.shared_host.as_ref().is_some_and(|s| root.same(s))
@@ -414,11 +431,13 @@ impl Surfaces {
             return Ok(());
         }
         let single = self.sole_writer();
-        if self.local && !single {
+        if self.local && (!single || self.multiple_passes) {
             return Err("exclusive output changed after admission".into());
         }
         let mut parents = Vec::new();
         for a in &mut self.list {
+            // A rejected preflight can be retried after a different writer.
+            a.patch_bytes = 0;
             let mirror = a.import.mirror.as_ref().unwrap();
             let mut h = mirror.history.lock().unwrap_or_else(|e| e.into_inner());
             let aliased = a.import.aliased.load(Ordering::Acquire);
@@ -497,17 +516,23 @@ impl Surfaces {
                 && !self.local
                 && handoff::can_patch(h.baseline, seed, h.local, pending, aliased)
             {
-                a.patch = self.damage.patch();
+                a.patch_bytes = self.damage.plan();
             }
         }
-        let flight = handoff::Flight::new(self.queue, command, parents);
-        self.flight = Some(flight.clone());
         let writes = || {
             self.list
                 .iter()
                 .filter(|a| a.usage.needs_sync(self.render_may_write))
         };
-        if !self.local && writes().next().is_some() {
+        let has_writes = writes().next().is_some();
+        // Independent readers install no generation. Keep a flight for
+        // chained reads so failures still propagate from their producers.
+        if !has_writes && parents.is_empty() {
+            return Ok(());
+        }
+        let flight = handoff::Flight::new(self.queue, command, parents);
+        self.flight = Some(flight.clone());
+        if !self.local && has_writes {
             let mut blit = command
                 .blit_command_encoder()
                 .map_err(|e| format!("IOSurface blit: {e}"))?;
@@ -529,11 +554,15 @@ impl Surfaces {
                     let mirror = a.import.mirror.as_ref().unwrap();
                     blit.copy_from_buffer_to_buffer(src, 0, &mirror.host, 0, NATIVE_BYTES)
                         .map_err(|e| format!("native IOSurface export: {e}"))?;
-                } else if let (Some(r), Some((_, texture, pitch))) = (a.patch, &self.target) {
+                } else if let Some((_, texture, pitch)) =
+                    self.target.as_ref().filter(|_| a.patch_bytes != 0)
+                {
                     let m = a.import.mirror.as_ref().unwrap();
-                    let (place, size, layout) = r.transfer(*pitch);
-                    blit.copy_from_texture_to_buffer(texture, place, size, &m.host, layout)
-                        .map_err(|e| format!("IOSurface region export: {e}"))?;
+                    for r in self.damage.regions() {
+                        let (place, size, layout) = r.transfer(*pitch);
+                        blit.copy_from_texture_to_buffer(texture, place, size, &m.host, layout)
+                            .map_err(|e| format!("IOSurface region export: {e}"))?;
+                    }
                 } else {
                     blit.synchronize_resource(Resource::Buffer(&a.import.buffer))
                         .map_err(|e| format!("export IOSurface: {e}"))?;

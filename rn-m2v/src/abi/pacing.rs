@@ -13,6 +13,8 @@ pub(super) struct SurfacesUsed {
     pub avoided: u64,
     pub patches: u64,
     pub patch_bytes: u64,
+    pub sparse_outputs: u64,
+    pub sparse_saved: u64,
     pub local: u64,
     pub chained: u64,
     pub x420_reused: u64,
@@ -107,7 +109,8 @@ impl Pacing {
                 "imported={} host_memory={} mirror_MiB_now_peak={}/{} budget_misses={} total_misses={} ",
                 "mean_us schedule={} queued={} behind={} gpu={} ge8192us_queue_gpu={}/{} ",
                 "submit={} lock={} handler={} flush={} ",
-                "region_exports={} region_bytes={} local_outputs={} chained={} x420_reuse_refresh={}/{}"
+                "region_exports={} region_bytes={} local_outputs={} chained={} x420_reuse_refresh={}/{} ",
+                "sparse_outputs={} sparse_saved_bytes={}"
             ),
             elapsed / 1_000_000,
             self.commands,
@@ -141,6 +144,7 @@ impl Pacing {
             mean(current.handler_ns, prior.handler_ns),
             mean(current.flush_ns, prior.flush_ns),
             s.patches, s.patch_bytes, s.local, s.chained, s.x420_reused, s.x420_refreshed,
+            s.sparse_outputs, s.sparse_saved,
         );
         *self = Self {
             started: now,
@@ -224,7 +228,9 @@ mod tests {
         p.surfaces.x420_reused = 81;
         p.surfaces.x420_refreshed = 2;
         p.surfaces.patches = 1;
-        p.surfaces.patch_bytes = 829440;
+        p.surfaces.patch_bytes = 845824;
+        p.surfaces.sparse_outputs = 1;
+        p.surfaces.sparse_saved = 8294400 - 845824;
         let first = p
             .note(INTERVAL_NS + 1, || Totals {
                 timed: 2,
@@ -237,7 +243,8 @@ mod tests {
             })
             .unwrap();
         assert!(first.contains("commands=3 timed=2"));
-        assert!(first.contains("region_exports=1 region_bytes=829440"));
+        assert!(first.contains("region_exports=1 region_bytes=845824"));
+        assert!(first.contains("sparse_outputs=1 sparse_saved_bytes=7448576"));
         assert!(first.contains("seed0=9 MiBps managed_in=1"));
         assert!(first.contains("gpu=150 "));
         assert!(first.contains("x420_reuse_refresh=81/2"));
@@ -256,6 +263,7 @@ mod tests {
         assert!(second.contains("gpu=20 "));
         assert!(second.contains("budget_misses=2 total_misses=9 "));
         assert!(second.contains("region_exports=0 region_bytes=0"));
+        assert!(second.contains("sparse_outputs=0 sparse_saved_bytes=0"));
         assert!(second.contains("x420_reuse_refresh=0/0"));
         assert!(second.len() < 512);
     }

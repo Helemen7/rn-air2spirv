@@ -292,24 +292,32 @@ int main(int argc,const char **argv) { @autoreleasepool {
         id<MTLCommandBuffer> cb=[q commandBuffer];
         id<MTLRenderCommandEncoder> e=[cb renderCommandEncoderWithDescriptor:pass];
         REQUIRE(e);
-        const float v[]={-1,-1,3,-1,-1,3}, uv[]={0,1,2,1,0,-1}, fill[]={1,0,0,1};
+        const float v[]={-1,-1,3,-1,-1,3}, uv[]={0,1,2,1,0,-1};
+        const float fills[][4]={{1,0,0,1},{0,1,0,1}};
         const float mvp[]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
-        [e setRenderPipelineState:pso];
-        [e setViewport:(MTLViewport){0,0,1920,1080,0,1}];
-        unsigned x0=1344-64*i;
-        MTLScissorRect rect={x0,720,576,360};
-        if (i==6) [e setScissorRects:&rect count:1];
-        else [e setScissorRect:rect];
-        [e setVertexBytes:v length:sizeof(v) atIndex:0];
-        [e setVertexBytes:uv length:sizeof(uv) atIndex:1];
-        [e setVertexBytes:mvp length:sizeof(mvp) atIndex:2];
-        [e setFragmentBytes:fill length:sizeof(fill) atIndex:0];
-        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [e endEncoding];
-        if (i==4) {
-            id<MTLRenderCommandEncoder> last=[cb renderCommandEncoderWithDescriptor:pass];
-            REQUIRE(last); [last endEncoding];
+        // The two edits are small but their bounding box covers most of the
+        // frame. An external write at i=2 must still force a full export.
+        const BOOL distant=i==1 || i==2 || i==4;
+        const unsigned x0=1344-64*i, x1=32+64*i;
+        MTLScissorRect rects[]={{x0,720,576,360},{x1,32,64,64}};
+        for (unsigned draw=0; draw<(distant ? 2u : 1u); draw++) {
+            if (draw && i==4) {
+                // Continue on the same output with a second LOAD/STORE pass.
+                [e endEncoding];
+                e=[cb renderCommandEncoderWithDescriptor:pass];
+                REQUIRE(e);
+            }
+            [e setRenderPipelineState:pso];
+            [e setViewport:(MTLViewport){0,0,1920,1080,0,1}];
+            if (i==6) [e setScissorRects:&rects[draw] count:1];
+            else [e setScissorRect:rects[draw]];
+            [e setVertexBytes:v length:sizeof(v) atIndex:0];
+            [e setVertexBytes:uv length:sizeof(uv) atIndex:1];
+            [e setVertexBytes:mvp length:sizeof(mvp) atIndex:2];
+            [e setFragmentBytes:fills[draw] length:sizeof(fills[draw]) atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
+        [e endEncoding];
         if (i==7) {
             // A later public blit revokes the final-pass contract.
             id<MTLBlitCommandEncoder> b=[cb blitCommandEncoder];
@@ -323,12 +331,15 @@ int main(int argc,const char **argv) { @autoreleasepool {
                (unsigned long long)usage.export_bytes,(unsigned long long)usage.region_bytes);
         for (unsigned y=720; y<1080; y++)
             for (unsigned x=x0; x<x0+576; x++) pattern[y*1920+x]=0xffff0000u;
+        if (distant) for (unsigned y=32; y<96; y++)
+            for (unsigned x=x1; x<x1+64; x++) pattern[y*1920+x]=0xff00ff00u;
         REQUIRE(!IOSurfaceLock(surface,kIOSurfaceLockReadOnly,NULL));
         REQUIRE(!memcmp(IOSurfaceGetBaseAddress(surface),pattern,7680*1080));
         REQUIRE(!IOSurfaceUnlock(surface,kIOSurfaceLockReadOnly,NULL));
         if (i!=7) verifySlot(pattern);
-        if (i==2 || i==4 || i==7) REQUIRE(!usage.region_bytes && usage.export_bytes>=7680*1080);
-        else REQUIRE(usage.region_bytes==576*360*4 && usage.export_bytes==usage.region_bytes);
+        const uint64_t patchBytes=(576*360+(distant ? 64*64 : 0))*4;
+        if (i==2 || i==7) REQUIRE(!usage.region_bytes && usage.export_bytes>=7680*1080);
+        else REQUIRE(usage.region_bytes==patchBytes && usage.export_bytes==usage.region_bytes);
     }}
     free(pattern);
 #endif

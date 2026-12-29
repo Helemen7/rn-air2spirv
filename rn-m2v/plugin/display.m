@@ -7,6 +7,10 @@ static NSError *publicationError(NSString *message, NSInteger code) {
 }
 
 @implementation RNM2VFrame {
+    // Keep a sole output strongly held inline. Only multiple distinct
+    // IOSurface IDs need the dictionary.
+    id _singleWrite;
+    IOSurfaceID _singleID;
     NSMutableDictionary<NSNumber *, id> *_writes;
     NSMutableArray<dispatch_block_t> *_presentations;
     NSHashTable *_drawables;
@@ -16,19 +20,35 @@ static NSError *publicationError(NSString *message, NSInteger code) {
     BOOL (^_publishOutput)(IOSurfaceRef, uint32_t);
 }
 
-- (BOOL)hasSurfaceWrites { return _writes.count != 0; }
+- (BOOL)hasSurfaceWrites { return _singleWrite || _writes; }
 
 - (void)writeSurface:(IOSurfaceRef)surface store:(BOOL)store {
     if (!surface || _consumed) return;
     // Hold the underlying IOSurface, not the encoder, descriptor or a borrowed
     // texture pointer. Different texture views may refer to the same surface.
-    NSNumber *key = @(IOSurfaceGetID(surface));
-    if (!store) {
-        [_writes removeObjectForKey:key];
-        return;
+    IOSurfaceID key = IOSurfaceGetID(surface);
+    if (!_writes) {
+        if (!_singleWrite || key == _singleID) {
+            _singleID = key;
+            _singleWrite = store ? (__bridge id)surface : nil;
+            return;
+        }
+        if (!store) return;
+        _writes = [NSMutableDictionary new];
+        _writes[@(_singleID)] = _singleWrite;
+        _singleWrite = nil;
     }
-    if (!_writes) _writes = [NSMutableDictionary new];
-    _writes[key] = (__bridge id)surface;
+    if (store) {
+        _writes[@(key)] = (__bridge id)surface;
+    } else {
+        [_writes removeObjectForKey:@(key)];
+        if (_writes.count == 1) {
+            NSNumber *last = _writes.keyEnumerator.nextObject;
+            _singleID = last.unsignedIntValue;
+            _singleWrite = _writes[last];
+            _writes = nil;
+        }
+    }
 }
 
 - (BOOL)queueDrawable:(id<MTLDrawable>)drawable selector:(SEL)selector time:(CFTimeInterval)time {
@@ -49,8 +69,7 @@ static NSError *publicationError(NSString *message, NSInteger code) {
 }
 
 - (BOOL)hasOnlyOutput:(IOSurfaceRef)surface {
-    return !_consumed && surface && !_presentations.count && !_output &&
-           _writes.count == 1 && _writes[@(IOSurfaceGetID(surface))] == (__bridge id)surface;
+    return !_consumed && surface && !_presentations.count && !_output && _singleWrite == (__bridge id)surface;
 }
 
 - (void)installOutputForSurface:(IOSurfaceRef)surface mirrored:(BOOL)mirrored publish:(BOOL (^)(IOSurfaceRef, uint32_t))publish {
@@ -64,6 +83,7 @@ static NSError *publicationError(NSString *message, NSInteger code) {
     _mirrored = NO;
     _publishOutput = nil;
     _consumed = YES;
+    _singleWrite = nil;
     _writes = nil;
     _presentations = nil;
     _drawables = nil;
@@ -78,15 +98,17 @@ static NSError *publicationError(NSString *message, NSInteger code) {
     id output = _output;
     BOOL mirrored = _mirrored;
     BOOL (^publish)(IOSurfaceRef, uint32_t) = _publishOutput;
+    __attribute__((objc_precise_lifetime)) id single = _singleWrite;
     NSDictionary *writes = _writes;
     NSArray *presentations = _presentations;
     [self discard];
-    if (output && (!publish || writes.count != 1 || writes.allValues.firstObject != output || presentations.count))
+    if (output && (!publish || single != output || presentations.count))
         return publicationError(@"exclusive output has another consumer or lost its store", 2);
     // The upstream runtime has already copied a non-linear image back into
     // the imported pages. Publish a write unlock *after* the fence, never at
     // import, encode, or wait. No user-space DCN mapping or plane selection.
-    for (id object in writes.objectEnumerator) {
+    NSEnumerator *more = writes.objectEnumerator;
+    for (id object = single ?: more.nextObject; object; object = more.nextObject) {
         IOSurfaceRef surface = (__bridge IOSurfaceRef)object;
         // A write lock already returns the incremented seed on Tahoe.
         const uint32_t before = IOSurfaceGetSeed(surface);
