@@ -542,6 +542,10 @@ static void rn_apply_buffer_options(RedNaviM2VBuffer *out, MTLResourceOptions op
     }
     return self;
 }
+- (rn_m2v_buffer *)rnBufferForCommand:(RedNaviM2VCommandBuffer *)command {
+    if (_heap) [command rnHold:self];
+    return self.handle;
+}
 - (void)dealloc {
     if (_handle) {
         rn_m2v_buffer_release(_handle);
@@ -950,6 +954,13 @@ typedef struct { uint8_t key[32]; } RNM2VBitCodeHash;
         _traceID = rn_next_trace_id();
     }
     return self;
+}
+- (rn_m2v_texture *)rnTextureForCommand:(RedNaviM2VCommandBuffer *)command {
+#ifdef RN_M2V_DCN_TARGETS
+    if (_iosurface) [command rnCheckTargetReader:self];
+#endif
+    if (_heap || _parentTexture || _buffer) [command rnHold:self];
+    return self.handle;
 }
 - (void)dealloc {
     if (_handle) {

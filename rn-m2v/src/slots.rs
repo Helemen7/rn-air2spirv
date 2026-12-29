@@ -11,19 +11,32 @@ pub(crate) struct Slots {
 }
 pub(crate) type Lease = Arc<Slots>;
 
-// A command often rebinds the same pipeline, textures and samplers. Keep one
-// strong reference when possible. A miss outside this small window only adds
-// a redundant reference, never evicts an earlier one or skips a binding.
+// Keep one strong reference for the typical pipeline, textures and samplers.
+// Bound the work for commands streaming many unrelated resources. A miss
+// only adds a reference, never evicts an earlier one or skips a binding.
 #[derive(Default)]
 pub(crate) struct CommandLeases(Vec<Lease>);
 
 impl CommandLeases {
+    const SMALL_SET: usize = 32;
+
     #[inline]
     pub fn hold(&mut self, lease: &Lease) {
-        let mut recent = self.0.iter().rev().take(4);
-        if !recent.any(|held| Arc::ptr_eq(held, lease)) {
-            self.0.push(lease.clone());
+        let held = &self.0;
+        if held.iter().rev().take(4).any(|v| Arc::ptr_eq(v, lease)) {
+            return;
         }
+        // Four-at-a-time keeps the common comparisons unrolled. Stop the
+        // wider search once the command has outgrown a small working set.
+        if held.len() > 4
+            && held.len() <= Self::SMALL_SET
+            && held[..held.len() - 4]
+                .chunks(4)
+                .any(|group| group.iter().any(|v| Arc::ptr_eq(v, lease)))
+        {
+            return;
+        }
+        self.0.push(lease.clone());
     }
 
     #[inline]
@@ -140,8 +153,39 @@ mod tests {
         assert_eq!(pool.one().unwrap().index(), id);
     }
 
-    // CPU-only. Include allocation and release of the reference list. Cycling
-    // over five leases measures repeated misses just beyond the window.
+    #[test]
+    fn cycling_render_resources_retain_one_lease_per_identity() {
+        let pool = Pool(Arc::new(Mutex::new((1..=32).collect())));
+        let handles: Vec<_> = (0..32).map(|_| pool.one().unwrap()).collect();
+        for count in [5, 8, 9, 16, 17, 32] {
+            let mut command = CommandLeases::default();
+            for lease in handles[..count].iter().cycle().take(4096) {
+                command.hold(lease);
+            }
+            assert_eq!(command.0.len(), count);
+            assert!(handles[..count].iter().all(|v| Arc::strong_count(v) == 2));
+        }
+        assert!(handles.iter().all(|v| Arc::strong_count(v) == 1));
+    }
+
+    #[test]
+    fn large_commands_preserve_recent_hits_and_older_owners() {
+        let pool = Pool(Arc::new(Mutex::new((1..=64).collect())));
+        let handles: Vec<_> = (0..64).map(|_| pool.one().unwrap()).collect();
+        let mut command = CommandLeases::default();
+        for lease in handles.iter().chain(handles[60..].iter().cycle().take(256)) {
+            command.hold(lease);
+        }
+        assert_eq!(command.0.len(), 64);
+        command.hold(&handles[0]);
+        drop(handles);
+        assert!(pool.one().is_err());
+        drop(command);
+        assert!(pool.reserve(64).is_ok());
+    }
+
+    // CPU-only. Alternate against the four-entry search, including allocation
+    // and retirement. Exercise both small working sets and a stream of misses.
     #[test]
     #[ignore = "cargo test --release --offline --locked --lib bench_command_leases -- --ignored --nocapture"]
     fn bench_command_leases() {
@@ -152,7 +196,7 @@ mod tests {
         const TRIALS: usize = 129;
         let pool = Pool(Arc::new(Mutex::new((1..=N as u32).collect())));
         let handles: Vec<_> = (0..N).map(|_| pool.one().unwrap()).collect();
-        for unique in [1, 4, 5, N] {
+        for unique in [1, 4, 5, 8, 12, 16, 17, 24, 32, 33, 64, N] {
             let stream: Vec<_> = handles[..unique].iter().cycle().take(N).collect();
             let mut results = [Vec::new(), Vec::new()];
             for trial in 0..=TRIALS {
@@ -162,7 +206,9 @@ mod tests {
                         let mut held = CommandLeases::default();
                         if arm == 0 {
                             for &lease in black_box(&stream) {
-                                held.0.push(lease.clone());
+                                if !held.0.iter().rev().take(4).any(|v| Arc::ptr_eq(v, lease)) {
+                                    held.0.push(lease.clone());
+                                }
                             }
                         } else {
                             for &lease in black_box(&stream) {
@@ -171,7 +217,11 @@ mod tests {
                         }
                         assert_eq!(
                             black_box(&held.0).len(),
-                            if arm == 0 || unique > 4 { N } else { unique }
+                            if unique > [4, CommandLeases::SMALL_SET][arm] {
+                                N
+                            } else {
+                                unique
+                            }
                         );
                     }
                     if trial > 0 {

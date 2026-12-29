@@ -3,6 +3,7 @@
 #import "display.h"
 
 extern uint64_t rn_next_trace_id(void);
+@class RedNaviM2VCommandBuffer;
 
 @interface RedNaviM2VDevice : NSObject
 @property (nonatomic, readonly) rn_m2v_device *rnHandle;
@@ -12,6 +13,7 @@ extern uint64_t rn_next_trace_id(void);
 @property (atomic, copy) NSString *label;
 @property (nonatomic, strong) id device;
 @property (nonatomic) rn_m2v_buffer *handle;
+- (rn_m2v_buffer *)rnBufferForCommand:(RedNaviM2VCommandBuffer *)command;
 @property (nonatomic) NSUInteger length;
 @property (nonatomic) MTLStorageMode storageMode;
 @property (nonatomic) MTLCPUCacheMode cpuCacheMode;
@@ -71,6 +73,7 @@ extern uint64_t rn_next_trace_id(void);
 @property (atomic, copy) NSString *label;
 @property (nonatomic, strong) id device;
 @property (nonatomic) rn_m2v_texture *handle;
+- (rn_m2v_texture *)rnTextureForCommand:(RedNaviM2VCommandBuffer *)command;
 @property (nonatomic) MTLTextureType textureType;
 @property (nonatomic) NSUInteger width;
 @property (nonatomic) NSUInteger height;
@@ -189,16 +192,13 @@ extern void rn_declare(RedNaviM2VCommandBuffer *, id, NSUInteger);
 @end
 
 
+// Check the backing ivars on the resource itself to avoid retaining and
+// releasing each owner via property getters on every bind.
 // Heap slots cannot be recycled while an encoded reference is in flight.
 // A texture view may retain a placed buffer or another placed texture.
 static inline rn_m2v_buffer *rn_hold_buffer(RedNaviM2VCommandBuffer *cmd, RedNaviM2VBuffer *b) {
-    if (b.heap) [cmd rnHold:b];
-    return b.handle;
+    return [b rnBufferForCommand:cmd];
 }
 static inline rn_m2v_texture *rn_hold_texture(RedNaviM2VCommandBuffer *cmd, RedNaviM2VTexture *t) {
-#ifdef RN_M2V_DCN_TARGETS
-    if (t.iosurface) [cmd rnCheckTargetReader:t];
-#endif
-    if (t.heap || t.parentTexture || t.buffer) [cmd rnHold:t];
-    return t.handle;
+    return [t rnTextureForCommand:cmd];
 }
