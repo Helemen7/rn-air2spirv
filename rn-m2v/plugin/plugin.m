@@ -1942,6 +1942,15 @@ static char g_rn_assertions_key;
     NSString *cache = [NSTemporaryDirectory() stringByAppendingPathComponent:@"rn-m2v-plugin-cache"];
     if (!cache || ![[NSFileManager defaultManager] createDirectoryAtPath:cache withIntermediateDirectories:YES attributes:nil error:NULL])
         cache = nil; // A sandboxed client may have no writable cache directory.
+#if defined(RN_M2V_SIM_UID) && RN_M2V_SIM_UID >= 501
+    // The environment is process-wide. Only the admitted, signed Metal host
+    // opts in, once, before any of its devices opens the ICD.
+    static dispatch_once_t simCacheOnce;
+    dispatch_once(&simCacheOnce, ^{
+        if (rn_sim_configure_nir_cache(rn_sim_metal_host()))
+            os_log(rn_log(), "rn-m2v simulator requested RADV NIR cache");
+    });
+#endif
     if (rn_m2v_open(loader.UTF8String, icd.UTF8String, cache.UTF8String, &_rnHandle, g_err, sizeof(g_err))) {
         os_log_error(rn_log(), "rn-m2v open failed: %{public}s", g_err);
         return nil;

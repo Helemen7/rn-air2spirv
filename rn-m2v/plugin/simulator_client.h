@@ -4,9 +4,18 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+// RADV reads this at Vulkan instance creation. The two attachment formats
+// share the shader stages but require distinct native pipelines. Leave any
+// explicit caller policy (including an empty value) intact.
+static inline bool rn_sim_configure_nir_cache(bool metal_host) {
+    if (!metal_host || getenv("RADV_PERFTEST")) return false;
+    return setenv("RADV_PERFTEST", "nircache", 0) == 0;
+}
 
 // The cold system compositor states measured 580632 bytes of translated
 // SPIR-V. Leave ordinary UI shaders lazy to avoid a burst of unused work.

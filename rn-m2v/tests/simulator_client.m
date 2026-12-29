@@ -4,6 +4,23 @@
 #include "../plugin/simulator_client.h"
 #include <assert.h>
 
+static void checkNirCache(void) {
+    const char *key = "RADV_PERFTEST";
+    assert(!unsetenv(key));
+    assert(!rn_sim_configure_nir_cache(false));
+    assert(!getenv(key));
+    assert(rn_sim_configure_nir_cache(true));
+    assert(!rn_sim_configure_nir_cache(true));
+    assert(!strcmp(getenv(key), "nircache"));
+    assert(!setenv(key, "custom", 1));
+    assert(!rn_sim_configure_nir_cache(true));
+    assert(!strcmp(getenv(key), "custom"));
+    assert(!setenv(key, "", 1));
+    assert(!rn_sim_configure_nir_cache(true));
+    assert(!strcmp(getenv(key), ""));
+    assert(!unsetenv(key));
+}
+
 static void checkDiscoveryOptIn(void) {
     uid_t owner = getuid();
     if (owner < 501 || owner != geteuid()) return;
@@ -35,6 +52,7 @@ int main(int argc, const char *argv[]) {
                                RN_SIM_DISCOVERY};
         assert(argc == 1 || argc == 3 || argc == 4);
         checkDiscoveryOptIn();
+        checkNirCache();
         assert(!rn_sim_large_pipeline(0));
         assert(!rn_sim_large_pipeline(256 * 1024 - 1));
         assert(rn_sim_large_pipeline(256 * 1024));
