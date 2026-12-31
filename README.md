@@ -19,6 +19,9 @@ cargo build --release          # target/release/librn_m2rt.dylib
 
 No LLVM and no external tools are needed. `rn-m2rt/include/rn_m2rt.h` is the interface. In the RedNavi repository, `make mtl-rt RN_M2RT=<path of rn-m2rt>` builds the plug-in with it.
 
+`scripts/build_pgo.sh REDNAVI` builds the same library optimized for what the window server does (profile-guided optimization): it runs test programs of a RedNavi checkout with an instrumented build, so it
+needs the machine with the card, the plug-in installed and `rustup component add llvm-tools`. The profile belongs to the commit in `Cargo.lock` and to the compiler: take a new one when either moves.
+
 ## Status
 
 Run on one card, an RX 7800 XT on macOS 26.7.3 with RADV: the window server, applications, OpenGL games, Geekbench and MPSGraph. What works and what is missing is in RedNavi's `docs/RUNTIME_PLUGIN.md`;
