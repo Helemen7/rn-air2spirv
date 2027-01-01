@@ -127,6 +127,14 @@ pub unsafe extern "C" fn rn_rt_texture_new_buffer(d: *mut Device, b: *const Buff
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn rn_rt_texture_new_buffer_in_place(d: *mut Device, b: *const Buffer, descriptor: *const Descriptor, offset: u64, bytes_per_row: u64) -> *mut Texture {
+    call(null_mut(), || {
+        let (d, b, descriptor) = (&*d, &*b, (*descriptor).to_rt()?);
+        made(&d.device, &d.textures, None, |index| b.buffer.new_texture_in_place(&descriptor, index, offset, bytes_per_row))
+    })
+}
+
+#[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn rn_rt_texture_new_view(
     t: *const Texture,

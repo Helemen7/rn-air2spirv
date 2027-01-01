@@ -308,6 +308,48 @@ pub unsafe extern "C" fn rn_rt_buffer_new_no_copy(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn rn_rt_buffer_new_dma_buf(d: *mut Device, fd: std::ffi::c_int, length: u64, flags: u32) -> *mut Buffer {
+    call(null_mut(), || {
+        #[cfg(unix)]
+        {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            if fd < 0 {
+                return Err("invalid dma-buf fd".into());
+            }
+            // Take unconditional ownership of `fd` so every error path closes it cleanly.
+            let owned = OwnedFd::from_raw_fd(fd);
+            if d.is_null() {
+                return Err("no device".into());
+            }
+            if (flags & !1) != 0 {
+                return Err(format!("unknown dma-buf flags {flags:#x}"));
+            }
+            let (block, _) = if (flags & 1) != 0 {
+                #[cfg(feature = "dma-buf-device")]
+                {
+                    (*d).device.import_dma_buf_device(owned, length, None).map_err(|e| e.to_string())?
+                }
+                #[cfg(not(feature = "dma-buf-device"))]
+                {
+                    drop(owned);
+                    return Err("RN_RT_DMA_BUF_DEVICE_LOCAL requires the dma-buf-device feature".into());
+                }
+            } else {
+                (*d).device.import_dma_buf((owned, length), length, None).map_err(|e| e.to_string())?
+            };
+            // `zero_from` must be `None`: imported dma-bufs carry producer data and may be mapped read-only.
+            let buffer = (*d).device.new_buffer(block.id, 0, length, None).map_err(|e| e.to_string())?;
+            Ok(give(Buffer { buffer, contents: null_mut(), _bytes: Backing::Block(block), _copy: None }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (d, fd, length, flags);
+            Err("dma-buf import requires Unix".into())
+        }
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn rn_rt_buffer_free(b: *mut Buffer) {
     take(b)
 }
