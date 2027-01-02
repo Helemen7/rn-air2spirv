@@ -12,6 +12,7 @@ set -euo pipefail
 rednavi=$(cd "$1" && pwd); bundle=${2:-/Library/GPUBundles/RedNaviMTLDriver.bundle}
 [ -f "$rednavi/tools/rt_redirect.m" ] || { echo "$rednavi has no tools/rt_redirect.m"; exit 1; }
 [ "$(uname -m)" = x86_64 ] || { echo "the profile has to be taken on the x86_64 machine with the card"; exit 1; }
+grep -q 'rt_ca_test out.raw \[frames\]' "$rednavi/tools/rt_ca_test.m" || { echo "tools/rt_ca_test.m of $rednavi takes no number of frames: a newer RedNavi is needed"; exit 1; }
 cd "$(dirname "$0")/../rn-m2rt"
 profdata=$(rustc --print sysroot)/lib/rustlib/x86_64-apple-darwin/bin/llvm-profdata
 [ -x "$profdata" ] || { echo "llvm-profdata is missing: rustup component add llvm-tools"; exit 1; }
@@ -40,7 +41,9 @@ train() {
     DYLD_INSERT_LIBRARIES="$run/rt_redirect.dylib" RN_BUNDLE="$run/RedNaviMTLDriver.bundle" perl -e 'alarm 120; exec @ARGV' "$@" > "$run/log.txt" 2>&1 || { echo "failed: $*"; tail -5 "$run/log.txt"; exit 1; }
     grep -q "^redirected" "$run/log.txt" || { echo "$1 did not load the instrumented plug-in"; exit 1; }
 }
-for i in $(seq 40); do train "$run/rt_ca_test" "$run/picture.raw"; done      # Core Animation, which is most of what a desktop draws
+# Core Animation draws most of a desktop. A start translates shaders, which is most of what a run of three frames does, so a few starts are enough and the frames need a long run.
+for i in $(seq 5); do train "$run/rt_ca_test" "$run/picture.raw"; done
+train "$run/rt_ca_test" "$run/picture.raw" 4000
 for p in $programs; do train "$run/$p"; done
 train "$run/rt_surface_bench" 200
 ls "$run"/raw/*.profraw > /dev/null
