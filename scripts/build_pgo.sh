@@ -6,7 +6,8 @@
 # usage: scripts/build_pgo.sh REDNAVI [BUNDLE]
 #   REDNAVI  a checkout of the RedNavi repository
 #   BUNDLE   the plug-in whose other parts are used for the run (default: the installed one). Its librn_m2rt.dylib is replaced in a copy, so it has to fit rn-m2rt/include/rn_m2rt.h
-# Needs rustup's llvm-tools component. The library is left where `cargo build --release` leaves it, the profile in rn-m2rt/target/pgo/m2rt.profdata.
+# Needs rustup's llvm-tools component. The library is left where `cargo build --release` leaves it, the profile in rn-m2rt/target/pgo/m2rt.profdata
+# and what it was made from in m2rt.txt next to it.
 set -euo pipefail
 [ $# = 1 ] || [ $# = 2 ] || { sed -n 's/^# usage/usage/p' "$0"; exit 1; }
 rednavi=$(cd "$1" && pwd); bundle=${2:-/Library/GPUBundles/RedNaviMTLDriver.bundle}
@@ -17,7 +18,7 @@ cd "$(dirname "$0")/../rn-m2rt"
 profdata=$(rustc --print sysroot)/lib/rustlib/x86_64-apple-darwin/bin/llvm-profdata
 [ -x "$profdata" ] || { echo "llvm-profdata is missing: rustup component add llvm-tools"; exit 1; }
 out=$PWD/target/pgo; profile=$out/m2rt.profdata; run=$out/run
-rm -rf "$run" "$profile"; mkdir -p "$run/raw"
+rm -rf "$run" "$profile" "$out/m2rt.txt"; mkdir -p "$run/raw"
 
 # No --target in either build: it changes the names of the functions, and the profile is found by name.
 LLVM_PROFILE_FILE="$run/build-%p.profraw" RUSTFLAGS="-Cprofile-generate=$run/raw" cargo build --release --locked --target-dir "$out/instrumented"
@@ -49,7 +50,18 @@ for p in $programs; do train "$run/$p"; done
 train "$run/rt_surface_bench" 200
 ls "$run"/raw/*.profraw > /dev/null 2>&1 || { echo "no profile was written: the programs did not load $lib"; exit 1; }
 "$profdata" merge -o "$profile" "$run"/raw/*.profraw
+commit() { echo "$(git -C "$1" rev-parse HEAD)$([ -z "$(git -C "$1" status --porcelain --untracked-files=no)" ] || echo " with uncommitted changes")"; }
+{
+    echo "profile sha256  $(shasum -a 256 "$profile" | cut -d' ' -f1)"
+    echo "rn-air2spirv    $(commit .)"
+    echo "metal2vulkan    $(sed -nE 's/^source = "git.*metal2vulkan.*#([0-9a-f]{40})"$/\1/p' Cargo.lock | sort -u)"
+    echo "rustc           $(rustc -V)"
+    echo "RedNavi tools   $(commit "$rednavi")"
+    echo "plug-in         $(dwarfdump --uuid "$bundle/Contents/MacOS/RedNaviMTLDriver" | cut -d' ' -f2), RADV $(dwarfdump --uuid "$(dirname "$lib")/libvulkan_radeon.dylib" | cut -d' ' -f2)"
+    echo "taken           $(date -u +%Y-%m-%dT%H:%M:%SZ) on macOS $(sw_vers -productVersion)"
+} > "$out/m2rt.txt"
 
 RUSTFLAGS="-Cprofile-use=$profile" cargo build --release --locked
+cat "$out/m2rt.txt"
 echo "built $PWD/target/release/librn_m2rt.dylib"
 echo "a later cargo build --release replaces it, unless RUSTFLAGS is -Cprofile-use=$profile"
