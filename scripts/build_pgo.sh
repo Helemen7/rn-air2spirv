@@ -37,8 +37,9 @@ done
 clang -arch x86_64 -dynamiclib -fobjc-arc -framework Foundation "$rednavi/tools/rt_redirect.m" -o "$run/rt_redirect.dylib"
 
 export LLVM_PROFILE_FILE="$run/raw/%m.profraw"      # one file for each build of the library: the runs are added up in it
+# RN_RT_USE=1: a bundle that holds both plug-ins gives the old one to programs unless /Library/GPUBundles/rednavi-rt-apps exists, and the old one does not load this library.
 train() {
-    DYLD_INSERT_LIBRARIES="$run/rt_redirect.dylib" RN_BUNDLE="$run/RedNaviMTLDriver.bundle" perl -e 'alarm 120; exec @ARGV' "$@" > "$run/log.txt" 2>&1 || { echo "failed: $*"; tail -5 "$run/log.txt"; exit 1; }
+    RN_RT_USE=1 DYLD_INSERT_LIBRARIES="$run/rt_redirect.dylib" RN_BUNDLE="$run/RedNaviMTLDriver.bundle" perl -e 'alarm 120; exec @ARGV' "$@" > "$run/log.txt" 2>&1 || { echo "failed: $*"; tail -5 "$run/log.txt"; exit 1; }
     grep -q "^redirected" "$run/log.txt" || { echo "$1 did not load the instrumented plug-in"; exit 1; }
 }
 # Core Animation draws most of a desktop. A start translates shaders, which is most of what a run of three frames does, so a few starts are enough and the frames need a long run.
@@ -46,7 +47,7 @@ for i in $(seq 5); do train "$run/rt_ca_test" "$run/picture.raw"; done
 train "$run/rt_ca_test" "$run/picture.raw" 4000
 for p in $programs; do train "$run/$p"; done
 train "$run/rt_surface_bench" 200
-ls "$run"/raw/*.profraw > /dev/null
+ls "$run"/raw/*.profraw > /dev/null 2>&1 || { echo "no profile was written: the programs did not load $lib"; exit 1; }
 "$profdata" merge -o "$profile" "$run"/raw/*.profraw
 
 RUSTFLAGS="-Cprofile-use=$profile" cargo build --release --locked
